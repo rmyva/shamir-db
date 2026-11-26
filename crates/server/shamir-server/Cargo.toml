@@ -219,6 +219,10 @@ name = "wire_latencies"
 harness = false
 
 [[bench]]
+name = "wire_decode_measure"
+harness = false
+
+[[bench]]
 name = "subscription_delivery"
 path = "benches/subscription/delivery.rs"
 harness = false
