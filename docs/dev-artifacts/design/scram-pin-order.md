@@ -1,8 +1,10 @@
 # Дизайн: проверка pinned-идентичности сервера ДО отправки client_proof (SCRAM-PIN-ORDER)
 
-Задача: #1988. Дата: 2026-11-26. Раунд 2 (после ревью раунда 1, вердикт FAIL,
-четыре P1 — исправлены здесь). Статус: дизайн, до кода; после независимого
-ревью — реализация.
+Задача: #1988. Дата: 2026-11-26. Раунд 3 (последний исполнительный): один
+wire-формат (§4.1), один rollout (§7), одно identity-состояние на соединение
+(§3.2), ровно две гарантии (§2.3/§2.5). Раунды 1-2 COMMITTED
+(`3d11ed105` — состояние раунда 2). Статус: дизайн, до кода; далее
+независимое ревью, затем реализация.
 
 ## 0. Резюме
 
@@ -11,27 +13,26 @@ pinned-идентичность сервера: pin (`SHA256(server_pub_key)`) �
 в `process_auth_ok` после того, как proof ушёл в сеть
 (`crates/net/shamir-connect/src/client/handshake.rs:262-277`), а публичный ключ
 сервера физически появляется на проводе только в `auth_ok`
-(`crates/net/shamir-connect/src/server/auth/handshake.rs:74-105`). Роуг-эндпоинт,
-завершивший транспортный хендшейк и выдавший challenge, получает proof,
-salt и KDF-параметры и получает возможность офлайн-атаки по словарю.
+(`crates/net/shamir-connect/src/server/auth/handshake.rs:74-105`).
 
-Решение (вариант A): сервер доказывает идентичность **в самом challenge** —
-подписью Ed25519 текущего identity-ключа над транскриптом challenge (оба
-nonce, salt, KDF, transport/binding, exporter); клиент проверяет pin и
-подпись **до** запуска Argon2id и до вычисления proof. Ноль дополнительных
-round trip. Раскладка challenge — **позиционный массив**, и раширение
-идёт вместе с **бампом handshake-версии до 2** (§4.3): смешанная пара
-«старый/новый» завершается типизированной ошибкой на обеих сторонах,
-никогда — молчаливой полуработой. Прецедент «доказать идентичность до
-раскрытия секрета» уже есть в коде: exporter-bound resume-путь
-(`resume_proof_message`, `crates/net/shamir-connect/src/common/user/identity.rs:56-66`,
+Решение: сервер доказывает идентичность **в самом challenge** — подписью
+Ed25519 над транскриптом challenge (оба nonce, salt, KDF,
+transport/binding, exporter); клиент проверяет pin и подпись **до** запуска
+Argon2id и до вычисления proof. Раскладка challenge — **позиционный массив
+ровно из 9 элементов** (единственное нормативное определение — §4.1);
+расширение идёт вместе с **бампом handshake-версии до 2**. Rollout (§7):
+сервер говорит на двух версиях во время перехода, защита от downgrade —
+клиентская: v2-клиент не имеет кодового пути к старому потоку.
+Rotation (§3.2): одно identity-сnapshot'а на соединение, ин-банд recovery
+сохранён, переиспользуется существующая цепочка
+`build_rotation_proof_input` (`crates/net/shamir-connect/src/server/ops/rotation.rs:318-320`).
+
+Нормативные гарантии — ровно две (§2.3): **G1** (аутентификация
+подписанта, все транспорты) и **G2** (peer authentication, только binding
+0x01). Прецедент «доказать идентичность до раскрытия секрета»:
+exporter-bound resume-путь (`resume_proof_message`,
+`crates/net/shamir-connect/src/common/user/identity.rs:56-66`,
 RV-CLIENT-DE75ADDD).
-
-Тестируемая гарантия (точная формулировка — §2.3): **конечная точка, не
-предъявившая в challenge Ed25519-подпись ключа, SHA256 которого равен
-pin'у клиента, не получает ни одного байта, производного от пароля.**
-Сопротивление live-relay — только там, где exporter связывает транспорт
-(§2.5, таблица).
 
 ---
 
@@ -57,14 +58,14 @@ Wire-структуры клиента (`crates/client/shamir-client/src/client/
   `identity_sig`, `session_id`, `expires_at_ns` + опциональные поля.
 
 **Раскладка challenge на проводе — позиционный массив, НЕ именованный map.**
-Сервер кодирует `wire::Challenge` через `rmp_serde::to_vec`, что для
-структуры даёт array из 6 элементов в порядке объявления полей:
+Сервер кодирует `wire::Challenge` через `rmp_serde::to_vec` → array из 6
+элементов в порядке объявления полей:
 `[salt, memory_kb, time, parallelism, argon2_version, server_nonce]`
 (кодирование: `crates/server/shamir-sync/src/sync/connection/handshake.rs:264-283`).
-TypeScript-клиент читает его **по индексам**:
+TypeScript-клиент читает по индексам:
 `CH_SALT=0, CH_MEMORY_KB=1, CH_TIME=2, CH_PARALLELISM=3, CH_ARGON2_VERSION=4,
 CH_SERVER_NONCE=5` (`crates/client/shamir-client-ts/src/core/protocol/protocol.ts:38-43,144-160`).
-Это определяет выбор раскладки в §4.3.
+Нормативное определение v2 — ровно одно место, §4.1.
 
 Домен подписи идентичности (`crates/net/shamir-connect/src/common/user/identity.rs:26-54`):
 
@@ -80,24 +81,23 @@ identity_input = "SHAMIR-IDENTITY-v1"      // IDENTITY_V1
 `auth_message` (`crates/net/shamir-connect/src/common/messages/auth_message.rs`;
 TS-зеркало `crates/client/shamir-client-ts/src/core/protocol/scram.ts:129-170`)
 конкатенирует username, оба nonce, salt, KDF, transport/binding, exporter и
-версию протокола — оба nonce уже входят в `identity_input`, но `identity_sig`
-вычисляется только для `auth_ok`.
+версию протокола.
 
 ### 1.2. Шаги полного SCRAM (все SCRAM-транспорты одинаковы)
 
 | # | Кто → кому | Сообщение | Файл:строки (клиент) | Файл:строки (сервер) | Что клиент уже проверил |
 |---|---|---|---|---|---|
-| 0 | — | TCP/TLS-хендшейк, (WSS: upgrade), IPC-коннект | `dial_*` в `crates/client/shamir-client/src/client/transport/` | `accept_loops.rs:129,197,262,380,488` | TCP+TLS и browser-WSS: TLS-сертификат против `opts.trust` ДО SCRAM (`entry_ws.rs:183-190`); TLS-exporter/native-WSS SCRAM-пути: о сервере ничего; IPC/plain: ничего |
+| 0 | — | TCP/TLS-хендшейк, (WSS: upgrade), IPC-коннект | `dial_*` в `crates/client/shamir-client/src/client/transport/` | `accept_loops.rs:129,197,262,380,488` | native TCP+TLS: приложение-аутентифицированный verifier — CA-chain и hostname **не** проверяются, идентичность привязана к exporter-SCRAM (`dial.rs:38-54`; `shamir-transport-tcp/src/tls.rs:191-202`, комментарий «Intentionally skip CA-chain and hostname validation»); browser-WSS: TLS-сертификат против `opts.trust` ДО SCRAM (`entry_ws.rs:183-190`); IPC/plain: ничего |
 | 1 | клиент → сервер | `auth_init` | `scram.rs:63-73`; `handshake.rs:187-194` | decode `sync/handshake.rs:165-192`; версия `:172-179`; `ServerHandshake::new` `shamir-connect/server/auth/handshake.rs:123-173` | ничего (builder требует pin или `accept_new_host`, `handshake.rs:149-154`) |
 | 2 | сервер → клиент | `challenge` (6-элементный массив) | чтение `scram.rs:76-102`; `process_challenge` `handshake.rs:203-242` | `hs.challenge()` `shamir-connect/server/auth/handshake.rs:186-196`; запись `sync/handshake.rs:264-283` | KDF-лимиты (`scram.rs:99-102`); **pin НЕ проверяется — ключа сервера ещё нет** |
 | 3 | клиент (локально) | Argon2id + proof | `spawn_blocking` `scram.rs:104-123`; `common/primitives/scram.rs:51-77` | — | — |
 | 4 | клиент → сервер | `client_proof` | `scram.rs:125-131` | чтение `sync/handshake.rs:285-310` | **proof уже на проводе** |
-| 5 | сервер → клиент | `auth_ok` | чтение `scram.rs:133-138`; `verify_auth_ok` → `process_auth_ok` `handshake.rs:252-308` | `verify_proof` `shamir-connect/server/auth/handshake.rs:204-259`; ветки `sync/handshake.rs:349-412` | (1) SCRAM mutual auth `handshake.rs:262-266`; (2) **pin** `handshake.rs:268-277`; (3) Ed25519 strict `handshake.rs:279-295`; (4) TOFU-захват `handshake.rs:297-302` |
+| 5 | сервер → клиент | `auth_ok` | чтение `scram.rs:133-138`; `process_auth_ok` `handshake.rs:252-308` | `verify_proof` `shamir-connect/server/auth/handshake.rs:204-259`; ветки `sync/handshake.rs:349-412` | (1) SCRAM mutual auth `handshake.rs:262-266`; (2) **pin** `handshake.rs:268-277`; (3) Ed25519 strict `handshake.rs:279-295`; (4) TOFU-захват `handshake.rs:297-302` |
 
 Ключевой факт, подтверждённый кодом: pin проверяется на шаге 5, **после**
-отправки proof на шаге 4, на всех SCRAM-транспортах. Premise brief
-подтверждается. Все SCRAM-пути клиента ведут в один обмен `run_scram`
-(`scram.rs:43-145`; вызовы: `entry.rs:182,217`, `entry_ws.rs:120`).
+отправки proof на шаге 4, на всех SCRAM-транспортах. Все SCRAM-пути клиента
+ведут в один обмен `run_scram` (`scram.rs:43-145`; вызовы: `entry.rs:182,217`,
+`entry_ws.rs:120`).
 
 ### 1.3. Транспорты, несущие полный SCRAM
 
@@ -107,8 +107,7 @@ TS-зеркало `crates/client/shamir-client-ts/src/core/protocol/scram.ts:129
 1. **TCP + TLS, `binding_mode = 0x01` (tls_exporter)** — `AcceptPath::TcpTlsExporter`;
    exporter передаётся в `handle_connection` (`accept_loops.rs:129,380,488`).
 2. **TCP plain (loopback-only), `binding_mode = 0x00`** — `AcceptPath::TcpPlain`;
-   exporter = 32 нуля (`accept_loops.rs:197`). SCRAM выполняется, pin
-   обязателен — «plain is not pin-less» (`docs/dev-artifacts/design/admin-shell.md:156`).
+   exporter = 32 нуля (`accept_loops.rs:197`).
 3. **IPC: Unix domain socket / Windows named pipe, `binding_mode = 0x00`** —
    `handle_connection(ctx, IPC_PEER_ADDR, framer, [0u8; 32])`
    (`accept_loops.rs:262`); один транспортный тег `TransportKind::Unix` на обе
@@ -118,74 +117,72 @@ TS-зеркало `crates/client/shamir-client-ts/src/core/protocol/scram.ts:129
 5. **WSS browser-профиль, `binding_mode = 0x02` (tls_no_export)** —
    `AcceptPath::WsBrowser` (`accept_loops.rs:488`); exporter принудительно
    нули (`BROWSER_CHANNEL_BINDING`, `accept_loops.rs:467-468`); до SCRAM
-   клиент проверяет TLS-сертификат против обычных корней (`entry_ws.rs:183-190`).
-
-Сопоставление клиентских точек входа: `connect`/`connect_host` (TCP+TLS),
-`connect_plain`, `connect_local` (IPC), `connect_ws` (native WSS),
-`connect_ws_browser` (`entry.rs`, `entry_ws.rs:191-221`).
+   клиент проверяет TLS-сертификат против `opts.trust` (`entry_ws.rs:183-190`).
 
 ### 1.4. Пути БЕЗ полного SCRAM-пина-до-proof и вне скоупа
 
 - **HTTP password-to-token login** (`/shamir/v1/auth/{begin,finish}`) —
-  это **отдельный протокол** со своим proof: клиент вычисляет
-  password-derived `client_proof` и отправляет его в finish-запросе
+  **отдельный протокол** со своим proof: клиент вычисляет password-derived
+  `client_proof` и отправляет его в finish-запросе
   (`docs/guide-docs/client-server-protocol-spec/TOKEN_LOGIN_HTTP.md:50`,
-  key schedule там же `:99`). Он вне скоупа этого документа не потому, что
-  proof не существует, а потому что это другой wire-протокол с другой
-  transcript-структурой. Его собственная pin-история: идентификация хоста —
+  key schedule `:99`). Вне скоупа не потому, что proof не существует, а
+  потому что это другой wire-протокол. Его pin-история: идентификация хоста —
   WebPKI TLS (cert/hostname), опциональный **out-of-band listener pin**
   обязан совпасть, если сконфигурирован; listener_id связывает transcript,
-  но не идентичность; **live relay остаётся возможным** — это задокументированная
-  позиция этого протокола (`TOKEN_LOGIN_HTTP.md:42,194`), здесь не меняется.
+  но не идентичность; **live relay остаётся возможным**
+  (`TOKEN_LOGIN_HTTP.md:42,194`) — здесь не меняется.
 - **Native WSS-token** (`GET /shamir/v1/ws`) — тот же token-протокол.
-- **Session resumption (ticket resume)** — не полный SCRAM, и **не все**
-  resume-пути имеют identity-proof preamble. Preamble (`WireResumeProofInit`
-  → `WireResumeProofOk`, подпись `RESUME_PROOF_V1 || client_nonce || exporter`,
+- **Session resumption (ticket resume)** — не полный SCRAM. Preamble
+  (`WireResumeProofInit` → `WireResumeProofOk`, подпись
+  `RESUME_PROOF_V1 || client_nonce || exporter`,
   `crates/client/shamir-client/src/client/handshake/wire.rs:44-61`,
-  `crates/net/shamir-connect/src/common/user/identity.rs:56-66`) есть только
-  на exporter-bound путях: TCP+TLS resume (`resume.rs:136`) и native WSS
-  resume (`resume_ws_secure` передаёт exporter, `entry_ws.rs:149-162`).
+  `identity.rs:56-66`) есть только на exporter-bound путях: TCP+TLS resume
+  (`resume.rs:136`) и native WSS resume (`entry_ws.rs:149-162`).
   **Browser-profile WSS resume, plain-TCP resume и IPC resume отправляют
   билет первым фреймом без preamble** (`entry_ws.rs:223-226`, `:270-288`
-  `resume_plain` → `resume_wire_exchange_unbound`, `:310-314`). Это
-  существующее состояние; настоящий документ его не меняет (§4.5).
+  `resume_plain` → `resume_wire_exchange_unbound`, `:310-314`). Существующее
+  состояние; этот документ его не меняет (зафиксировано как_known,
+  отдельный task, вне 5 шагов §7).
 
 ### 1.5. Серверная сторона подключения
 
 Полный поток — `run_handshake`
 (`crates/server/shamir-sync/src/sync/connection/handshake.rs:154-…`):
-decode `auth_init` (165-192), версия (172, `crate::version::check_handshake_proto`),
-lockout pre-check (198-219), `ServerHandshake::new` (239-250), challenge write
-(264-283), proof read (285-310), `verify_proof` (349-359), ветки (361-412).
-`handle_connection` живёт в этом же крейте и переиспользуется всеми
-accept-петлями shamir-server (`lib.rs:31,42`).
+decode `auth_init` (165-192), версия (172), lockout pre-check (198-219),
+`ServerHandshake::new` (239-250), challenge write (264-283), proof read
+(285-310), `verify_proof` (349-359), ветки (361-412). `handle_connection`
+живёт в этом же крейте и переиспользуется всеми accept-петлями
+(`crates/server/shamir-server/src/lib.rs:31,42`).
 
-Identity-ключ сервера: `ServerIdentityState` + `Ed25519Keypair`, собирается в
-`build_ctx` (`helpers.rs:143-189`, стр. 163). Подпись `identity_sig`
+Identity-ключ сервера: `ServerIdentityState` + `Ed25519Keypair` в
+`build_ctx` (`helpers.rs:143-189`, стр. 163). `identity_sig` для `auth_ok`
 вычисляется в `verify_proof` безусловно, даже при неверном proof
-(`shamir-connect/server/auth/handshake.rs:219-241`) — это сигнатура ДЛЯ
-`auth_ok`; перенос её момента на challenge не отменяет её в `auth_ok`
-(см. §3.1 про стоимость).
+(`shamir-connect/server/auth/handshake.rs:219-241`). **Финальная подпись
+остаётся; этот дизайн ДОБАВЛЯЕТ подпись challenge** (§3.1) — никакой
+«перенос» не подразумевается. На соединение сервер видит два носителя ключа:
+boot-time keypair copy в `ConnectionContext`
+(`crates/server/shamir-sync/src/sync/connection/session/connection_context.rs:82-94`)
+и живое `ServerIdentityState`, которое читает
+`rotation_in_progress_payload` и может вернуть `None` вне окна
+(`shamir-connect/server/auth/handshake.rs:261-281`). Что меняется для
+единого snapshot'а — §3.2, шаг 2 rollout'а.
 
 ### 1.6. Rotation-инфраструктура сервера (для §3.2)
 
 `crates/net/shamir-connect/src/server/ops/rotation.rs`:
 `ServerIdentityState` хранит current + previous + `rotation_until_ns`
 (`:203-228`, `try_finalize`), `RotationOutcome { old_pub, new_pub,
-transition_until_ns, new_version }` (`:231-244`). Два существующих
-подписанных конструкта от **previous**-ключа:
-- `build_identity_rotation_event` (`:251-281`) — `signed_by_old` над
-  `(old_pub, new_pub, transition_until_ns, recipient_session_id)`;
-- `build_rotation_in_progress_payload` (`:301-320`) — `identity_sig_previous`
-  над byte-exact `identity_input` и `rotation_proof` над
-  `(previous_pub, current_pub, transition_until_ns)`
-  (`build_rotation_proof_input`).
-Wire-форма: `RotationInProgressPayload` /
-`RotationInProgressWire` (`crates/net/shamir-connect/src/common/messages/wire.rs:133-200`).
+transition_until_ns, new_version }` (`:231-244`). Подписанные конструкты от
+**previous**-ключа: `build_identity_rotation_event` (`:251-281`) и
+`build_rotation_in_progress_payload` (`:301-328`) — `identity_sig_previous`
+над byte-exact `identity_input` и `rotation_proof` над
+`(previous_pub, current_pub, transition_until_ns)` (`build_rotation_proof_input`,
+стр. 318-320). Wire-форма: `RotationInProgressPayload` / `RotationInProgressWire`
+(`crates/net/shamir-connect/src/common/messages/wire.rs:133-200`).
 Клиентская обработка: `verify_rotation_in_progress`
-(`crates/net/shamir-connect/src/client/rotation.rs`) и путь
-`ServerIdentityChanged` + `rotation_in_progress` →
-`verify_rotation_recovery` → `ClientError::IdentityRotationPending`
+(`crates/net/shamir-connect/src/client/rotation.rs:107-158`, окно `:145-151`)
+и путь `ServerIdentityChanged` + `rotation_in_progress` →
+`verify_rotation_recovery` → `IdentityRotationPending`
 (`crates/client/shamir-client/src/client/handshake/auth_ok.rs:67-91`).
 
 ---
@@ -203,83 +200,78 @@ Wire-форма: `RotationInProgressPayload` /
 - оба nonce, username, transport/binding, exporter **своего** соединения —
   полный `auth_message`.
 
-TLS-exporter binding привязывает украденный proof к этому соединению —
-переиграть на другом канале нельзя. Но атакующий атакует **своё**
-соединение: `auth_message` ему известен, проверка кандидата локальна.
+TLS-exporter binding привязывает proof к соединению; атакующий атакует
+**своё** соединение: `auth_message` известен, проверка кандидата локальна.
 
 ### 2.2. Стоимость офлайн-атаки при параметрах, которые клиент принимает СЕГОДНЯ
 
 Floor, который сегодня принимает клиент: `KDF_MIN_MEMORY_KB = 19_456` КиБ
 (19 МиБ), `KDF_MIN_TIME = 2`, `KDF_MIN_PARALLELISM = 1`
 (`crates/net/shamir-connect/src/common/model/types.rs:130-134`); те же
-нижние границы в TS-валидаторе (`scram.ts:58-67`: memory 19456..262144,
-time 2..8). Честные серверные дефолты выше — `131_072` КиБ / 4 / 1
-(`kdf_params.rs:24-29`), но роуг-сервер не обязан их соблюдать: клиент
-примет его challenge с floor-параметрами.
+нижние границы в TS-валидаторе (`scram.ts:58-67`). Честные серверные
+дефолты выше — `131_072` КиБ / 4 / 1 (`kdf_params.rs:24-29`), но
+роуг-сервер не обязан их соблюдать.
 
-Проверка одного кандидата пароля: один Argon2id на 19 МиБ × 2 прохода →
-HMAC → SHA256 → сравнение воспроизведённого proof с перехваченным.
-Это на **два порядка дешевле** дефолтных 128 МиБ × 4; оценка
-«~50ms-2s» в комментариях кода относится к дефолтам
-(`shamir-connect/src/client/handshake.rs:235`, `scram.rs:104-105`) и на
-floor не переносится. Атака полностью офлайн и параллелизуемо; никакие
-утверждения о конкретном GPU/ASIC-ускорении здесь не делаются — они не
-установлены чтением. Дополнительно: salt в текущем challenge ничем не
-аутентифицирован, роуг-сервер может выдать один и тот же salt всем жертвам,
-делая precomputation переиспользуемым; подпись в варианте A покрывает salt
-и KDF (§3.1) и закрывает это бесплатно.
+Проверка одного кандидата: один Argon2id на 19 МиБ × 2 прохода → HMAC →
+SHA256 → сравнение воспроизведённого proof с перехваченным.
+**Арифметическое** (не хронометрическое) сравнение с дефолтами:
+`19_456 × 2 = 38_912` против `131_072 × 4 = 524_288` единиц
+память×проходы — примерно **в 13.5 раза дешевле**. Комментарии кода
+«~50ms-2s» относятся к дефолтам (`handshake.rs:235`, `scram.rs:104-105`) и
+на floor не переносятся. Атака офлайн и параллелизуемо; утверждения о
+конкретном GPU/ASIC-ускорении не делаются. Salt в текущем challenge не
+аутентифицирован — роуг может выдать один salt всем жертвам; подпись в
+варианте A покрывает salt и KDF и закрывает это.
 
-### 2.3. Что изменение обязано гарантировать (тестируемая формулировка)
+### 2.3. Нормативные гарантии — РОВНО ДВЕ
 
-> Конечная точка, которая не предъявила в challenge Ed25519-подпись
-> (проверенную verify_strict) ключа `K`, такого что
-> `SHA256(K) == pinned_hash` клиента, над транскриптом challenge этого
-> соединения, не получает ни одного байта, производного от пароля:
-> ни `client_proof`, ни иных производных, ни запуска Argon2id на
-> материале, выданном этой точкой.
+> **G1 (signer authentication; все транспорты).** Клиент не отправляет ни
+> одного байта, производного от пароля, если challenge не несёт валидной
+> подписи — по verify_strict — над транскриптом, содержащим nonces этого
+> соединения, salt и KDF-параметры, сделанной ключом, который либо
+> напрямую хешируется в pin клиента, либо авторизован верифицированной
+> rotation-цепочкой от pinned-ключа (§3.2).
+>
+> **G2 (peer authentication; только binding 0x01, реальный exporter в
+> транскрипте).** Подписант является также непосредственным TLS-peer'ом
+> клиента, поэтому relay не может переиспользовать ответ.
+>
+> Для plain TCP, IPC и browser-profile WSS **G2 НЕ выполняется**: live
+> relay между клиентом и настоящим сервером может переслать настоящий
+> подписанный challenge и получить proof. На этих транспортах изменение
+> даёт только G1.
 
-Это утверждение об **аутентификации конечной точки, владеющей pinned
-ключом**. Оно не утверждает сопротивления relay — см. §2.5.
+Любая формулировка, утверждающая больше, — ошибка документа. G1 не
+утверждает, что ответ получен от непосредственного peer'а; G2 не
+утверждается там, где exporter нулевой.
 
 ### 2.4. Честные границы: что изменение НЕ закрывает
 
-- **TOFU (`accept_new_host = true`, pin ещё нет)** — по решению владельца
-  новые поля обязательны и для TOFU-клиентов (§4.2): подпись проверяется
-  всегда, pin предлагается к сохранению только из challenge-ключа.
-  Роуг-сервер, отвечающий первым, всё равно станет «пин-ed» — это
-  фундаментальное ограничение TOFU, не этого изменения.
-- **HTTP-token и WSS-token пути** — отдельные протоколы, вне скоупа (§1.4).
-- **Атакующий, который и есть настоящий сервер** — получает всё легитимно.
-- **Компрометация `previous_priv` при rotation** — ограничения
-  `AUTH_PROTOCOL.md §6.5` остаются; плановая rotation-цепочка в challenge
-  (§3.2) наследует их же допущения.
+- **TOFU (`accept_new_host = true`)** — новые поля обязательны и для
+  TOFU-клиентов (§4.2): подпись проверяется всегда, pin предлагается к
+  сохранению только из challenge-ключа. Роуг-сервер, ответивший первым,
+  станет «пин-ed» — фундаментальное ограничение TOFU.
+- **HTTP-token и WSS-token пути** — отдельные протоколы (§1.4).
+- **Атакующий = настоящий сервер** — получает всё легитимно.
+- **Компрометация `previous_priv`** — ограничения `AUTH_PROTOCOL.md §6.5`
+  остаются; rotation-цепочка наследует те же допущения.
 - **Compromised client machine** — вне модели угроз транспорта.
 
-### 2.5. Разделение гарантии по транспортам (НОРМАТИВНАЯ таблица)
+### 2.5. Гарантии по транспортам (НОРМАТИВНАЯ таблица, согласована с §2.3)
 
-Сигнатура в challenge доказывает (i): ответ получен от держателя pinned
-ключа **над этим транскриптом**. Свежесть обеспечивают nonce. Но
-сопротивление **live relay** — (ii), когда посредник просто пересылает
-настоящему серверу auth_init, а клиенту — настоящий подписанный challenge —
-даёт только **канально-специфичное поле транскрипта**. Где таким полем
-является реальный TLS exporter (binding 0x01), relay даёт транскрипт с
-чужим exporter → подпись настоящего сервера над таким транскриптом
-невозможна (ключ у сервера, exporter у посредника). Где exporter нулевой
-(0x00/0x02), транскрипт полностью воспроизводим посредником → relay
-возможен.
-
-| Транспорт | binding | exporter | (i) аутентификация держателя pin | (ii) relay-устойчивость | Что rogue/relaying peer всё ещё может |
+| Транспорт | binding | exporter | G1 signer auth | G2 peer auth | Что relay/rogue всё ещё может |
 |---|---|---|---|---|---|
 | TCP+TLS | 0x01 | реальный | да | **да** | ничего от пароля; DoS |
 | Native WSS | 0x01 | реальный | да | **да** | ничего от пароля; DoS |
-| TCP plain | 0x00 | нули | да | **нет** | переслать настоящий challenge настоящему серверу и получить валидный proof (offline-атака против настоящих salt/KDF); доступ ограничен loopback-политикой |
-| IPC (unix/pipe) | 0x00 | нули | да | **нет** | то же; доверие = OS-граница хоста (существующая модель, `TRANSPORT_UNIX.md`) |
-| Browser WSS | 0x02 | нули | да | **нет** | то же; TLS-terminating proxy может ретранслировать; TLS-cert проверка против корней выполняется ДО SCRAM (`entry_ws.rs:183-190`) и остаётся отдельным слоем |
-| HTTP/WSS token | — | — | вне скоупа | нет (задокументировано, `TOKEN_LOGIN_HTTP.md:42,194`) | как сегодня |
+| TCP plain | 0x00 | нули | да | **нет** | live relay: переслать настоящий challenge настоящему серверу и получить валидный proof (офлайн-атака против настоящих salt/KDF); loopback-политика ограничивает доступ |
+| IPC (unix/pipe) | 0x00 | нули | да | **нет** | то же; доверие = OS-граница хоста (`TRANSPORT_UNIX.md`) |
+| Browser WSS | 0x02 | нули | да | **нет** | то же; TLS-terminating proxy может ретранслировать; TLS-cert проверка против `opts.trust` до SCRAM — отдельный слой (`entry_ws.rs:183-190`) |
+| HTTP/WSS token | — | — | вне скоупа | нет (`TOKEN_LOGIN_HTTP.md:42,194`) | как сегодня |
 
-Документ НЕ утверждает ничего сверх этой таблицы: на 0x00/0x02 изменение
-поднимает аутентификацию конечной точки до уровня proof-этапа, но
-relay-модель этих транспортов остаётся прежней.
+Механика G2: relay на 0x01 получает транскрипт с exporter'ом **своего**
+соединения; подпись настоящего сервера над таким транскриптом невозможна
+(ключ у сервера, exporter у посредника) → proof не уходит. На 0x00/0x02
+транскрипт воспроизводим посредником → proof уходит настоящему серверу.
 
 ---
 
@@ -287,16 +279,16 @@ relay-модель этих транспортов остаётся прежне
 
 ### 3.1. Вариант A — сервер доказывает идентичность в challenge (ВЫБРАН)
 
-**Сообщение.** Challenge v2 — позиционный массив из 8 элементов (§4.1):
-к шести существующим добавляются `server_pub_key` (32 байта, raw Ed25519)
-и `challenge_sig` (64 байта, Ed25519).
+**Сообщение.** Challenge v2 — позиционный массив **ровно из 9 элементов**
+(§4.1): к шести существующим добавляются `server_pub_key`, `challenge_sig`
+и `challenge_rotation`.
 
 **Байт-раскладка подписи** (новый домен-тег `SHAMIR-CHALLENGE-ID-v1`):
 
 ```text
 challenge_identity_input =
     "SHAMIR-CHALLENGE-ID-v1"
- || SHA256(server_pub_key)          // 32 — ключ в подпись входит хешем (зеркалит IDENTITY_V1)
+ || SHA256(server_pub_key)          // 32 — ключ входит хешем (зеркалит IDENTITY_V1)
  || client_nonce(32)                // привязка к соединению, anti-replay
  || server_nonce(32)
  || salt(16)                        // ПО РЕШЕНИЮ ВЛАДЕЛЬЦА: salt в транскрипте
@@ -305,236 +297,276 @@ challenge_identity_input =
  || tls_exporter_or_zeros(32)
 ```
 
-Сервер подписывает в `challenge()`/новом `challenge_signed()` (`shamir-connect/server/auth/handshake.rs:186-196`) через
-`sign_identity` (`common/user/identity.rs:69-71`). **Стоимость**: это
-ДОБАВЛЕННАЯ подпись, а не перенос существующей — `identity_sig` для
-`auth_ok` остаётся и вычисляется в `verify_proof` безусловно
-(`shamir-connect/server/auth/handshake.rs:227-241`). Итого +1 Ed25519
-на полный хендшейк (µs-порядок на фоне Argon2id-этапа) и +0 round trips;
-размер challenge растёт на 96 байт (внутри `MAX_PRE_AUTH_FRAME`).
+Сервер подписывает в `challenge()`/новом `challenge_signed()`
+(`shamir-connect/server/auth/handshake.rs:186-196`) через `sign_identity`
+(`common/user/identity.rs:69-71`). **Стоимость**: ДОБАВЛЕННАЯ подпись —
+`identity_sig` для `auth_ok` остаётся и по-прежнему вычисляется в
+`verify_proof` безусловно (`shamir-connect/server/auth/handshake.rs:227-241`).
+Итого +1 Ed25519 на хендшейк (µs на фоне Argon2id-этапа), +0 round trips.
+
+**Wire-рост** (арифметика MessagePack, не замер): базовый
+6-элементный fixarray (маркер `0x96`, 1 байт) превращается в `0x99`; рост
+заголовка 0 байт (обе формы — 1 байт). Новые элементы: `bin32` = маркер
+`0xC6` + u32-длина (4) + 32 = **37 байт**; `bin64` = `0xC6` + 4 + 64 =
+**69 байт**; элемент 8 вне окна = `0xC4` + u8-длина 0 = **2 байта**. Итого
+вне rotation-окна: **+108 байт**; внутри окна элемент 8 =
+`0xC4` + u8-длина + Len(to_vec(ChallengeRotationWire)); `ChallengeRotationWire`
+(§4.1) кодируется fixarray (1) + `bin32` (37) + u64-as-uint64 (маркер
+`0xCF` + 8 = 9 для наносекундных значений) + `bin64` (69) = **116 байт**,
+элемент 8 = 2 + 116 = **118 байт**, итого внутри окна **+224 байта**. Всё
+внутри `MAX_PRE_AUTH_FRAME`.
 
 **Проверка клиентом** — `verify_challenge_identity` рядом с
 `process_challenge` (`shamir-connect/src/client/handshake.rs`), вызывается
 из `run_scram` **между** чтением challenge (`scram.rs:76-102`) и созданием
 `password_buf`/`spawn_blocking` (`scram.rs:109-112`): пароль ещё не
-скопирован, Argon2id не начат. Шаги: (1) verify_strict подписи;
-(2) `constant_time_eq(sha256(server_pub_key), pinned_hash)`; любая ошибка →
-типизированный `Error::ServerIdentityChanged`, disconnect.
+скопирован, Argon2id не начат. Правило подписанта (нормативное, детально
+в §3.2): (1) verify_strict подписи; (2) либо
+`constant_time_eq(sha256(server_pub_key), pinned_hash)`, либо валидная
+rotation-цепочка; любая ошибка → `Error::ServerIdentityChanged`, disconnect.
 
 Для TOFU: подпись проверяется всегда; pin предлагается к сохранению только
 из challenge-ключа; финальный захват в `process_auth_ok`
-(`handshake.rs:297-302`) дополнительно сверяет `auth_ok.server_pub_key`
-с challenge-ключом — расхождение фатально.
+(`handshake.rs:297-302`) сверяет `auth_ok.server_pub_key` с
+challenge-ключом — расхождение фатально.
 
-**В `auth_ok` ничего не убирается**: server_signature, identity_sig,
-session-binding остаются (защита сессии, rotation, resume).
+**В `auth_ok` ничего не убирается.**
 
-**Downgrade-попытки.** (a) роуг шлёт 6-элементный challenge — новый клиент
-требует 8 элементов → типизированная ошибка декодирования/отсутствия
-полей, до Argon2id; (b) чужой ключ — pin mismatch; (c) переигровка подписи
-легитимного сервера — подпись покрывает оба nonce этого соединения;
-(d) подпись своим ключом — ключ не равен pin; (e) принятие version=1 —
-новый клиент шлёт только version=2 и не имеет fallback-ветки (§4.2);
-(f) relay — см. §2.5, удерживается только на 0x01.
+**Downgrade-попытки.** (a) роуг шлёт 6-элементный challenge после v2 hello —
+нарушение правила «ровно 9» → типизированная ошибка раскладки, proof не
+отправляется; (b) чужой ключ — pin mismatch; (c) переигровка подписи —
+подпись покрывает оба nonce; (d) подпись своим ключом — не равен pin и не
+авторизован цепочкой; (e) версия — v2-клиент не имеет fallback-ветки (§4.2);
+(f) relay — только G1 (§2.5).
 
-**Прецедент в коде**: exporter-bound resume доказывает идентичность до
-раскрытия билета (`wire.rs:44-61`, `identity.rs:56-66`,
-RV-CLIENT-DE75ADDD). Вариант A распространяет приём на полный SCRAM.
+**Прецедент в коде**: exporter-bound resume (`wire.rs:44-61`,
+`identity.rs:56-66`, RV-CLIENT-DE75ADDD).
 
-### 3.2. Плановая rotation: ин-банд recovery СОХРАНЯЕТСЯ (политика, выбор (a))
+### 3.2. Плановая rotation: ОДИН identity-снапшот на соединение, ин-банд recovery сохранён
 
-Проблема: ранний фатальный pin-mismatch в challenge убил бы существующий
-ин-банд recovery — клиент со **старым** pin сегодня проходит proof, получает
-`auth_ok.rotation_in_progress` и обрабатывает его через
-`verify_rotation_recovery` → `IdentityRotationPending`
-(`auth_ok.rs:67-91`, payload из `build_rotation_in_progress_payload`,
-`ops/rotation.rs:301-320`).
+**Проблема раунда 2.** Финальный verifier использует boot-time keypair copy
+(`connection_context.rs:82-94`), а `rotation_in_progress_payload` читает
+**живое** состояние и может вернуть `None` вне окна
+(`shamir-connect/server/auth/handshake.rs:261-281`) — подпись challenge,
+rotation-элемент и `auth_ok`-подпись могли бы разойтись через proof wait.
 
-**Выбранная политика (a) — переиспользование существующей цепочки.**
-Во время окна rotation (state `previous.is_some()`,
-`ops/rotation.rs:203-228`) сервер добавляет в challenge **третий новый
-элемент** — chain-блоб:
+**Решение (решение владельца): сервер делает ОДИН identity-снапшот на
+соединение в момент принятия hello** и использует этот единственный
+snapshot для: (i) ключа подписи challenge, (ii) rotation-элемента
+(challenge_rotation), (iii) ключа подписи `auth_ok.identity_sig` и (iv)
+содержимого `auth_ok.rotation_in_progress`. Реализация (шаг 2 rollout'а,
+§7): в `ConnectionContext` появляется поле-snapshot
+`identity_snapshot: IdentitySnapshot { current_keypair: Ed25519Keypair,
+previous_pub: Option<[u8;32]>, transition_until_ns: Option<u64> }`,
+захваченное один раз при принятии hello (заполнение — в коде принятия
+hello рядом с чтением первой рамки, `sync/handshake.rs:766+`);
+`identity_keypair_for_verify` (`connection_context.rs:86-94`) и
+`rotation_in_progress_payload` (`shamir-connect/server/auth/handshake.rs:261-281`,
+проверка `state.rotation_in_progress(now_ns)` заменяется на чтение
+snapshot'а) читают snapshot, а не живое состояние и не boot-time копию.
+Вне окна payload ведёт себя как сегодня (`None`).
 
-```text
-challenge_rotation = {
-    previous_pub:        [u8;32],  // старый (pinned у orphan-клиента) ключ
-    transition_until_ns: u64,
-    rotation_proof:      [u8;64],  // Ed25519 by PREVIOUS priv over
-                                   // build_rotation_proof_input(previous_pub, current_pub, transition_until_ns)
-                                   // — РОВНО тот же конструкт, что в auth_ok-payload (ops/rotation.rs:318-320)
-}
-```
+**Клиентское правило (нормативное, полное).** Пусть `K` — ключ подписи
+challenge. Клиент принимает ровно один из двух исходов:
+1. **Прямой pin**: `SHA256(K) == pinned_hash` → идентичность доказана;
+2. **Rotation-цепочка**: `SHA256(K) != pinned_hash`, но элемент 8 содержит
+   chain, где `previous_pub` удовлетворяет `SHA256(previous_pub) ==
+   pinned_hash` И `verify_strict(previous_pub, rotation_proof)` валидна над
+   `build_rotation_proof_input(previous_pub, K, transition_until_ns)` И
+   deadline в окне — **те же две проверки, что использует существующий
+   клиент**, цитата `crates/net/shamir-connect/src/client/rotation.rs:145-151`:
+   ```rust
+   // 4. Window sanity.
+   if payload.transition_until_ns <= now_ns {
+       return Err(Error::ServerSignatureInvalid);
+   }
+   if payload.transition_until_ns > now_ns.saturating_add(ROTATION_MAX_TRANSITION_NS) {
+       return Err(Error::ServerSignatureInvalid);
+   }
+   ```
+   (`ROTATION_MAX_TRANSITION_NS` — существующая константа верхнего предела;
+   переиспользуется, не изобретается новая.)
+Иначе — `Error::ServerIdentityChanged` **до** Argon2id и proof.
 
-(На проводе — bin-сериализация; при отсутствии rotation элемент содержит
-пустой bin, длина массива всегда 8.)
+При исходе 2 клиент продолжает полный поток (proof уходит держателю
+previous-ключа — цепочка это доказала), и в `auth_ok` получает
+`rotation_in_progress` как сегодня → `verify_rotation_recovery` →
+`IdentityRotationPending` (`auth_ok.rs:67-91`) без изменений; обновление
+pin — существующая политика `AUTH_PROTOCOL.md §6.5` (интерактивный prompt
+или `--accept-rotation`; non-interactive всегда fail-closed). Вне окна pin
+mismatch фатален до proof — как и сегодня вне окна (orphan, пропустивший
+окно, делает out-of-band re-pin).
 
-Клиент с pin `P`, видя `SHA256(challenge.server_pub_key) != P`:
-1. пытается интерпретировать chain-блоб: проверяет
-   `SHA256(previous_pub) == P` и `verify_strict(previous_pub, rotation_proof)`
-   — оба примитива уже реализованы (`build_rotation_proof_input`,
-   `client/rotation.rs::verify_rotation_in_progress` переиспользует их);
-2. цепочка валидна И `now < transition_until_ns` → идентичность сервера
-   **доказана до proof** ключом, авторизованным pinned-ключом; клиент
-   продолжает полный поток (proof отправляется легитимному держателю
-   previous-ключа) и в `auth_ok` получает `rotation_in_progress` как
-   сегодня → `IdentityRotationPending` / политика обновления pin
-   (`AUTH_PROTOCOL.md §6.5` стр. 389-398 — интерактивный prompt или
-   `--accept-rotation`; non-interactive всегда fail-closed) — без изменений;
-3. цепочка невалидна/истекла/отсутствует → `ServerIdentityChanged`, до
-   Argon2id.
-
-Последствия (честно): вне окна rotation orphan-клиент (пропустивший
-окно) получает `ServerIdentityChanged` до proof и выполняет out-of-band
-re-pin — это **уже** сегодняшнее поведение вне окна; изменение лишь
-переносит момент обнаружения раньше proof, не сужая окно возможностей.
-`identity_sig_previous` из auth_ok-payload в challenge не переносится —
-он подписывает `identity_input`, содержащий `session_id`/`expires_at_ns`,
-которые на шаге challenge ещё не существуют.
+`identity_sig_previous` из auth_ok-payload в challenge **не переносится**:
+он подписывает `identity_input`, содержащий `session_id`/`expires_at_ns`
+(`shamir-connect/server/auth/handshake.rs:272-281`), которых на шаге
+challenge ещё не существует.
 
 ### 3.3. Вариант B — «ключ уже доступен раньше auth_ok, меняем только порядок»
 
 Опровергнут кодом: `ChallengeView` содержит ровно `salt, kdf_params,
-server_nonce` (`shamir-connect/server/auth/handshake.rs:64-72`), сервер
-пишет challenge из них (`sync/handshake.rs:264-283`) — `server_pub_key` до
-`auth_ok` не существует. «Изменить порядок» нечего; доставить ключ — это и
-есть вариант A. Спецификация подтверждает: pin-check описан после proof
-(`AUTH_PROTOCOL.md:333-338`, §11.2.4 стр. 602).
+server_nonce` (`shamir-connect/server/auth/handshake.rs:64-72`) — ключа
+до `auth_ok` нет. Доставить ключ — это и есть вариант A. Спецификация:
+pin-check после proof (`AUTH_PROTOCOL.md:333-338`, §11.2.4 стр. 602).
 
-### 3.4. Вариант C — проверка на транспортном уровне (WebPKI/CA, fingerprint сертификата)
+### 3.4. Вариант C — проверка на транспортном уровне
 
-Отвергнут: (а) IPC и plain не имеют TLS — там pin приложения является
-единственной проверкой идентичности (`helpers.rs:112-116`,
+Отвергнут: (а) IPC и plain не имеют TLS — pin приложения единственная
+проверка идентичности (`helpers.rs:112-116`,
 `docs/dev-artifacts/design/admin-shell.md:156`); (б) browser-профиль уже
-совмещает CA-корни с pin (`admin-shell.md:190-192`) — дублирование на TLS-уровне
-создаёт вторую систему доверия; (в) pin определён как
+совмещает CA-корни с pin (`admin-shell.md:190-192`); (в) pin определён как
 `SHA256(server_ed25519_pub)` в raw-кодировке (`AUTH_PROTOCOL.md:355`);
-переопределение на сертификат ломает существующие профили оболочки
+переопределение ломает профили оболочки
 (`docs/guide-docs/guide/07-operations.md:3473-3475`).
 
 ### 3.5. Итог
 
-Выбран A с rotation-цепочкой (§3.2): ноль round trips, прецедент в коде,
-закрытие salt-подмены, сохранённый ин-банд recovery, единый механизм для
-всех SCRAM-транспортов.
+A с rotation-цепочкой и снапшотом (§3.2): 0 round trips, прецедент,
+закрытие salt-подмены, сохранённый recovery, G1/G2 без преувеличений.
 
 ---
 
 ## 4. Совместимость и downgrade
 
-### 4.1. Раскладка challenge: было и стало (байт-точно)
+### 4.1. НОРМАТИВНАЯ раскладка challenge v2 (единственное определение; все
+другие разделы ссылаются сюда)
 
-**Было (v1, сегодня)** — 6-элементный array:
+**Было (v1, сегодня)** — array ровно из 6 элементов:
 
-| индекс | поле | тип/размер |
+| индекс | поле | тип/длина |
 |---|---|---|
 | 0 | salt | bin 16 |
-| 1 | memory_kb | u32 |
-| 2 | time | u32 |
-| 3 | parallelism | u32 |
-| 4 | argon2_version | u8 |
+| 1 | memory_kb | uint (u32) |
+| 2 | time | uint (u32) |
+| 3 | parallelism | uint (u32) |
+| 4 | argon2_version | uint (u8) |
 | 5 | server_nonce | bin 32 |
 
-(кодирование `sync/handshake.rs:266-273`; TS-индексы `protocol.ts:38-43`.)
+**Стало (v2)** — array **ровно из 9 элементов**:
 
-**Стало (v2)** — 8-элементный array:
+| индекс | имя | MessagePack тип и точная длина | кто производит | кто проверяет |
+|---|---|---|---|---|
+| 0 | salt | `bin` со значением 16 байт (форма маркера — любая валидная) | сервер из `ChallengeView.salt` | клиент: длина 16, входит в auth_message и в подпись |
+| 1 | memory_kb | `uint` (значение u32) | сервер | клиент: валидация KDF-лимитов |
+| 2 | time | `uint` (u32) | сервер | клиент |
+| 3 | parallelism | `uint` (u32) | сервер | клиент |
+| 4 | argon2_version | `uint` (u8) | сервер | клиент: `== 0x13` |
+| 5 | server_nonce | `bin 32` (37 байт) | сервер | клиент: длина 32 |
+| 6 | server_pub_key | `bin 32` (37 байт) | сервер, из снапшота §3.2 | клиент: pin/chain-правило §3.2 |
+| 7 | challenge_sig | `bin 64` (69 байт) | сервер, Ed25519 over §3.1 | клиент: `ed25519_verify_strict` |
+| 8 | challenge_rotation | `bin`: длина 0 (пустой bin, маркер 0xC4) вне rotation-окна; иначе `0xC4`+u8-длина+116 = 118 байт — `rmp_serde::to_vec(ChallengeRotationWire)` | сервер, из снапшота | клиент: только если прямой pin не совпал (§3.2) |
 
-| индекс | поле | тип/размер |
-|---|---|---|
-| 0-5 | как в v1 | — |
-| 6 | server_pub_key | bin 32 |
-| 7 | challenge_sig | bin 64 |
-| 8 | challenge_rotation | bin: пустой (`len=0`) вне rotation-окна; иначе сериализованный `challenge_rotation` из §3.2 |
+(Меньшие bin-формы (`bin8`, `fixbin`-семейство недоступно для 16+) —
+энкодер волен выбрать любую валидную MessagePack-форму bin/uint для
+указанного значения; декодер обязан принимать любую валидную форму.
+«Точная длина» выше — длина **значения**, не байтовая форма маркера.)
 
-### 4.2. Политика (решения владельца, раунд 1)
+**`ChallengeRotationWire`** — новая структура, позиционная
+(`rmp_serde::to_vec` → array ровно из 3 элементов), поля переиспользуют
+точные типы существующего `RotationInProgressPayload`
+(`crates/net/shamir-connect/src/common/messages/wire.rs:133-160`),
+ничего нового не изобретено; `identity_sig_previous` исключён, т.к.
+подписывает `identity_input` с `session_id`/`expires_at_ns`, которых на
+шаге challenge нет (`shamir-connect/server/auth/handshake.rs:272-281`):
+
+| внутренний индекс | поле | тип/длина | источник |
+|---|---|---|---|
+| 0 | previous_pub | `bin 32` | `RotationInProgressPayload.previous_pub` (`wire.rs:145-148`) |
+| 1 | transition_until_ns | `uint` (u64, значение из `RotationInProgressPayload.transition_until_ns`) | `ops/rotation.rs:310-312` |
+| 2 | rotation_proof | `bin 64` | Ed25519 by PREVIOUS priv over `build_rotation_proof_input(previous_pub, current_pub, transition_until_ns)` — **тот же конструкт**, `ops/rotation.rs:318-320` |
+
+Внутренний размер при наличии окна: fixarray (1) + bin32 (37) +
+u64-as-uint64 (9) + bin64 (69) = **116 байт** (форма uint64 выбрана
+энкодером для наносекундных значений; декодер принимает любую валидную
+uint-форму).
+
+**Правило точной длины (нормативное).** Challenge array в v2 обязан иметь
+**ровно 9 элементов**. Меньше или больше — типизированная ошибка протокола
+на клиенте (§4.3, `ChallengeLayout`), proof не отправляется. Rust и
+TypeScript применяют правило одинаково: Rust — явная проверка длины
+декодированного массива/структуры до `process_challenge`; TypeScript —
+явная проверка `chArr.length === 9` в `runHandshake` перед чтением
+индексов. (Фон: `rmp-serde 1.3.1` сам даёт `LengthMismatch` на лишних
+элементах структуры — `decode.rs:566-574` — но правило фиксируется явно,
+не как побочный эффект энкодера.)
+
+**Общий фиксчур-вектор: правило генерации** (не рукописный hex): фиксированные
+входы `{domain_tag="SHAMIR-CHALLENGE-ID-v1", client_nonce=0xAA×32,
+server_nonce=0xBB×32, salt=0xCC×16, kdf={19456,2,1,0x13}, transport=0x01,
+binding=0x01, exporter=0x00×32, pub/priv — фиксированная тестовая Ed25519
+пара}` (зеркалит константы `protocol.ts:41-43`); reference-реализация Rust
+вычисляет `challenge_identity_input` и подпись ОДИН раз; hex транскрипта и
+подписи записывается в `crates/net/shamir-connect/test-vectors/challenge_identity_v2.toml`
+и `.json`. TS-тест сверяет оба значения. Vector — артефакт шага 1 (§7),
+не этого документа.
+
+### 4.2. Политика (решения владельца)
 
 Новые поля **обязательны безусловно**, TOFU включительно; **fallback на
-старый поток отсутствует** — ни ветки, ни флага. Смешанная пара завершается
-типизированной ошибкой на обеих сторонах. Salt и KDF входят в подписанный
-транскрипт. TypeScript/browser путь садится в тот же релиз, что и Rust-ядро.
+старый поток у v2-клиента отсутствует** — ни ветки, ни флага; защита от
+downgrade — **клиентская** (§7, шаг 2 держит v1 на сервере, но v2-клиент
+никогда её не принимает). Salt и KDF в подписанном транскрипте.
+TypeScript/browser в том же релизе, что Rust-ядро.
 
-### 4.3. Переговоры: бамп handshake-версии до 2 (выбор из п.1)
+### 4.3. Смешанные версии: публичные исходы (ЕДИНАЯ таблица)
 
-Установленный факт: challenge — **позиционный массив**, не map. Поведение
-декодеров на изменении длины массива:
-
-- **Rust (`rmp-serde 1.3.1`)**, `src/decode.rs:566-574`: для array-маркеров
-  после `visitor.visit_seq(&mut seq)?` выполняется
-  `match seq.left { 0 => Ok(res), excess => Err(Error::LengthMismatch(len - excess)) }`
-  — **лишние элементы массива при декодировании структуры — типизированная
-  ошибка `LengthMismatch`, а не игнор** (`SeqAccess::next_element_seed`,
-  `decode.rs:824-834`, отдаёт `None` только при `left == 0`). Короткий
-  массив даёт ошибку invalid-length со стороны serde-derive. То есть
-  текущий Rust-клиент против v2-байтов падает **детерминированно и
-  типизированно**; мифа «serde-толерантности к лишним полям» здесь нет
-  (он был верен только для map-форм).
-- **TypeScript**: декодер читает по индексам (`protocol.ts:147-160`) и
-  **молча игнорирует** лишние элементы — против «просто удлинённого»
-  challenge старый TS-клиент работал бы дальше без проверки идентичности.
-
-Именно поэтому **аппенд-элементы без переговоров неприемлемы** (старый TS
-молча half-работает — нарушает п. (d)), а **отдельное сообщение** добавило
-бы round trip. Выбрано: **бамп версии + аппенд в рамках v2**.
-
-Механизм уже есть: `auth_init.version` проверяется сервером жёстко
-(`shamir-connect/server/auth/handshake.rs:139-141`) и списком
-`SUPPORTED_HANDSHAKE_PROTO_VERSIONS = &[1]`, `CURRENT_HANDSHAKE_PROTO_VERSION = 1`
-(`crates/server/shamir-sync/src/version.rs:31-38`, reject-ветка
-`sync/handshake.rs:172-179`). Изменение: обе константы → `2`; клиент шлёт
-`ProtocolVersion::V2` (сегодня `V1`, `handshake.rs:192`); сервер принимает
-только 2.
-
-Матрица смешанных пар (все исходы — типизированные ошибки, никогда не
-молчаливая полуработа):
-
-| пара | что происходит | где ошибка |
+| пара | wire-наблюдаемое | типизированная ошибка нового кода |
 |---|---|---|
-| новый клиент → новый сервер | полный v2-поток | — |
-| новый клиент → старый сервер | старый сервер отклоняет `version=2` | `UnsupportedVersion`, `shamir-connect/server/auth/handshake.rs:139-141` |
-| старый клиент → новый сервер | сервер отклоняет `version=1` до всякого challenge | `HandshakeError::UnsupportedVersion`, `sync/handshake.rs:172-179` |
-| роуг шлёт version-2-OK, затем 6-элементный challenge | новый клиент: отсутствие элементов 6-7 → `ServerIdentityChanged` (до Argon2id); никогда не fallback | клиент `run_scram` |
-| роуг шлёт 8-элементный challenge с чужим ключом/битой подписью | `ServerIdentityChanged` до Argon2id | §3.1, оракулы §6 |
+| новый клиент (v2 hello) → сервер, принявший только v1 | сервер закрывает соединение после `auth_init`, challenge-фрейм не приходит (наблюдаемое сегодня поведение reject-ветки `sync/handshake.rs:172-179` → `handle_connection` shutdown `:893-907,924-932` без application-ошибки) | Rust: `Error::HandshakeVersionMismatch` (сообщение: «сервер может говорить другую версию хендшейка»); TS: `HandshakeVersionMismatchError` |
+| новый клиент (v2 hello) → сервер ответил 6-элементным challenge | 6-элементный фрейм дошёл | Rust: `Error::ChallengeLayout`; TS: `ChallengeLayoutError`; **proof не отправляется** |
+| старый клиент (v1 hello) → новый сервер ВО ВРЕМЯ rollout (§7 шаги 2-4) | старый 6-элементный challenge, старый поток завершается | legacy-код: наблюдаемое поведение, не обещание |
+| старый клиент (v1 hello) → новый сервер ПОСЛЕ шага 5 | сервер закрывает соединение | legacy-клиент сообщает transport failure — наблюдаемое поведение, не обещание |
+| Rust vs TypeScript | семантика идентична; имена ошибок: Rust `shamir_connect::common::error::Error::{HandshakeVersionMismatch, ChallengeLayout}` (`common/model/error.rs:30` — рядом с `UnsupportedVersion`, `:84`); TS — новые классы в `crates/client/shamir-client-ts/src/core/support/errors.ts` по образцу `ServerIdentityChangedError` (`:169-188`); `shamir-client` оборачивает в `ClientError::handshake_with` | — |
 
-Pinned новый клиент **не имеет кодового пути** к старому потоку — требование
-(d) выполнено конструктивно (один `version`, одна раскладка, одна ветка).
+Во время rollout сервер принимает обе версии: v1 hello → старый
+6-элементный challenge и старый поток; v2 hello → v2 challenge (§7 шаг 2).
+После шага 5 v1-приём удалён.
+
+**Отличие от раунда 2**: правило «ровно 9 элементов» устраняет
+двусмысленность «6-элементный = ошибка декодирования ИЛИ
+ServerIdentityChanged» — ровно один исход `ChallengeLayout`; «version-2-OK»
+как отдельный сценарий удалён — смешанные пары покрывает эта таблица.
 
 ### 4.4. Session resumption
 
-Полный SCRAM-поток меняется; resume-поток — нет. Preamble существует только
-на exporter-bound путях (§1.4); на browser/plain/IPC resume билет и сегодня
-идёт первым фреймом без identity-доказательства — это отдельная,
-существующая дыра, зафиксированная как_known и не расширяемая этим
-документом (кандидат на отдельный task; не входит в 7 шагов §7).
+Полный SCRAM меняется; resume — нет. Отсутствие preamble на
+browser/plain/IPC resume — существующая дыра, зафиксированная как известная
+(§1.4), вне 5 шагов §7.
 
 ---
 
-## 5. Список изменений по компонентам
+## 5. Список изменений по компонентам (полный inventory call-site)
 
 | Файл | Изменение | Этап (§7) |
 |---|---|---|
 | `crates/net/shamir-connect/src/common/user/identity.rs` | домен-тег `CHALLENGE_ID_V1`, `build/verify_challenge_identity_input` | 1 |
 | `crates/net/shamir-connect/src/common/domain_tags.rs` | константа `CHALLENGE_ID_V1` | 1 |
-| `crates/net/shamir-connect/src/server/auth/handshake.rs` | `ChallengeView` += `server_pub_key`, `challenge_sig`, `challenge_rotation`; заполнение и подпись в `challenge()`; версия → V2 в `new()` (стр. 139-141) | 1 |
-| `crates/net/shamir-connect/src/server/ops/rotation.rs` | экспорт chain-конструкта для challenge (переиспользование `build_rotation_proof_input`, стр. 318-320) | 1 |
-| `crates/net/shamir-connect/src/client/handshake.rs` | `ServerChallenge` += поля; `verify_challenge_identity`; rotation-chain ветка §3.2; хранение challenge-ключа | 1 |
-| `crates/net/shamir-connect/src/client/rotation.rs` | переиспользование примитивов chain-проверки (pub-видимость, без logic-дублей) | 1 |
-| `crates/server/shamir-sync/src/version.rs` | `SUPPORTED_HANDSHAKE_PROTO_VERSIONS = &[2]`, `CURRENT = 2` (стр. 31-38) | 2 |
-| `crates/server/shamir-sync/src/sync/connection/handshake.rs` | сериализация 8-элементного `wire::Challenge` (стр. 264-283) | 2 |
-| `crates/net/shamir-transport-tcp/-ipc/-ws` | без изменений: транспорт носит фреймы; подтверждается тестами этапа 4 | 4 |
-| `crates/client/shamir-client/src/client/handshake/scram.rs` | вызов проверки между стр. 102 и 109 (`password_buf` ещё не создан) | 3 |
-| `crates/client/shamir-client/src/client/handshake/wire.rs` | `WireChallenge` v2 (стр. 17-26); типизированная ошибка challenge_identity | 3 |
-| `crates/client/shamir-client/src/client/handshake/auth_ok.rs` | сверка `auth_ok.server_pub_key` с challenge-ключом; rotation-путь `:67-91` сохраняется | 3 |
-| Node binding (`crates/client/shamir-client-node/src/connect_variants/*.rs`) | без изменений: pin уже течёт через `core_opts.trusted_pin` в `Client::connect*` | 4 |
-| Admin shell (`crates/server/shamir-server/shell/connect/scram.rs`) | без изменений: pin валидируется в `prepare` (стр. 103-106) и идёт в `ConnectOptions` при dial (стр. 156-167); e2e-фикстура роуг-сервера | 4 |
-| TS `core/protocol/protocol.ts` | **`runHandshake` (стр. 116-183) — единственная функция, декодирующая challenge и отправляющая proof**: параметры `trustedPin`/`acceptNewHost` (+rotation-callback) в сигнатуре; проверка между decode (стр. 147-160) и `computeClientProof` (стр. 174) | 5 |
-| TS `core/protocol/scram.ts` | `verifyChallengeIdentity` (зеркало байт-раскладки §3.1), константа `CHALLENGE_ID_V1` | 5 |
-| TS `core/protocol/session/open.ts` | `openSession` (стр. 199-227) передаёт `policy.trustedPin` **в** `runHandshake` (стр. 218), а не только в пост-верификацию `verifyAuthOkIdentity` (стр. 219-227) | 5 |
-| TS прочие вызовы `runHandshake` | единственный production-вызов — `open.ts:218` (проверено grep по `src/`, без `__tests__`); тестовые вызовы обновляются в том же шаге | 5 |
-| Rust-вызовы `run_scram` | `entry.rs:182,217`, `entry_ws.rs:120` — pin уже в `ScramRequest.trusted_pin` (`scram.rs:24-25` из `ConnectOptions.trusted_pin`, `session/options.rs:29-32`); проверка живёт внутри `run_scram`, call-site не меняются | 3 |
-| `docs/guide-docs/client-server-protocol-spec/AUTH_PROTOCOL.md` | §5.2 challenge v2-раскладка §4.1, подпись §3.1; §5.3 порядок; §6.5 rotation-цепочка в challenge; §11.2.4 | 6 |
-| `.../SECURITY_MODEL.md` | гарантия §2.3 + таблица §2.5 | 6 |
-| `.../TRANSPORT_TCP.md`, `TRANSPORT_UNIX.md`, `TRANSPORT_WS.md` | диаграммы хендшейка v2 | 6 |
-| `docs/guide-docs/guide/07-operations.md` | порядок pin-проверки (раздел «Профиль и проверка pin», стр. 3473-3475): pin сверяется до Argon2id; поведение при mismatch | 6 |
-| `docs/dev-artifacts/design/admin-shell.md` | обновить `HANDSHAKE:252-301` (порядок: pin → Argon2id → proof) | 6 |
+| `crates/net/shamir-connect/src/common/model/error.rs` | варианты `HandshakeVersionMismatch`, `ChallengeLayout` (рядом с `UnsupportedVersion`, стр. 84) | 1 |
+| `crates/net/shamir-connect/src/server/auth/handshake.rs` | `ChallengeView` += `server_pub_key`, `challenge_sig`, `challenge_rotation`; подпись в `challenge()`; `rotation_in_progress_payload` (стр. 261-281) читает snapshot | 1 (типы), 2 (snapshot-переключение) |
+| `crates/net/shamir-connect/src/server/ops/rotation.rs` | экспорт chain-конструкта (переиспользование `build_rotation_proof_input`, стр. 318-320) | 1 |
+| `crates/net/shamir-connect/src/client/handshake.rs` | `ServerChallenge` += поля; `verify_challenge_identity`; правило §3.2; хранение challenge-ключа | 1 |
+| `crates/net/shamir-connect/src/client/rotation.rs` | переиспользование window-проверки (стр. 145-151), pub-видимость | 1 |
+| `crates/server/shamir-sync/src/sync/connection/session/connection_context.rs` | поле `identity_snapshot` (§3.2); `identity_keypair_for_verify` (стр. 86-94) читает snapshot | 2 |
+| `crates/server/shamir-sync/src/sync/connection/handshake.rs` | захват snapshot при принятии hello; dual-version провод: v1 → 6-элементный challenge (стр. 264-283), v2 → 9-элементный | 2 |
+| `crates/server/shamir-sync/src/version.rs` | шаг 2: `SUPPORTED = &[1,2]`; шаг 5: `&[2]`, `CURRENT = 2` (стр. 31-38) | 2, 5 |
+| `crates/net/shamir-transport-tcp/-ipc/-ws` | без изменений; e2e этапа 3 | 3 |
+| `crates/client/shamir-client/src/client/handshake/scram.rs` | v2 hello; проверка между стр. 102 и 109; точная длина 9 | 3 |
+| `crates/client/shamir-client/src/client/handshake/wire.rs` | `WireChallenge` v2; замапленные ошибки | 3 |
+| `crates/client/shamir-client/src/client/handshake/auth_ok.rs` | сверка challenge/auth_ok ключей; rotation-путь `:67-91` сохраняется | 3 |
+| Rust prod-вызовы `run_scram`: `entry.rs:182,217`, `entry_ws.rs:120` | без изменений call-site: pin в `ScramRequest.trusted_pin` (`scram.rs:55-58`) из `ConnectOptions.trusted_pin` (`session/options.rs:29-32,176`) | 3 |
+| Rust test-вызов `run_scram`: `tests/wire/scram_binding_tests.rs:186` | обновление на v2 в том же шаге 3 | 3 |
+| Node binding: `crates/client/shamir-client-node/src/client.rs:166` (`connect_host`) и `connect_variants/{connect_ws,connect_ws_browser,connect_local,connect_plain}.rs` | без изменений: pin течёт через `core_opts.trusted_pin` (`client.rs:48`, опции `options/*.rs`); верифицируются e2e | 3 |
+| Admin shell: `crates/server/shamir-server/shell/connect/scram.rs` | без изменений: pin валидируется в `prepare` (стр. 103-106) и присваивается в обоих dial-путях — `accept_new_host: false, trusted_pin: Some(self.pin)` (стр. 199-200, 231-232); e2e роуг-фикстурой | 3 |
+| TS prod: `core/protocol/protocol.ts::runHandshake` (стр. 116-183) | v2 hello (`SUPPORTED_VERSION` → 2); проверка `chArr.length === 9` перед индексами; pin-политика/TOFU-callback и `ChallengeLayout`/`HandshakeVersionMismatch` ошибки; проверка между decode (стр. 147-160) и `computeClientProof` (стр. 174) | 4 |
+| TS prod: `core/protocol/session/open.ts` | `openSession` (стр. 199-227) передаёт `policy.trustedPin` **в** `runHandshake` (стр. 218); **TOFU-callback**: при `trusted_pin == None` callback вызывается в `runHandshake` после успешной challenge-проверки и ДО отправки proof; захваченный challenge-пин возвращается и сверяется с `auth_ok.server_pub_key` в `verifyAuthOkIdentity` (стр. 219-227) | 4 |
+| TS test: `core/protocol/__tests__/protocol.test.ts` (обёртка `runHandshake`, стр. 291+), `session/__tests__/binding.test.ts` (стр. 129-162), `session/__tests__/tls-binding.test.ts` (стр. 124,152,207) | обновление фикстур на 9-элементный challenge в том же шаге 4 | 4 |
+| TS `core/protocol/scram.ts` | `verifyChallengeIdentity` (зеркало §3.1), константа `CHALLENGE_ID_V1`, `SUPPORTED_VERSION = 2` | 4 |
+| TS `core/support/errors.ts` | `HandshakeVersionMismatchError`, `ChallengeLayoutError` по образцу `ServerIdentityChangedError` (стр. 169-188) | 4 |
+| `docs/guide-docs/client-server-protocol-spec/AUTH_PROTOCOL.md` | §5.2 v2-раскладка §4.1; §5.3 порядок; §6.5 chain в challenge; §11.2.4 | 5 |
+| `.../SECURITY_MODEL.md` | G1/G2 §2.3 + таблица §2.5 | 5 |
+| `.../TRANSPORT_TCP.md`, `TRANSPORT_UNIX.md`, `TRANSPORT_WS.md` | диаграммы v2 + dual-version окно rollout'а | 5 |
+| `docs/guide-docs/guide/07-operations.md` | pin до Argon2id (стр. 3473-3475); поведение при mismatch | 5 |
+| `docs/dev-artifacts/design/admin-shell.md` | `HANDSHAKE:252-301` порядок | 5 |
 
 ---
 
@@ -545,126 +577,129 @@ Pinned новый клиент **не имеет кодового пути** к 
 Фикстура в `crates/net/shamir-connect/tests/auth/` (рядом с
 `integration_full_auth.rs`, `rv_handshake_0fc58d93_tofu_pin_after_identity_verify.rs`):
 роуг с чужим identity-ключом завершает транспорт честно и пишет challenge.
-**Метрика — байты APPLICATION payload, полученные фикстурой после записи
-challenge, частичные записи включительно** (фреймер-буфер фикстуры
-регистрирует каждый прочитанный байт); транспортный трафик закрытия
-(WS close frame, TCP FIN/RST) учитывается **отдельно** и не входит в
-метрику. Ожидание: множество payload-байтов пусто; клиентская сторона —
-`ServerIdentityChanged`, счётчик `DerivedKeys::derive == 0`.
-**Дискриминирует**: регрессию порядка (проверка после proof); клиента,
-шлющего proof при pin mismatch.
+**Метрика — application payload-байты, полученные фикстурой после записи
+challenge, частичные записи включительно**; трафик закрытия (WS close
+frame, TCP FIN/RST) учитывается отдельно и в метрику не входит. Ожидание:
+множество payload-байтов пусто; клиент — `ServerIdentityChanged`,
+`DerivedKeys::derive == 0`. **Дискриминирует**: регрессию порядка; proof
+при pin mismatch.
 
-### 6.2. Четыре негативных пары challenge (каждая — свой типизированный исход)
+### 6.2. Негативные пары challenge (ровно один ожидаемый исход на строку)
 
 | # | challenge роуга | ожидание нового клиента | что дискриминирует |
 |---|---|---|---|
-| N1 | чужой ключ + **валидная** подпись этого ключа | `ServerIdentityChanged` до Argon2id | **отсутствие сравнения pin** (подпись-то валидна) |
-| N2 | **правильный** ключ + **испорченная** подпись | `ServerIdentityChanged` до Argon2id | **отсутствие проверки подписи** (pin-то совпадает) |
-| N3 | 6-элементный (v1-байты) | ошибка декодирования/`ServerIdentityChanged` до Argon2id | fallback на старый поток |
-| N4 | v2 без chain-блоба при заявленном клиентом-с-rotation-пином сценарии | `ServerIdentityChanged` | подмена rotation-ветки |
+| N1 | чужой ключ + **валидная** подпись этого ключа, без chain | `ServerIdentityChanged` до Argon2id | отсутствие сравнения pin |
+| N2 | **правильный** ключ + **испорченная** подпись | `ServerIdentityChanged` до Argon2id | отсутствие проверки подписи |
+| N3 | 6-элементный (v1-байты) после v2 hello | `ChallengeLayout`, proof не отправляется | fallback на старый поток |
 
-Позитивные векторы сами по себе strict-rejection НЕ доказывают — поэтому
-пары N1/N2 обязательны и дополняют векторы §6.3.
+(Вариант «без chain-блоба при несовпадении pin» уже покрыт N1 — пустой
+элемент 8 = нет цепочки.)
 
-### 6.3. Общие байт-векторы Rust ↔ TypeScript (существующий прецедент)
+### 6.3. Rotation-оракулы (позитив + три негатива) — НОВОЕ в раунде 3
 
-Прецедент: каталог `crates/net/shamir-connect/test-vectors/` — пары
-`*.toml` (Rust, `include_str!` в
-`src/common/tests/crypto_tests/test_vectors_tests.rs:113-122`) и `*.json`
-(TS, `loadVector` в
-`crates/client/shamir-client-ts/src/login/__tests__/login-success.test.ts:137,171`).
-Новые `challenge_identity_v2.toml`/`.json` ложатся туда же: фиксированные
-`{client_nonce, server_nonce, salt, kdf, transport, binding, exporter, pub, priv}`
-→ `challenge_identity_input` и `challenge_sig` (§3.1), плюс chain-вектор из
-`build_rotation_proof_input`. **Дискриминирует**: расхождение домен-тега,
-порядка полей, endian между реализациями.
+- **Позитив**: клиент с **previous**-pin против сервера **внутри** окна
+  rotation: chain в challenge верифицирован → proof отправлен → в `auth_ok`
+  `rotation_in_progress` → `IdentityRotationPending`
+  (`auth_ok.rs:67-91`); **ни одного proof-байта не уходит до верификации
+  chain** (та же метрика §6.1). **Дискриминирует**: ветку §3.2-исход-2.
+- **Негативы** (все → `ServerIdentityChanged` до proof):
+  (a) deadline истёк (`transition_until_ns <= now`) — правило `rotation.rs:146-148`;
+  (b) deadline за верхним пределом (`> now + ROTATION_MAX_TRANSITION_NS`)
+  — `rotation.rs:149-151`;
+  (c) chain подписан ключом, не соответствующим `previous_pub`, или
+  `SHA256(previous_pub) != pin` — `rotation.rs:116-119,131-143`.
 
-### 6.4. Смешанные пары на реальных байтах (замена старого «serde-оракула»)
+### 6.4. Смешанные пары на реальных байтах
 
-- новый клиент против **v1-байтов challenge**: типизированная ошибка до
-  Argon2id (N3);
-- **старый Rust-декодер** против v2-байтов: `rmp_serde::Error::LengthMismatch`
-  (установлено чтением `rmp-serde 1.3.1/src/decode.rs:566-574`) — фиксируется
-  тестом на зафиксированной версии декодера;
-- **старый TS-декодер** против v2-байтов: лишние элементы игнорируются
-  молча (`protocol.ts:147-160`) — поэтому единственная защита старого TS —
-  **версионный reject на сервере до challenge** (`sync/handshake.rs:172-179`),
-  что и проверяет этот оракул (старый клиент с `version=1` против нового
-  сервера → `HandshakeError::UnsupportedVersion`).
+- новый клиент против v1-байтов challenge → N3 (один исход);
+- **legacy TypeScript decoder против v2-байтов** — ОТДЕЛЬНО от серверного
+  reject: фикстура подаёт 9-элементный массив старому индексному декодеру
+  (`protocol.ts:147-160`) и фиксирует его наблюдаемое поведение (лишние
+  индексы игнорируются молча) — это документирует, почему защита старого
+  TS — серверный version-gate (`sync/handshake.rs:172-179`), а не decoder;
+- старый клиент с `version=1` против нового сервера: во время rollout —
+  старый поток; после шага 5 — закрытие соединения (§4.3, наблюдаемое).
 
 Каждый исход — именованный типизированный результат; «known incompatibility»
 как исход отсутствует.
 
 ### 6.5. Round trips: 4 фрейма приложения
 
-Интеграционный тест: подсчёт **application frames** полного хендшейка —
-ровно 4 (`auth_init`, `challenge`, `proof`, `auth_ok`) до и после.
-Формулировки «wall-clock latency не изменилась» и «существующие e2e
-остались зелёными» оракулами НЕ являются и исключены.
+Подсчёт application frames полного v2-хендшейка — ровно 4. Формулировки
+«wall-clock latency не изменилась» и «существующие e2e остались зелёными»
+оракулами НЕ являются.
 
 ### 6.6. TOFU-захват pin привязан к challenge-ключу
 
-TOFU-клиент: pin из `pin_callback` равен `SHA256(challenge.server_pub_key)`;
-сверка с `auth_ok.server_pub_key` обязательна. **Дискриминирует** рассинхрон
-TOFU-пути с новым порядком.
+Pin из `pin_callback` равен `SHA256(challenge.server_pub_key)`; сверка с
+`auth_ok.server_pub_key` обязательна (Rust: `handshake.rs:297-302`;
+TS: callback в `runHandshake` до send, cross-check в
+`verifyAuthOkIdentity`, §5).
 
 ---
 
-## 7. Шаги реализации (по одному PR, по порядку)
+## 7. Rollout (5 шагов; master говорит на каждом шаге)
 
-| # | Содержание | Файлы | Приёмка | Размер |
-|---|---|---|---|---|
-| 1 | Ядро `shamir-connect`: домен-тег, sign/verify challenge-identity, `ChallengeView`/`ServerChallenge` += поля, rotation-chain в challenge (§3.2), версия V2 в `new()`; unit- и vector-тесты | `identity.rs`, `domain_tags.rs`, `server/auth/handshake.rs`, `server/ops/rotation.rs`, `client/handshake.rs`, `client/rotation.rs` | оракулы 6.1 (lib), 6.3 (Rust-сторона), N1-N2; `cargo clippy -p shamir-connect -D warnings` | M |
-| 2 | Версия и серверный провод: `version.rs` → 2; 8-элементный `wire::Challenge`; e2e хендшейка | `crates/server/shamir-sync/src/{version.rs,sync/connection/handshake.rs}` | оракулы 6.4 (все три строки матрицы), 6.5 | S |
-| 3 | Rust-клиент: проверка в `run_scram` между стр. 102 и 109; `WireChallenge` v2; сверка challenge/auth_ok ключей; rotation-ветка | `crates/client/shamir-client/src/client/handshake/{scram.rs,wire.rs,auth_ok.rs}` | оракулы 6.1, 6.2, 6.6; существующие `tests/auth/*`, `tests/wire/*` обновлены под v2 | M |
-| 4 | Транспорты + admin shell + node: без изменений кода — e2e на TCP+TLS, plain, IPC, WSS | только тесты | существующие e2e (`handshake_e2e.rs`, `handshake_e2e_tests.rs`, shamir-e2e) переведены на v2 и зелёные | S |
-| 5 | TypeScript: pin-политика в `runHandshake`, проверка до `computeClientProof`, `open.ts` передаёт policy внутрь; общие векторы (6.3) | `core/protocol/{protocol.ts,scram.ts}`, `core/protocol/session/open.ts`, `__tests__` | TS-векторные тесты + N1/N2-эквиваленты зелёные в CI | M |
-| 6 | Спецификации и гайды (таблица §5) | docs | ревью владельца | S |
+| # | Содержание | Файлы | Приёмка | Размер | Почему master интероперабелен |
+|---|---|---|---|---|---|
+| 1 | Ядро `shamir-connect`: домен-тег, sign/verify challenge-identity, типы `ChallengeView`/`ServerChallenge`/`ChallengeRotationWire`, варианты ошибок, vector-фикстура (§4.1) — **без изменения поведения** (v2 ещё не активен) | `identity.rs`, `domain_tags.rs`, `model/error.rs`, `server/auth/handshake.rs`, `server/ops/rotation.rs`, `client/handshake.rs`, `client/rotation.rs` | unit-тесты 6.1(lib), 6.2 N1/N2, 6.3; `cargo clippy -p shamir-connect -D warnings`; существующий v1-поток не затронут | M | сервер и клиент всё ещё говорят v1: новые типы не подключены к проводу |
+| 2 | Сервер говорит на ДВУХ версиях: snapshot при принятии hello (§3.2); v1 hello → старый 6-элементный challenge (стр. 264-283 без изменений), v2 hello → 9-элементный; `SUPPORTED = &[1,2]` | `version.rs`, `sync/connection/handshake.rs`, `connection_context.rs` | тесты обоих потоков: v1-e2e зелёные, v2-e2e (с test-only v2-клиентом) зелёные; оракулы 6.4, 6.5 | M | v1-клиенты (текущий master-код) продолжают старый поток; v2-ветка изолирована версией hello |
+| 3 | Rust-клиент переходит на v2: v2 hello, точная длина 9, pre-Argon2id pin/chain-проверка в `run_scram` между стр. 102 и 109, ошибки `HandshakeVersionMismatch`/`ChallengeLayout`, rotation-ветка | `shamir-client/src/client/handshake/{scram.rs,wire.rs,auth_ok.rs}`, `tests/wire/scram_binding_tests.rs` | оракулы 6.1, 6.2, 6.3 (позитив+N1-N3) на клиенте; transports/admin-shell/node верифицированы e2e (`handshake_e2e.rs`, `handshake_e2e_tests.rs`, shamir-e2e) | M | сервер этапа 2 принимает v2; v1-клиенты всё ещё обслуживаются |
+| 4 | TypeScript переходит на v2: `runHandshake` (v2 hello, length===9, pin-политика и TOFU-callback до send, новые ошибки), `open.ts` прокидывает policy, `scram.ts` зеркала, shared vector 6.3, обновление тестовых вызовов | `core/protocol/{protocol.ts,scram.ts}`, `core/protocol/session/open.ts`, `core/support/errors.ts`, `__tests__` (protocol.test.ts, binding.test.ts, tls-binding.test.ts) | TS vector-тесты + N1-N3-эквиваленты зелёные в CI | M | сервер этапа 2 обслуживает и v1 (Rust до шага 3 merged — порядок 3→4 сохраняет master говорящим на обеих версиях) |
+| 5 | Сервер удаляет v1: `SUPPORTED = &[2]`, `CURRENT = 2`, старая ветка провода удалена; спецификации и гайды | `version.rs`, `sync/connection/handshake.rs`, docs (таблица §5) | e2e только v2; legacy-поведение §4.3 строки 4 зафиксировано наблюдением | S | к этому шагу все клиенты master говорят v2 |
 
 Правило: каждый шаг оставляет master с клиентом и сервером, которые
-говорят друг с другом (внутри шага 1-2 сервер шлёт v2 только клиентам,
-прошедшим version-гейт; смешанные пары за пределами шага завершаются
-типизированными ошибками по матрице §4.3 — это и есть контракт).
+говорят друг с другом (dual-version сервер этапа 2 — единственная точка,
+где обе версии живут одновременно; удаление v1 — последний шаг).
 
 ---
 
 ## 8. Не сделано, риски, открытые вопросы
 
-**Установлено чтением (раунд 2):** поведение `rmp-serde 1.3.1` на лишних
-элементах массива — `LengthMismatch` (`decode.rs:566-574`); позиционность
-challenge на обеих сторонах; TS-декодер игнорирует лишние индексы;
-конструкты rotation-цепочки уже существуют (`ops/rotation.rs:318-320`).
+**Установлено чтением:** `rmp-serde 1.3.1` `LengthMismatch` на лишних
+элементах (`decode.rs:566-574`); позиционность challenge; TS-индексный
+декодер; конструкты цепочки (`ops/rotation.rs:318-320`); window-проверки
+(`client/rotation.rs:145-151`); keypair-copy vs live state
+(`connection_context.rs:82-94`, `server/auth/handshake.rs:261-281`).
 
-**Остаётся INFERRED / вне досягаемости чтения:**
+**INFERRED / вне досягаемости чтения:**
 
-1. TS-декодер при **коротком** массиве: `asBytes(undefined)` бросает —
-   точный текст ошибки не фиксировался; неважно при version-гейте.
-2. Фактическая стенограмма стоимости Argon2id на floor-параметрах
-   (19 МиБ × 2) не измерялась — бенчи локально запрещены; относительное
-   сравнение с дефолтами арифметическое, не эмпирическое.
-3. Поведение `@msgpack/msgpack` при декодировании — не изучалось; не
-   входит в путь (version-гёт стоит раньше).
+1. Hex фиксчура — генерируется reference-реализацией на шаге 1 (правило
+   в §4.1); не вычислялся при написании документа.
+2. Точная wire-форма uint/bin, которую выберет энкодер для конкретных
+   значений (нормативно: декодер принимает любую валидную форму; расчёт
+   размеров в §4.1 — для значений наносекундного диапазона).
+3. Точный текст ошибки TS при коротком массиве — неважно за правилом
+   «ровно 9» (явная проверка длины).
+4. Хронометраж Argon2id на floor — бенчи запрещены; сравнение §2.2
+   арифметическое.
 
 **Открытые вопросы владельцу:**
 
-1. Подтвердить выбор rotation-политики (a) §3.2 — рекомендация: да,
-   переиспользование цепочки, ин-банд recovery сохранён. Альтернатива (b)
-   — удалить ин-банд recovery, rotation только out-of-band re-pin —
-   отвергнута: ломает существующий UX без выигрыша в гарантии.
-2. Подтвердить, что отсутствие chain-блоба при истёкшем окне обрабатывается
-   как `ServerIdentityChanged` (рекомендация: да — вне окна todayшнее
-   поведение и остаётся out-of-band).
+1. Подтвердить rotation-политику (a) §3.2 и snapshot-механику —
+   рекомендация: да. Альтернатива (b) — удалить ин-банд recovery —
+   отвергнута.
+2. Подтвердить: отсутствие chain при несовпадении pin вне окна →
+   `ServerIdentityChanged` до proof (рекомендация: да).
 
-## 9. Правки раунда 2 (traceability)
+## 9. Правки раунда 3 (traceability)
 
-П.1 → §4.1-4.3, 6.4 (позиционные байты, rmp-serde-факт, version-бамп).
-П.2 → §5 (protocol.ts и полный inventory call-site). П.3 → §3.2 (rotation
-(a), переиспользование `build_rotation_proof_input`). П.4 → §2.3, 2.5
-(таблица per-transport). П.5 → §1.4 (HTTP-token proof и его pin-история).
-П.6 → §1.2 (строка 0), §1.4, §4.4 (резюме-пути без preamble; browser TLS-cert
-до SCRAM). П.7 → §2.2 (floor 19 МиБ × 2, `types.rs:130-134`; hardware-claim
-удалён). П.8 → §3.1 (добавленная подпись, не перенос). П.9 → §6 (метрика
-payload-байтов, пары N1/N2, 4 фрейма; latency/e2e-формулировки удалены;
-вектор-прецедент найден точно). П.10 → §3.3 (07-operations.md:3473-3475),
-§5 (shell/connect/scram.rs); stray-фрагменты раунда 1 удалены. П.11 →
-`wire-keyword-dictionary.md` на дереве отсутствует, ссылка снята.
+P1-A → §4.1 (одна нормативная таблица, 9 элементов, точные типы/длины,
+`ChallengeRotationWire`, правило «ровно 9», правило генерации фиксчура);
+все упоминания «8 элементов» устранены (grep «8-элементн» по документу —
+0 совпадений). P1-B → §4.3 (единая таблица исходов, новые варианты ошибок
+`HandshakeVersionMismatch`/`ChallengeLayout` с домами `model/error.rs:30`
+и `core/support/errors.ts:169-188` как образец), §6.2 (один исход на
+строку, «version-2-OK» удалён), §6.4 (legacy-TS отдельно от серверного
+reject), §7 (5-шаговый dual-version rollout с обоснованием
+интероперабельности). P1-C → §1.5, §3.2 (snapshot, клиентское правило с
+цитатой `rotation.rs:145-151`, судьба `rotation_in_progress_payload`),
+§6.3 (позитив + негативы a/b/c). P1-D → §2.3 (ровно G1/G2, одно предложение
+про relay на 0x00/0x02), §2.5 (таблица согласована), §3.1 (правило
+подписанта через «или chain»). P2-1 → §5 (тестовые вызовы TS и Rust,
+Node TCP entry, TOFU-callback путь, shell `:199-200,231-232`). P2-2 →
+§1.2 строка 0 (app-authenticated verifier без CA/hostname —
+`dial.rs:38-54`, `tls.rs:191-202`), §2.5 строка browser. P2-3 → §2.2
+(13.5x, арифметика), §3.1 (wire-рост с MessagePack-overhead и rotation
+элементом; «перенос» удалён из §1.5 и §3.1 — финальная подпись остаётся).
+P2-4 — подтверждённое раундом 2 не повторяется.
