@@ -169,34 +169,31 @@ fn function_create_resumes_all_three_crash_windows() {
             CrashWindow::AfterEffect,
             CrashWindow::BetweenOperations,
         ] {
-            bounded(async {
-                let (dir, db) = bounded(persistent_owner_db()).await;
-                let create = create_function("created_function");
-                let migration = body(
-                    "create-function-crash",
-                    1,
-                    [create.clone(), create_function(NEXT)],
-                );
-                bounded(journal_prefix(&db, &migration, Some(create), window)).await;
-                let db = bounded(reopen(&dir, db)).await;
-                let before = bounded(function_row(&db, "created_function")).await;
-                assert_eq!(before.is_none(), matches!(window, CrashWindow::AfterIntent));
-                bounded(assert_resumed(&db, &migration)).await;
-                let after = bounded(function_row(&db, "created_function"))
-                    .await
-                    .unwrap();
+            let (dir, db) = bounded(persistent_owner_db()).await;
+            let create = create_function("created_function");
+            let migration = body(
+                "create-function-crash",
+                1,
+                [create.clone(), create_function(NEXT)],
+            );
+            bounded(journal_prefix(&db, &migration, Some(create), window)).await;
+            let db = bounded(reopen(&dir, db)).await;
+            let before = bounded(function_row(&db, "created_function")).await;
+            assert_eq!(before.is_none(), matches!(window, CrashWindow::AfterIntent));
+            bounded(assert_resumed(&db, &migration)).await;
+            let after = bounded(function_row(&db, "created_function"))
+                .await
+                .unwrap();
+            assert_eq!(
+                after["wasm_b64"].as_str(),
+                Some(super::helpers::wasm().as_str())
+            );
+            if let Some(before) = before {
                 assert_eq!(
-                    after["wasm_b64"].as_str(),
-                    Some(super::helpers::wasm().as_str())
+                    before, after,
+                    "must keep the proven registration: {window:?}"
                 );
-                if let Some(before) = before {
-                    assert_eq!(
-                        before, after,
-                        "must keep the proven registration: {window:?}"
-                    );
-                }
-            })
-            .await;
+            }
         }
     });
 }
@@ -209,35 +206,32 @@ fn validator_create_resumes_all_three_crash_windows() {
             CrashWindow::AfterEffect,
             CrashWindow::BetweenOperations,
         ] {
-            bounded(async {
-                let (dir, db) = bounded(persistent_owner_db()).await;
-                let create = create_validator("created_validator");
-                let migration = body(
-                    "create-validator-crash",
-                    1,
-                    [create.clone(), create_function(NEXT)],
-                );
-                bounded(journal_prefix(&db, &migration, Some(create), window)).await;
-                let db = bounded(reopen(&dir, db)).await;
-                let before = bounded(validator_row(&db, "created_validator")).await;
-                assert_eq!(before.is_none(), matches!(window, CrashWindow::AfterIntent));
-                bounded(assert_resumed(&db, &migration)).await;
-                let after = bounded(validator_row(&db, "created_validator"))
-                    .await
-                    .unwrap();
+            let (dir, db) = bounded(persistent_owner_db()).await;
+            let create = create_validator("created_validator");
+            let migration = body(
+                "create-validator-crash",
+                1,
+                [create.clone(), create_function(NEXT)],
+            );
+            bounded(journal_prefix(&db, &migration, Some(create), window)).await;
+            let db = bounded(reopen(&dir, db)).await;
+            let before = bounded(validator_row(&db, "created_validator")).await;
+            assert_eq!(before.is_none(), matches!(window, CrashWindow::AfterIntent));
+            bounded(assert_resumed(&db, &migration)).await;
+            let after = bounded(validator_row(&db, "created_validator"))
+                .await
+                .unwrap();
+            assert_eq!(
+                after["wasm_b64"].as_str(),
+                Some(super::helpers::wasm().as_str())
+            );
+            assert!(db.validators().id_for_name("created_validator").is_some());
+            if let Some(before) = before {
                 assert_eq!(
-                    after["wasm_b64"].as_str(),
-                    Some(super::helpers::wasm().as_str())
+                    before, after,
+                    "must keep the proven validator ID: {window:?}"
                 );
-                assert!(db.validators().id_for_name("created_validator").is_some());
-                if let Some(before) = before {
-                    assert_eq!(
-                        before, after,
-                        "must keep the proven validator ID: {window:?}"
-                    );
-                }
-            })
-            .await;
+            }
         }
     });
 }
@@ -250,29 +244,26 @@ fn function_rename_resumes_all_three_crash_windows() {
             CrashWindow::AfterEffect,
             CrashWindow::BetweenOperations,
         ] {
-            bounded(async {
-                let (dir, db) = bounded(persistent_owner_db()).await;
-                bounded(run_op(&db, create_function(SOURCE))).await.unwrap();
-                let original = bounded(function_row(&db, SOURCE)).await.unwrap();
-                let rename = ddl::rename_function(SOURCE, DESTINATION);
-                let migration = body(
-                    "rename-function-crash",
-                    1,
-                    [rename.clone(), create_function(NEXT)],
-                );
-                bounded(journal_prefix(&db, &migration, Some(rename), window)).await;
-                let db = bounded(reopen(&dir, db)).await;
-                let before = bounded(function_row(&db, DESTINATION)).await;
-                assert_eq!(before.is_none(), matches!(window, CrashWindow::AfterIntent));
-                bounded(assert_resumed(&db, &migration)).await;
-                assert!(bounded(function_row(&db, SOURCE)).await.is_none());
-                let after = bounded(function_row(&db, DESTINATION)).await.unwrap();
-                assert_eq!(after.get("wasm_b64"), original.get("wasm_b64"));
-                if let Some(before) = before {
-                    assert_eq!(before, after, "must not replay a proven rename: {window:?}");
-                }
-            })
-            .await;
+            let (dir, db) = bounded(persistent_owner_db()).await;
+            bounded(run_op(&db, create_function(SOURCE))).await.unwrap();
+            let original = bounded(function_row(&db, SOURCE)).await.unwrap();
+            let rename = ddl::rename_function(SOURCE, DESTINATION);
+            let migration = body(
+                "rename-function-crash",
+                1,
+                [rename.clone(), create_function(NEXT)],
+            );
+            bounded(journal_prefix(&db, &migration, Some(rename), window)).await;
+            let db = bounded(reopen(&dir, db)).await;
+            let before = bounded(function_row(&db, DESTINATION)).await;
+            assert_eq!(before.is_none(), matches!(window, CrashWindow::AfterIntent));
+            bounded(assert_resumed(&db, &migration)).await;
+            assert!(bounded(function_row(&db, SOURCE)).await.is_none());
+            let after = bounded(function_row(&db, DESTINATION)).await.unwrap();
+            assert_eq!(after.get("wasm_b64"), original.get("wasm_b64"));
+            if let Some(before) = before {
+                assert_eq!(before, after, "must not replay a proven rename: {window:?}");
+            }
         }
     });
 }
