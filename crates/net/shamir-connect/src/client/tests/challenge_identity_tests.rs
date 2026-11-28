@@ -402,9 +402,7 @@ fn valid_rotation_rejects_only_corrupted_challenge_signature() {
     ));
 }
 
-fn exporter_fixture(
-    signed_exporter: [u8; 32],
-) -> (
+fn exporter_fixture() -> (
     crate::client::handshake::ClientHandshake,
     Ed25519Keypair,
     ServerChallengeV2,
@@ -412,26 +410,37 @@ fn exporter_fixture(
     let local_exporter = [0x41; 32];
     let signer = Ed25519Keypair::from_seed(&[20; 32]);
     let client = client_with_exporter(sha256(&signer.public_bytes()), local_exporter);
-    let challenge = challenge_signed_for(&client, &signer, &signed_exporter);
+    let challenge = challenge_signed_for(&client, &signer, &local_exporter);
     (client, signer, challenge)
 }
 
 #[test]
-fn exporter_mismatch_is_rejected() {
-    // The fixture is identical to the match oracle except the signed exporter; all other transcript fields match.
-    let (client, _signer, challenge) = exporter_fixture([0x42; 32]);
+fn exporter_mismatch_is_rejected_and_match_accepts_key() {
+    // Reuse one client and base challenge so the exporter is the sole differing transcript field.
+    let (client, signer, base_challenge) = exporter_fixture();
+    let mut mismatch = base_challenge.clone();
+    let mismatch_input = build_challenge_identity_input(
+        &signer.public_bytes(),
+        client.client_nonce(),
+        &mismatch.challenge.server_nonce,
+        &mismatch.challenge.salt,
+        mismatch.challenge.kdf_params,
+        ChallengeIdentityTransport {
+            transport_kind: TransportKind::Tcp,
+            binding_mode: BindingMode::TlsExporter,
+            tls_exporter_or_zeros: &[0x42; 32],
+        },
+    );
+    mismatch.challenge_sig = Some(sign_identity(&signer, &mismatch_input));
+
     assert!(matches!(
-        client.verify_challenge_identity(&challenge, NOW),
+        client.verify_challenge_identity(&mismatch, NOW),
         Err(crate::common::Error::ServerIdentityChanged)
     ));
-}
-
-#[test]
-fn exporter_match_accepts_valid_challenge_and_returns_key() {
-    // The same non-zero local exporter is signed; only this field differs from the mismatch oracle.
-    let (client, signer, challenge) = exporter_fixture([0x41; 32]);
     assert_eq!(
-        client.verify_challenge_identity(&challenge, NOW).unwrap(),
+        client
+            .verify_challenge_identity(&base_challenge, NOW)
+            .unwrap(),
         signer.public_bytes()
     );
 }
