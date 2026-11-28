@@ -320,6 +320,21 @@ impl CursorRegistry {
         self.remove_matching(cursor_id, Some(expected), None)
     }
 
+    /// Look up the cursor associated with the activity snapshot used by an
+    /// operator cancellation decision. Identity is checked against the mirror.
+    pub(in crate::engine) fn get_activity_cursor_identity(
+        &self,
+        cursor_id: u64,
+        expected: &Arc<CursorActivity>,
+    ) -> Option<Arc<Cursor>> {
+        self.open.get(&cursor_id).and_then(|entry| {
+            self.activity
+                .peek_with(&cursor_id, |_, current| Arc::ptr_eq(current, expected))
+                .filter(|matches| *matches)
+                .map(|_| Arc::clone(entry.value()))
+        })
+    }
+
     /// Remove only the cursor whose activity row was used for the caller's
     /// authorization decision. The open-entry shard guard serializes this
     /// identity check with removal/re-registration of a reused id.

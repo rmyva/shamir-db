@@ -30,7 +30,9 @@
 //! `[u8; 32] → Arc<AtomicUsize>`, a live open-count per session that
 //! `register` increments (rejecting over-cap) and `remove` decrements.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -307,6 +309,19 @@ pub struct Cursor {
     /// by [`FetchLease`]'s `Drop`. See that method's doc comment for the
     /// ordering argument this whole mechanism rests on.
     in_flight: AtomicU32,
+    /// Serializes page publication with close claims. A close claims under
+    /// this gate, releases it, then waits for `state`; page publication holds
+    /// it through the terminal check, stash and bookmark update while holding state.
+    terminal_arbitration: tokio::sync::Mutex<()>,
+    /// Set by the winning terminal transition before it waits for `state`;
+    /// fetches check this flag after acquiring the state lock.
+    terminal: AtomicBool,
+    /// Number of explicit cleanup attempts that reached registry removal.
+    #[cfg(test)]
+    terminal_cleanup_count: AtomicUsize,
+    /// Calls that reached this cursor after another close already claimed it.
+    #[cfg(test)]
+    terminal_close_losers: AtomicUsize,
     /// R4b-1: safe activity metadata (see [`CursorActivity`]) stamped by the
     /// `CreateCursor` handler via [`Cursor::with_activity`]. `None` on
     /// cursors built without it (existing constructor callers, most tests) —
@@ -350,6 +365,12 @@ impl Cursor {
             created_at: Instant::now(),
             last_activity_nanos: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
+            terminal_arbitration: tokio::sync::Mutex::new(()),
+            terminal: AtomicBool::new(false),
+            #[cfg(test)]
+            terminal_cleanup_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            terminal_close_losers: AtomicUsize::new(0),
             activity: None,
         }
     }
@@ -377,6 +398,44 @@ impl Cursor {
     /// The mutable pagination bookmark — lock it to run a `FetchNext`.
     pub fn state(&self) -> &tokio::sync::Mutex<CursorState> {
         &self.state
+    }
+
+    /// The terminal/page-publication arbitration gate.
+    pub(crate) fn terminal_arbitration(&self) -> &tokio::sync::Mutex<()> {
+        &self.terminal_arbitration
+    }
+
+    /// Whether a terminal close has won for this cursor.
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
+    }
+
+    /// Claim the one terminal-close transition for this cursor.
+    pub(crate) fn begin_terminal_close(&self) -> bool {
+        let claimed = self
+            .terminal
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        #[cfg(test)]
+        if !claimed {
+            self.terminal_close_losers.fetch_add(1, Ordering::Relaxed);
+        }
+        claimed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_cleanup_count(&self) -> usize {
+        self.terminal_cleanup_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_close_losers(&self) -> usize {
+        self.terminal_close_losers.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_terminal_cleanup_attempt(&self) {
+        self.terminal_cleanup_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The MVCC version every `FetchNext` reads at.

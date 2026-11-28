@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_collections::THasher;
+
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::TransportKind;
 use shamir_connect::server::audit_chain::AuditChainWriter;
@@ -195,6 +196,9 @@ pub(crate) struct CancelRefusalAudit {
     /// Release uses one short decrement/removal critical section under the
     /// entry guard, never across an `.await` or audit append.
     principals: scc::HashMap<String, PrincipalHeld, THasher>,
+    /// Bounded per-principal refusal suppression state. It is independent of
+    /// live-job shares; lock contention causes a nonblocking audit drop.
+    refused_reads: RefusedReadCoalescer,
     /// Live `Observability` jobs (queued + running) across every principal.
     /// Bounded by [`CANCEL_AUDIT_OBSERVABILITY_CAPACITY`]; `Security` jobs
     /// never touch it, so the rest of the global cap is theirs alone.
@@ -219,6 +223,10 @@ pub(crate) struct CancelRefusalAudit {
     #[cfg(test)]
     pub(crate) fail_clock: std::sync::atomic::AtomicBool,
 }
+
+#[path = "support/refused_read_coalescing.rs"]
+pub(super) mod refused_read_coalescing;
+use refused_read_coalescing::RefusedReadCoalescer;
 
 #[path = "activity/serving/refusal_admission.rs"]
 mod refusal_admission;
@@ -258,6 +266,68 @@ impl CancelRefusalAudit {
         let dropped = self.dropped.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         tracing::trace!(class = class.label(), dropped, "audit job dropped");
         dropped
+    }
+
+    pub(super) fn record_security_drop(&self) -> usize {
+        self.record_drop(AuditEventClass::Security)
+    }
+
+    pub(super) fn record_observability_drop(&self) -> usize {
+        self.record_drop(AuditEventClass::Observability)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn set_refused_read_clock_for_test(
+        &self,
+        now: std::time::Instant,
+    ) {
+        self.refused_reads.set_clock_for_test(now);
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn refused_read_key_count_for_test(
+        &self,
+        principal: &str,
+    ) -> usize {
+        self.refused_reads.key_count_for_test(principal)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn refused_read_key_cap_for_test(&self) -> usize {
+        refused_read_coalescing::coalesce_key_cap_for_test()
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn refused_read_window_for_test(&self) -> Duration {
+        refused_read_coalescing::coalesce_window_for_test()
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn refused_read_principal_count_for_test(&self) -> usize {
+        self.refused_reads.principal_count_for_test()
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn refused_read_principal_cap_for_test(&self) -> usize {
+        refused_read_coalescing::coalesce_principal_cap_for_test()
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn lock_refused_read_state_for_test(
+        &self,
+        principal: &str,
+        action: impl FnOnce(),
+    ) {
+        self.refused_reads
+            .with_principal_locked_for_test(principal, action);
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn refused_read_principal_contains_for_test(
+        &self,
+        principal: &str,
+    ) -> bool {
+        self.refused_reads.principal_contains_for_test(principal)
     }
 
     /// Drops recorded so far — the test observable for the refusal accounting
@@ -549,7 +619,11 @@ impl Drop for CancelAuditSlot {
         // holds the spawn gate. This is a known shutdown-time limit; no deferred-
         // release mechanism is used by decision.
         if !self.appended {
-            self.queue.record_drop(self.class);
+            if self.class == AuditEventClass::Security {
+                self.queue.record_security_drop();
+            } else {
+                self.queue.record_observability_drop();
+            }
         }
         self.queue.release_observability(self.class);
         self.queue.release_share(&self.principal, self.class);
@@ -615,7 +689,7 @@ pub(super) fn enqueue_operator_cancel_audit(
     let details = match rmp_serde::to_vec_named(&CancelAuditDetails { target, outcome }) {
         Ok(details) => details,
         Err(error) => {
-            queue.record_drop(AuditEventClass::Security);
+            queue.record_security_drop();
             tracing::error!(%error, "audit append skipped: cancel refusal encoding failed");
             return None;
         }
@@ -623,7 +697,7 @@ pub(super) fn enqueue_operator_cancel_audit(
     let now_ns = match UnixNanos::try_now() {
         Ok(now) => now.as_u64(),
         Err(error) => {
-            queue.record_drop(AuditEventClass::Security);
+            queue.record_security_drop();
             tracing::error!(%error, "audit append skipped: clock unavailable");
             return None;
         }
@@ -635,13 +709,13 @@ pub(super) fn enqueue_operator_cancel_audit(
     let mut handles = match queue.try_spawn_gate() {
         Some(handles) => handles,
         None => {
-            queue.record_drop(AuditEventClass::Security);
+            queue.record_security_drop();
             return None;
         }
     };
     if queue.state.load(Ordering::Acquire) & CLOSED != 0 {
         drop(handles);
-        queue.record_drop(AuditEventClass::Security);
+        queue.record_security_drop();
         return None;
     }
     let slot = match queue.reserve_verdict(&session.username, AuditEventClass::Security) {
@@ -713,257 +787,15 @@ pub(super) fn enqueue_cancel_refusal_audit(
     enqueue_operator_cancel_audit(queue, audit, session, "cancel_request", target.0, outcome)
 }
 
-/// Payload of one shape-statistics reset (`reset_shape_stats`): the
-/// repository name ONLY.
-///
-/// The reset destroys node-local telemetry; there is no per-shape, counter
-/// or user data to record, and none may enter the audit chain. The repo
-/// name is the operator-visible target of the admin operation, never
-/// sensitive (the same name already appears in `alter_repo` payloads).
-#[derive(serde::Serialize)]
-struct ShapeResetAuditDetails<'a> {
-    repo: &'a str,
-}
+#[path = "support/detached_audit.rs"]
+mod detached_audit;
+pub(in crate::engine::db_handler) use detached_audit::enqueue_shape_reset_audit;
+use detached_audit::{spawn_detached_audit, DetachedAuditJob};
 
-// Report a detached audit job discarded before execution (e.g. during runtime
-// teardown), so a refused spawn is visible and its slot is accounted.
-struct PendingDetachedAudit {
-    dispatcher: tracing::Dispatch,
-    completed: bool,
-    // Field drop order: release the writer before signalling idle.
-    audit: Arc<AuditChainWriter>,
-    slot: CancelAuditSlot,
-    /// The operation-specific message logged when the job never ran.
-    dropped_message: &'static str,
-}
-
-impl PendingDetachedAudit {
-    fn complete(mut self, appended: bool) {
-        self.completed = true;
-        self.slot.appended = appended;
-    }
-}
-
-impl Drop for PendingDetachedAudit {
-    fn drop(&mut self) {
-        if !self.completed {
-            tracing::dispatcher::with_default(&self.dispatcher, || {
-                tracing::error!(class = self.slot.class.label(), "{}", self.dropped_message);
-            });
-        }
-    }
-}
-
-/// One detached audit append job.
-struct DetachedAuditJob<'a> {
-    queue: &'a Arc<CancelRefusalAudit>,
-    audit: &'a Arc<AuditChainWriter>,
-    session: &'a Session,
-    operation: &'static str,
-    details: Vec<u8>,
-    class: AuditEventClass,
-    dropped_message: &'static str,
-    rejected_message: &'static str,
-}
-
-/// Clock gate shared by detached audit enqueues; failure records a drop before reservation.
-fn detached_audit_now(queue: &CancelRefusalAudit, class: AuditEventClass) -> Option<u64> {
-    #[cfg(test)]
-    let clock_failure = queue.fail_clock.load(Ordering::Acquire);
-    #[cfg(not(test))]
-    let clock_failure = false;
-    if clock_failure {
-        let dropped = queue.record_drop(class);
-        tracing::error!(
-            class = class.label(),
-            dropped,
-            "audit append skipped: clock unavailable"
-        );
-        return None;
-    }
-    match UnixNanos::try_now() {
-        Ok(now) => Some(now.as_u64()),
-        Err(error) => {
-            let dropped = queue.record_drop(class);
-            tracing::error!(
-                %error,
-                class = class.label(),
-                dropped,
-                "audit append skipped: clock unavailable"
-            );
-            None
-        }
-    }
-}
-
-/// Shared bounded detached-audit admission and spawn path.
-fn spawn_detached_audit(job: DetachedAuditJob<'_>) -> Option<JoinHandle<()>> {
-    let DetachedAuditJob {
-        queue,
-        audit,
-        session,
-        operation,
-        details,
-        class,
-        dropped_message,
-        rejected_message,
-    } = job;
-    #[cfg(test)]
-    if let Some(pause) = queue.pause_before_spawn.as_ref() {
-        pause();
-    }
-    // Clock gate precedes the gate; registry contention refuses before any slot.
-    let now_ns = detached_audit_now(queue, class)?;
-    let mut handles = match queue.try_spawn_gate() {
-        Some(handles) => handles,
-        None => {
-            queue.record_drop(class);
-            return None;
-        }
-    };
-    if queue.state.load(Ordering::Acquire) & CLOSED != 0 {
-        drop(handles);
-        queue.record_drop(class);
-        return None;
-    }
-    let slot = match queue.reserve_verdict(&session.username, class) {
-        Ok(slot) => slot,
-        Err(verdict) => {
-            drop(handles);
-            queue.log_refusal(verdict, class);
-            return None;
-        }
-    };
-    let mut session_prefix = [0u8; 8];
-    session_prefix.copy_from_slice(&session.session_id[..8]);
-    let transport = transport_name(session.transport_kind);
-    let username = session.username.clone();
-    let pending = PendingDetachedAudit {
-        dispatcher: tracing::dispatcher::get_default(Clone::clone),
-        completed: false,
-        audit: Arc::clone(audit),
-        slot,
-        dropped_message,
-    };
-    #[cfg(test)]
-    fire_spawn_window_probe();
-    // The decision is taken BEFORE spawn, and the abort handle is registered under
-    // the same gate close()/discard_queued() use.
-    let handle = tokio::task::spawn_blocking(move || {
-        let guard = pending;
-        let appended = tracing::dispatcher::with_default(&guard.dispatcher, || {
-            if let Err(error) = guard.audit.append(
-                operation,
-                transport,
-                username,
-                "",
-                session_prefix,
-                "ok",
-                details,
-                now_ns,
-            ) {
-                tracing::error!(%error, "{}", rejected_message);
-                return false;
-            }
-            true
-        });
-        guard.complete(appended);
-    });
-    handles.retain(|queued| !queued.is_finished());
-    handles.push(handle.abort_handle());
-    drop(handles);
-    Some(handle)
-}
-
-pub(super) fn enqueue_shape_reset_audit(
-    queue: &Arc<CancelRefusalAudit>,
-    audit: &Arc<AuditChainWriter>,
-    session: &Session,
-    repo: &str,
-) -> Option<JoinHandle<()>> {
-    let details = match rmp_serde::to_vec_named(&ShapeResetAuditDetails { repo }) {
-        Ok(details) => details,
-        Err(error) => {
-            tracing::error!(%error, "audit append skipped: shape reset encoding failed");
-            return None;
-        }
-    };
-    spawn_detached_audit(DetachedAuditJob {
-        queue,
-        audit,
-        session,
-        operation: "reset_shape_stats",
-        details,
-        class: AuditEventClass::Security,
-        dropped_message: "shape reset audit job dropped before append completed",
-        rejected_message: "audit append rejected shape reset",
-    })
-}
-
-/// Payload of a successful typed read: scope names only.
-#[derive(serde::Serialize)]
-struct TypedReadAuditDetails<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    db: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    repo: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    table: Option<&'a str>,
-}
-
-/// Best-effort, detached audit append for a successful typed read. Uses the
-/// same bounded queue, admission/share accounting, clock and session-prefix
-/// fields as [`enqueue_shape_reset_audit`]; only the operation label and the
-/// names-only payload differ.
-///
-/// `operation` is the stable label (`status` / `get_record`), `db` is the read
-/// scope's database name (the server-wide `status` passes an empty name, which
-/// is omitted from the payload), and `repo_table` is `Some` for a table-scoped
-/// read. The status word is the fixed
-/// `ok`: this is called only on the success path, so a refusal is never
-/// audited. The payload carries names only — never a record value, key, filter
-/// or caller literal. Admitted as [`AuditEventClass::Observability`]: it is
-/// high-volume, best-effort telemetry, confined to the reserved observability
-/// part of the cap and share.
-pub(super) fn enqueue_typed_read_audit(
-    queue: &Arc<CancelRefusalAudit>,
-    audit: &Arc<AuditChainWriter>,
-    session: &Session,
-    operation: &'static str,
-    db: &str,
-    repo_table: Option<(&str, &str)>,
-) -> Option<JoinHandle<()>> {
-    let db = (!db.is_empty()).then_some(db);
-    let (repo, table) = match repo_table {
-        Some((repo, table)) => (Some(repo), Some(table)),
-        None => (None, None),
-    };
-    let details = match rmp_serde::to_vec_named(&TypedReadAuditDetails { db, repo, table }) {
-        Ok(details) => details,
-        Err(error) => {
-            // No reservation was taken, so this path must record the dropped
-            // observability job itself.
-            let dropped = queue.record_drop(AuditEventClass::Observability);
-            tracing::error!(
-                %error,
-                class = AuditEventClass::Observability.label(),
-                dropped,
-                "audit append skipped: typed read encoding failed"
-            );
-            return None;
-        }
-    };
-    spawn_detached_audit(DetachedAuditJob {
-        queue,
-        audit,
-        session,
-        operation,
-        details,
-        class: AuditEventClass::Observability,
-        dropped_message: "typed read audit job dropped before append completed",
-        rejected_message: "audit append rejected typed read",
-    })
-}
+#[path = "support/refused_read_audit.rs"]
+mod refused_read_audit;
+pub(in crate::engine::db_handler) use refused_read_audit::enqueue_refused_read_audit;
+pub(in crate::engine::db_handler) use refused_read_audit::enqueue_typed_read_audit;
 
 pub(super) fn repo_audit_observer(
     audit: Arc<AuditChainWriter>,

@@ -13,7 +13,7 @@
 use std::hash::BuildHasher;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shamir_collections::TMap;
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -24,9 +24,9 @@ use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_query_types::admin::activity::{CancelOutcome, RequestExecId};
 
 use crate::db_handler::repo_audit::{
-    enqueue_cancel_refusal_audit, enqueue_typed_read_audit, CancelRefusalAudit,
-    CANCEL_AUDIT_OBSERVABILITY_CAPACITY, CANCEL_AUDIT_OBSERVABILITY_PRINCIPAL_SHARE,
-    CANCEL_AUDIT_PRINCIPAL_SHARE,
+    enqueue_cancel_refusal_audit, enqueue_refused_read_audit, enqueue_typed_read_audit,
+    CancelRefusalAudit, CANCEL_AUDIT_OBSERVABILITY_CAPACITY,
+    CANCEL_AUDIT_OBSERVABILITY_PRINCIPAL_SHARE, CANCEL_AUDIT_PRINCIPAL_SHARE,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -499,4 +499,168 @@ async fn typed_read_clock_failure_is_counted_as_a_dropped_job() {
         3,
         "clock failure plus both quota refusals are the only drops"
     );
+}
+
+/// Bounded per-principal coalescing: repeats only increment a counter while
+/// the first append is still parked in the writer.
+///
+/// A single principal can fill only its own share: another principal's
+/// refused read must still be admitted while global queue capacity remains.
+/// This discriminates per-principal accounting from sharing another
+/// principal's Security-event share.
+#[tokio::test]
+async fn refused_read_flood_cannot_consume_another_principals_share() {
+    let appender = Arc::new(GatedAppender::default());
+    let writer = Arc::new(AuditChainWriter::new_with_shared(
+        Arc::new(AuditChain::new([23; 32])),
+        appender.clone(),
+    ));
+    // Coalescing is per refusal identity; unique outcomes keep this control focused on the preserved 32/256 queue-share behavior.
+    let queue = Arc::new(CancelRefusalAudit::default());
+    let principal_a = session("refused-read-flood", 8);
+    let principal_b = session("refused-read-outsider", 9);
+
+    let mut accepted = Vec::new();
+    let mut admitted_a = 0usize;
+    for index in 0..CANCEL_AUDIT_PRINCIPAL_SHARE {
+        let outcome = format!("refusal-{index}");
+        let job = enqueue_refused_read_audit(
+            &queue,
+            &writer,
+            &principal_a,
+            "get_record",
+            ("app", "repo", "table"),
+            &outcome,
+        );
+        if let Some(job) = job {
+            admitted_a += 1;
+            accepted.push(job);
+        }
+    }
+    let over_share = enqueue_refused_read_audit(
+        &queue,
+        &writer,
+        &principal_a,
+        "get_record",
+        ("app", "repo", "table"),
+        "overflow",
+    );
+    let over_share_refused = over_share.is_none();
+    if let Some(job) = over_share {
+        accepted.push(job);
+    }
+    let from_other = enqueue_refused_read_audit(
+        &queue,
+        &writer,
+        &principal_b,
+        "get_record",
+        ("app", "repo", "table"),
+        "not_found",
+    );
+    let other_accepted = from_other.is_some();
+    if let Some(job) = from_other {
+        accepted.push(job);
+    }
+    let drops = queue.dropped_count();
+    appender.release_all();
+    for job in accepted {
+        tokio::time::timeout(TIMEOUT, job)
+            .await
+            .expect("accepted audit job timed out")
+            .unwrap();
+    }
+    assert_eq!(admitted_a, CANCEL_AUDIT_PRINCIPAL_SHARE);
+    assert!(over_share_refused);
+    assert!(other_accepted);
+    assert_eq!(drops, 1);
+    assert_eq!(appender.recorded().len(), CANCEL_AUDIT_PRINCIPAL_SHARE + 1);
+}
+
+#[tokio::test]
+async fn refused_read_coalesces_repeats_but_not_other_principals_or_keys() {
+    // Round 1 spawned each refused read independently, even after an earlier
+    // append completed; the gated first append makes this fail on that code.
+    let appender = GatedAppender::default();
+    appender.release_all();
+    let appender = Arc::new(appender);
+    let writer = Arc::new(AuditChainWriter::new_with_shared(
+        Arc::new(AuditChain::new([29; 32])),
+        appender.clone(),
+    ));
+    let queue = Arc::new(CancelRefusalAudit::default());
+    let alice = session("coalesce-alice", 10);
+    let bob = session("coalesce-bob", 11);
+    let started = Instant::now();
+    queue.set_refused_read_clock_for_test(started);
+
+    // Await the first real append before submitting the repeat: the writer is
+    // draining, so the rule is not merely a pending-job duplicate filter.
+    let first = enqueue_refused_read_audit(
+        &queue,
+        &writer,
+        &alice,
+        "get_record",
+        ("app", "repo", "table"),
+        "denied",
+    );
+    let first_admitted = first.is_some();
+    if let Some(first) = first {
+        tokio::time::timeout(TIMEOUT, first)
+            .await
+            .expect("first append timed out")
+            .unwrap();
+    }
+    let repeat = enqueue_refused_read_audit(
+        &queue,
+        &writer,
+        &alice,
+        "get_record",
+        ("app", "repo", "table"),
+        "denied",
+    );
+    let other_principal = enqueue_refused_read_audit(
+        &queue,
+        &writer,
+        &bob,
+        "get_record",
+        ("app", "repo", "table"),
+        "denied",
+    );
+    let other_key = enqueue_refused_read_audit(
+        &queue,
+        &writer,
+        &alice,
+        "get_record",
+        ("app", "repo", "other-table"),
+        "denied",
+    );
+    let all_admitted = other_principal.is_some() && other_key.is_some();
+    for job in [other_principal, other_key].into_iter().flatten() {
+        tokio::time::timeout(TIMEOUT, job)
+            .await
+            .expect("independent append timed out")
+            .unwrap();
+    }
+    assert!(first_admitted, "the first matching event is appended");
+    assert!(repeat.is_none(), "a drained-writer repeat is coalesced");
+    assert!(
+        all_admitted,
+        "different principal and key append independently"
+    );
+    let recorded = appender.recorded();
+    assert_eq!(recorded.len(), 3);
+    let alice_same_key = recorded
+        .iter()
+        .filter(|entry| entry.user == alice.username)
+        .filter(|entry| {
+            let details: serde_json::Value =
+                rmp_serde::from_slice(&entry.details_canonical_msgpack).expect("details");
+            details["table"] == "table"
+        })
+        .count();
+    assert_eq!(
+        alice_same_key, 1,
+        "the drained writer recorded one matching event"
+    );
+    assert_eq!(queue.dropped_count(), 0);
 }

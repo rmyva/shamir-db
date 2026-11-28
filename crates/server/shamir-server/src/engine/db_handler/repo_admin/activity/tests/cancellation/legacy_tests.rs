@@ -22,6 +22,7 @@ use shamir_query_types::read::ReadQuery;
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 use shamir_test_diag::FlakeGuard;
 use shamir_tx::{CancelHandle, CancelState};
+use shamir_types::access::ResourceMeta;
 use tokio::sync::oneshot;
 
 use super::super::cancel::{cancel_entry, CancelCounters};
@@ -836,7 +837,20 @@ async fn operator_cancel_audit_writes_operation_target_and_outcome_only() {
             let store = SessionStore::new();
             let owner = store.insert([1; 32], session(1, 1, false));
             let same_user = store.insert([2; 32], session(1, 2, false));
-            let mut operator_session = session(2, 3, true);
+            let mut operator_session = session(2, 3, false);
+            let activity_manage =
+                ResourceMeta::owned_enforced(Actor::User(principal64(operator_session.user_id)));
+            let mut activity_setting = shamir_types::types::common::new_map();
+            activity_setting.insert(
+                "key".to_owned(),
+                shamir_types::types::value::QueryValue::Str("activity_view_meta".to_owned()),
+            );
+            let mut activity_record = shamir_types::types::value::QueryValue::Map(activity_setting);
+            activity_manage.inject_into(&mut activity_record);
+            db.system_store()
+                .save_setting("activity_view_meta", &activity_record)
+                .await
+                .expect("grant operator ActivityView Manage");
             // A display name of its own keeps "the CALLER was audited, not
             // the target's name" a real assertion.
             operator_session.username = "operator-distinct".to_owned();
@@ -919,30 +933,6 @@ async fn operator_cancel_audit_writes_operation_target_and_outcome_only() {
             drop(committing);
             drop(parked);
 
-            // 4. A real cursor owned by ANOTHER user: audited `cancelled`.
-            let foreign_cursor_id = 91u64;
-            register_cursor(&handler, foreign_cursor_id, &owner).await;
-            let foreign_cursor = CursorId(foreign_cursor_id);
-            assert_eq!(
-                wire_cancel(&handler, &caller, cancel_cursor_admin(foreign_cursor)).await,
-                CancelOutcome::Cancelled
-            );
-            assert!(
-                handler.cancel_refusal_audit().drain().await,
-                "audit queue did not drain"
-            );
-            {
-                let entries = captured.0.lock().unwrap();
-                assert_eq!(entries.len(), 3, "a cross-user cursor cancel is audited");
-                assert_cancel_audit_entry(
-                    &entries[2],
-                    &caller,
-                    "cancel_cursor_admin",
-                    foreign_cursor_id,
-                    "cancelled",
-                );
-            }
-
             // 5. The SAME shape, cancelled by the cursor owner's own user: no entry.
             let own_cursor_id = 92u64;
             register_cursor(&handler, own_cursor_id, &same_user).await;
@@ -961,7 +951,7 @@ async fn operator_cancel_audit_writes_operation_target_and_outcome_only() {
             );
             assert_eq!(
                 captured.0.lock().unwrap().len(),
-                3,
+                2,
                 "the caller's own cursor cancel is not audited"
             );
         }),

@@ -489,15 +489,22 @@ impl ShamirDbHandler {
             self.pause_cancel_after_authorization(CancelPauseTarget::Cursor, cursor_id.0)
                 .await;
         }
-        // `remove` frees the session slot and detaches the pinned snapshot;
-        // dropping the returned `Arc` is what releases that snapshot.
+        // Resolve the exact cursor represented by the authorized activity row,
+        // then claim terminal under its publication gate before waiting on state.
         let outcome = match self
             .cursor_registry
-            .remove_activity_identity(cursor_id.0, &row.meta)
+            .get_activity_cursor_identity(cursor_id.0, &row.meta)
         {
             Some(cursor) => {
-                drop(cursor);
-                CancelOutcome::Cancelled
+                if self
+                    .remove_cursor_activity_identity(cursor_id.0, &cursor, &row.meta)
+                    .await
+                {
+                    drop(cursor);
+                    CancelOutcome::Cancelled
+                } else {
+                    CancelOutcome::AlreadyFinished
+                }
             }
             None => CancelOutcome::AlreadyFinished,
         };
