@@ -2,17 +2,43 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_connect::server::conn_services::ConnectionServices;
-use shamir_db::access::Actor;
+use shamir_db::access::{Action, Actor, ResourcePath};
 use shamir_db::ShamirDb;
-use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse};
+use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor};
 use shamir_types::types::value::QueryValue;
 
 use crate::subscriptions::{bridge, SubscriptionRegistry};
+
+#[cfg(test)]
+use crate::subscriptions::core::test_hooks as activation_test_hooks;
 
 /// Upper bound on how long a `Subscribe` ack waits for the bridge task to attach its changefeed
 /// receivers. Normal attach takes milliseconds; the bound only protects the request from a
 /// stuck bridge (the subscription then stays active and the ack goes out as before).
 const ACTIVATION_WAIT: Duration = Duration::from_secs(5);
+
+struct RequestActivationGateReleaseGuard {
+    gate: Arc<bridge::RequestActivationGate>,
+    armed: bool,
+}
+
+impl RequestActivationGateReleaseGuard {
+    fn new(gate: Arc<bridge::RequestActivationGate>) -> Self {
+        Self { gate, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RequestActivationGateReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.release(false);
+        }
+    }
+}
 
 /// Activates/deactivates subscriptions after a successful batch execute.
 /// Called from handler.rs alongside persist_table_lifecycle. Returns true if
@@ -56,6 +82,15 @@ pub(crate) async fn activate_subscriptions(
         return false;
     };
 
+    let request_activation_gate = Arc::new(bridge::RequestActivationGate::new());
+    let mut activation_gate_guard =
+        RequestActivationGateReleaseGuard::new(Arc::clone(&request_activation_gate));
+    let mut all_sources = Vec::new();
+    for visit in BatchTreeVisitor::new(&batch.queries) {
+        if let BatchOp::Subscribe(op) = &visit.entry.op {
+            all_sources.extend(op.subscribe.iter().cloned());
+        }
+    }
     let mut ready_waiters = Vec::new();
     for (alias, entry) in &batch.queries {
         match &entry.op {
@@ -95,18 +130,21 @@ pub(crate) async fn activate_subscriptions(
                 // `handler::execute`. Reactive `Batch`/`Call` deliveries run
                 // under the SUBSCRIBING actor's identity, so they must be
                 // bounded by these same limits rather than `BatchLimits::default()`.
-                let handle = tokio::spawn(bridge::bridge_task(
-                    sub_id,
-                    Arc::clone(db),
-                    db_name.to_string(),
-                    op.subscribe.clone(),
-                    op.deliver.clone(),
-                    actor.clone(),
-                    Arc::clone(push),
-                    op.from_version,
-                    op.initial,
-                    batch.limits.clone(),
-                    Arc::clone(&registry),
+                let handle = tokio::spawn(bridge::bridge_task_gated(
+                    bridge::BridgeTask {
+                        sub_id,
+                        db: Arc::clone(db),
+                        db_name: db_name.to_string(),
+                        sources: op.subscribe.clone(),
+                        deliver: op.deliver.clone(),
+                        actor: actor.clone(),
+                        push: Arc::clone(push),
+                        from_version: op.from_version,
+                        initial: op.initial,
+                        query_limits: batch.limits.clone(),
+                        registry: Arc::clone(&registry),
+                    },
+                    Arc::clone(&request_activation_gate),
                 ));
                 registry.attach_handle(sub_id, handle);
                 if let Some(qr) = response.results.get_mut(alias) {
@@ -148,12 +186,46 @@ pub(crate) async fn activate_subscriptions(
         };
         if failed {
             activation_failed = true;
-            // Remove every reservation/grant from this batch, not merely the failed alias.
-            for reserved_id in &activation_ids {
-                registry.remove(*reserved_id);
-            }
             break;
         }
     }
+    #[cfg(test)]
+    activation_test_hooks::pause_request_activation(
+        activation_test_hooks::current_activation_hook(),
+    )
+    .await;
+
+    for source in all_sources {
+        let member = db
+            .get_db(db_name)
+            .is_some_and(|repo_db| repo_db.has_table(&source.table.repo, &source.table.table));
+        let path = ResourcePath::Table {
+            db: db_name.to_string(),
+            store: source.table.repo.clone(),
+            table: source.table.table.clone(),
+        };
+        if !member
+            || db
+                .authorize_access(&actor, &path, Action::Read)
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                repo = %source.table.repo,
+                table = %source.table.table,
+                "subscription activation failed: source is no longer readable",
+            );
+            activation_failed = true;
+        }
+    }
+    if activation_failed {
+        // Remove every reservation/grant from this batch, including bridges which
+        // were ready before a different (possibly cap-skipped) source failed.
+        for reserved_id in &activation_ids {
+            registry.remove(*reserved_id);
+        }
+    }
+    request_activation_gate.release(!activation_failed);
+    activation_gate_guard.disarm();
     activation_failed
 }

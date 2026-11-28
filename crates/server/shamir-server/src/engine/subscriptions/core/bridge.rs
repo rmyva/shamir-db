@@ -21,6 +21,8 @@ use shamir_query_types::subscribe::source::SubscriptionSource;
 use shamir_tx::ChangeOp;
 use tracing::Instrument;
 
+#[cfg(test)]
+use crate::subscriptions::core::test_hooks as activation_gate_test_hooks;
 use crate::subscriptions::db_journal_source::DbJournalSource;
 use crate::subscriptions::decode_cache::{cache_evict_up_to, cache_get, cache_insert, CachedBytes};
 use crate::subscriptions::deliver_cache::{
@@ -83,6 +85,60 @@ fn bytes_to_query_value(bytes: &[u8], interner: &InternerReadView) -> Option<Que
 /// Bridge task: subscribes to the changefeed broadcast for the relevant
 /// repos, filters events by table name and event mask, and pushes
 /// `PushEnvelope` frames through the connection's `PushSink`.
+pub(crate) struct RequestActivationGate {
+    state: tokio::sync::watch::Sender<Option<bool>>,
+    #[cfg(test)]
+    activation_hook: Option<Arc<activation_gate_test_hooks::ActivationHook>>,
+}
+
+impl RequestActivationGate {
+    pub(crate) fn new() -> Self {
+        let (state, _) = tokio::sync::watch::channel(None);
+        Self {
+            state,
+            #[cfg(test)]
+            activation_hook: activation_gate_test_hooks::current_activation_hook(),
+        }
+    }
+
+    pub(crate) fn release(&self, succeeded: bool) {
+        self.state.send_replace(Some(succeeded));
+    }
+
+    async fn wait(&self) -> bool {
+        let mut state = self.state.subscribe();
+        loop {
+            if let Some(succeeded) = *state.borrow_and_update() {
+                return succeeded;
+            }
+            #[cfg(test)]
+            if let Some(hook) = &self.activation_hook {
+                hook.request_gate_waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                hook.waiting_on_request_gate.notify_one();
+            }
+            if state.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+pub(crate) struct BridgeTask {
+    pub(crate) sub_id: u64,
+    pub(crate) db: Arc<ShamirDb>,
+    pub(crate) db_name: String,
+    pub(crate) sources: Vec<SubscriptionSource>,
+    pub(crate) deliver: DeliverMode,
+    pub(crate) actor: Actor,
+    pub(crate) push: Arc<dyn PushSink>,
+    pub(crate) from_version: Option<u64>,
+    pub(crate) initial: bool,
+    pub(crate) query_limits: BatchLimits,
+    pub(crate) registry: Arc<SubscriptionRegistry>,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn bridge_task(
     sub_id: u64,
@@ -94,14 +150,49 @@ pub(crate) async fn bridge_task(
     push: Arc<dyn PushSink>,
     from_version: Option<u64>,
     initial: bool,
-    // Operator-configured query limits (finding 2b-ii). Reactive Batch/Call
-    // deliveries run under the subscribing actor's identity and MUST be
-    // bounded by these limits, not `BatchLimits::default()`.
     query_limits: BatchLimits,
-    // Per-connection registry (finding 2b / former #513): the guard below uses
-    // it to release this subscription's slot when the bridge exits on its own.
     registry: Arc<SubscriptionRegistry>,
 ) {
+    bridge_task_inner(
+        BridgeTask {
+            sub_id,
+            db,
+            db_name,
+            sources,
+            deliver,
+            actor,
+            push,
+            from_version,
+            initial,
+            query_limits,
+            registry,
+        },
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn bridge_task_gated(
+    task: BridgeTask,
+    activation_gate: Arc<RequestActivationGate>,
+) {
+    bridge_task_inner(task, Some(activation_gate)).await;
+}
+
+async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<RequestActivationGate>>) {
+    let BridgeTask {
+        sub_id,
+        db,
+        db_name,
+        sources,
+        deliver,
+        actor,
+        push,
+        from_version,
+        initial,
+        query_limits,
+        registry,
+    } = task;
     // Release this subscription's registry slot on EVERY exit path. Bound
     // before any `.await` so cancellation-unwind fires its `Drop` too.
     let slot_guard = SubscriptionSlotGuard { registry, sub_id };
@@ -151,10 +242,16 @@ pub(crate) async fn bridge_task(
                     table = %source.table.table,
                     "subscription activation failed: source is no longer readable",
                 );
+                #[cfg(test)]
+                activation_gate_test_hooks::pause_failing_alias(
+                    activation_gate
+                        .as_ref()
+                        .and_then(|gate| gate.activation_hook.clone()),
+                )
+                .await;
                 return;
             }
         }
-
         let targets: Vec<(String, String, EventMask, Option<Filter>)> = sources
             .iter()
             .map(|s| {
@@ -228,6 +325,18 @@ pub(crate) async fn bridge_task(
             "bridge live; releasing the activation barrier",
         );
         slot_guard.registry.signal_ready(sub_id);
+        #[cfg(test)]
+        activation_gate_test_hooks::pause_activation_gate(
+            activation_gate
+                .as_ref()
+                .and_then(|gate| gate.activation_hook.clone()),
+        )
+        .await;
+        if let Some(activation_gate) = &activation_gate {
+            if !activation_gate.wait().await {
+                return;
+            }
+        }
         activated.store(true, Ordering::Release);
 
         let terminal_gates = delivery_gates.clone();

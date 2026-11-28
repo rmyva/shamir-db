@@ -164,11 +164,9 @@ runbook and real process-crash acceptance scenario belong to SEED-5.
 
 ### Live subscriptions (server-push) — реализовано
 
-`crates/server/shamir-server/src/subscriptions/` (`bridge.rs`, `registry.rs`,
-`target_match.rs`, `filter_eval.rs`, `reactive.rs`, `push.rs`,
-`decode_cache.rs`, `deliver_cache.rs`, `payload.rs`) — сервер держит
+`crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs` — сервер держит
 живое соединение и отправляет unsolicited push-фреймы с изменениями,
-матчащими подписку клиента. При отказе повторной ACL-проверки во время activation весь ответ запроса заменяется фиксированным `unknown_table` (`table is unavailable`), хотя более ранние записи batch уже могли commit-иться. На wire-уровне это `BatchOp::Subscribe`
+матчащими подписку клиента. При отказе повторной ACL-проверки во время activation весь ответ запроса заменяется фиксированным `unknown_table` (`table is unavailable`), хотя более ранние записи batch уже могли commit-иться. Раньше, ещё на batch-preflight (до выполнения любой операции batch), каждый источник подписки классифицируется: отсутствующий ИЛИ закрытый для актора источник отказывает весь запрос ОДИН раз фиксированным `unknown_table` (`table is unavailable`) — без частичной подписки и без деталей по конкретным таблицам (`SUBSCRIPTIONS.md`, §7). На wire-уровне это `BatchOp::Subscribe`
 (`SubscribeOp`) / `BatchOp::Unsubscribe` (`UnsubscribeOp`)
 (`crates/query/shamir-query-types/src/batch/batch_op.rs`), Не путать с DDL
 `CreateSubscription`/`DropSubscription`/`AlterSubscription`/`ListSubscriptions`:
@@ -232,7 +230,7 @@ gap stops replication; recovery is manual, not a snapshot/reseed API
 ### Шаг 2: Live subscriptions (server-push) — реализовано
 
 Транспортный механизм для server→client push:
-`crates/server/shamir-server/src/subscriptions/`. Design doc (история задачи):
+`crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. Design doc (история задачи):
 `docs/dev-artifacts/roadmap/LIVE_SUBSCRIPTIONS.md`.
 
 * Wire-операции: `BatchOp::Subscribe(SubscribeOp)` /

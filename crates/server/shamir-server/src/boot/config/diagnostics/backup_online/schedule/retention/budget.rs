@@ -25,6 +25,15 @@ pub(super) struct Budget<'a> {
     cancel: &'a CancelFlag,
     entries_left: usize,
     bytes_left: u64,
+    #[cfg(test)]
+    probe_cancel: Option<ProbeCancel>,
+}
+
+#[cfg(test)]
+struct ProbeCancel {
+    token: CancelFlag,
+    polled: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ignore_probe_result: bool,
 }
 
 impl<'a> Budget<'a> {
@@ -37,6 +46,40 @@ impl<'a> Budget<'a> {
             cancel,
             entries_left: PASS_ENTRIES,
             bytes_left,
+            #[cfg(test)]
+            probe_cancel: None,
+        }
+    }
+
+    /// Test-only: give the verifier a probe-local token, isolated from the
+    /// cancellation token observed by pass checkpoints.
+    #[cfg(test)]
+    pub(super) fn with_probe_arming(cancel: &'a CancelFlag, bytes_left: u64) -> Self {
+        Self::with_probe_result(cancel, bytes_left, false)
+    }
+
+    /// Test-only contrapositive: fire the verifier probe but ignore its result.
+    #[cfg(test)]
+    pub(super) fn with_probe_result_ignored(cancel: &'a CancelFlag, bytes_left: u64) -> Self {
+        Self::with_probe_result(cancel, bytes_left, true)
+    }
+
+    #[cfg(test)]
+    fn with_probe_result(
+        cancel: &'a CancelFlag,
+        bytes_left: u64,
+        ignore_probe_result: bool,
+    ) -> Self {
+        let polled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Self {
+            cancel,
+            entries_left: PASS_ENTRIES,
+            bytes_left,
+            probe_cancel: Some(ProbeCancel {
+                token: CancelFlag::default(),
+                polled,
+                ignore_probe_result,
+            }),
         }
     }
 
@@ -47,10 +90,32 @@ impl<'a> Budget<'a> {
         Ok(())
     }
 
-    /// The same flag [`Self::checkpoint`] tests, exposed as a plain probe so
-    /// a long streaming hash can poll it between chunks instead of only at
-    /// the pass's coarse checkpoints.
+    #[cfg(test)]
+    pub(super) fn probe_polled(&self) -> usize {
+        self.probe_cancel.as_ref().map_or(0, |probe| {
+            probe.polled.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_cancelled(&self) -> bool {
+        self.probe_cancel
+            .as_ref()
+            .is_some_and(|probe| probe.token.is_cancelled())
+    }
+
+    /// Production probes the same cancellation token as pass checkpoints. The
+    /// test seam instead uses a probe-local token so only polling this hook can
+    /// trigger verifier cancellation in the retention oracle.
     pub(super) fn cancelled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = &self.probe_cancel {
+            probe
+                .polled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            probe.token.cancel();
+            return !probe.ignore_probe_result && probe.token.is_cancelled();
+        }
         self.cancel.is_cancelled()
     }
 

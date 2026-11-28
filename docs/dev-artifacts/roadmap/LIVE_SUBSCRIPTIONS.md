@@ -570,6 +570,11 @@ client's framing layer.
 
 ## §7 — Open questions
 
+### Subscribe-time authorization decision
+
+Subscribe preflight checks every source for availability and actor `Read` access before executing the batch or reserving IDs. During activation, the handler rechecks source availability and actor `Read` access for EVERY `Subscribe` source, including sources nested under `Batch`/`ForEach` and sources already refused per alias because the subscription cap was reached, before any gate opens. Successful release requires every reserved bridge to report readiness and the source recheck to pass. If any recheck fails, the entire request returns one fixed `unknown_table` error; all subscription IDs already reserved by that request are removed, and zero pushes are delivered from every alias. Cap exhaustion alone retains the existing per-alias error and partial-grant behavior; it does not produce a whole-request `unknown_table`. This settles subscribe-time authorization and activation only; periodic ACL checks after activation are not decided here.
+
+
 1.  **Filter granularity.** MVP ships repo-wide subscriptions. Per-table
     filtering is a natural extension (P5) but the filter language
     (table list? WHERE predicate? record-key prefix?) needs a product
@@ -581,11 +586,11 @@ client's framing layer.
     detect this and send a `gap` marker? Or is it the client's
     responsibility to track the retention window?
 
-3.  **Auth / ACL on subscriptions.** `changes_since` currently requires
-    `Action::Read` on the repo's store resource
-    (`execute.rs:1996-2001`). Subscriptions should enforce the same
-    check at subscribe time and re-check periodically (what if the
-    user's role is revoked while subscribed?).
+3.  **Auth / ACL on subscriptions.** Subscribe-time rules are settled:
+    before execution, every source must be available and readable; absent,
+    closed, or refused sources are rejected once as `unknown_table`.
+    Whether to periodically re-check ongoing ACL revocation after activation
+    remains open; this does not decide revocation behavior.
 
 4.  **Multiple subscriptions per session.** The MVP supports one
     subscription per session (simplifies `sub` routing). Multi-sub

@@ -1,7 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use shamir_collections::TMap;
+use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
+use shamir_connect::server::dispatch::RequestHandler;
+use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::access::Actor;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -13,9 +19,22 @@ use shamir_query_types::batch::{
 };
 use shamir_query_types::read::QueryResult;
 use shamir_query_types::subscribe::{DeliverMode, SubscribeOp, SubscriptionSource};
+use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use shamir_query_types::TableRef;
 
+use crate::subscriptions::core::test_hooks::{ActivationHook, ACTIVATION_HOOK};
 use crate::subscriptions::SubscriptionRegistry;
+
+struct ActivationHookRelease(Arc<ActivationHook>);
+
+impl Drop for ActivationHookRelease {
+    fn drop(&mut self) {
+        self.0.release.notify_one();
+        self.0.bridge_release.add_permits(2);
+        self.0.failing_release.notify_one();
+        self.0.request_activation_release.notify_one();
+    }
+}
 
 struct NoopPush;
 
@@ -356,4 +375,170 @@ async fn bridge_self_exit_releases_registry_slot() {
         released,
         "self-exiting bridge task must release its registry slot (count back to 0)"
     );
+}
+
+async fn activation_revalidates_source(cap: Option<usize>, nested_vanish: bool) {
+    struct RecordingPush {
+        frames: std::sync::Mutex<Vec<Vec<u8>>>,
+        pushed: tokio::sync::Notify,
+    }
+    impl PushSink for RecordingPush {
+        fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+            self.frames.lock().expect("push mutex").push(frame);
+            self.pushed.notify_one();
+            Ok(())
+        }
+    }
+
+    let db = Arc::new(ShamirDb::init_memory().await.expect("init db"));
+    db.create_db("test_db").await.expect("create db");
+    db.add_repo(
+        "test_db",
+        RepoConfig::new("main", BoxRepoFactory::in_memory())
+            .add_table(TableConfig::new("users"))
+            .add_table(TableConfig::new("vanish")),
+    )
+    .await
+    .expect("add repo");
+    let registry =
+        Arc::new(cap.map_or_else(SubscriptionRegistry::new, SubscriptionRegistry::with_cap));
+    let sink = Arc::new(RecordingPush {
+        frames: std::sync::Mutex::new(Vec::new()),
+        pushed: tokio::sync::Notify::new(),
+    });
+    let conn = ConnectionServices {
+        conn_id: 3,
+        push: Some(sink.clone()),
+        extensions: Some(registry.clone() as Arc<dyn std::any::Any + Send + Sync>),
+    };
+    let session = Session::new(
+        [3; 16],
+        "admin".into(),
+        SessionPermissions::new(true, false, vec![]),
+        TransportKind::Tcp,
+        BindingMode::TlsExporter,
+        [0; 32],
+        0,
+    );
+    let handler = crate::db_handler::ShamirDbHandler::new(Arc::clone(&db));
+    let mut batch = shamir_query_builder::batch::Batch::new();
+    batch.subscribe(
+        "a_healthy",
+        shamir_query_builder::batch::subscribe::Subscribe::table("users")
+            .with_initial()
+            .build(),
+    );
+    if nested_vanish {
+        let mut inner = shamir_query_builder::batch::Batch::new();
+        inner.subscribe(
+            "z_vanish",
+            shamir_query_builder::batch::subscribe::Subscribe::table("vanish").build(),
+        );
+        batch.sub_batch_no_bind("nested", inner.build());
+    } else {
+        batch.subscribe(
+            "z_vanish",
+            shamir_query_builder::batch::subscribe::Subscribe::table("vanish").build(),
+        );
+    }
+    let request = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "test_db".into(),
+        batch: batch.build(),
+    };
+    let encoded = rmp_serde::to_vec_named(&request).expect("encode request");
+    let hook = Arc::new(ActivationHook::new());
+    let _release_hook = ActivationHookRelease(Arc::clone(&hook));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut entered = Box::pin(hook.request_activation_entered.notified());
+    entered.as_mut().enable();
+    let handle = ACTIVATION_HOOK.scope(hook.clone(), handler.handle(&session, &encoded, &conn));
+    let mut handle = Box::pin(handle);
+    tokio::time::timeout_at(deadline, async {
+        tokio::select! {
+            _ = &mut entered => {},
+            result = &mut handle => panic!("request completed before activation pause: {result:?}"),
+        }
+    })
+    .await
+    .expect("activation pause deadline");
+    let reserved_count = cap.unwrap_or(if nested_vanish { 1 } else { 2 });
+    assert_eq!(
+        registry.count(),
+        reserved_count,
+        "expected reserved aliases before revalidation"
+    );
+    while hook
+        .bridge_paused
+        .load(std::sync::atomic::Ordering::Acquire)
+        < reserved_count
+    {
+        tokio::time::timeout_at(deadline, hook.entered.notified())
+            .await
+            .expect("bridge pause deadline");
+    }
+    hook.bridge_release.add_permits(reserved_count);
+    let mut gate_waiting = Box::pin(hook.waiting_on_request_gate.notified());
+    gate_waiting.as_mut().enable();
+    loop {
+        if hook
+            .request_gate_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= reserved_count
+        {
+            break;
+        }
+        tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                _ = &mut gate_waiting => {},
+                _ = sink.pushed.notified() => panic!("push escaped before request revalidation"),
+            }
+        })
+        .await
+        .expect("bridge request-gate wait deadline");
+        gate_waiting = Box::pin(hook.waiting_on_request_gate.notified());
+        gate_waiting.as_mut().enable();
+    }
+    db.get_db("test_db")
+        .expect("test db")
+        .drop_table("main", "vanish")
+        .await
+        .expect("drop source after preflight");
+    hook.request_activation_release.notify_one();
+    let bytes = tokio::time::timeout_at(deadline, handle)
+        .await
+        .expect("request completion deadline")
+        .expect("handle request");
+    let response: DbResponse = rmp_serde::from_slice(&bytes).expect("decode response");
+    assert!(matches!(
+        response,
+        DbResponse::Error { ref code, ref message }
+            if code == "unknown_table" && message == "table is unavailable"
+    ));
+    assert!(
+        sink.frames.lock().expect("push mutex").is_empty(),
+        "no subscription pushes escape"
+    );
+    tokio::time::timeout_at(deadline, async {
+        while registry.count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("registry cleanup deadline");
+}
+
+#[tokio::test]
+async fn activation_revalidates_reserved_source_via_request_handler() {
+    activation_revalidates_source(None, false).await;
+}
+
+#[tokio::test]
+async fn activation_revalidates_cap_skipped_source_via_request_handler() {
+    activation_revalidates_source(Some(1), false).await;
+}
+
+#[tokio::test]
+async fn activation_revalidates_nested_source_via_request_handler() {
+    activation_revalidates_source(None, true).await;
 }
