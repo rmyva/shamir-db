@@ -53,7 +53,6 @@ ALLOWLIST: dict[str, frozenset[str]] = {
             "cmake",
             "blake3",
             "generator",
-            "iana-time-zone-haiku",
             "wasmtime",
             "wasmtime-internal-fiber",
         }
