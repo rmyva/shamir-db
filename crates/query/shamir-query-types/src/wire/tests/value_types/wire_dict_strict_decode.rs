@@ -343,7 +343,9 @@ fn one_field_map(id: u8, value: u8) -> Vec<u8> {
     bytes
 }
 
-fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, rmp_serde::decode::Error> {
+pub(super) fn decode<T: for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+) -> Result<T, rmp_serde::decode::Error> {
     let mut de = rmp_serde::Deserializer::new(Cursor::new(bytes));
     T::deserialize(Strict(&mut de))
 }

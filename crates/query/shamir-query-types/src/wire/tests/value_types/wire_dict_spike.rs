@@ -1,7 +1,17 @@
 //! Narrow WIRE-DICT-2a serializer adapter prototype. Production wire paths remain unchanged.
 
-use serde::ser::{SerializeMap, SerializeStruct, SerializeStructVariant, SerializeTupleVariant};
+use crate::admin::{CreateIndexOp, CreateTableOp};
+use crate::batch::{BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding};
+use crate::filter::{Filter, FilterValue};
+use crate::read::ReadQuery;
+use crate::wire::db_message::{DbRequest, DbResponse};
+use serde::ser::{
+    SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    SerializeTupleStruct, SerializeTupleVariant,
+};
 use serde::{Serialize, Serializer};
+use shamir_collections::TMap;
+use shamir_types::types::value::QueryValue;
 
 struct IndexedKeys<S>(S);
 
@@ -9,6 +19,64 @@ struct IndexedValue<'a, T: ?Sized>(&'a T);
 impl<T: Serialize + ?Sized> Serialize for IndexedValue<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(IndexedKeys(serializer))
+    }
+}
+
+struct IndexedSeq<S>(S);
+impl<S: SerializeSeq> SerializeSeq for IndexedSeq<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.serialize_element(&IndexedValue(value))
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+struct IndexedTuple<S>(S);
+impl<S: SerializeTuple> SerializeTuple for IndexedTuple<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.serialize_element(&IndexedValue(value))
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+struct IndexedTupleStruct<S>(S);
+impl<S: SerializeTupleStruct> SerializeTupleStruct for IndexedTupleStruct<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.serialize_field(&IndexedValue(value))
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+struct IndexedMap<M>(M);
+impl<M: SerializeMap> SerializeMap for IndexedMap<M> {
+    type Ok = M::Ok;
+    type Error = M::Error;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
+        self.0.serialize_key(key)
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.serialize_value(&IndexedValue(value))
+    }
+    fn serialize_entry<K: Serialize + ?Sized, V: Serialize + ?Sized>(
+        &mut self,
+        key: &K,
+        value: &V,
+    ) -> Result<(), Self::Error> {
+        self.0.serialize_entry(key, &IndexedValue(value))
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
     }
 }
 
@@ -72,11 +140,11 @@ impl<M: SerializeMap> SerializeStruct for IndexedStruct<M> {
 impl<S: Serializer> Serializer for IndexedKeys<S> {
     type Ok = S::Ok;
     type Error = S::Error;
-    type SerializeSeq = S::SerializeSeq;
-    type SerializeTuple = S::SerializeTuple;
-    type SerializeTupleStruct = S::SerializeTupleStruct;
+    type SerializeSeq = IndexedSeq<S::SerializeSeq>;
+    type SerializeTuple = IndexedTuple<S::SerializeTuple>;
+    type SerializeTupleStruct = IndexedTupleStruct<S::SerializeTupleStruct>;
     type SerializeTupleVariant = IndexedTupleVariant<S::SerializeTupleVariant>;
-    type SerializeMap = S::SerializeMap;
+    type SerializeMap = IndexedMap<S::SerializeMap>;
     type SerializeStruct = IndexedStruct<S::SerializeMap>;
     type SerializeStructVariant = IndexedStructVariant<S::SerializeStructVariant>;
 
@@ -148,20 +216,20 @@ impl<S: Serializer> Serializer for IndexedKeys<S> {
         self.0.serialize_newtype_struct(n, &IndexedValue(v))
     }
     fn serialize_seq(self, n: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        self.0.serialize_seq(n)
+        Ok(IndexedSeq(self.0.serialize_seq(n)?))
     }
     fn serialize_tuple(self, n: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        self.0.serialize_tuple(n)
+        Ok(IndexedTuple(self.0.serialize_tuple(n)?))
     }
     fn serialize_tuple_struct(
         self,
         name: &'static str,
         n: usize,
     ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        self.0.serialize_tuple_struct(name, n)
+        Ok(IndexedTupleStruct(self.0.serialize_tuple_struct(name, n)?))
     }
     fn serialize_map(self, n: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        self.0.serialize_map(n)
+        Ok(IndexedMap(self.0.serialize_map(n)?))
     }
 
     fn serialize_struct(
@@ -218,6 +286,148 @@ impl<S: Serializer> Serializer for IndexedKeys<S> {
             self.0.serialize_struct_variant(name, index, variant, len)?,
         ))
     }
+}
+
+#[test]
+fn production_db_request_execute_indexed_bytes_reach_strict_decoder() {
+    let mut queries = TMap::default();
+    queries.insert(
+        "read".to_string(),
+        QueryEntry {
+            op: BatchOp::Read(ReadQuery {
+                r#where: Some(Filter::Eq {
+                    field: vec!["status".to_string()],
+                    value: FilterValue::String("active".to_string()),
+                }),
+                ..ReadQuery::new("events")
+            }),
+            return_result: true,
+            after: Vec::new(),
+            when: None,
+            abort_on_skip: false,
+        },
+    );
+    queries.insert(
+        "table".to_string(),
+        QueryEntry {
+            op: BatchOp::CreateTable(CreateTableOp {
+                create_table: "events".into(),
+                repo: "main".into(),
+                if_not_exists: true,
+                retention: None,
+                schema: None,
+            }),
+            return_result: true,
+            after: Vec::new(),
+            when: None,
+            abort_on_skip: false,
+        },
+    );
+    queries.insert(
+        "index".to_string(),
+        QueryEntry {
+            op: BatchOp::CreateIndex(CreateIndexOp {
+                create_index: "idx_events_status".into(),
+                table: "events".into(),
+                fields: vec![vec!["status".into()]],
+                unique: true,
+                sorted: false,
+                repo: "main".into(),
+                index_type: None,
+                fts_tokenizer: None,
+                fts_language: None,
+                functional_op: None,
+                functional_args: None,
+                vector_dim: None,
+                vector_metric: None,
+                vector_quantization: None,
+                include: Vec::new(),
+                if_not_exists: false,
+            }),
+            return_result: true,
+            after: Vec::new(),
+            when: None,
+            abort_on_skip: false,
+        },
+    );
+    let request = DbRequest::Execute {
+        query_version: 4,
+        db: "app".into(),
+        batch: BatchRequest {
+            id: QueryValue::Null,
+            name: None,
+            transactional: false,
+            isolation: None,
+            durability: None,
+            index_visibility: None,
+            visibility_wait: None,
+            queries,
+            return_all: true,
+            return_only: None,
+            limits: BatchLimits::default(),
+            interner_epochs: TMap::default(),
+            result_encoding: ResultEncoding::Name,
+        },
+    };
+    let bytes = indexed(&request);
+    // Catches preserving the internally-tagged discriminator field key: that mutation would let
+    // this numeric-tag output reach decoding and change the outcome. Removing the strict wrapper
+    // must not change this missing-discriminator failure.
+    let decoded = super::wire_dict_strict_decode::decode::<DbRequest>(&bytes);
+    assert!(
+        matches!(
+            &decoded,
+            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"
+        ),
+        "strict decode must report the missing internally-tagged discriminator; bytes={}, decode={decoded:?}",
+        hex(&bytes)
+    );
+    let plain = rmp_serde::from_slice::<DbRequest>(&bytes);
+    assert!(
+        matches!(
+            &plain,
+            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"
+        ),
+        "plain decode must report the same missing internally-tagged discriminator; bytes={}, decode={plain:?}",
+        hex(&bytes)
+    );
+}
+
+#[test]
+fn production_db_response_batch_indexed_bytes_reach_strict_decoder() {
+    let response = DbResponse::Batch {
+        response: BatchResponse {
+            id: QueryValue::Null,
+            results: TMap::default(),
+            execution_plan: Vec::new(),
+            edge_provenance: TMap::default(),
+            execution_time_us: 0,
+            transaction: None,
+            interner_delta: TMap::default(),
+        },
+    };
+    let bytes = indexed(&response);
+    // Catches preserving the internally-tagged discriminator field key: that mutation would let
+    // this numeric-tag output reach decoding and change the outcome. Removing the strict wrapper
+    // must not change this missing-discriminator failure.
+    let decoded = super::wire_dict_strict_decode::decode::<DbResponse>(&bytes);
+    assert!(
+        matches!(
+            &decoded,
+            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"
+        ),
+        "strict decode must report the missing internally-tagged discriminator; bytes={}, decode={decoded:?}",
+        hex(&bytes)
+    );
+    let plain = rmp_serde::from_slice::<DbResponse>(&bytes);
+    assert!(
+        matches!(
+            &plain,
+            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"
+        ),
+        "plain decode must report the same missing internally-tagged discriminator; bytes={}, decode={plain:?}",
+        hex(&bytes)
+    );
 }
 
 #[derive(Serialize)]

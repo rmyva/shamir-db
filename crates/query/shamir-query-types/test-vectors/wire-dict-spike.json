@@ -7,6 +7,23 @@
     "root_numeric_unit": "8100c0",
     "root_named_unit": "81a178c0"
   },
+  "production_dto_probes": {
+    "serde_static_trace": {
+      "types": ["DbRequest", "DbResponse"],
+      "serialize_callback": "serialize_struct",
+      "first_field_key": "op (DbRequest) / kind (DbResponse)",
+      "first_field_value": "string variant discriminator",
+      "adapter_effect": "IndexedStruct replaces the first field key with numeric key 0"
+    },
+    "db_request_execute_nested_filter_create_table_index": {
+      "encoded_hex": null,
+      "status": "probe authored; no runtime bytes or decode outcome established"
+    },
+    "db_response_batch_minimal": {
+      "encoded_hex": null,
+      "status": "probe authored; no runtime bytes or decode outcome established"
+    }
+  },
   "strict_decode_oracles": {
     "numeric_struct_map": "810007",
     "named_struct_negative": "81a576616c756507",
