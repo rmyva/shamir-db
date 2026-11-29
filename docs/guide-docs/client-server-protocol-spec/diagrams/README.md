@@ -1,6 +1,8 @@
 # ShamirDB Protocol Diagrams
 
-Visual reference for ShamirDB Auth Protocol v1. Diagrams в Mermaid syntax — рендерятся inline на GitHub, могут быть экспортированы в SVG/PNG через `mermaid-cli`.
+Visual reference for ShamirDB Protocol diagrams. The full SCRAM diagram documents
+handshake v2, the pre-Argon2id identity check, and v1 hello refusal. Diagrams use
+Mermaid syntax and render inline on GitHub.
 
 ## Navigation
 

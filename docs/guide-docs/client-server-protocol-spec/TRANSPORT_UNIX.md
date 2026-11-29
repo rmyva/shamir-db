@@ -26,10 +26,9 @@ transport encryption).
 write_frame, ...}` работает над `IpcStream` без изменений (`UnixStream` и
 `NamedPipeServer` оба реализуют `AsyncRead + AsyncWrite`).
 
-- Empty frame (length=0) — graceful close
-- До auth_ok: `length ≤ MAX_PRE_AUTH_FRAME = 4 KB`
-- После auth_ok: `length ≤ MAX_FRAME_SIZE_DATA = 16 MB`
-- Frame too large → close без reply
+До `auth_ok` разрешена длина кадра `≤ MAX_PRE_AUTH_FRAME = 4 KB`; после него
+— `≤ MAX_FRAME_SIZE_DATA = 16 MB`. Пустой кадр закрывает соединение без
+прикладной ошибки; кадр больше лимита закрывает канал без ответа.
 
 ## 3. Нет TLS
 
@@ -40,18 +39,16 @@ TRANSPORT_TCP.md §4).
 
 ## 4. Channel Binding в auth_message
 
-| Профиль | binding_mode | tls_exporter_or_zeros |
+| Profile | `binding_mode` | `tls_exporter_or_zeros` |
 |---|---|---|
-| unix | `0x00` | bytes(32) zeros |
+| `unix` | `0x00` | 32 zero bytes |
 
 ## 5. Access control [NORMATIVE]
 
-Отсутствие TLS компенсируется OS-level access boundary на САМ канал —
-кто вообще может открыть сокет/pipe — а не заменой SCRAM-аутентификации:
-SCRAM (полный Argon2id handshake) выполняется как обычно на первом
-подключении; OS boundary решает **кто может дойти до auth_init**, SCRAM
-решает **каким DB-пользователем он аутентифицируется**. Это дополняющие,
-а не взаимозаменяющие механизмы.
+Отсутствие TLS компенсируется OS-level access boundary на сам канал — кто
+может открыть сокет или pipe, — а не заменой SCRAM-аутентификации. SCRAM
+аутентифицирует конкретного DB-пользователя после открытия канала; OS boundary
+ограничивает, кто может дойти до `auth_init`.
 
 ### 5.1. Unix domain socket
 Владелец сокет-файла — процесс сервера. `IpcListener::bind` выставляет
@@ -72,13 +69,19 @@ Generic-All единственному principal). `PIPE_REJECT_REMOTE_CLIENTS`
 явно установлен в `true` через tokio `ServerOptions` — pipe недостижим по SMB с
 удалённого хоста независимо от DACL.
 
-### 5.3. Что это НЕ означает
+### 5.3. What this does not mean
 Access control ограничивает **транспортный** доступ (кто может открыть
 канал), не то же самое что DB-level авторизация — тот же SCRAM
 username/password обмен, что и на TCP/WS, всё ещё аутентифицирует
 конкретного DB-пользователя после того, как канал открыт.
 
-## 6. Session resumption через IPC
+### 5.4. Unix socket directory ownership
+
+The parent directory of a Unix socket endpoint must already exist. The
+operator owns and must restrict that directory; the server neither creates
+nor chmods it. The socket itself is restricted to owner-only permissions.
+
+## 6. Session resumption through IPC
 
 Ticket-based resume (SESSION_RESUMPTION.md) работает над `unix`
 транспортом без изменений: `binding_mode_at_auth = 0x00` — та же
@@ -93,31 +96,43 @@ strength-0 категория, что и `tcp+plain`. Cross-transport матри
 | plain (tcp) | unix | ✓ same tier (strength 0 → strength 0) |
 | tcp+tls / ws | unix | ✗ DOWNGRADE — reject |
 
-`disable_plain_ticket_upgrade` (SESSION_RESUMPTION.md §6.4) применяется
-к `unix` так же, как к `tcp+plain` — обе имеют `binding_strength = 0`.
+`disable_plain_ticket_upgrade` (SESSION_RESUMPTION.md §6.4) applies to `unix`
+the same way as `tcp+plain`; both have `binding_strength = 0`.
 
-## 7. Connection Lifecycle
+## 7. Full SCRAM handshake (version 2 only)
+
+The server accepts only SCRAM handshake version 2. A v1 hello is rejected
+before user lookup or Argon2id, then closed after `auth_init` without
+application bytes or a typed error. Before Argon2id, the client checks
+challenge shape, signature, and KDF bounds. A configured pin or valid anchored
+rotation chain is checked before proof; with TOFU, the signature is checked
+pre-KDF and the pin is captured only after final `auth_ok` verification. A
+challenge identity mismatch closes without password-derived application bytes.
+After proof, the client verifies `server_signature`, `auth_ok` key continuity,
+and final `identity_sig`.
 
 ```
-Unix socket connect / Named Pipe открыт
+Unix socket connect / Named Pipe opened
   ▼
-auth_init (frame 1)      -- НЕТ TLS-этапа
+auth_init (frame 1, version=2) -- no TLS stage
   ▼
-challenge (frame 2)
+challenge (frame 2, exact 9-element v2 array)
+  ▼
+client checks challenge signature and KDF bounds; configured pin / chain (if any) before Argon2id
   ▼
 client_proof (frame 3)
   ▼
-auth_ok ИЛИ error (frame 4)
+auth_ok (frame 4): verify server_signature, key continuity, and final identity_sig
   ▼
 [active session — {sid, req} ↔ {rid, res}]
   ▼
-close ИЛИ logout ИЛИ idle timeout
+close / logout / idle timeout
 ```
 
-Один канал = одна active session. Повторный auth_init → close (как у
-TCP).
+One channel carries one active session. A repeated `auth_init` closes the
+connection, as on TCP.
 
-## 8. Session Frame Format
+## 7. Session Frame Format
 
 Идентично TRANSPORT_TCP.md §6 — без изменений (транспорт-независимый
 слой):
@@ -136,13 +151,7 @@ Response:
 ```
 
 
-## 5.1 Unix socket directory ownership
-
-The parent directory of a Unix socket endpoint must already exist. The
-operator owns and must restrict that directory; the server neither creates
-nor chmods it. The socket itself is restricted to owner-only permissions.
-
-## 9. Endpoint addressing
+## 8. Endpoint addressing
 
 An IPC endpoint is a **raw platform address**; there are no logical names,
 resolution rules, or automatic prefixing. An address valid on one operating
@@ -160,7 +169,7 @@ or a name-resolution service. A relative Unix path or a bare Windows name is
 rejected as invalid input.
 
 
-## 10. Bootstrap / first-admin provisioning
+## 9. Bootstrap / first-admin provisioning
 
 IMPLEMENTATION_GUIDE.md §2.2 documents that WIRE-PROTOCOL bootstrap (§11
 AUTH_PROTOCOL.md) requires `binding_mode == 0x01` — a `unix` listener
@@ -179,11 +188,12 @@ and, per `crates/devtools/shamir-e2e/tests/smoke_local.rs` and this spec's own
 `connectLocal` e2e coverage, it works over the `unix` transport unmodified:
 no new provisioning code was needed for this transport.
 
-## 11. Test Checklist
+## 10. Test Checklist
 
 - Endpoint-validation tests for each platform's raw-address rules and boundaries
 - Windows owner-DACL and competing first-instance bind tests
-- Round-trip auth через Unix socket, через Named Pipe Frame too large → close без reply
+- Round-trip auth through Unix socket / Named Pipe; frame too large closes without a reply
+- Raw v1 hello → rejected before user lookup or Argon2id; server closes after `auth_init` with zero application payload bytes, then serves a v2 login on the same listener
 - Empty frame → graceful close
 - Повторный auth_init → close
 - Socket file создаётся с правами `0600` (Unix); DACL ограничен SID

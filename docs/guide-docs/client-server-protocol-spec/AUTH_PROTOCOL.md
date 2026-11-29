@@ -1,4 +1,4 @@
-# ShamirDB Authentication Protocol v1
+# ShamirDB Authentication Protocol v2
 
 **Transport-agnostic** аутентификация. Только последовательность сообщений и crypto. Конверты (TCP/WS) — в TRANSPORT_*.md. Operational детали (метрики, логи, recovery) — в IMPLEMENTATION_GUIDE.md.
 
@@ -36,26 +36,39 @@
     "user": String,                      // UTF-8 NFC + PRECIS UsernameCaseMapped
     "client_nonce": bytes(32),           // CSPRNG, не all-zeros
     "binding_mode": u8,                  // см. §4.2
-    "version": 1
+    "version": 2
   }
 }
 ```
 
 ### 2.2. `challenge` (Server → Client)
 
-```
-{
-  "challenge": {
-    "salt": bytes(16),
-    "kdf": "argon2id",
-    "memory_kb": u32,
-    "time": u32,
-    "parallelism": u32,
-    "argon2_version": u8,                // 0x13 (RFC 9106 v1.3)
-    "server_nonce": bytes(32)
-  }
-}
-```
+The current protocol accepts only handshake version 2. The exact v2 challenge
+is a positional MessagePack array of nine elements, specified in §4.1. A v1
+hello is rejected before user lookup or Argon2id work, then closed after
+`auth_init` without challenge or application bytes. The client validates the
+signed challenge and, when configured, its pin or an anchored rotation chain
+before Argon2id and `client_proof`. On TOFU, it still verifies the challenge
+signature before Argon2id and saves the pin only after final `auth_ok`
+verification.
+
+| Slot | Field | MessagePack value |
+|---:|---|---|
+| 0 | `salt` | `bin`, 16 bytes |
+| 1 | `memory_kb` | unsigned integer (`u32`) |
+| 2 | `time` | unsigned integer (`u32`) |
+| 3 | `parallelism` | unsigned integer (`u32`) |
+| 4 | `argon2_version` | unsigned integer (`u8`, `0x13`) |
+| 5 | `server_nonce` | `bin`, 32 bytes |
+| 6 | `server_pub_key` | `bin`, 32-byte Ed25519 public key |
+| 7 | `challenge_sig` | `bin`, 64-byte Ed25519 signature over the complete challenge transcript |
+| 8 | `challenge_rotation` | `bin`, empty outside the overlap window; otherwise exactly one encoded rotation-chain tuple |
+
+The client requires an array of exactly 9 elements and validates shape,
+signature, the configured pin or anchored rotation chain (when present), and KDF
+bounds before Argon2id and proof. A v1 hello is rejected before user lookup or
+Argon2id, then closed after `auth_init` without challenge or other application
+bytes; the server sends no typed error.
 
 ### 2.3. `client_proof` (Client → Server)
 
@@ -88,18 +101,26 @@
 
 `rotation_in_progress` — **присутствует** в auth_ok только когда `server_ed25519_priv_previous` ещё активен (в течение 7-day overlap после `rotateServerIdentity`). См. §6.5 для процедуры обработки клиентом.
 
-The positional MessagePack `auth_ok` keeps its original 8 fields when neither hint is present. If either hint is present, it has 10 fields: slot 8 is `rotation_in_progress` (payload or `nil`) and slot 9 is `kdf_upgrade_required` (`true` or `nil`). Rust decoders predating #364 that require exactly 8 fields cannot decode hint-bearing replies; this is accepted because `shamir-client` is unpublished alpha.
+The positional MessagePack `auth_ok` keeps its original 8 fields when neither hint is present. If either hint is present, it has 10 fields: slot 8 is `rotation_in_progress` (payload or `nil`) and slot 9 is `kdf_upgrade_required` (`true` or `nil`). Rust client decoder compatibility is not part of this wire contract; current clients handle hint-bearing replies.
 
 ### 2.5. `error` (Server → Client)
 
 ```
 { "error": "authentication_failed" }                      // generic для auth/replay/lockout
-{ "error": "rate_limited", "retry_after": u32 }           // wire-форма; живой native сервер её не отдаёт (см. §8)
+{ "error": "rate_limited", "retry_after": u32 }           // wire-форма; живой native сервер не отдаёт (см. §8)
 { "error": "server_busy", "retry_after": u32 }            // wire-форма; у native auth-фазы нет источника (§14.3)
-{ "error": "unsupported_version" }
 ```
 
-Живой native сервер не отдаёт в auth-фазе ни `rate_limited`, ни `server_busy`. Throttling по подсети срабатывает на принятом соединении **до чтения первого кадра** и закрывает его без тела ответа; счётчики и audit-событие — в §14.3. В handshake-пути нет живого источника `server_busy`. Отказы HTTP login (`crates/server/shamir-server-security/src/security/perimeter/http_login/routes.rs:203-217`, TOKEN_LOGIN_HTTP §4) — единственное место, где эти коды уходят клиенту телом: 503 `server_busy` с `Retry-After: 1` при `AdmissionError::ServerBusy` и 429 `rate_limited`, который возвращается **не только** по частоте: по частоте — с `Retry-After` из решения лимитера, а при отказе по слоту конкурентности источника (`AdmissionError::SourceSlots`) — тоже 429 `rate_limited`, с `Retry-After: 1` (`crates/server/shamir-server-security/src/security/perimeter/http_login/admission/state.rs:165-191`). Token-gate (TOKEN_API) описан в своём документе и не является ответом этого протокола.
+### 2.6. Unsupported SCRAM handshake versions
+
+The server accepts only SCRAM handshake version 2. A version-1 `auth_init` is
+rejected before user lookup or Argon2id work, then closed after `auth_init`
+without a challenge or any other application bytes; no typed error is sent. The HTTP login ceremony
+has its own protocol version, defined in TOKEN_LOGIN_HTTP.md.
+
+Native auth rate limiting is silent: the server closes before reading the first
+frame. Native SCRAM does not return `rate_limited` or `server_busy` in the auth
+phase. HTTP login and token-gate outcomes are documented separately.
 
 ---
 
@@ -188,7 +209,7 @@ auth_message =
  || u8(transport_kind)                      // см. §4.2
  || u8(binding_mode)                        // см. §4.2
  || tls_exporter_or_zeros(32)               // см. §4.2
- || u8(supported_version)                   // = 1
+ || u8(supported_version)                   // = 2
 ```
 
 **`byte_len(username_nfc)`:** длина в **байтах** (не Unicode code points) после NFC + UsernameCaseMapped, max 255. JS reference: `new TextEncoder().encode(username.normalize('NFC').toLowerCase()).byteLength`.
@@ -241,6 +262,13 @@ Per-listener policy (§4.3) исключает MITM подмену `binding_mode
 ## 5. SCRAM Verification
 
 ### 5.1. Client computes
+
+Before Argon2id, the client validates the v2 challenge's exact layout, signature,
+and KDF bounds. If a pin is configured, it verifies the signer against that pin
+or an anchored, in-window rotation chain. With TOFU, it verifies signature and
+layout but holds the challenge key for final verification. Any challenge identity
+failure closes before Argon2id and `client_proof`, sending no password-derived
+application bytes.
 
 5.1.1. **Pre-Argon2id validation** challenge.kdf_params:
 ```
@@ -311,6 +339,10 @@ identity_input = "SHAMIR-IDENTITY-v1"
 identity_sig = Ed25519::sign(server_ed25519_priv, identity_input)
 ```
 
+The separate final `identity_sig` remains in `auth_ok`; it binds the auth
+transcript, session id, and expiry and is verified after proof. The challenge
+signature is an additional pre-Argon2id identity check, not a replacement.
+
 5.2.5. На fail → `{"error": "authentication_failed"}`. Backoff per `(client_ip_subnet, username_hash)` где subnet = `/24 IPv4` или `/64 IPv6`. Backoff: `100ms × 2^N` (N = count-1, begins at count 1), cap 30s, reset 5 мин неактивности.
 
 For the proposed shared bounded LockoutStore, retain the native pair digest exactly as `HMAC-SHA256(lockout_secret, canonical_username)[..16]` (no domain prefix), combined with normalized IPv4 /24 or IPv6 /64. The store has 8,192 charged 128-byte pair slots (1 MiB), at most 64 pairs per base prefix and 512 per parent. Pair curve is 100 ms × 2^(count-1) from count 1, capped 30 seconds; failure 50 locks one hour; idle reset after five minutes. Native active-pair pre-challenge rejection and post-proof padding remain unchanged. HTTP pre-backoff is new; native adoption is a separate AUTH-PRE decision. IPv4-mapped IPv6 is normalized to IPv4. No parent states exist.
@@ -321,32 +353,23 @@ Accounting is per pair only. On quota exhaustion, evict the lowest-count then ol
 
 `username_hash = HMAC-SHA256(lockout_secret, username_nfc)[..16]`. См. IMPLEMENTATION_GUIDE §1.3 — `lockout_secret` отдельный от `server_secret`, **не ротируется** (защита lockout state от orphan на ротации anti-enumeration secret).
 
-### 5.3. Client verifies
+5.3. **Client verifies final `auth_ok`**
 
-```
-// 1. SCRAM mutual auth
-expected = HMAC-SHA256(server_key, auth_message)
-ConstantTimeEq(expected, server_signature)
-zeroize: server_key
-
-// 2. Pin check (TOFU или out-of-band)
-pinned_hash = load_pin_or_known_hosts(host)
-received_hash = SHA256(server_pub_key)
-if pinned_hash is None:
-    require explicit user consent OR --accept-new-host flag
-    save_known_hosts(host, received_hash)
-elif !ConstantTimeEq(pinned_hash, received_hash):
-    disconnect("server_identity_changed")
-
-// 3. Ed25519 signature (RFC 8032 strict — small-subgroup rejection)
-Ed25519::verify_strict(server_pub_key, identity_input, identity_sig)
-```
-
-Любой fail → disconnect.
+After the client verifies the challenge, it runs Argon2id and sends
+`client_proof`. It then verifies `server_signature`, requires
+`auth_ok.server_pub_key` to equal the already-verified challenge key, and
+strictly verifies the final Ed25519 `identity_sig`. A TOFU pin is published
+only after all final checks pass. Rotation recovery, if needed, follows §6.5;
+a mismatch or incomplete handshake never accepts or saves a replacement pin.
 
 ---
 
 ## 6. Server Identity (Ed25519)
+
+The server accepts only SCRAM handshake version 2. An unsupported version,
+including v1, is rejected before user lookup or Argon2id work and closed after
+`auth_init`; no challenge or other application bytes are sent, and there is no
+typed server error.
 
 6.1. Генерируется при первом запуске. `ed25519-dalek::SigningKey::generate()`.
 
@@ -365,61 +388,27 @@ Ed25519::verify_strict(server_pub_key, identity_input, identity_sig)
 
 6.4. **Server identity rotation:** admin command `rotateServerIdentity` (§12.2). Поддерживает overlap-окно 7 дней (фиксировано) с подписью старым ключом перехода к новому.
 
-### 6.5. Rotation orphan protection
+### 6.5. Challenge rotation chain
 
-**Проблема:** клиент offline во время rotation broadcast (§12.2 — broadcast только для активных сессий) → имеет old pin → следующее full SCRAM получает identity_sig от **new** priv → verify fail → "server compromised" → user thinks server hijacked, но это legitimate rotation.
+`challenge_rotation` carries `previous_pub`, `transition_until_ns`, and
+`rotation_proof` in the v2 challenge. The previous key signs
+`"SHAMIR-ROTATE-PROOF-v1" || SHA256(previous_pub) || current_pub ||
+u64_be(transition_until_ns)`.
 
-**Решение:** во время overlap window сервер **дополнительно** включает `rotation_in_progress` payload в `auth_ok` (см. §2.4):
-- `previous_pub` — старый Ed25519 pub
-- `identity_sig_previous` = `Ed25519::sign(previous_priv, identity_input)` где `identity_input` **идентичен** §5.2.4 (с `server_pub_key = current_pub`). Обе подписи (current и previous) бьются над **тем же byte-exact identity_input**.
-- `transition_until_ns`
-- `rotation_proof` = `Ed25519::sign(previous_priv, ROTATION_PROOF_PAYLOAD)` где
-  ```
-  ROTATION_PROOF_PAYLOAD =
-      "SHAMIR-ROTATE-PROOF-v1"              // 22 bytes ASCII
-   || SHA256(previous_pub)                  // anti key-substitution
-   || current_pub(32)                       // new key endorsed by old
-   || u64_be(transition_until_ns)
-  ```
-  Подписан `previous_priv` — доказывает что rotation подписан кем-то с previous_priv. **Не доказывает что это legitimate server** (см. Security caveat ниже).
+**Client rule.** After verifying the challenge signature, the client accepts
+either a direct pin match or a chain whose previous key hashes to the configured
+pin, whose proof is valid, and whose deadline is within the existing transition
+window. Otherwise it returns `ServerIdentityChanged` before Argon2id and proof.
+The chain authenticates the challenge signer but does not update the pin or
+complete rotation recovery. After proof, the existing
+`auth_ok.rotation_in_progress` handling remains; clients do not silently update
+the pin. A compromised previous private key can forge an otherwise valid chain,
+so suspected compromise requires emergency rotation and out-of-band re-pinning.
 
-**Client handling (NORMATIVE):**
-
-1. Verify `identity_sig` против `current_pub` через `verify_strict`. Fail → `server_signature_invalid`, disconnect.
-2. Если `pinned_hash == SHA256(current_pub)` → already pinned, proceed.
-3. Если `pinned_hash == SHA256(previous_pub)` AND `rotation_in_progress` present:
-   - Verify `identity_sig_previous` против `previous_pub` (verify_strict) — должна совпасть с тем же byte-exact `identity_input` что используется для `identity_sig`
-   - Verify `rotation_proof` против `previous_pub` (verify_strict)
-   - Verify `transition_until_ns > now_ns` — overlap не истёк
-   - **Verify `transition_until_ns ≤ now_ns + 7 days + 1 hour clock_skew`** (HIGH-2 fix): rotation_proof generated by attacker-with-leaked-key с far-future timestamp → reject
-   - **Pin update is NEVER automatic.** Поведение клиента зависит от mode:
-     - **Interactive CLI:** ВСЕГДА показать prompt с обоими fingerprints (old/new) и `transition_until_ns`. User должен **explicitly** confirm. Без confirmation → fail-closed, disconnect.
-     - **Non-interactive (CI/cron/script):** ВСЕГДА fail-closed (disconnect, exit code != 0). Operator must use **explicit `--accept-rotation` flag** with awareness of security implications. Без флага — никогда auto-update pin.
-4. Иначе (pinned ≠ current AND pinned ≠ previous) → `server_identity_changed`, disconnect.
-
-#### Security caveat (CRITICAL — operator MUST understand)
-
-`rotation_proof` доказывает только: *подписан кем-то владеющим previous_priv*. Это **НЕ** доказательство legitimate server, если `previous_priv` был **скомпрометирован** в любой момент за всю историю pinning'а.
-
-**Concrete attack vector:**
-- Атакующий получил `previous_priv` (стары backup, leaked dev машина, social engineering admin)
-- Server делает routine planned `rotateServerIdentity` (без подозрений)
-- Атакующий with network position (corporate proxy, ISP, MITM-capable) генерирует свою keypair `(att_pub, att_priv)`
-- Атакующий перехватывает client connection и отдаёт fake auth_ok:
-  - `server_pub_key = att_pub`
-  - `identity_sig = sign(att_priv, identity_input_with_att_pub)` — валидно
-  - `rotation_in_progress.rotation_proof = sign(LEAKED_previous_priv, ROTATION_PROOF_PAYLOAD with att_pub)` — валидно
-- Client с old pin верифицирует rotation_proof успешно → user prompt asks "trust new identity?"
-- Если user click yes (или operator forgot to verify out-of-band) → permanent pin redirect → all future connections MITM'd
-
-**Mitigations:**
-
-1. **Если `previous_priv` подозревается compromised**: использовать **emergency rotation** (`--identity-revoked` flag, IMPLEMENTATION_GUIDE §5.2), НЕ planned `rotateServerIdentity`. Emergency rotation НЕ выпускает rotation_in_progress payload — orphan клиенты получают `server_identity_changed` и выполняют manual re-pin out-of-band.
-2. **Operators MUST** verify rotation through second channel (signed announcement по email, GPG-signed bulletin, etc.) перед confirming на каждом клиенте.
-3. **Browser admin UI** (CLIENT_BROWSER.md): rotation_in_progress prompt должен показывать **оба** fingerprints visually и требовать typed confirmation, не просто click.
-4. Server SHOULD include `transition_until_ns ≤ now + 7 days` (по умолчанию). Не давайте slack window > 7 дней.
-
-Это закрывает orphan client UX problem **без** auto-trust. Cryptographic proof reduces user burden (compared to full out-of-band re-pin), but final trust decision = manual.
+**Security caveat.** `rotation_proof` proves only possession of `previous_priv`,
+not server legitimacy if that key was compromised. Suspected compromise
+requires emergency rotation and out-of-band re-pinning; operators must verify a
+planned key change through an independent trusted channel.
 
 ---
 
@@ -599,13 +588,13 @@ Air-gapped deployments форму max задают только значение
 - `--bootstrap-token-file <path>`: атомарно создать `chmod 600` файл, записать токен. Server **MUST** удалять файл (a) при `bootstrap_used` event AND (b) фоновым GC при `now_ns > bootstrap_token_expires_at_ns`. На startup server проверяет file existence vs `bootstrap_token_hash IS NULL` и удаляет orphan файл (audit event `bootstrap_token_file_orphan_cleaned`).
 - **Запрещено** логирование через `tracing!` / `log!` (требование spec-режима; запущенный сервер печатает на уровне WARN username и путь к файлу токена, но не токен и не fingerprint, см. выше).
 
-11.2.4. Рядом с токеном fingerprint не печатается: WARN-строка запущенного сервера несёт username (`user`) и путь к файлу токена (`token_path`), но не токен и не fingerprint (`crates/server/shamir-server/src/engine/server/server_launcher/support/helpers.rs:273-279`), а `SERVER_PUB_FINGERPRINT` в коде отсутствует. Форму `base64url(SHA256(server_ed25519_pub))` спецификация сохраняет как форму fingerprint'а для pinning; клиент вычисляет его сам из `server_pub_key`, пришедшего в `auth_ok` (`crates/net/shamir-connect/src/client/handshake.rs:272-296`: `let received_hash = sha256(&auth_ok.server_pub_key);`, затем сравнение с `pinned_hash` и `verify_strict` identity_sig). Значение, полученное «другим каналом», используется только если оператор задал его явно (out-of-band pin); TOFU — это не доставка по другому каналу, а доверие первому использованию ровно этого полученного ключа: на первом подключении тот же `received_hash` предлагается к сохранению через `pin_callback` (`handshake.rs:297-302`). См. IMPLEMENTATION_GUIDE §7, §7.2.
+11.2.4. Fingerprint рядом с bootstrap token не печатается. Для обычного full SCRAM клиент вычисляет `base64url(SHA256(server_pub_key))` из подписанного server key в v2 challenge, сверяет configured pin (или проверяет допустимую цепочку от него) ДО Argon2id и proof; затем проверяет непрерывность ключа и финальную подпись в `auth_ok`. На mismatch клиент закрывает handshake без `client_proof`; pin не меняется автоматически. TOFU pin, если используется, публикуется только после успешной финальной проверки идентичности. См. §5.1, §5.3 и §6.5.
 
 ### 11.3. Bootstrap connection
 
 **LIBRARY-ONLY.** Обмен `bootstrap_hello` → `bootstrap_challenge` → `bootstrap`, описанный ниже, не обслуживается запущенным сервером: native dispatch выбирает resume или SCRAM, bootstrap-кадров в живом listener нет. Живые режимы первого администратора перечислены в §11.2.0 — explicit-password boot и random-token boot; в random-token режиме сервер сам выводит verifier (`ensure_superuser` → `DerivedKeys::derive`), пишет token-файл и применяет фиксированный TTL 24 часа, а первый вход выполняется обычным SCRAM с токеном в роли пароля. Клиент, реализующий §11.3 против запущенного сервера, не получит `bootstrap_challenge`.
 
-Bootstrap **обязан** работать только на **native client** с TLS exporter (`binding_mode == 0x01`). Browser bootstrap **запрещён в v1**.
+Bootstrap **обязан** работать только на **native client** с TLS exporter (`binding_mode == 0x01`). Browser bootstrap is not supported by this bootstrap flow.
 
 11.3.1. URI: `shamir+tcp://host:port?bootstrap=1&pin=base64url(...)`. Без `pin` — refuse слать token.
 
@@ -706,7 +695,7 @@ Response: { "ok": { "new_pub": bytes(32), "transition_until_ns": u64 } }
 
 Процедура:
 1. **Pre-condition check** (NORMATIVE — HIGH-5 fix): server **отклоняет** rotateServerIdentity если `now_ns < server_ed25519_rotation_until_ns` (т.е. previous rotation overlap window ещё не закончился). Error: `rotation_in_progress_already`.
-   - Защита: иначе `previous_pub` (исходный) был бы перезаписан вторым rotation → клиенты с original pin становятся permanently locked out (нет rotation chain length > 1 в v1).
+   - The server refuses a second planned rotation during the overlap window: overwriting `previous_pub` would leave clients pinned to the original key without a supported chain longer than one transition.
    - Operator workflow: ждать 7 дней между rotations OR использовать emergency rotation (`--identity-revoked`) для immediate revoke.
 2. Server генерит новый keypair, atomic store: `previous_pub = current_pub; previous_priv = current_priv; current_pub = new_pub; current_priv = new_priv; rotation_until_ns = now_ns + 7 days`.
 3. **Per-recipient signing:** для каждой активной сессии server вычисляет **отдельную** `Ed25519::sign(...)`. Кэширование подписей запрещено — payload уникален per-recipient.
@@ -793,7 +782,7 @@ Response: { "ok": { "changes_applied": bool } }
 - (b) **Sessions созданные между step 2 и step 4** (resume concurrent): покрываются **per-request session validity check** (§7.5) — на следующем request session detected as invalidated и kicked
 - Step 4 = best-effort eager eviction для immediate kill TCP connection. Без §7.5 step 4 был бы insufficient race window.
 
-(Self-service смена пароля **существует** в v1: `ChangePasswordChallenge` / `ChangePasswordVerify` arms. Клиент выводит ключи из старого и нового паролей; сервер проверяет старый proof и сохраняет новые ключи. Подробности — §13.4.)
+Self-service password change uses `ChangePasswordChallenge` / `ChangePasswordVerify` arms. The client derives keys from the old and new passwords; the server checks the old proof and stores the new keys. Details: §13.4.
 
 ### 12.5.1. `setSuperuser` (admin)
 
@@ -881,17 +870,17 @@ access.
 
 14.1. Server-side auth: `{"error": "authentication_failed"}` (generic — unknown user / bad password / bad proof / bad binding / lockout).
 
-14.2. Client-side локальные:
-- `server_authentication_failed` — server proof не сошёлся
-- `server_signature_invalid` — Ed25519 verify failed
-- `server_identity_changed` — TOFU mismatch
-- `kdf_params_rejected` — params превышают локальные limits
-- `known_hosts_integrity_failed` — MAC файла не сошёлся
+14.2. Local client failures:
+- `server_authentication_failed` — server proof mismatch
+- `server_signature_invalid` — Ed25519 verification failed
+- `server_identity_changed` — configured pin or rotation-chain mismatch
+- `kdf_params_rejected` — params exceed local limits
+- `known_hosts_integrity_failed` — known-hosts MAC mismatch
 
 14.3. Server-side прочие:
-- `rate_limited` (с retry_after) — wire-форма auth-фазы, живой native сервер её не отдаёт. Native throttling выполняется в `handle_connection` на принятом соединении, **до чтения первого кадра** (не только на разобранном `auth_init`): пишет `tracing::info!` (`ip_subnet`, `retry_after_secs`), пытается дописать audit-событие `rate_limited`, инкрементирует `auth_attempts_total{result="rate_limited"}` и только затем закрывает соединение без тела ответа (`crates/server/shamir-sync/src/sync/connection/handshake.rs:729-757`; см. §8). Audit-запись best-effort: сбой чтения audit-часов или отказанный append не пропускает ни инкремент счётчика, ни закрытие соединения (`audit_emit` возвращается раньше, `record_auth_attempt` и shutdown выполняются всегда; `handshake.rs:44-84,745-756`).
+- `rate_limited` (с retry_after) — wire-форма auth-фазы, живой native сервер её не отдаёт. Native throttling выполняется в `handle_connection` на принятом соединении, **до чтения первого кадра** (не только на разобранном `auth_init`): пишет `tracing::info!` (`ip_subnet`, `retry_after_secs`), пытается дописать audit-событие `rate_limited`, инкрементирует `auth_attempts_total{result="rate_limited"}` и только затем закрывает соединение без тела ответа; см. §8. Audit-запись best-effort: сбой чтения audit-часов или отказанный append не пропускает ни инкремент счётчика, ни закрытие соединения.
 - `server_busy` — два разных контекста: (a) wire-форма auth-фазы с `retry_after`, живого native-источника нет; (b) post-auth DB-отказ с кодом и сообщением, без `retry_after`: gate при создании пользователя (§8.1) или отказ в получении per-session in-flight slot. Эти DB-отказы не являются auth-ответом; in-flight slot отказ не увеличивает Argon2 counter.
-- `unsupported_version`
+- `unsupported_version` — internal auth-attempt classification for the closed handshake; not a live full-SCRAM handshake error response
 - `bootstrap_failed`
 
 14.4. **Никогда не раскрывается:** существование юзера, причина auth_failed, lockout state. Native lockout remains silent. HTTP login BEGIN returns 429 with `Retry-After` for pair backoff or active pair lock: this is the explicit transport-specific exception (TOKEN_LOGIN_HTTP §4), not a change to native behavior.
@@ -908,7 +897,7 @@ access.
 - NFC normalization
 - Case-folded (lowercase) — защита от homograph атак
 - Запрещены: control chars (Cc), bidi-format chars (Cf вне allow-list), private-use plane
-- Pinned **Unicode version 15.1** для v1 (test vectors зависят от этой версии — см. §16)
+- Pinned **Unicode version 15.1** (test vectors depend on this version — see §16)
 
 Lookup и хранение — **после** нормализации. Длина измеряется в **байтах** UTF-8 (после NFC), max 255.
 
@@ -932,7 +921,7 @@ Server clock drift acceptable если `< 5s` (см. §8.7). Implementations **M
 
 ## 16. Test Vectors
 
-**Release blocker для v1.** Все векторы — фиксированные, byte-exact, вычисленные
+**Release blocker for test vectors.** All vectors are fixed, byte-exact, computed
 запуском РЕАЛЬНЫХ crypto-функций Rust-имплементации с фиксированными входами
 (не hand-computed). Каждая имплементация (Rust native, browser SDK) обязана
 воспроизвести pinned hex побайтово.
@@ -954,12 +943,9 @@ JSON+TOML пар** (git-diffable, human-readable, по одному файлу �
 > — но не как отдельный source of truth. Схема каждого файла:
 > `{ "name", "spec_section", "inputs": {...}, "expected": {...} }`.
 
-Все векторы разделяют **один когерентный фиксированный сценарий**:
-`username="alice"`, фиксированные nonces/salt, `KdfParams::DEFAULT`
-(memory_kb=131072, time=4, parallelism=1, argon2_version=0x13),
-transport_kind=tcp, binding_mode=tls_exporter, фиксированный tls_exporter — те же
-входы, что в inline-примере ниже. Векторы цепочку образуют end-to-end:
-auth_message → Argon2id → SCRAM proofs → identity_sig.
+The existing v1 transcript fixture is retained as historical test data; it
+does not represent an active handshake compatibility path. The v2 transcript
+example below is the current SCRAM handshake form.
 
 ### 16.2. Inline example: auth_message hex dump
 
@@ -972,7 +958,7 @@ Inputs:
   memory_kb=131072 (0x00020000), time=4, parallelism=1, argon2_version=0x13
   transport_kind=0x01 (tcp), binding_mode=0x01 (tls_exporter)
   tls_exporter = aabbccdd...  (32 bytes 0xaa..0xc9)
-  supported_version = 1
+  supported_version = 2
 
 auth_message bytes:
   5348414d 49522d41 5554482d 7631      # "SHAMIR-AUTH-v1" (14)
@@ -990,30 +976,29 @@ auth_message bytes:
   01                                    # transport_kind=tcp
   01                                    # binding_mode=tls_exporter
   aabbccdd ... (32 bytes)               # tls_exporter
-  01                                    # supported_version
+  02                                    # supported_version
 
 Total auth_message length: 14 + 2 + 5 + 32 + 32 + 16 + 4+4+4+1 + 1+1+32 + 1 = 149 bytes
 ```
 
-Закреплён в `auth_message_default.{json,toml}`.
-
-### 16.3. Полный набор векторов (файлы в `crates/net/shamir-connect/test-vectors/`)
+The committed `auth_message_default` and `scram_flow_default` fixtures retain
+v1 transcript bytes as historical test data; they do not define a v1 handshake
+compatibility path. The inline v2 transcript above is the current handshake
+form.
 
 | Файл | Категория | Что pinned |
 |---|---|---|
-| `auth_message_default.{json,toml}` | auth_message construction | 149-byte canonical auth_message (inline example выше) |
+| `auth_message_default.{json,toml}` | historical auth_message fixture | Retains fixed v1 transcript bytes for test-vector coverage only |
 | `kdf_canonical_string_default.{json,toml}` | kdf_canonical_string | 13-byte BE-serialization of KdfParams |
 | `argon2id_default.{json,toml}` | Argon2id | `Argon2id("hello world!1", fixed salt, DEFAULT)` → 32-byte salted_password |
-| `scram_flow_default.{json,toml}` | SCRAM chain | DerivedKeys → client_proof + server_signature над pinned auth_message |
+| `scram_flow_default.{json,toml}` | historical SCRAM vector | Retains fixed v1 transcript bytes for test-vector coverage only |
 | `identity_sig_default.{json,toml}` | identity_sig | Ed25519 (fixed seed) → identity_input + 64-byte signature |
 | `fake_blob_default.{json,toml}` | fake_blob | HKDF(server_secret, "alice") → 80-byte blob (salt‖stored_key‖server_key) |
 | `resumption_ticket_roundtrip.{json,toml}` | resumption ticket | AES-256-GCM encrypt/decrypt над realistic TicketPlain (msgpack) |
 | `identity_rotation_signed_by_old.{json,toml}` | identity rotation | Ed25519 old→new rotation event signature (signed_by_old) |
 
-Каждый вектор проверяется Rust-тестом в `common/tests/test_vectors_tests.rs`,
-который перезапускает РЕАЛЬНУЮ функцию с фиксированными входами и assert'ит
-byte-for-byte equality против pinned `expected`. Любой drift (reorder
-domain-tag, изменение HKDF info-string, иное кодирование KdfParams) ломает тест.
+Each vector is checked against fixed expected data by Rust tests. These fixed
+v1 transcript vectors are not an active handshake compatibility path.
 
 ---
 
@@ -1024,11 +1009,11 @@ domain-tag, изменение HKDF info-string, иное кодирование
 | `"Client Key"` | HMAC(salted_password) → client_key |
 | `"Server Key"` | HMAC(salted_password) → server_key |
 | `"SHAMIR-FAKE-SALT-v1"` | HKDF salt для fake values |
-| `"SHAMIR-AUTH-v1"` | Header auth_message |
-| `"SHAMIR-IDENTITY-v1"` | Префикс identity_sig |
+| `"SHAMIR-AUTH-v1"` | Header auth_message; message-format tag independent of handshake version |
+| `"SHAMIR-IDENTITY-v1"` | Prefix for final identity signature format |
 | `"SHAMIR-BOOTSTRAP-v1"` | Bootstrap challenge sig |
 | `"SHAMIR-ROTATE-v1"` | Identity rotation event sig (active session broadcast) |
-| `"SHAMIR-ROTATE-PROOF-v1"` | Rotation proof в auth_ok (orphan client recovery, §6.5) |
+| `"SHAMIR-ROTATE-PROOF-v1"` | Challenge rotation-chain proof (§6.5); `auth_ok.rotation_in_progress` remains post-proof recovery data |
 | `"EXPORTER-ShamirDB-AUTH-v1"` | TLS exporter label |
 | `"SHAMIR-TICKET-v1"` | См. SESSION_RESUMPTION.md |
 
@@ -1036,11 +1021,11 @@ domain-tag, изменение HKDF info-string, иное кодирование
 
 ## 18. Versioning
 
-18.1. `auth_init.version: u8` — major version **AUTH_PROTOCOL.md**. Единственная версия в handshake.
+18.1. `auth_init.version: u8` is the SCRAM handshake version accepted by the live server: only **2** is supported. Version 1 is closed after `auth_init`, without a challenge or application bytes.
 
-18.2. Каждый документ имеет свою версию в header. Backward-compat = minor bump. Wire-breaking = major bump.
+18.2. Each document has its own version in the header; minor revisions are backward-compatible, wire-breaking changes require a major revision.
 
-18.3. Domain tags привязаны к **document version**. `SHAMIR-TICKET-v2` может появиться без `SHAMIR-AUTH-v2`.
+18.3. Domain tags привязаны к **формату соответствующего сообщения**, не к текущей версии handshake; например, существующие `SHAMIR-AUTH-v1` и `SHAMIR-IDENTITY-v1` остаются метками формата.
 
 18.4. Compatibility matrix — IMPLEMENTATION_GUIDE.md §9.
 

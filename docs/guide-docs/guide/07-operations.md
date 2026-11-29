@@ -3502,6 +3502,18 @@ schema: журнал application-schema миграций R1c и durable-иден
 
 Профили создаются оператором вручную как строгие `.ktav` файлы в каталоге профилей оболочки. Разрешены только адрес, транспорт, имя пользователя, pin, SNI/CA и база маршрутизации; секреты в профиль не помещаются. В первом выпуске оболочка не создаёт профиль и не захватывает pin: профиль provisioning — отдельная локальная операция, а pin `SHA256(server_pub_key)` нужно получить и сверить через доверенный внеполосный канал. Отсутствующий или несовпадающий pin — отказ; режима принятия нового хоста нет. `profile list` и `profile show` локальны и не показывают сам pin (только наличие).
 
+TLS-TCP/WSS SCRAM and IPC use handshake version 2. The server rejects a v1 hello
+before user lookup or Argon2id, then closes after `auth_init` without a challenge
+or other application bytes. The client verifies the signed challenge and KDF
+bounds before Argon2id and `client_proof`. With a configured pin, the signer
+must match the pin or an anchored rotation chain before proof; a signature or
+identity mismatch closes authentication before password-derived application
+bytes are sent. On TOFU, the challenge signature is verified before Argon2id and
+the pin is captured only after final identity verification. Stop and verify any
+replacement pin through a trusted channel; do not accept a replacement
+automatically.
+
+
 ```sh
 shamir-server shell -- profile list
 shamir-server shell -- profile show prod

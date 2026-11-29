@@ -1,4 +1,4 @@
-# ShamirDB Security Model v1
+# ShamirDB Security Model v2
 
 Adversary model, threat coverage, non-guarantees, compromise recovery overview.
 
@@ -9,7 +9,11 @@ Future hardening — **../roadmap/ROADMAP.md**.
 
 ## 1. Adversary Model
 
-| ID | Adversary | В scope v1? |
+This is the current security model. SCRAM handshake version 2 is the only
+supported full-SCRAM version; unrelated implementation/version references below
+retain their own meanings.
+
+| ID | Adversary | In scope? |
 |---|---|---|
 | A1 | Passive network observer | Yes |
 | A2 | Active network MITM (включая corporate proxy с rogue CA) | Yes |
@@ -32,8 +36,8 @@ Future hardening — **../roadmap/ROADMAP.md**.
 | Угроза | Adv | Защита |
 |---|---|---|
 | Passive eavesdropping | A1 | Транспортный TLS |
-| Active MITM | A2 | TLS + Ed25519 server pin + channel_binding в auth_message |
-| Password sniffing | A1, A2 | SCRAM: пароль не покидает клиент |
+| Active MITM | A2 | Signed v2 challenge signature and challenge layout are verified before Argon2id; with a configured Ed25519 pin, the signer or anchored rotation chain must match before proof. TLS exporter binding authenticates the direct TLS peer only for mode `0x01`. |
+| Password sniffing | A1, A2 | SCRAM keeps the password client-side; the v2 challenge signature and configured pin/chain (when present) are checked before Argon2id and proof. |
 | Server impersonation после DB leak | A3 | Ed25519 priv в server_meta отдельно от users |
 | User enumeration via timing | A1, A2 | Constant-time fake values via HKDF, generic errors, padded latency |
 | User enumeration via channel binding | A2 | binding_mode embedded в auth_message → MITM detection |
@@ -74,6 +78,48 @@ Future hardening — **../roadmap/ROADMAP.md**.
 
 ---
 
+### 2.1. Full SCRAM identity guarantees (handshake v2 only)
+
+The current SCRAM server accepts version 2 only. A version-1 hello is rejected
+before user lookup or Argon2id, then closed after `auth_init` with no challenge
+or other application bytes and no typed server error. These guarantees apply to
+the v2 full-SCRAM challenge; the separate HTTP password-to-token ceremony has
+its own protocol.
+
+**G1 — signer authentication.** With a configured pin, the client verifies the
+signed v2 challenge and either matches its signer directly to that pin or
+validates a rotation chain anchored by it, before Argon2id and before sending
+`client_proof`. Any challenge layout, signature, pin, or chain failure closes
+the handshake without password-derived application bytes. TOFU verifies the
+challenge signature before Argon2id but captures the key only after successful
+final identity verification; first contact does not provide G1.
+
+**G2 — peer authentication.** Only for binding mode `0x01`, when the transcript
+contains the real TLS exporter, does the signed identity also bind the
+immediate TLS peer. Plain TCP and IPC (`0x00`), and browser WSS (`0x02`) do
+not provide G2; a live relay may forward a genuine signed challenge through and
+obtain a proof. This relay does not defeat G1 when a pin is configured.
+
+The signed challenge includes the authentication transcript inputs, client
+nonce, and server nonce; therefore the signed identity binds this handshake to
+the client challenge before password-derived bytes are sent. On transports
+without TLS-exporter binding, that authenticated exchange can still be relayed.
+
+### 2.2. Guarantees by transport
+
+The G1 and G2 results below apply to full SCRAM v2. A v1 hello is rejected
+before user lookup or Argon2id and closed before any application bytes.
+
+| Transport | Binding | G1 with configured pin | G2 |
+|---|---|---|---|
+| TCP+TLS | `0x01` | Yes | Yes (real TLS exporter) |
+| Native WSS | `0x01` | Yes | Yes (real TLS exporter) |
+| Plain TCP | `0x00` | Yes | No; live relay remains possible |
+| IPC (Unix socket / named pipe) | `0x00` | Yes | No; OS boundary is separate |
+| Browser WSS | `0x02` | Yes | No; a live relay can still exploit the weaker TLS binding and compromise the session. |
+
+---
+
 ## 3. Compromise Recovery (overview)
 
 Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.
@@ -99,7 +145,7 @@ Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.
 
 ## 4. Non-Guarantees
 
-ShamirDB Auth Protocol v1 НЕ гарантирует:
+ShamirDB Auth Protocol v2 НЕ гарантирует:
 
 4.1. **Forward secrecy против host RAM compromise.** TLS 1.3 даёт против network observer.
 
@@ -135,7 +181,7 @@ ShamirDB Auth Protocol v1 НЕ гарантирует:
 
 Resumption tickets из browser path **не могут upgrade** в native session при `allow_browser_ticket_upgrade=false` (server config).
 
-4.10. **Password length confidentiality.** В v1 password length не передаётся серверу и не хранится.
+4.10. **Password length confidentiality.** SCRAM does not transmit or store the password length.
 
 4.11. **Resumption replay через graceful crash window — устранено** (synchronous fsync). Но: если SystemStore сам corrupt (disk failure), counter может откатиться → ticket replay в окне до восстановления. Mitigation: `revokeAllTickets` после disaster recovery.
 

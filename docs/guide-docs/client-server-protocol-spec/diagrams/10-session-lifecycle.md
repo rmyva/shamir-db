@@ -11,8 +11,9 @@ stateDiagram-v2
     
     state PreAuth {
         [*] --> AwaitInit
-        AwaitInit --> AwaitProof: auth_init received,<br/>handshake_state created,<br/>binding_mode policy checked before challenge
-        AwaitProof --> AwaitProof: challenge sent
+        AwaitInit --> AwaitProof: v2 auth_init received,<br/>handshake_state created,<br/>binding_mode policy checked before challenge
+        AwaitInit --> [*]: v1 / unsupported version<br/>reject before user lookup and Argon2id;<br/>close after auth_init with no application bytes
+        AwaitProof --> AwaitProof: v2 challenge sent<br/>client verifies signature and configured pin/chain before Argon2id
         AwaitInit --> [*]: per-subnet auth_init rate limit<br/>checked before reading auth_init;<br/>increment rate_limited metric, close connection
     }
     

@@ -19,53 +19,10 @@ use shamir_connect::server::{
 };
 
 #[test]
-fn legacy_challenge_path_keeps_original_fields_and_no_v2_identity() {
-    // Explicitly constructs a v1 fixture; it must remain six-field and unsigned.
-    // Discriminates against populating v2 fields on the legacy v1 path or changing existing challenge values.
+fn v1_is_rejected_before_user_lookup() {
     let secrets = fixed_secrets();
-    let policy = ListenerPolicy::new(BindingMode::TlsExporter);
-    let params = fast_kdf();
-    let auth_init = AuthInitView {
-        user: NormalizedUsername::from_raw("alice").unwrap(),
-        client_nonce: [0x31; 32],
-        binding_mode: BindingMode::TlsExporter,
-        version: 1,
-    };
-    let user = UserRecord {
-        salt: [0x42; 16],
-        stored_key: shamir_connect::common::crypto::StoredKey([0x53; 32]),
-        server_key: [0x64; 32].into(),
-        kdf_params: params,
-        tickets_invalid_before_ns: 0,
-    };
-    let server = ServerHandshake::new(
-        policy,
-        TransportKind::Tcp,
-        &secrets,
-        auth_init,
-        [0x75; 32],
-        KdfParams::DEFAULT,
-        |_user| Some(user),
-    )
-    .unwrap();
-
-    let baseline = server.challenge();
-    let challenge = server.challenge();
-    assert_eq!(challenge.salt, baseline.salt);
-    assert_eq!(challenge.kdf_params, baseline.kdf_params);
-    assert_eq!(challenge.server_nonce, baseline.server_nonce);
-    assert_eq!(challenge.salt, [0x42; 16]);
-    assert_eq!(challenge.kdf_params, params);
-    assert!(challenge.server_pub_key.is_none());
-    assert!(challenge.challenge_sig.is_none());
-    assert!(challenge.challenge_rotation.is_none());
-}
-
-#[test]
-fn legacy_v1_challenge_encodes_exactly_six_elements() {
-    // Explicit v1 hello and transcript fixture.
-    let secrets = fixed_secrets();
-    let server = ServerHandshake::new(
+    let called = std::cell::Cell::new(false);
+    let result = ServerHandshake::new(
         ListenerPolicy::new(BindingMode::TlsExporter),
         TransportKind::Tcp,
         &secrets,
@@ -77,23 +34,16 @@ fn legacy_v1_challenge_encodes_exactly_six_elements() {
         },
         [0x75; 32],
         fast_kdf(),
-        |_| None,
-    )
-    .unwrap();
-    let challenge = server.challenge();
-    let frame = rmp_serde::to_vec(&(
-        serde_bytes::Bytes::new(&challenge.salt),
-        challenge.kdf_params.memory_kb,
-        challenge.kdf_params.time,
-        challenge.kdf_params.parallelism,
-        challenge.kdf_params.argon2_version,
-        serde_bytes::Bytes::new(&challenge.server_nonce),
-    ))
-    .unwrap();
-    let slots: Vec<serde::de::IgnoredAny> = rmp_serde::from_slice(&frame).unwrap();
-    assert_eq!(slots.len(), 6);
-    assert!(challenge.server_pub_key.is_none());
-    assert!(challenge.challenge_sig.is_none());
+        |_| {
+            called.set(true);
+            None
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(shamir_connect::Error::UnsupportedVersion)
+    ));
+    assert!(!called.get(), "v1 is refused before user lookup");
 }
 
 #[test]
@@ -283,67 +233,37 @@ fn snapshot_signatures_and_rotation_payload_use_hello_time_signers() {
 }
 
 #[test]
-fn v1_challenge_still_completes_legacy_full_flow() {
-    // End-to-end v1 compatibility assertion, distinct from the v2 cases above.
-    let username = NormalizedUsername::from_raw("alice").unwrap();
-    let password = b"v1 password";
-    let params = fast_kdf();
-    let record = make_user_record(password, [0x42; 16], params);
+fn v1_full_flow_is_refused_before_user_lookup() {
     let secrets = fixed_secrets();
-    let signer = Ed25519Keypair::from_seed(&[0x61; 32]);
-    let client = HandshakeBuilder::new(
-        username.clone(),
-        TransportKind::Tcp,
-        BindingMode::TlsExporter,
-    )
-    .tls_exporter([0x75; 32])
-    .pinned_hash(sha256(&signer.public_bytes()))
-    .build()
-    .unwrap();
-    let init = client.auth_init();
-    let hs = ServerHandshake::new(
+    let called = std::cell::Cell::new(false);
+    let result = ServerHandshake::new(
         ListenerPolicy::new(BindingMode::TlsExporter),
         TransportKind::Tcp,
         &secrets,
         AuthInitView {
-            user: username,
-            client_nonce: init.client_nonce,
+            user: NormalizedUsername::from_raw("alice").unwrap(),
+            client_nonce: [0x31; 32],
             binding_mode: BindingMode::TlsExporter,
-            version: init.version,
+            version: 1,
         },
         [0x75; 32],
-        params,
-        |_| Some(record),
-    )
-    .unwrap();
-    let challenge = hs.challenge();
-    assert!(challenge.server_pub_key.is_none() && challenge.challenge_sig.is_none());
-    let mut password_buf = password.to_vec();
-    let (proof, _, _) = client
-        .process_challenge(
-            &ServerChallenge {
-                salt: challenge.salt,
-                kdf_params: challenge.kdf_params,
-                server_nonce: challenge.server_nonce,
-            },
-            &mut password_buf,
-        )
-        .unwrap();
+        fast_kdf(),
+        |_| {
+            called.set(true);
+            None
+        },
+    );
     assert!(matches!(
-        hs.verify_proof(
-            &proof,
-            &IdentitySnapshot::single(signer),
-            SESSION_MAX_AGE_NS
-        )
-        .unwrap(),
-        ProofOutcome::Accepted(_)
+        result,
+        Err(shamir_connect::Error::UnsupportedVersion)
     ));
+    assert!(!called.get());
 }
 
 #[test]
-fn version_0_and_3_rejected_before_user_lookup() {
+fn v1_and_unsupported_versions_rejected_before_user_lookup() {
     let secrets = fixed_secrets();
-    for version in [0, 3] {
+    for version in [0, 1, 3] {
         let called = std::cell::Cell::new(false);
         let result = ServerHandshake::new(
             ListenerPolicy::new(BindingMode::TlsExporter),
@@ -371,9 +291,9 @@ fn version_0_and_3_rejected_before_user_lookup() {
 }
 
 #[test]
-fn v1_and_v2_accepted_before_user_lookup() {
+fn only_v2_is_accepted_before_user_lookup() {
     let secrets = fixed_secrets();
-    for version in [1, 2] {
+    for version in [2] {
         let called = std::cell::Cell::new(false);
         let result = ServerHandshake::new(
             ListenerPolicy::new(BindingMode::TlsExporter),

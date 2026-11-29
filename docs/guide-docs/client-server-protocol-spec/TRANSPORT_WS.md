@@ -40,20 +40,35 @@ The proposed HTTP `POST /shamir/v1/auth/begin` and `POST /shamir/v1/auth/finish`
 
 Browser-mode security trade-offs — см. SECURITY_MODEL §4.9 + CLIENT_BROWSER.md §4.
 
-## 4. Connection Lifecycle
+## 4. Connection Lifecycle (SCRAM handshake v2 only)
+
+For full SCRAM, the server accepts only `auth_init.version = 2`. A v1 hello
+is rejected before user lookup or Argon2id; the connection closes after
+`auth_init` without application bytes or a typed error. The v2 client requires
+an exact 9-element challenge and validates its shape, signature, and KDF bounds
+before Argon2id. A configured pin or valid anchored rotation chain is checked
+before proof; without a pin, TOFU pin capture waits until final `auth_ok`
+verification. Any challenge identity mismatch closes without password-derived
+application bytes. After proof, it verifies `server_signature`, requires
+`auth_ok.server_pub_key` to match the verified challenge key, and verifies the
+final `identity_sig`. Bearer WebSocket endpoints are a separate protocol and
+do not use this SCRAM handshake.
+
 
 ```
 HTTP GET /shamir/v1{,/browser} + Upgrade: websocket + Sec-WebSocket-Protocol: shamir-v1
   ▼
 WS open (binary)
   ▼
-auth_init (binary message 1)
+auth_init (binary message 1, version=2)
   ▼
-challenge (binary message 2)
+challenge (binary message 2, exact 9-element v2 array)
+  ▼
+client checks challenge signature and KDF bounds; configured pin / chain (if any) before Argon2id
   ▼
 client_proof (binary message 3)
   ▼
-auth_ok ИЛИ error (binary message 4)
+auth_ok (binary message 4): verify server_signature, key continuity, and final identity_sig
   ▼
 [active session]
   ▼
@@ -75,7 +90,7 @@ WS close 1000 ИЛИ logout
 | 1009 | Message too large |
 | 1011 | Server error |
 | 4000 | `authentication_failed` |
-| 4001 | `unsupported_version` |
+| 4001 | Reserved for unsupported SCRAM handshake versions; not sent. V1 is rejected before user lookup or Argon2id, then closed after `auth_init` without application bytes. |
 | 4002 | `server_busy` (reserved; no live native SCRAM handshake producer today — the Argon2 gate refuses only post-auth at user creation) |
 | 4003 | `heartbeat_timeout` |
 | 4010 | `token_sid_mismatch` (только токен-соединения, TOKEN_API.md §10) |
@@ -88,7 +103,7 @@ WS close 1000 ИЛИ logout
 
 ## 7. Heartbeat
 
-The server sends a Ping with an opaque 8-byte payload every 30 seconds. A Pong counts only when its payload matches the latest Ping; the 10-second deadline begins after that Ping has been written. If no matching Pong arrives while the reader is reading the socket, the server sends Close 4003 (`heartbeat_timeout`) and drops the socket. Pongs do not reset the authenticated idle timer.
+The server sends a Ping with an opaque 8-byte payload every 30 seconds. A Pong counts only when its payload matches the latest Ping; the 10-second deadline begins after that Ping has been written. If no matching Pong arrives while the reader is reading the socket, the server sends Close 4003 (`heartbeat_timeout`) and drops the socket. Pongs do not reset the authenticated idle timer. This does not change the v2-only SCRAM handshake or the separate bearer WebSocket protocol.
 
 
 
@@ -120,11 +135,12 @@ The server sends a Ping with an opaque 8-byte payload every 30 seconds. A Pong c
 
 ## 10. Test Checklist
 
+- A v1 SCRAM hello is rejected before user lookup or Argon2id, then closed after `auth_init` without WebSocket application bytes or a typed error.
 - WS upgrade + auth round-trip native (`/shamir/v1`)
 - WS upgrade + auth round-trip browser (`/shamir/v1/browser`)
 - Text frame на binary endpoint → close 1003
 - Origin missing на browser endpoint → 400 (browsers всегда шлют Origin)
 - Origin mismatch → 403
 - Heartbeat dead detection
-- Resumption: tcp↔ws same-tier работает; ws_browser → ws_native НЕ может resume (downgrade — не блокировано, это upgrade — OK); tls_exporter → browser endpoint НЕ может resume (это downgrade — block)
+- Resumption: tcp↔ws same-tier works; ws_browser → ws_native cannot resume (this is not a downgrade); tls_exporter → browser endpoint cannot resume (downgrade is blocked)
 - Audit event содержит `transport: "ws"`

@@ -7,8 +7,8 @@
 //!   Bumped when the SCRAM-Argon2id wire shape changes (new fields in
 //!   `auth_init`/`challenge`/`auth_ok`, new binding-mode tag, etc.). The
 //!   client refuses to talk to a server that does not support its requested
-//!   version, and the server rejects unknown versions before doing any
-//!   Argon2id work.
+//!   version, and the server rejects non-v2 versions before user lookup or
+//!   any Argon2id work.
 //!
 //! - **Query language version** (`u32`) — carried as `query_version` in
 //!   `DbRequest::Execute`. Bumped when the [`shamir_db::query::batch`]
@@ -22,16 +22,11 @@
 
 use thiserror::Error;
 
-/// Hardcoded list of handshake protocol versions this server understands.
-///
-/// Order is informational: the server accepts any version present in this
-/// slice. To support multiple in parallel (during a transition), include
-/// both — the per-version branching is the responsibility of the
-/// connection orchestration code that consumes `init.version`.
-pub const SUPPORTED_HANDSHAKE_PROTO_VERSIONS: &[u8] = &[1, 2];
-/// The handshake protocol version the server prefers to negotiate.
-/// (Today: identical to the only entry of [`SUPPORTED_HANDSHAKE_PROTO_VERSIONS`].)
-pub const CURRENT_HANDSHAKE_PROTO_VERSION: u8 = 1;
+/// The current server supports only handshake protocol v2.
+/// A new version is added here only when its wire format is implemented.
+pub const SUPPORTED_HANDSHAKE_PROTO_VERSIONS: &[u8] = &[2];
+/// The only handshake protocol version this server accepts.
+pub const CURRENT_HANDSHAKE_PROTO_VERSION: u8 = 2;
 
 /// Hardcoded list of query-language versions this server understands.
 ///

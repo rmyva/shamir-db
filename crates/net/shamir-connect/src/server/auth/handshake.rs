@@ -174,7 +174,9 @@ impl<'a> ServerHandshake<'a> {
         if auth_init.binding_mode != listener_policy.binding_mode {
             return Err(Error::InvalidInput("binding_mode not in listener policy"));
         }
-        if !matches!(auth_init.version, 1 | 2) {
+        // The legacy full-auth handshake is refused before user lookup, fake-user
+        // work, challenge generation, or any Argon2id work.
+        if !matches!(auth_init.version, 2) {
             return Err(Error::UnsupportedVersion);
         }
         if auth_init.client_nonce.iter().all(|&b| b == 0) {

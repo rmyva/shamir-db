@@ -2,7 +2,7 @@
 
 Ed25519 server identity rotation с overlap window и orphan client recovery. См. AUTH §6.4-§6.5, §12.2.
 
-## Часть A: Active session (broadcast)
+## Part A: Active session (broadcast)
 
 ```mermaid
 sequenceDiagram
@@ -50,7 +50,13 @@ sequenceDiagram
     Note over S: Через transition_until_ns<br/>background task: zeroize previous_priv,<br/>previous_pub = NULL,<br/>rotation_until_ns = NULL<br/>→ rotateServerIdentity снова доступен
 ```
 
-## Часть B: Orphan client recovery (offline во время rotation)
+The active-session broadcast in Part A is unchanged. Part B is the full-SCRAM
+v2 initial-auth flow: an old-key-pinned client sends `auth_init.version = 2`;
+the server sends its challenge rotation chain, the client verifies it before
+Argon2id, then continues proof and the existing `auth_ok` recovery flow. A v1
+hello is rejected before user lookup or Argon2id, then closed after
+`auth_init` without application bytes; the server does not send the six-element
+legacy challenge.
 
 ```mermaid
 sequenceDiagram
@@ -61,18 +67,29 @@ sequenceDiagram
 
     Note over C: Имеет pinned_hash = SHA256(old_pub)<br/>Не получал identity_rotation event (был offline)
 
-    C->>S: TCP+TLS connect, full SCRAM handshake (auth_init → ... → client_proof)
+    C->>S: TCP+TLS connect, auth_init (version=2)
 
     rect rgb(255, 240, 220)
-    Note over S: Server detect overlap window:<br/>server_ed25519_rotation_until_ns > now_ns AND previous_pub != NULL<br/><br/>Compute identity_sig (signed by current_priv)<br/>Compute identity_sig_previous (signed by previous_priv,<br/>  ON SAME identity_input — byte-exact с identity_sig)<br/><br/>Compute rotation_proof = Ed25519::sign(previous_priv,<br/>  "SHAMIR-ROTATE-PROOF-v1" ||<br/>  SHA256(previous_pub) ||<br/>  current_pub ||<br/>  u64_be(transition_until_ns))
+    Note over S: Server detect overlap window:<br/>server_ed25519_rotation_until_ns > now_ns AND previous_pub != NULL<br/><br/>Build signed challenge with current_pub and challenge_rotation:<br/>previous_pub, transition_until_ns, rotation_proof = sign(previous_priv,<br/>  "SHAMIR-ROTATE-PROOF-v1" || SHA256(previous_pub) ||<br/>  current_pub || u64_be(transition_until_ns))<br/>challenge_sig signs the complete challenge transcript with current_priv
     end
 
-    S->>C: auth_ok {<br/>  server_signature, server_pub_key=current_pub,<br/>  identity_sig (signed by current),<br/>  session_id, expires_at_ns,<br/>  rotation_in_progress: {<br/>    previous_pub,<br/>    identity_sig_previous (signed by previous),<br/>    transition_until_ns,<br/>    rotation_proof<br/>  }<br/>}
+    S->>C: challenge_v2 [salt, kdf_params, server_nonce, current_pub,<br/>challenge_sig, challenge_rotation]
 
     rect rgb(220, 255, 220)
-    Note over C: Step 1: Ed25519::verify_strict(current_pub, identity_input, identity_sig) ✓
-    Note over C: Step 2: SHA256(current_pub) == pinned_hash? NO (pinned = old)
-    Note over C: Step 3: SHA256(previous_pub) == pinned_hash? YES (pinned = SHA256(old_pub) = previous_pub)<br/>  AND rotation_in_progress present →<br/>  Verify identity_sig_previous против previous_pub ✓<br/>  Verify rotation_proof против previous_pub ✓<br/>  Verify transition_until_ns > now_ns ✓<br/>  Verify transition_until_ns ≤ now_ns + 7d + 1h ✓
+    Note over C: BEFORE Argon2id and client_proof:<br/>Verify challenge_sig with current_pub ✓<br/>If configured pin matches current_pub, accept direct match<br/>Otherwise require SHA256(previous_pub) == pinned_hash ✓<br/>Verify rotation_proof with previous_pub ✓<br/>Verify transition deadline is in-window ✓<br/>Any failure → close; send no password-derived application bytes
+    end
+
+    C->>C: Argon2id, build auth_message (supported_version=2), client_proof
+    C->>S: client_proof
+
+    rect rgb(255, 240, 220)
+    Note over S: Verify proof; compute final server_signature and identity_sig<br/>over current_pub, transcript, session_id, and expiry
+    end
+
+    S->>C: auth_ok { server_signature, server_pub_key=current_pub,<br/>identity_sig, session_id, expires_at_ns,<br/>rotation_in_progress: { previous_pub, identity_sig_previous,<br/>transition_until_ns, rotation_proof } }
+
+    rect rgb(220, 255, 220)
+    Note over C: After proof: verify server_signature; require<br/>auth_ok.server_pub_key == challenge.current_pub; verify_strict(identity_sig)<br/>Then handle rotation_in_progress per existing recovery policy
     end
 
     rect rgb(255, 230, 230)
@@ -85,15 +102,16 @@ sequenceDiagram
         C->>C: update pin = SHA256(current_pub)
         Note over C: Continue session
     else Non-interactive (CI/script)
-        Note over C: fail-closed → disconnect, exit code != 0<br/>operator must set --accept-rotation flag<br/>с awareness of security implications
+        Note over C: fail-closed → disconnect, exit code != 0<br/>operator must verify out-of-band and re-pin
     end
 ```
 
 ## ⚠ Security caveat: leaked previous_priv
 
-`rotation_proof` valid против previous_pub доказывает только: **подписан кем-то с previous_priv**. НЕ доказывает legitimate server, если previous_priv был скомпрометирован.
+`rotation_proof` proves only possession of `previous_priv`; it does not prove
+server legitimacy if that key was compromised.
 
-**Атака:**
+**Attack:**
 
 ```mermaid
 sequenceDiagram
@@ -101,26 +119,26 @@ sequenceDiagram
     participant C as Orphan client<br/>(pinned old_pub)
 
     Att->>Att: Generate (att_pub, att_priv)
-    Att->>Att: Forge identity_sig = sign(att_priv, identity_input_with_att_pub)
+    Att->>Att: Forge challenge_sig with att_priv over a challenge naming att_pub
     Att->>Att: Forge rotation_proof = sign(LEAKED_previous_priv,<br/>  "SHAMIR-ROTATE-PROOF-v1" ||<br/>  SHA256(previous_pub) ||<br/>  att_pub ||<br/>  far_future_ts)
-    Att->>Att: Forge identity_sig_previous = sign(LEAKED_previous_priv,<br/>  identity_input_with_att_pub)
+    C->>Att: TCP+TLS connect, auth_init (version=2)
+    Att->>C: challenge_v2 with att_pub and forged chain
+    Note over C: Challenge signature verifies, old pin anchors forged chain,<br/>and deadline passes; client cannot distinguish compromised old key
+    C->>Att: client_proof after pre-Argon2id challenge checks
+    Att->>C: forged auth_ok with att_pub
+    Note over C: Final checks can pass because previous_priv was leaked;<br/>operator must verify new identity out-of-band before re-pinning
     
-    C->>Att: TCP+TLS connect (atтакующий MITMит)
-    Att->>C: auth_ok с fake rotation_in_progress (att_pub as new)
-    Note over C: Verify identity_sig vs att_pub ✓<br/>Verify rotation_proof vs previous_pub ✓<br/>(но previous_priv leaked!)
-    Note over C: User prompt: "Trust new identity? [y/N]"
-    
-    alt User clicks Yes (без out-of-band verify)
+    alt User accepts without out-of-band verification
         Note over C: Pin updated to SHA256(att_pub)<br/>Permanent MITM!
     else User verifies out-of-band
-        Note over C: Operator detects fingerprint mismatch<br/>в bulletin → declines → disconnect
+        Note over C: Operator detects fingerprint mismatch<br/>and declines → disconnect
     end
 ```
 
 ## Mitigations
 
-1. **Operators MUST verify через second channel** (signed announcement по email/GPG/etc) перед confirming
-2. При подозрении на compromised previous_priv — использовать **emergency rotation** (`--identity-revoked` flag, IMPL §5.2), НЕ planned rotateServerIdentity. Emergency rotation НЕ выпускает rotation_in_progress payload — orphan клиенты получают `server_identity_changed` и выполняют manual re-pin
-3. **Browser admin UI:** prompt должен показывать оба fingerprints visually и требовать typed confirmation, не click
-4. **Server SHOULD** включать `transition_until_ns ≤ now + 7 days` (default). Не давать slack window > 7 дней
-5. **Двойная rotation запрещена** в течение overlap (см. pre-condition в Part A)
+1. **Operators MUST verify through an independent trusted channel** before accepting a planned key change.
+2. On suspected compromise of `previous_priv`, use emergency rotation rather than planned overlap rotation; perform manual out-of-band re-pinning.
+3. Never silently update a pin; interactive recovery requires explicit operator verification and non-interactive clients fail closed.
+4. Keep the transition deadline within the configured overlap window.
+5. A second rotation remains blocked during the overlap window (see Part A).

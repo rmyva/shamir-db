@@ -264,34 +264,32 @@ async fn run_handshake<F: Framer>(
     // framer borrow) and the caller's error path closes the connection.
     let budget = handshake_budget(hs.effective_kdf_params().time);
     tokio::time::timeout(budget, async {
-    // 4. Send challenge.
-    let ch = if init.version == 2 {
-        hs.challenge_signed(&snapshot).map_err(|_| HandshakeError::Io)?
-    } else {
-        hs.challenge()
-    };
-    let bytes = if init.version == 1 {
-        rmp_serde::to_vec(&wire::Challenge {
-            salt: ch.salt.to_vec(), memory_kb: ch.kdf_params.memory_kb,
-            time: ch.kdf_params.time, parallelism: ch.kdf_params.parallelism,
-            argon2_version: ch.kdf_params.argon2_version, server_nonce: ch.server_nonce.to_vec(),
-        })
-    } else {
-        rmp_serde::to_vec(&wire::ChallengeV2 {
-            salt: ch.salt.to_vec(), memory_kb: ch.kdf_params.memory_kb,
-            time: ch.kdf_params.time, parallelism: ch.kdf_params.parallelism,
-            argon2_version: ch.kdf_params.argon2_version, server_nonce: ch.server_nonce.to_vec(),
+        let ch = hs
+            .challenge_signed(&snapshot)
+            .map_err(|_| HandshakeError::Io)?;
+        let bytes = rmp_serde::to_vec(&wire::ChallengeV2 {
+            salt: ch.salt.to_vec(),
+            memory_kb: ch.kdf_params.memory_kb,
+            time: ch.kdf_params.time,
+            parallelism: ch.kdf_params.parallelism,
+            argon2_version: ch.kdf_params.argon2_version,
+            server_nonce: ch.server_nonce.to_vec(),
             server_pub_key: ch.server_pub_key.ok_or(HandshakeError::Io)?.to_vec(),
             challenge_sig: ch.challenge_sig.ok_or(HandshakeError::Io)?.to_vec(),
-            challenge_rotation: ch.challenge_rotation.map(|payload| {
-                shamir_connect::common::wire::ChallengeRotationWire {
-                    previous_pub: payload.previous_pub.to_vec(),
-                    transition_until_ns: payload.transition_until_ns,
-                    rotation_proof: payload.rotation_proof.to_vec(),
-                }.encode().expect("validated challenge rotation payload")
-            }).unwrap_or_default(),
+            challenge_rotation: ch
+                .challenge_rotation
+                .map(|payload| {
+                    shamir_connect::common::wire::ChallengeRotationWire {
+                        previous_pub: payload.previous_pub.to_vec(),
+                        transition_until_ns: payload.transition_until_ns,
+                        rotation_proof: payload.rotation_proof.to_vec(),
+                    }
+                    .encode()
+                    .expect("validated challenge rotation payload")
+                })
+                .unwrap_or_default(),
         })
-    }.map_err(|_| HandshakeError::Decode)?;
+        .map_err(|_| HandshakeError::Decode)?;
     if framer
         .write_frame_into(&bytes, write_scratch)
         .await

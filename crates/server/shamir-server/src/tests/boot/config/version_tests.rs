@@ -4,14 +4,17 @@ use crate::version::{
 };
 
 #[test]
-fn handshake_v1_and_v2_accepted() {
-    assert!(check_handshake_proto(1).is_ok());
+fn handshake_v1_rejected_and_v2_accepted() {
+    assert!(matches!(
+        check_handshake_proto(1),
+        Err(VersionError::UnsupportedHandshake { requested: 1, .. })
+    ));
     assert!(check_handshake_proto(2).is_ok());
 }
 
 #[test]
 fn handshake_v0_and_future_rejected() {
-    for requested in [0, 3, 99] {
+    for requested in [0, 1, 3, 99] {
         assert!(matches!(
             check_handshake_proto(requested),
             Err(VersionError::UnsupportedHandshake { requested: actual, .. }) if actual == requested
@@ -48,6 +51,8 @@ fn query_lang_v4_accepted() {
 
 #[test]
 fn current_versions_are_in_supported_lists() {
+    assert_eq!(SUPPORTED_HANDSHAKE_PROTO_VERSIONS, &[2]);
+    assert_eq!(CURRENT_HANDSHAKE_PROTO_VERSION, 2);
     assert!(SUPPORTED_HANDSHAKE_PROTO_VERSIONS.contains(&CURRENT_HANDSHAKE_PROTO_VERSION));
     assert!(SUPPORTED_QUERY_LANG_VERSIONS.contains(&CURRENT_QUERY_LANG_VERSION));
 }

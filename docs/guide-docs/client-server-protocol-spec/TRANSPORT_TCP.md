@@ -51,20 +51,36 @@ Length-prefixed msgpack:
 
 Несовпадение клиент/сервер policy → handshake fail (auth_message не совпадает).
 
-## 5. Connection Lifecycle
+## 5. SCRAM Handshake (version 2 only)
 
-```
+The server accepts only `auth_init.version = 2`. A v1 hello is rejected before
+user lookup or Argon2id, then closed after `auth_init` without application bytes
+or a typed error. The v2 challenge is a positional MessagePack array of exactly
+9 elements (§4.1 of AUTH_PROTOCOL.md), with `server_pub_key`, `challenge_sig`,
+and optional `challenge_rotation`. The client checks KDF bounds and challenge
+signature before Argon2id. A configured pin or valid rotation chain is checked
+at that point; without a pin, TOFU pin capture waits until final `auth_ok`
+verification. A challenge identity mismatch closes without password-derived
+application bytes. After proof, the client verifies `server_signature`, checks
+that the `auth_ok` key matches the challenge key, and verifies final
+`identity_sig`.
+
+
+
+```text
 TCP connect
   ▼
 [tcp+tls only] TLS 1.3 handshake (rustls)
   ▼
-auth_init (frame 1)
+auth_init (frame 1, version=2)
   ▼
-challenge (frame 2)
+challenge (frame 2, exact 9-element v2 array)
+  ▼
+client checks challenge signature and KDF bounds; configured pin / chain (if any) before Argon2id
   ▼
 client_proof (frame 3)
   ▼
-auth_ok ИЛИ error (frame 4)
+auth_ok (frame 4): verify server_signature, key continuity, and final identity_sig
   ▼
 [active session — {sid, req} ↔ {rid, res}]
   ▼
@@ -72,6 +88,9 @@ TCP close ИЛИ logout ИЛИ idle timeout
 ```
 
 Один TCP = одна active session. Повторный auth_init → close.
+
+The transport diagram shows the v2 full-SCRAM handshake only. It does not
+cover ticket-based session resumption, which uses a separate protocol.
 
 ## 6. Session Frame Format
 
@@ -114,7 +133,9 @@ shamir+tcp://alice@10.0.0.5:7331?pin=...&accept_new_host=1   # TOFU first time
 
 ## 8. Test Checklist
 
-- Round-trip auth с TLS, с plain (loopback), с TOFU pin, с out-of-band pin
+- Round-trip auth with TLS, plain (loopback), TOFU pin, and out-of-band pin
+- v1 hello → rejected before user lookup or Argon2id; then connection closes after `auth_init` with zero application payload bytes; a subsequent v2 login can proceed
+- `auth_init.version = 2` → v2 challenge and the v2 full SCRAM flow
 - Frame too large → TCP close
 - Empty frame → graceful close
 - Повторный auth_init → close

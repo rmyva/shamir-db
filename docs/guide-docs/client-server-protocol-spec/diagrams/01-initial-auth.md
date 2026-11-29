@@ -10,13 +10,18 @@ sequenceDiagram
     participant S as Server
     participant DB as SystemStore
 
-    Note over C,T: Pre-condition: client имеет pinned_hash<br/>(URI param, known_hosts, или embedded в bundle)
+    Note over C,T: Pre-condition: client has a configured pin or explicit TOFU enrollment<br/>(URI pin, known_hosts, or embedded in bundle)
 
     C->>T: TCP/TCP+TLS connect
     T->>T: TLS 1.3 handshake (cert не верифицируется по CA)
     Note over C,S: TLS exporter извлечён обеими сторонами<br/>(label="EXPORTER-ShamirDB-AUTH-v1", L=32)
 
-    C->>S: auth_init { user, client_nonce(32), binding_mode=0x01, version=1 }
+    C->>S: auth_init { user, client_nonce(32), binding_mode=0x01, version=2 }
+
+    alt auth_init.version is not 2 (including v1)
+        Note over S: Reject before user lookup or Argon2id
+        S--xC: close after auth_init (no challenge or application bytes)
+    else version 2
 
     rect rgb(255, 230, 230)
     Note over S: binding_mode policy checked before challenge<br/>(login proof verification runs no server-side password KDF)
@@ -30,10 +35,14 @@ sequenceDiagram
         Note over S: HKDF fake_blob (constant-time):<br/>HKDF(server_secret, "SHAMIR-FAKE-SALT-v1", username, L=80)
     end
 
-    S->>C: challenge { salt, kdf_params, server_nonce(32) }
+    S->>C: challenge_v2 [salt, kdf_params, server_nonce(32), server_pub_key,<br/>challenge_sig, challenge_rotation] (MessagePack array, exactly 9 elements)
+
+    rect rgb(220, 255, 220)
+    Note over C: Validate exact v2 challenge layout and KDF bounds<br/>Verify challenge_sig; if configured, verify signer against pin<br/>or a valid rotation chain anchored by that pin; TOFU verifies challenge<br/>before Argon2id and captures the pin after final identity verification<br/>Any fail → close before Argon2id; send no proof/application bytes
+    end
 
     rect rgb(230, 240, 255)
-    Note over C: Argon2id (~2s, 128 MB):<br/>salted_pw = Argon2id(password, salt, kdf_params)<br/>client_key = HMAC(salted_pw, "Client Key")<br/>server_key = HMAC(salted_pw, "Server Key")<br/>stored_key = SHA256(client_key)<br/>auth_message = §4.1 (144 + byte_len(username_nfc) bytes)<br/>client_signature = HMAC(stored_key, auth_message)<br/>client_proof = client_key XOR client_signature<br/>zeroize: password, salted_pw, client_key
+    Note over C: Only after successful identity check: Argon2id (~2s, 128 MB):<br/>salted_pw = Argon2id(password, salt, kdf_params)<br/>client_key = HMAC(salted_pw, "Client Key")<br/>server_key = HMAC(salted_pw, "Server Key")<br/>stored_key = SHA256(client_key)<br/>auth_message = §4.1 (supported_version=2)<br/>client_signature = HMAC(stored_key, auth_message)<br/>client_proof = client_key XOR client_signature<br/>zeroize: password, salted_pw, client_key
     end
 
     C->>S: client_proof { bytes(32) }
@@ -52,10 +61,11 @@ sequenceDiagram
     end
 
     rect rgb(220, 255, 220)
-    Note over C: Verify (mutual auth, любой fail → disconnect):<br/>1. ConstantTimeEq(HMAC(server_key, auth_message), server_signature)<br/>2. SHA256(server_pub_key) == pinned_hash (или TOFU save)<br/>3. Ed25519::verify_strict(server_pub_key, identity_input, identity_sig)<br/>4. Если rotation_in_progress present → §6.5 handling
+    Note over C: After client_proof, verify server_signature; require<br/>auth_ok.server_pub_key == challenge.server_pub_key; verify_strict(identity_sig)<br/>Publish TOFU pin only after final identity verification
     end
 
     Note over C,S: Active session — все запросы { sid, req } ↔ { rid, res }
+    end
 ```
 
 ## Ключевые свойства
@@ -65,7 +75,8 @@ sequenceDiagram
 - **All three crypto operations always computed** (шаг 9) — устраняет timing oracle
 - **Latency padding** на negative path — устраняет real/fake distinguisher на microsecond уровне
 - **Reset on success** — auth_failures очищается для (subnet, user_hash)
-- **Mutual auth** — обе стороны верифицируют (SCRAM proof + Ed25519 identity + pin)
+- **Identity and downgrade gate** — server accepts only handshake v2; a v1 hello is rejected before user lookup or Argon2id, then closed after `auth_init` without application bytes. The client validates challenge signature and KDF bounds before Argon2id; a configured pin or anchored chain is checked when present. TOFU pin capture waits until final identity verification.
+- **Argon2id** — runs only after successful challenge identity verification; then client sends proof
 
 ## Edge cases
 
