@@ -29,7 +29,7 @@ use shamir_connect::server::dispatch::{
     dispatch_request_view, DispatchOutcome, HandlerFuture, RequestHandler,
 };
 use shamir_connect::server::handshake::{
-    AuthInitView, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
+    AuthInitView, IdentitySnapshot, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
 };
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 use shamir_connect::server::user_record::UserRecord;
@@ -192,7 +192,11 @@ async fn echo_full_pipeline_with_session_and_invalidation() {
         proof_arr.copy_from_slice(&proof_msg.client_proof);
 
         let ok = match hs
-            .verify_proof(&proof_arr, &server_identity, SESSION_MAX_AGE_NS)
+            .verify_proof(
+                &proof_arr,
+                &IdentitySnapshot::single((*server_identity).clone()),
+                SESSION_MAX_AGE_NS,
+            )
             .unwrap()
         {
             ProofOutcome::Accepted(ok) => *ok,

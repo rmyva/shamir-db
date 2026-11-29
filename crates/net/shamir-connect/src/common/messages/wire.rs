@@ -156,6 +156,26 @@ impl ChallengeRotationWire {
         rmp_serde::to_vec(self).map_err(|_| crate::common::error::Error::ChallengeLayout)
     }
 
+    /// Encode as a MessagePack bin holding the inner three-element array.
+    pub fn encode_bin(&self) -> crate::common::error::Result<Vec<u8>> {
+        let inner = self.encode()?;
+        rmp_serde::to_vec(&serde_bytes::Bytes::new(&inner))
+            .map_err(|_| crate::common::error::Error::ChallengeLayout)
+    }
+
+    /// Decode bin-wrapped challenge rotation payload.
+    pub fn decode_bin(bytes: &[u8]) -> crate::common::error::Result<Self> {
+        if !matches!(bytes.first(), Some(0xc4..=0xc6)) {
+            return Err(crate::common::error::Error::ChallengeLayout);
+        }
+        let inner: serde_bytes::ByteBuf = rmp_serde::from_slice(bytes)
+            .map_err(|_| crate::common::error::Error::ChallengeLayout)?;
+        if inner.is_empty() {
+            return Err(crate::common::error::Error::ChallengeLayout);
+        }
+        Self::decode(&inner)
+    }
+
     /// Decode only the exact marker-level positional wire layout.
     pub fn decode(bytes: &[u8]) -> crate::common::error::Result<Self> {
         fn byte(input: &[u8], pos: &mut usize) -> Option<u8> {

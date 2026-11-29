@@ -574,9 +574,6 @@ impl ServerLauncher {
                 .map_err(|e| BootError::ServerMeta(e.to_string()))?,
         );
         tracing::info!(pin = %hex::encode(shamir_connect::common::crypto::sha256(&identity.current_pub())), "server Ed25519 identity SHA-256 pin");
-        let identity_seed = meta
-            .current_identity_seed()
-            .map_err(|e| BootError::ServerMeta(e.to_string()))?;
         let secrets = Arc::new(
             meta.server_secrets()
                 .map_err(|e| BootError::ServerMeta(e.to_string()))?,
@@ -613,7 +610,6 @@ impl ServerLauncher {
             &ListenerEnv {
                 config: &config,
                 identity: &identity,
-                identity_seed,
                 secrets: &secrets,
                 kdf: kdf_for_bootstrap,
                 session_store: &session_store,

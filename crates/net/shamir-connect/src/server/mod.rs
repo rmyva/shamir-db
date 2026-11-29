@@ -30,7 +30,8 @@ pub use state::admission::{Admission, AdmitReject, SessionRequestSlot, Sid, ACTI
 
 pub use config::{ListenerPolicy, ServerSecrets};
 pub use handshake::{
-    AuthInitView, AuthOkView, ChallengeView, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
+    AuthInitView, AuthOkView, ChallengeView, IdentitySnapshot, ProofOutcome, ServerHandshake,
+    SESSION_MAX_AGE_NS,
 };
 pub use ticket::{
     check_anti_downgrade, decrypt_ticket, encrypt_ticket, validate_ticket_enums, TicketPlain,

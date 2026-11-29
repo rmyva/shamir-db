@@ -302,7 +302,6 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
     })
     .expect("message");
     let proof = build_client_proof(&keys.client_key, &keys.stored_key, &message);
-    let current = Ed25519Keypair::from_seed(&[2; 32]);
     let old = Ed25519Keypair::from_seed(&[1; 32]);
     let now = UnixNanos::now().as_u64();
     let outside = ServerIdentityState::from_material(&[2; 32], Some(&[1; 32]), Some(now), 1);
@@ -313,14 +312,14 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
         1,
     );
     let view = match handshake
-        .verify_proof(&proof, &current, ns::DAY)
+        .verify_proof(&proof, &identity_state.snapshot(), ns::DAY)
         .expect("proof")
     {
         ProofOutcome::Accepted(view) => *view,
         ProofOutcome::Rejected => panic!("valid test proof rejected"),
     };
     assert!(handshake
-        .rotation_in_progress_payload(&view, &outside)
+        .rotation_in_progress_payload(&view, &outside.snapshot())
         .expect("outside")
         .is_none());
     let mismatched = ServerIdentityState::from_material(
@@ -330,11 +329,11 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
         1,
     );
     assert!(handshake
-        .rotation_in_progress_payload(&view, &mismatched)
+        .rotation_in_progress_payload(&view, &mismatched.snapshot())
         .expect("mismatch")
         .is_none());
     let payload = handshake
-        .rotation_in_progress_payload(&view, &identity_state)
+        .rotation_in_progress_payload(&view, &identity_state.snapshot())
         .expect("active")
         .expect("payload");
     let input = build_identity_input(

@@ -28,11 +28,7 @@ use thiserror::Error;
 /// slice. To support multiple in parallel (during a transition), include
 /// both — the per-version branching is the responsibility of the
 /// connection orchestration code that consumes `init.version`.
-pub const SUPPORTED_HANDSHAKE_PROTO_VERSIONS: &[u8] = &[
-    // v1: current version, matches `shamir_connect::common::types::ProtocolVersion::V1`.
-    1,
-];
-
+pub const SUPPORTED_HANDSHAKE_PROTO_VERSIONS: &[u8] = &[1, 2];
 /// The handshake protocol version the server prefers to negotiate.
 /// (Today: identical to the only entry of [`SUPPORTED_HANDSHAKE_PROTO_VERSIONS`].)
 pub const CURRENT_HANDSHAKE_PROTO_VERSION: u8 = 1;

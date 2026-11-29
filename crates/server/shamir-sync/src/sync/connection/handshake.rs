@@ -190,6 +190,9 @@ async fn run_handshake<F: Framer>(
         Ok(b) => b,
         Err(_) => return Err(HandshakeError::Policy),
     };
+    let snapshot = ctx
+        .identity
+        .snapshot_at(now_unix_nanos(ctx).map_err(|_| HandshakeError::BadProof { backoff_ms: 0 })?);
 
     // 2. Lockout pre-check (silent reject — same wire as auth_failed).
     // RV-SERVER-17329FC9: `mut` — re-captured after the awaited proof read
@@ -262,18 +265,33 @@ async fn run_handshake<F: Framer>(
     let budget = handshake_budget(hs.effective_kdf_params().time);
     tokio::time::timeout(budget, async {
     // 4. Send challenge.
-    let ch = hs.challenge();
-    let bytes = match rmp_serde::to_vec(&wire::Challenge {
-        salt: ch.salt.to_vec(),
-        memory_kb: ch.kdf_params.memory_kb,
-        time: ch.kdf_params.time,
-        parallelism: ch.kdf_params.parallelism,
-        argon2_version: ch.kdf_params.argon2_version,
-        server_nonce: ch.server_nonce.to_vec(),
-    }) {
-        Ok(b) => b,
-        Err(_) => return Err(HandshakeError::Decode),
+    let ch = if init.version == 2 {
+        hs.challenge_signed(&snapshot).map_err(|_| HandshakeError::Io)?
+    } else {
+        hs.challenge()
     };
+    let bytes = if init.version == 1 {
+        rmp_serde::to_vec(&wire::Challenge {
+            salt: ch.salt.to_vec(), memory_kb: ch.kdf_params.memory_kb,
+            time: ch.kdf_params.time, parallelism: ch.kdf_params.parallelism,
+            argon2_version: ch.kdf_params.argon2_version, server_nonce: ch.server_nonce.to_vec(),
+        })
+    } else {
+        rmp_serde::to_vec(&wire::ChallengeV2 {
+            salt: ch.salt.to_vec(), memory_kb: ch.kdf_params.memory_kb,
+            time: ch.kdf_params.time, parallelism: ch.kdf_params.parallelism,
+            argon2_version: ch.kdf_params.argon2_version, server_nonce: ch.server_nonce.to_vec(),
+            server_pub_key: ch.server_pub_key.ok_or(HandshakeError::Io)?.to_vec(),
+            challenge_sig: ch.challenge_sig.ok_or(HandshakeError::Io)?.to_vec(),
+            challenge_rotation: ch.challenge_rotation.map(|payload| {
+                shamir_connect::common::wire::ChallengeRotationWire {
+                    previous_pub: payload.previous_pub.to_vec(),
+                    transition_until_ns: payload.transition_until_ns,
+                    rotation_proof: payload.rotation_proof.to_vec(),
+                }.encode().expect("validated challenge rotation payload")
+            }).unwrap_or_default(),
+        })
+    }.map_err(|_| HandshakeError::Decode)?;
     if framer
         .write_frame_into(&bytes, write_scratch)
         .await
@@ -309,48 +327,7 @@ async fn run_handshake<F: Framer>(
     let mut proof = [0u8; 32];
     proof.copy_from_slice(&proof_msg.client_proof);
 
-    // 6. Verify the proof. NB: the proof-verify path runs NO Argon2id —
-    // only FakeBlob HKDF + HMAC + Ed25519 sign (all µs-cheap). It is
-    // therefore NOT gated by the Argon2 KDF semaphore. The previous code
-    // took a non-blocking `try_acquire` here and REJECTED on contention,
-    // which dropped legitimate concurrent logins the moment more than
-    // `argon2_concurrent_max` clients reached verify at once — an
-    // availability bug surfacing as `authentication_failed`/early-eof, not
-    // real DoS protection (the verify does no expensive work). Burst is
-    // already bounded by the global connection cap (`conn_limiter`) and the
-    // per-subnet `auth_init` rate limit. `ctx.argon2_sem` stays reserved
-    // for gating genuine server-side Argon2id (e.g. user-creation key
-    // derivation), which this path does not perform. Identity keypair lives behind ServerIdentityState.
-    // We need a concrete Ed25519Keypair to pass; ServerIdentityState owns
-    // the keypair internally. For this v1 we use sign_with_current via
-    // build_identity_input duplicate path — but verify_proof needs a
-    // keypair ref. We work around via ServerIdentityState::sign_with_current
-    // by NOT calling verify_proof directly.
-    //
-    // Cleaner: shamir-connect's `verify_proof` accepts &Ed25519Keypair.
-    // ServerIdentityState exposes `sign_with_current` but not the keypair
-    // directly. To bridge, we need a way; for v1 we use the existing API
-    // by holding the keypair in ConnectionContext directly. To avoid
-    // refactoring shamir-connect, the cleanest path is to keep an
-    // Arc<Ed25519Keypair> alongside the ServerIdentityState, OR to do
-    // the verify ourselves. For now: hold keypair in ctx as an extra
-    // field. (See ConnectionContext doc.)
-    //
-    // For this implementation we'll keep things simple: after-handshake
-    // identity_sig is generated INSIDE verify_proof from the keypair
-    // we pass. But we don't have direct keypair access from
-    // ServerIdentityState. So we bypass by using a workaround: extract
-    // current pub key and sign manually using sign_with_current.
-    //
-    // Cleanest minimal fix: add an extra field to ConnectionContext —
-    // `pub identity_keypair: Arc<Ed25519Keypair>` set up at boot
-    // alongside ServerIdentityState. This duplicates the keypair
-    // reference but is simplest.
-    let outcome = match hs.verify_proof(
-        &proof,
-        ctx.identity_keypair_for_verify(),
-        SESSION_MAX_AGE_NS,
-    ) {
+    let outcome = match hs.verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS) {
         Ok(o) => o,
         // Internal verify error (crypto failure, not an attacker's wrong
         // guess) — surface as a generic auth failure with no per-pair
@@ -650,7 +627,7 @@ async fn run_handshake<F: Framer>(
             ctx.transport_kind.as_u8(),
             binding_mode.as_u8(),
             exporter,
-            ctx.identity.current_version(),
+            snapshot.key_version,
             now_ns,
             RESUMPTION_TICKET_TTL_NS,
         ) {
@@ -666,7 +643,7 @@ async fn run_handshake<F: Framer>(
             }
         };
 
-    let (rotation_hint, kdf_hint) = auth_ok_hints(&hs, &auth_ok, &ctx.identity, kdf);
+    let (rotation_hint, kdf_hint) = auth_ok_hints(&hs, &auth_ok, &snapshot, kdf);
     let bytes = match rmp_serde::to_vec(&wire::AuthOk {
         server_signature: auth_ok.server_signature.to_vec(),
         server_pub_key: auth_ok.server_pub_key.to_vec(),

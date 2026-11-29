@@ -10,8 +10,8 @@ use shamir_connect::common::scram::DerivedKeys;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::{
-    AuthInitView, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets, UserRecord,
-    SESSION_MAX_AGE_NS,
+    AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets,
+    UserRecord, SESSION_MAX_AGE_NS,
 };
 use shamir_connect::Error;
 
@@ -98,7 +98,11 @@ fn round_trip_tofu(
         .unwrap();
 
     let outcome = server
-        .verify_proof(&proof, identity_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(identity_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => *ok,

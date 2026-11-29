@@ -4,20 +4,19 @@ use crate::version::{
 };
 
 #[test]
-fn handshake_v1_accepted() {
+fn handshake_v1_and_v2_accepted() {
     assert!(check_handshake_proto(1).is_ok());
+    assert!(check_handshake_proto(2).is_ok());
 }
 
 #[test]
-fn handshake_v0_or_future_rejected() {
-    assert!(matches!(
-        check_handshake_proto(0),
-        Err(VersionError::UnsupportedHandshake { requested: 0, .. })
-    ));
-    assert!(matches!(
-        check_handshake_proto(99),
-        Err(VersionError::UnsupportedHandshake { requested: 99, .. })
-    ));
+fn handshake_v0_and_future_rejected() {
+    for requested in [0, 3, 99] {
+        assert!(matches!(
+            check_handshake_proto(requested),
+            Err(VersionError::UnsupportedHandshake { requested: actual, .. }) if actual == requested
+        ));
+    }
 }
 
 #[test]

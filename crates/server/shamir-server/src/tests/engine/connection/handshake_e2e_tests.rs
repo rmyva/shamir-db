@@ -87,7 +87,6 @@ fn handshake_ctx_with_users(
     let kdf = test_kdf();
     let seed = [0x11u8; 32];
     let identity = ServerIdentityState::from_material(&seed, None, None, 1);
-    let keypair = Ed25519Keypair::from_seed(&seed);
     let secrets = Arc::new(ServerSecrets {
         server_secret: [0x22u8; 32],
         lockout_secret: [0x33u8; 32],
@@ -141,7 +140,6 @@ fn handshake_ctx_with_users(
 
     crate::connection::ConnectionContext::new(
         Arc::new(identity),
-        keypair,
         secrets,
         kdf,
         Arc::new(SessionStore::new()),

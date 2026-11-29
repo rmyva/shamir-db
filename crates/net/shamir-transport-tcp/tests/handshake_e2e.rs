@@ -21,7 +21,9 @@ use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::config::{ListenerPolicy, ServerSecrets};
 use shamir_connect::server::handshake::SESSION_MAX_AGE_NS;
-use shamir_connect::server::handshake::{AuthInitView, ProofOutcome, ServerHandshake};
+use shamir_connect::server::handshake::{
+    AuthInitView, IdentitySnapshot, ProofOutcome, ServerHandshake,
+};
 use shamir_connect::server::user_record::UserRecord;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -140,7 +142,11 @@ async fn full_handshake_over_tcp_tls() {
 
         // 5) Verify and respond auth_ok / fail
         match hs
-            .verify_proof(&proof_arr, &server_identity, SESSION_MAX_AGE_NS)
+            .verify_proof(
+                &proof_arr,
+                &IdentitySnapshot::single((*server_identity).clone()),
+                SESSION_MAX_AGE_NS,
+            )
             .unwrap()
         {
             ProofOutcome::Accepted(ok) => {

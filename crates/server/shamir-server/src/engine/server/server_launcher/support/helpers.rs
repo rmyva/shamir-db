@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
+use shamir_connect::common::crypto::sha256;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -135,14 +135,10 @@ pub(super) fn browser_origin_policy_from(
     BrowserOriginPolicy::try_allow(allowlist.iter().cloned()).map_err(BootError::Bind)
 }
 
-/// Build a per-listener `ConnectionContext`. Each listener gets its own
-/// `Ed25519Keypair` reconstructed from the same identity seed — this is a
-/// workaround for shamir-connect's `verify_proof` API requiring
-/// `&Ed25519Keypair` while `ServerIdentityState` doesn't expose the keypair.
+/// Build a per-listener `ConnectionContext` from the shared identity state.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_ctx(
     identity: &Arc<shamir_connect::server::rotation::ServerIdentityState>,
-    identity_seed: [u8; 32],
     secrets: &Arc<ServerSecrets>,
     kdf: KdfParams,
     session_store: &Arc<SessionStore>,
@@ -160,12 +156,10 @@ pub(super) fn build_ctx(
     meta: &Arc<ServerMetaStore>,
     tasks: ConnTasks,
 ) -> Arc<ConnectionContext> {
-    let identity_keypair = Ed25519Keypair::from_seed(&identity_seed);
     let max_in_flight = shamir_tunables::instance_defaults::CONN_MAX_IN_FLIGHT;
     let idle_timeout = shamir_tunables::instance_defaults::CONN_IDLE_TIMEOUT;
     ConnectionContext::new(
         identity.clone(),
-        identity_keypair,
         secrets.clone(),
         kdf,
         session_store.clone(),

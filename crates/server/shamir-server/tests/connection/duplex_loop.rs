@@ -103,7 +103,6 @@ fn make_ctx_with_session_and_idle_timeout(
 
     let seed = [0x11u8; 32];
     let identity = ServerIdentityState::from_material(&seed, None, None, 1);
-    let keypair = shamir_connect::common::crypto::Ed25519Keypair::from_seed(&seed);
 
     let secrets = Arc::new(ServerSecrets {
         server_secret: [0x22u8; 32],
@@ -160,7 +159,6 @@ fn make_ctx_with_session_and_idle_timeout(
     let counters = Arc::new(shamir_connect::server::resume::InMemoryConsumedCounters::new());
     let ctx = shamir_server::connection::ConnectionContext::new(
         Arc::new(identity),
-        keypair,
         secrets,
         kdf,
         session_store,

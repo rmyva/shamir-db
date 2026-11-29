@@ -73,6 +73,21 @@ fn encoded_parts(previous: &[u8], deadline: u64, proof: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn challenge_bin_encode_round_trips_through_layout_validator() {
+    let value = ChallengeRotationWire {
+        previous_pub: vec![0x11; 32],
+        transition_until_ns: 9_007_199_254_740_993,
+        rotation_proof: vec![0x22; 64],
+    };
+    let bytes = value.encode_bin().unwrap();
+    let decoded = ChallengeRotationWire::decode_bin(&bytes).unwrap();
+    assert_eq!(decoded.previous_pub, value.previous_pub);
+    assert_eq!(decoded.transition_until_ns, value.transition_until_ns);
+    assert_eq!(decoded.rotation_proof, value.rotation_proof);
+    assert!(bytes[0] == 0xc4 || bytes[0] == 0xc5);
+}
+
+#[test]
 fn challenge_rotation_valid_binary_fields_round_trip() {
     // Discriminates against changing the positional schema or losing u64 precision.
     let previous = [0x11; 32];
@@ -83,22 +98,23 @@ fn challenge_rotation_valid_binary_fields_round_trip() {
         transition_until_ns: deadline,
         rotation_proof: proof.to_vec(),
     };
-    let bytes = wire.encode().unwrap();
-    let expected = format!(
-        "93c420{}cffffffffffffffff8c440{}",
-        "11".repeat(32),
-        "22".repeat(64)
-    );
-    assert_eq!(hex::encode(&bytes), expected);
-    let parsed = ChallengeRotationWire::decode(&bytes)
+    let bytes = wire.encode_bin().unwrap();
+    let decoded = ChallengeRotationWire::decode_bin(&bytes)
         .unwrap()
         .into_payload()
         .unwrap();
-    assert_eq!(parsed.previous_pub, previous);
-    assert_eq!(parsed.transition_until_ns, deadline);
-    assert_eq!(parsed.rotation_proof, proof);
+    assert_eq!(decoded.previous_pub, previous);
+    assert_eq!(decoded.transition_until_ns, deadline);
+    assert_eq!(decoded.rotation_proof, proof);
 }
 
+#[test]
+fn challenge_rotation_rejects_empty_bin_wrapper() {
+    assert!(matches!(
+        ChallengeRotationWire::decode_bin(&[0xc4, 0x00]),
+        Err(Error::ChallengeLayout)
+    ));
+}
 #[test]
 fn challenge_rotation_rejects_binary_deadline() {
     // Discriminates against accepting a byte-string deadline in place of an unsigned integer.

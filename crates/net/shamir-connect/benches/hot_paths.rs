@@ -62,7 +62,7 @@ use shamir_connect::server::dispatch::{
     dispatch_request, dispatch_request_view, DispatchOutcome, HandlerFuture, RequestHandler,
 };
 use shamir_connect::server::handshake::{
-    AuthInitView, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
+    AuthInitView, IdentitySnapshot, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
 };
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 use shamir_connect::server::ticket::{decrypt_ticket, encrypt_ticket, TicketPlain, TicketWire};
@@ -737,7 +737,11 @@ fn main() {
                     )
                     .unwrap();
                     let outcome = hs
-                        .verify_proof(&client_proof, &identity, SESSION_MAX_AGE_NS)
+                        .verify_proof(
+                            &client_proof,
+                            &IdentitySnapshot::single((*identity).clone()),
+                            SESSION_MAX_AGE_NS,
+                        )
                         .unwrap();
                     black_box(outcome);
                 }
@@ -767,7 +771,11 @@ fn main() {
                     )
                     .unwrap();
                     let outcome = hs
-                        .verify_proof(&client_proof, &identity, SESSION_MAX_AGE_NS)
+                        .verify_proof(
+                            &client_proof,
+                            &IdentitySnapshot::single((*identity).clone()),
+                            SESSION_MAX_AGE_NS,
+                        )
                         .unwrap();
                     matches!(outcome, ProofOutcome::Rejected)
                         .then_some(())

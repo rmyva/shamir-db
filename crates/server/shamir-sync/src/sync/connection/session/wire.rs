@@ -28,6 +28,24 @@ pub struct Challenge {
     pub server_nonce: Vec<u8>,
 }
 
+#[derive(Serialize)]
+pub struct ChallengeV2 {
+    #[serde(with = "serde_bytes")]
+    pub salt: Vec<u8>,
+    pub memory_kb: u32,
+    pub time: u32,
+    pub parallelism: u32,
+    pub argon2_version: u8,
+    #[serde(with = "serde_bytes")]
+    pub server_nonce: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub server_pub_key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub challenge_sig: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub challenge_rotation: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ClientProof {
     #[serde(with = "serde_bytes")]

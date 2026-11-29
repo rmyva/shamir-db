@@ -6,6 +6,70 @@ use crate::common::crypto::with_entropy_failure;
 use crate::server::rotation::ServerIdentityState;
 use std::sync::Arc;
 use std::sync::Barrier;
+#[test]
+fn ticket_issued_from_hello_snapshot_is_rejected_after_rotation_finalizes() {
+    let state = ServerIdentityState::fresh();
+    let hello_time_ns = 1_000;
+    let snapshot = state.snapshot_at(hello_time_ns);
+    let cfg = crate::server::resume::ResumeConfig::new([0x33; 32], None, false, false);
+    let (encoded, _) = crate::server::resume::issue_initial_ticket(
+        cfg.ticket_key(),
+        [0x44; 16],
+        "snapshot-user".into(),
+        crate::common::types::BindingMode::TlsExporter.as_u8(),
+        crate::common::types::BindingMode::TlsExporter.as_u8(),
+        [0x55; 32],
+        snapshot.key_version,
+        hello_time_ns,
+        crate::common::time::ns::HOUR,
+    )
+    .expect("issue ticket from hello snapshot");
+    let wire = crate::server::ticket::TicketWire::from_bytes(&encoded).expect("ticket wire");
+    let decoded = crate::server::ticket::decrypt_ticket(cfg.ticket_key(), None, &wire)
+        .expect("decode initial ticket");
+    assert_eq!(decoded.identity_key_version, snapshot.key_version);
+
+    let outcome = state.rotate(2_000).expect("rotate identity");
+    let overlap_end = 2_000 + crate::server::rotation::ROTATION_OVERLAP_NS;
+    assert!(
+        state.try_finalize(overlap_end),
+        "finalize identity rotation"
+    );
+    assert_eq!(state.current_version(), outcome.new_version);
+    assert!(
+        !state.is_ticket_version_acceptable(decoded.identity_key_version),
+        "ticket issued from the old hello snapshot must be rejected after finalization"
+    );
+}
+
+#[test]
+fn rotation_and_rehydrated_proofs_verify_and_finalization_clears_them() {
+    let state = ServerIdentityState::from_material(&[1; 32], Some(&[2; 32]), Some(50), 1);
+    let snapshot = state.snapshot_at(49);
+    assert!(snapshot.rotation_active);
+    assert_eq!(snapshot.transition_until_ns, Some(50));
+    let expired_snapshot = state.snapshot_at(50);
+    assert!(!expired_snapshot.rotation_active);
+    let previous = snapshot.previous_signer.as_ref().unwrap().public_bytes();
+    let current = snapshot.current_signer.public_bytes();
+    let until = snapshot.transition_until_ns.unwrap();
+    let input = crate::common::rotation::build_rotation_proof_input(&previous, &current, until);
+    let proof = snapshot.rotation_proof.unwrap();
+    assert!(crate::common::crypto::ed25519_verify_strict(
+        &previous, &input, &proof
+    ));
+
+    let restored = ServerIdentityState::from_material(&[1; 32], Some(&[2; 32]), Some(until), 1);
+    let restored_snapshot = restored.snapshot_at(49);
+    assert_eq!(restored_snapshot.rotation_proof, Some(proof));
+    assert!(crate::common::crypto::ed25519_verify_strict(
+        &previous,
+        &input,
+        &restored_snapshot.rotation_proof.unwrap()
+    ));
+    assert!(restored.try_finalize(until));
+    assert!(restored.snapshot_at(until).rotation_proof.is_none());
+}
 
 /// N concurrent `rotate` calls at the same instant: exactly one may win.
 /// The pre-fix code was a load-clone-check-store sequence — two threads that

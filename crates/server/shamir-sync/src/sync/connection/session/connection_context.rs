@@ -29,9 +29,6 @@ use crate::user_directory::FjallUserDirectory;
 /// Live shared state passed into [`handle_connection`].
 pub struct ConnectionContext {
     pub identity: Arc<ServerIdentityState>,
-    /// Mirror of the identity keypair (constructed from same seed as
-    /// `identity` at boot). `verify_proof` requires `&Ed25519Keypair`.
-    pub(crate) identity_keypair_inner: shamir_connect::common::crypto::Ed25519Keypair,
     pub secrets: Arc<ServerSecrets>,
     pub kdf_defaults: KdfParams,
     pub session_store: Arc<SessionStore>,
@@ -80,26 +77,10 @@ pub struct ConnectionContext {
 }
 
 impl ConnectionContext {
-    /// Borrow the current Ed25519 keypair for `verify_proof`. Wrapped here
-    /// so the call site can stay short and the shamir-connect API stays
-    /// keypair-based.
-    pub(crate) fn identity_keypair_for_verify(
-        &self,
-    ) -> &shamir_connect::common::crypto::Ed25519Keypair {
-        // ServerIdentityState exposes sign_with_current but not the
-        // raw keypair. For this binding we shadow-copy the keypair into
-        // ConnectionContext during boot (main.rs constructs both from
-        // the same seed). See the field below.
-        &self.identity_keypair_inner
-    }
-
-    /// Build a ConnectionContext from its fields plus an explicit keypair
-    /// reference. The keypair MUST share its seed with `identity` — the
-    /// boot path enforces this.
+    /// Build a ConnectionContext from its listener-wide shared state.
     #[allow(clippy::too_many_arguments)]
     pub fn new<M: BootstrapMeta + 'static>(
         identity: Arc<ServerIdentityState>,
-        identity_keypair: shamir_connect::common::crypto::Ed25519Keypair,
         secrets: Arc<ServerSecrets>,
         kdf_defaults: KdfParams,
         session_store: Arc<SessionStore>,
@@ -122,7 +103,6 @@ impl ConnectionContext {
     ) -> Arc<Self> {
         Arc::new(Self {
             identity,
-            identity_keypair_inner: identity_keypair,
             secrets,
             kdf_defaults,
             session_store,

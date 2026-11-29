@@ -30,6 +30,7 @@ struct ServerIdentityInner {
     /// rotation overlap window the server can reject pre-rotation tickets
     /// (spec §5.7 NORMATIVE / diagram 12).
     current_version: u64,
+    rotation_proof: Option<[u8; 64]>,
 }
 
 impl ServerIdentityState {
@@ -47,6 +48,7 @@ impl ServerIdentityState {
                 previous: None,
                 rotation_until_ns: None,
                 current_version: 0,
+                rotation_proof: None,
             }),
         }
     }
@@ -61,18 +63,45 @@ impl ServerIdentityState {
         rotation_until_ns: Option<u64>,
         current_version: u64,
     ) -> Self {
+        let current = Ed25519Keypair::from_seed(current_seed);
+        let previous = previous_seed.map(Ed25519Keypair::from_seed);
+        let rotation_proof = prepared_rotation_proof(&previous, &current, rotation_until_ns);
         Self {
             inner: ArcSwap::from_pointee(ServerIdentityInner {
-                current: Ed25519Keypair::from_seed(current_seed),
-                previous: previous_seed.map(Ed25519Keypair::from_seed),
+                current,
+                previous,
                 rotation_until_ns,
                 current_version,
+                rotation_proof,
             }),
         }
     }
 
-    /// Current identity-key version.
+    /// Capture the currently published identity state using the current system clock.
     ///
+    /// This is public so external crates such as `shamir-sync` can capture one
+    /// consistent snapshot for a handshake.
+    pub fn snapshot(&self) -> crate::server::handshake::IdentitySnapshot {
+        let now_ns = crate::common::time::UnixNanos::try_now()
+            .expect("valid system clock")
+            .as_u64();
+        self.snapshot_at(now_ns)
+    }
+
+    /// Capture one published identity state at the hello's clock sample.
+    pub fn snapshot_at(&self, now_ns: u64) -> crate::server::handshake::IdentitySnapshot {
+        let inner = self.inner.load();
+        crate::server::handshake::IdentitySnapshot {
+            current_signer: inner.current.clone(),
+            previous_signer: inner.previous.clone(),
+            transition_until_ns: inner.rotation_until_ns,
+            rotation_proof: inner.rotation_proof,
+            key_version: inner.current_version,
+            rotation_active: inner.rotation_until_ns.is_some_and(|until| until > now_ns),
+        }
+    }
+
+    /// Current identity-key version.
     pub fn current_version(&self) -> u64 {
         self.inner.load().current_version
     }
@@ -181,6 +210,10 @@ impl ServerIdentityState {
             let new_pub = new_keypair.public_bytes();
             let transition_until_ns = now_ns.saturating_add(ROTATION_OVERLAP_NS);
             let new_version = current.current_version.saturating_add(1);
+            let rotation_proof = {
+                let input = build_rotation_proof_input(&old_pub, &new_pub, transition_until_ns);
+                current.current.sign(&input)
+            };
             outcome = Some(RotationOutcome {
                 old_pub,
                 new_pub,
@@ -192,6 +225,7 @@ impl ServerIdentityState {
                 previous: Some(current.current.clone()),
                 rotation_until_ns: Some(transition_until_ns),
                 current_version: new_version,
+                rotation_proof: Some(rotation_proof),
             })
         });
         if outcome.is_none() {
@@ -216,6 +250,7 @@ impl ServerIdentityState {
                         previous: None,
                         rotation_until_ns: None,
                         current_version: current.current_version,
+                        rotation_proof: None,
                     })
                 }
                 _ => {
@@ -226,6 +261,21 @@ impl ServerIdentityState {
         );
         finalized
     }
+}
+
+fn prepared_rotation_proof(
+    previous: &Option<Ed25519Keypair>,
+    current: &Ed25519Keypair,
+    transition_until_ns: Option<u64>,
+) -> Option<[u8; 64]> {
+    let (previous, until) = (previous.as_ref()?, transition_until_ns?);
+    let previous_pub = previous.public_bytes();
+    let current_pub = current.public_bytes();
+    Some(previous.sign(&build_rotation_proof_input(
+        &previous_pub,
+        &current_pub,
+        until,
+    )))
 }
 
 /// Result of a successful [`ServerIdentityState::rotate`] call.

@@ -70,7 +70,6 @@ const SESSION_ID: [u8; 32] = [0xABu8; 32];
 
 /// Build a minimal `ConnectionContext` with `max_in_flight`.
 fn make_ctx(max_in_flight: usize) -> Arc<ConnectionContext> {
-    use shamir_connect::common::crypto::Ed25519Keypair;
     use shamir_connect::common::kdf_params::KdfParams;
     use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
     use shamir_connect::server::audit_chain::{
@@ -90,7 +89,6 @@ fn make_ctx(max_in_flight: usize) -> Arc<ConnectionContext> {
     };
     let seed = [0x11u8; 32];
     let identity = ServerIdentityState::from_material(&seed, None, None, 1);
-    let keypair = Ed25519Keypair::from_seed(&seed);
     let secrets = Arc::new(ServerSecrets {
         server_secret: [0x22u8; 32],
         lockout_secret: [0x33u8; 32],
@@ -135,7 +133,6 @@ fn make_ctx(max_in_flight: usize) -> Arc<ConnectionContext> {
 
     ConnectionContext::new(
         Arc::new(identity),
-        keypair,
         secrets,
         kdf,
         session_store,

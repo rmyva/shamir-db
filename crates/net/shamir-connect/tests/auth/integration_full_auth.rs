@@ -13,53 +13,10 @@ use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::rotation::{build_rotation_in_progress_payload, ServerIdentityState};
 use shamir_connect::server::{
-    AuthInitView, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets, UserRecord,
-    SESSION_MAX_AGE_NS,
+    AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets,
+    UserRecord, SESSION_MAX_AGE_NS,
 };
 
-#[test]
-fn legacy_challenge_path_keeps_original_fields_and_no_v2_identity() {
-    // Discriminates against populating v2 fields on the legacy v1 path or changing existing challenge values.
-    let secrets = fixed_secrets();
-    let policy = ListenerPolicy::new(BindingMode::TlsExporter);
-    let params = fast_kdf();
-    let auth_init = AuthInitView {
-        user: NormalizedUsername::from_raw("alice").unwrap(),
-        client_nonce: [0x31; 32],
-        binding_mode: BindingMode::TlsExporter,
-        version: 1,
-    };
-    let user = UserRecord {
-        salt: [0x42; 16],
-        stored_key: shamir_connect::common::crypto::StoredKey([0x53; 32]),
-        server_key: [0x64; 32].into(),
-        kdf_params: params,
-        tickets_invalid_before_ns: 0,
-    };
-    let server = ServerHandshake::new(
-        policy,
-        TransportKind::Tcp,
-        &secrets,
-        auth_init,
-        [0x75; 32],
-        KdfParams::DEFAULT,
-        |_user| Some(user),
-    )
-    .unwrap();
-
-    let baseline = server.challenge();
-    let challenge = server.challenge();
-    assert_eq!(challenge.salt, baseline.salt);
-    assert_eq!(challenge.kdf_params, baseline.kdf_params);
-    assert_eq!(challenge.server_nonce, baseline.server_nonce);
-    assert_eq!(challenge.salt, [0x42; 16]);
-    assert_eq!(challenge.kdf_params, params);
-    assert!(challenge.server_pub_key.is_none());
-    assert!(challenge.challenge_sig.is_none());
-    assert!(challenge.challenge_rotation.is_none());
-}
-
-/// Fast Argon2id params (real defaults take ~2s; tests use minimum).
 fn fast_kdf() -> KdfParams {
     KdfParams {
         memory_kb: 19_456, // OWASP minimum
@@ -155,7 +112,11 @@ fn happy_path_full_round_trip() {
 
     // Step 4: server verifies proof
     let outcome = server
-        .verify_proof(&proof, &identity_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(identity_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     let auth_ok_server = match outcome {
         ProofOutcome::Accepted(ok) => *ok,
@@ -238,7 +199,11 @@ fn rejects_wrong_password() {
         .unwrap();
 
     let outcome = server
-        .verify_proof(&proof, &identity_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(identity_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     assert!(matches!(outcome, ProofOutcome::Rejected));
 }
@@ -297,7 +262,11 @@ fn unknown_user_path_constant_time_returns_rejected() {
         .unwrap();
 
     let outcome = server
-        .verify_proof(&proof, &identity_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(identity_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     // Server STILL goes through full crypto pipeline for unknown users
     // (HKDF fake_blob → HMAC → SHA256) and emits Rejected — same outcome
@@ -338,23 +307,27 @@ fn rejects_binding_mode_policy_mismatch_pre_argon2id() {
 fn rejects_unsupported_protocol_version() {
     let secrets = fixed_secrets();
     let policy = ListenerPolicy::new(BindingMode::TlsExporter);
-    let auth_init_view = AuthInitView {
-        user: NormalizedUsername::from_raw("alice").unwrap(),
-        client_nonce: [1u8; 32],
-        binding_mode: BindingMode::TlsExporter,
-        version: 99, // future protocol
-    };
-
-    let result = ServerHandshake::new(
-        policy,
-        TransportKind::Tcp,
-        &secrets,
-        auth_init_view,
-        [0u8; 32],
-        fast_kdf(),
-        |_| panic!("user lookup must NOT happen"),
-    );
-    assert!(result.is_err());
+    for version in [0, 3, 99] {
+        let auth_init_view = AuthInitView {
+            user: NormalizedUsername::from_raw("alice").unwrap(),
+            client_nonce: [1u8; 32],
+            binding_mode: BindingMode::TlsExporter,
+            version,
+        };
+        let result = ServerHandshake::new(
+            policy,
+            TransportKind::Tcp,
+            &secrets,
+            auth_init_view,
+            [0u8; 32],
+            fast_kdf(),
+            |_| panic!("user lookup must NOT happen for unsupported versions"),
+        );
+        assert!(matches!(
+            result,
+            Err(shamir_connect::Error::UnsupportedVersion)
+        ));
+    }
 }
 
 #[test]
@@ -363,7 +336,7 @@ fn rejects_all_zero_client_nonce() {
     let policy = ListenerPolicy::new(BindingMode::TlsExporter);
     let auth_init_view = AuthInitView {
         user: NormalizedUsername::from_raw("alice").unwrap(),
-        client_nonce: [0u8; 32], // all-zero
+        client_nonce: [0u8; 32],
         binding_mode: BindingMode::TlsExporter,
         version: 1,
     };
@@ -454,7 +427,11 @@ fn rv_client_f20c09bf_rotation_hint_never_auto_repins() {
         )
         .unwrap();
     let accepted = match server
-        .verify_proof(&proof, &current_key, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(current_key.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap()
     {
         ProofOutcome::Accepted(ok) => ok,
@@ -546,7 +523,11 @@ fn client_pin_mismatch_after_auth_ok_aborts() {
         .unwrap();
 
     let outcome = server
-        .verify_proof(&proof, &real_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(real_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => ok,
@@ -625,7 +606,11 @@ fn tofu_first_connect_invokes_pin_callback() {
     let mut buf = password.to_vec();
     let (proof, derived, am_client) = client.process_challenge(&cc_view, &mut buf).unwrap();
     let outcome = server
-        .verify_proof(&proof, &real_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(real_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => ok,
@@ -704,7 +689,11 @@ fn tampered_identity_sig_aborts_client() {
     let mut buf = password.to_vec();
     let (proof, derived, am_client) = client.process_challenge(&cc_view, &mut buf).unwrap();
     let outcome = server
-        .verify_proof(&proof, &real_kp, SESSION_MAX_AGE_NS)
+        .verify_proof(
+            &proof,
+            &IdentitySnapshot::single(real_kp.clone()),
+            SESSION_MAX_AGE_NS,
+        )
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => ok,

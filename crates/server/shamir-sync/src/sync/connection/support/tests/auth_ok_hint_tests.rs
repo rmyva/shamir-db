@@ -233,12 +233,14 @@ fn helper_marks_weaker_stored_kdf_only() {
     let mut weaker = KdfParams::DEFAULT;
     weaker.time -= 1;
     let (handshake, view, identity) = fixture(weaker, KdfParams::DEFAULT);
-    let (rotation, kdf) = auth_ok_hints(&handshake, &view, &identity, KdfParams::DEFAULT);
+    let snapshot = identity.snapshot();
+    let (rotation, kdf) = auth_ok_hints(&handshake, &view, &snapshot, KdfParams::DEFAULT);
     assert!(rotation.is_none());
     assert_eq!(kdf, Some(true));
 
     let (handshake, view, identity) = fixture(KdfParams::DEFAULT, KdfParams::DEFAULT);
-    let (_, kdf) = auth_ok_hints(&handshake, &view, &identity, KdfParams::DEFAULT);
+    let snapshot = identity.snapshot();
+    let (_, kdf) = auth_ok_hints(&handshake, &view, &snapshot, KdfParams::DEFAULT);
     assert_eq!(kdf, None);
 }
 
@@ -248,7 +250,8 @@ fn helper_rotation_payload_verifies_during_overlap() {
     let now_ns = UnixNanos::now().as_u64();
     let old_pub = identity.current_pub();
     identity.rotate(now_ns).expect("start identity rotation");
-    view.server_pub_key = identity.current_pub();
+    let snapshot = identity.snapshot();
+    view.server_pub_key = snapshot.current_signer.public_bytes();
     let challenge = handshake.challenge();
     let auth_message = AuthMessage::build(AuthMessageInputs {
         username: &NormalizedUsername::from_raw("hints-test").expect("normalized username"),
@@ -272,7 +275,7 @@ fn helper_rotation_payload_verifies_during_overlap() {
         view.expires_at_ns,
     );
 
-    let (rotation, kdf) = auth_ok_hints(&handshake, &view, &identity, KdfParams::DEFAULT);
+    let (rotation, kdf) = auth_ok_hints(&handshake, &view, &snapshot, KdfParams::DEFAULT);
     let payload = rotation.expect("rotation hint during overlap");
     assert_eq!(payload.previous_pub, old_pub);
     let pinned_old_identity = sha256(&old_pub);
@@ -293,7 +296,8 @@ fn helper_rotation_payload_verifies_during_overlap() {
 #[test]
 fn helper_omits_rotation_hint_without_overlap_or_for_pubkey_mismatch() {
     let (handshake, view, identity) = fixture(KdfParams::DEFAULT, KdfParams::DEFAULT);
-    let (rotation, _) = auth_ok_hints(&handshake, &view, &identity, KdfParams::DEFAULT);
+    let snapshot = identity.snapshot();
+    let (rotation, _) = auth_ok_hints(&handshake, &view, &snapshot, KdfParams::DEFAULT);
     assert!(rotation.is_none());
 
     let now_ns = UnixNanos::now().as_u64();
@@ -301,7 +305,12 @@ fn helper_omits_rotation_hint_without_overlap_or_for_pubkey_mismatch() {
     let mut mismatched = view;
     mismatched.server_pub_key = [0xA5; 32];
 
-    let (rotation, _) = auth_ok_hints(&handshake, &mismatched, &identity, KdfParams::DEFAULT);
+    let (rotation, _) = auth_ok_hints(
+        &handshake,
+        &mismatched,
+        &identity.snapshot(),
+        KdfParams::DEFAULT,
+    );
     assert!(rotation.is_none());
 }
 

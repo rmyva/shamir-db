@@ -27,9 +27,7 @@ use crate::common::types::{limits, BindingMode, ProtocolVersion, TransportKind};
 use crate::common::username::NormalizedUsername;
 use crate::common::wire::ChallengeRotationPayload;
 use crate::server::config::{ListenerPolicy, ServerSecrets};
-use crate::server::rotation::{
-    build_rotation_in_progress_payload, RotationInProgressPayload, ServerIdentityState,
-};
+use crate::server::rotation::RotationInProgressPayload;
 use crate::server::user_record::UserRecord;
 
 /// Server's `auth_init` view — what arrived from the wire.
@@ -45,7 +43,7 @@ pub struct AuthInitView {
     pub version: u8,
 }
 
-/// One identity view captured for a single hello; step 2 consumes this snapshot.
+/// One identity view captured for a single hello.
 #[derive(Clone)]
 pub struct IdentitySnapshot {
     /// Currently signing identity keypair.
@@ -56,6 +54,24 @@ pub struct IdentitySnapshot {
     pub transition_until_ns: Option<u64>,
     /// Prepared proof signed by the previous signer.
     pub rotation_proof: Option<[u8; 64]>,
+    /// Identity-key version captured with the signers.
+    pub key_version: u64,
+    /// Whether the overlap was active when this snapshot was captured.
+    pub rotation_active: bool,
+}
+
+impl IdentitySnapshot {
+    /// Build a non-rotating snapshot for standalone test and library callers.
+    pub fn single(current_signer: Ed25519Keypair) -> Self {
+        Self {
+            current_signer,
+            previous_signer: None,
+            transition_until_ns: None,
+            rotation_proof: None,
+            key_version: 0,
+            rotation_active: false,
+        }
+    }
 }
 
 /// Server-side per-handshake state, built from `auth_init` + listener policy.
@@ -69,6 +85,7 @@ pub struct ServerHandshake<'a> {
     user_record: Option<UserRecord>,
     fake_blob: FakeBlob,
     auth_init: AuthInitView,
+    supported_version: ProtocolVersion,
     server_nonce: [u8; limits::SERVER_NONCE_BYTES],
     tls_exporter_or_zeros: [u8; 32],
     /// Effective KDF params surfaced to client — real user's OR server defaults.
@@ -157,13 +174,14 @@ impl<'a> ServerHandshake<'a> {
         if auth_init.binding_mode != listener_policy.binding_mode {
             return Err(Error::InvalidInput("binding_mode not in listener policy"));
         }
-        if auth_init.version != ProtocolVersion::V1.as_u8() {
+        if !matches!(auth_init.version, 1 | 2) {
             return Err(Error::UnsupportedVersion);
         }
         if auth_init.client_nonce.iter().all(|&b| b == 0) {
             return Err(Error::InvalidInput("client_nonce all-zero"));
         }
 
+        let supported_version = ProtocolVersion(auth_init.version);
         let user_record = lookup_user(&auth_init.user);
         let fake_blob = FakeBlob::derive(&secrets.server_secret, &auth_init.user)?;
 
@@ -187,6 +205,7 @@ impl<'a> ServerHandshake<'a> {
             user_record,
             fake_blob,
             auth_init,
+            supported_version,
             server_nonce,
             tls_exporter_or_zeros,
             effective_kdf,
@@ -237,15 +256,16 @@ impl<'a> ServerHandshake<'a> {
         );
         view.server_pub_key = Some(key);
         view.challenge_sig = Some(sign_identity(&snapshot.current_signer, &input));
-        if let (Some(previous), Some(until), Some(proof)) = (
+        if let (true, Some(rotation_proof), Some(previous_signer), Some(transition_until_ns)) = (
+            snapshot.rotation_active,
+            snapshot.rotation_proof,
             snapshot.previous_signer.as_ref(),
             snapshot.transition_until_ns,
-            snapshot.rotation_proof,
         ) {
             view.challenge_rotation = Some(ChallengeRotationPayload {
-                previous_pub: previous.public_bytes(),
-                transition_until_ns: until,
-                rotation_proof: proof,
+                previous_pub: previous_signer.public_bytes(),
+                transition_until_ns,
+                rotation_proof,
             });
         }
         Ok(view)
@@ -260,7 +280,7 @@ impl<'a> ServerHandshake<'a> {
     pub fn verify_proof(
         &self,
         client_proof: &ClientProof,
-        identity_keypair: &Ed25519Keypair,
+        snapshot: &IdentitySnapshot,
         session_max_age: u64,
     ) -> Result<ProofOutcome> {
         // Reconstruct `auth_message` from server-side components.
@@ -281,7 +301,7 @@ impl<'a> ServerHandshake<'a> {
         let expires_at_ns = now_ns.saturating_add(session_max_age);
 
         let identity_input = build_identity_input(
-            &identity_keypair.public_bytes(),
+            &snapshot.current_signer.public_bytes(),
             self.transport_kind,
             self.auth_init.binding_mode,
             &self.tls_exporter_or_zeros,
@@ -289,7 +309,7 @@ impl<'a> ServerHandshake<'a> {
             &session_id,
             expires_at_ns,
         );
-        let identity_sig = sign_identity(identity_keypair, &identity_input);
+        let identity_sig = sign_identity(&snapshot.current_signer, &identity_input);
 
         // Verify proof.
         let verified = verify_client_proof(client_proof, stored_key_ref, &am);
@@ -300,7 +320,7 @@ impl<'a> ServerHandshake<'a> {
         if verified && self.user_record.is_some() {
             Ok(ProofOutcome::Accepted(Box::new(AuthOkView {
                 server_signature,
-                server_pub_key: identity_keypair.public_bytes(),
+                server_pub_key: snapshot.current_signer.public_bytes(),
                 identity_sig,
                 session_id,
                 expires_at_ns,
@@ -318,10 +338,19 @@ impl<'a> ServerHandshake<'a> {
     pub fn rotation_in_progress_payload(
         &self,
         view: &AuthOkView,
-        state: &ServerIdentityState,
+        snapshot: &IdentitySnapshot,
     ) -> Result<Option<RotationInProgressPayload>> {
-        let now_ns = UnixNanos::try_now()?.as_u64();
-        if !state.rotation_in_progress(now_ns) || state.current_pub() != view.server_pub_key {
+        if snapshot.current_signer.public_bytes() != view.server_pub_key {
+            return Ok(None);
+        }
+        let (Some(previous), Some(until), Some(proof)) = (
+            snapshot.previous_signer.as_ref(),
+            snapshot.transition_until_ns,
+            snapshot.rotation_proof,
+        ) else {
+            return Ok(None);
+        };
+        if !snapshot.rotation_active {
             return Ok(None);
         }
         let auth_message = self.build_auth_message()?;
@@ -334,7 +363,17 @@ impl<'a> ServerHandshake<'a> {
             &view.session_id,
             view.expires_at_ns,
         );
-        build_rotation_in_progress_payload(state, &identity_input).map(Some)
+        Ok(Some(RotationInProgressPayload {
+            previous_pub: previous.public_bytes(),
+            identity_sig_previous: sign_identity(previous, &identity_input),
+            transition_until_ns: until,
+            rotation_proof: proof,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auth_message_for_test(&self) -> Result<Vec<u8>> {
+        Ok(self.build_auth_message()?.as_bytes().to_vec())
     }
 
     /// Build the canonical `auth_message` from accumulated handshake state.
@@ -352,7 +391,7 @@ impl<'a> ServerHandshake<'a> {
             transport_kind: self.transport_kind,
             binding_mode: self.auth_init.binding_mode,
             tls_exporter_or_zeros: &self.tls_exporter_or_zeros,
-            supported_version: ProtocolVersion::V1,
+            supported_version: self.supported_version,
         })
     }
 

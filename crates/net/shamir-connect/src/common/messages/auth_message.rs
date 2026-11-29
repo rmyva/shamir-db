@@ -20,7 +20,7 @@
 //! u8(transport_kind)
 //! u8(binding_mode)
 //! tls_exporter_or_zeros(32)
-//! u8(supported_version)      // = 1
+//! u8(supported_version)      // = accepted hello version
 //! ```
 
 use crate::common::domain_tags::AUTH_V1;
@@ -58,7 +58,7 @@ pub struct AuthMessageInputs<'a> {
     pub binding_mode: BindingMode,
     /// 32-byte TLS exporter (or zeros for binding_mode != TlsExporter).
     pub tls_exporter_or_zeros: &'a [u8; 32],
-    /// Supported protocol version (currently always v1).
+    /// Accepted handshake version.
     pub supported_version: ProtocolVersion,
 }
 

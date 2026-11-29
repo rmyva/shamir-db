@@ -7,6 +7,9 @@ mod integration_admin;
 #[path = "../lifecycle/integration_bootstrap.rs"]
 mod integration_bootstrap;
 #[cfg(all(feature = "client", feature = "server"))]
+#[path = "integration_challenge_versions.rs"]
+mod integration_challenge_versions;
+#[cfg(all(feature = "client", feature = "server"))]
 #[path = "../lifecycle/integration_changepw.rs"]
 mod integration_changepw;
 #[cfg(all(feature = "client", feature = "server"))]

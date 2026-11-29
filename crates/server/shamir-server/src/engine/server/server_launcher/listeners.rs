@@ -57,7 +57,6 @@ use super::http::{start_http_listener, LoginResources};
 pub(super) struct ListenerEnv<'a> {
     pub(super) config: &'a Config,
     pub(super) identity: &'a Arc<ServerIdentityState>,
-    pub(super) identity_seed: [u8; 32],
     pub(super) secrets: &'a Arc<ServerSecrets>,
     pub(super) kdf: KdfParams,
     pub(super) session_store: &'a Arc<SessionStore>,
@@ -99,7 +98,6 @@ impl ListenerEnv<'_> {
             Duration::from_millis(self.config.security.connection.auth_init_timeout_ms);
         build_ctx(
             self.identity,
-            self.identity_seed,
             self.secrets,
             self.kdf,
             self.session_store,

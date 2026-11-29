@@ -16,7 +16,8 @@ mod unix_tests {
     use shamir_connect::common::username::NormalizedUsername;
     use shamir_connect::server::rotation::ServerIdentityState;
     use shamir_connect::server::{
-        AuthInitView, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets, UserRecord,
+        AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake,
+        ServerSecrets, UserRecord,
     };
     use shamir_transport_ipc::IpcListener;
     use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
@@ -142,6 +143,10 @@ mod unix_tests {
                 |_| Some(record),
             )
             .expect("construct ServerHandshake");
+            let snapshot = identity_state
+                .as_ref()
+                .map(|state| state.snapshot_at(now_ns()))
+                .unwrap_or_else(|| IdentitySnapshot::single(current.clone()));
             let challenge = handshake.challenge();
             let challenge_wire = WireChallenge {
                 salt: challenge.salt.to_vec(),
@@ -187,7 +192,7 @@ mod unix_tests {
                 .expect("proof width");
             assert_eq!(proof, expected_proof);
             let ProofOutcome::Accepted(mut auth_ok) = handshake
-                .verify_proof(&proof, &current, SESSION_MAX_AGE_NS)
+                .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
                 .expect("verify SCRAM")
             else {
                 panic!("valid proof rejected");
@@ -201,9 +206,9 @@ mod unix_tests {
                 &auth_ok.session_id,
                 auth_ok.expires_at_ns,
             );
-            if let Some(state) = identity_state.as_ref() {
+            if let Some(_state) = identity_state.as_ref() {
                 let mut payload = handshake
-                    .rotation_in_progress_payload(&auth_ok, state)
+                    .rotation_in_progress_payload(&auth_ok, &snapshot)
                     .expect("build rotation payload")
                     .expect("active rotation");
                 if mode == "long-window" {

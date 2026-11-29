@@ -13,7 +13,8 @@ use shamir_connect::common::scram::{build_client_proof, DerivedKeys};
 use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::{
-    AuthInitView, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets, UserRecord,
+    AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets,
+    UserRecord,
 };
 use tokio::io::split;
 
@@ -137,7 +138,7 @@ where
     let ProofOutcome::Accepted(auth_ok) = handshake
         .verify_proof(
             &proof,
-            &Ed25519Keypair::from_seed(&[9; 32]),
+            &IdentitySnapshot::single(Ed25519Keypair::from_seed(&[9; 32])),
             SESSION_MAX_AGE_NS,
         )
         .expect("verify SCRAM")
