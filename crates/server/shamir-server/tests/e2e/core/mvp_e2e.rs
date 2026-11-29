@@ -21,6 +21,7 @@
 
 use crate::common;
 
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,19 +33,13 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::auth_message::{AuthMessage, AuthMessageInputs};
 use shamir_connect::common::crypto::sha256;
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::identity::{
-    build_challenge_identity_input, build_identity_input, verify_challenge_identity,
-    verify_identity, ChallengeIdentityTransport,
-};
 use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::scram::{build_client_proof, build_server_signature, DerivedKeys};
-use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
+use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 
-use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
+use shamir_transport_tcp::framing::{read_frame, write_frame, FrameError, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
 };
@@ -76,24 +71,6 @@ struct WireChallenge {
     argon2_version: u8,
     #[serde(with = "serde_bytes")]
     server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireChallengeV2 {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    challenge_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    challenge_rotation: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -185,152 +162,57 @@ async fn raw_v2_peer_verifies_signed_challenge_and_four_handshake_frames() {
         .await
         .expect("TLS handshake");
     let exporter = extract_tls_exporter(&tls).expect("TLS exporter");
-    let client_nonce = [0x53; 32];
-    let username = NormalizedUsername::from_raw("admin").expect("username");
+    shamir_scram_test_support::v2_scram_exchange(&mut tls, "admin", password, exporter).await;
+    let _ = tls.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_v2_auth_init_layout_is_observably_closed_without_challenge() {
+    let temp = TempDir::new().expect("tempdir");
+    let handle = common::spawn_ephemeral(&temp, b"refused version password").await;
+    let addr = handle.first_tls_exporter_addr().expect("TLS listener addr");
+    let client_cfg = make_client_config_app_authenticated(AppLayerServerAuth::exporter_bound())
+        .expect("client TLS config");
+    let connector = TlsConnector::from(client_cfg);
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tcp = TcpStream::connect(addr).await.expect("connect");
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("TLS handshake");
     let init = WireAuthInit {
-        user: username.as_str().to_owned(),
-        client_nonce: client_nonce.to_vec(),
+        user: "admin".to_owned(),
+        client_nonce: vec![0x53; 32],
         binding_mode: BindingMode::TlsExporter.as_u8(),
         version: 2,
     };
-    let mut application_frames = 0usize;
-
-    write_frame(
-        &mut tls,
-        &rmp_serde::to_vec(&init).expect("encode v2 hello"),
+    let mut invalid_layout = rmp_serde::to_vec(&init).expect("encode v2 hello");
+    assert_eq!(invalid_layout[0], 0x94, "auth_init has four array fields");
+    invalid_layout[0] = 0x95;
+    invalid_layout.push(0xc0);
+    write_frame(&mut tls, &invalid_layout)
+        .await
+        .expect("write invalid v2 auth_init layout");
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_frame(&mut tls, MAX_FRAME_SIZE_DEFAULT),
     )
     .await
-    .expect("write auth_init");
-    application_frames += 1;
-
-    let challenge_bytes = read_frame(&mut tls, MAX_FRAME_SIZE_DEFAULT)
-        .await
-        .expect("read v2 challenge");
-    application_frames += 1;
-    assert_eq!(
-        challenge_bytes.first(),
-        Some(&0x99),
-        "challenge is a fixarray of exactly nine elements"
-    );
-    let challenge: WireChallengeV2 =
-        rmp_serde::from_slice(&challenge_bytes).expect("decode exactly-nine-field challenge");
-    let salt: [u8; 16] = challenge.salt.as_slice().try_into().expect("16-byte salt");
-    let server_nonce: [u8; 32] = challenge
-        .server_nonce
-        .as_slice()
-        .try_into()
-        .expect("32-byte server nonce");
-    let server_pub_key: [u8; 32] = challenge
-        .server_pub_key
-        .as_slice()
-        .try_into()
-        .expect("32-byte server public key");
-    let challenge_sig: [u8; 64] = challenge
-        .challenge_sig
-        .as_slice()
-        .try_into()
-        .expect("64-byte challenge signature");
-    assert!(
-        challenge.challenge_rotation.is_empty(),
-        "no rotation is active"
-    );
-    let kdf_params = KdfParams {
-        memory_kb: challenge.memory_kb,
-        time: challenge.time,
-        parallelism: challenge.parallelism,
-        argon2_version: challenge.argon2_version,
-    };
-    let transport = ChallengeIdentityTransport {
-        transport_kind: TransportKind::Tcp,
-        binding_mode: BindingMode::TlsExporter,
-        tls_exporter_or_zeros: &exporter,
-    };
-    let challenge_input = build_challenge_identity_input(
-        &server_pub_key,
-        &client_nonce,
-        &server_nonce,
-        &salt,
-        kdf_params,
-        transport,
-    );
-    assert!(verify_challenge_identity(
-        &server_pub_key,
-        &challenge_input,
-        &challenge_sig
-    ));
-
-    let auth_message = AuthMessage::build(AuthMessageInputs {
-        username: &username,
-        client_nonce: &client_nonce,
-        server_nonce: &server_nonce,
-        salt: &salt,
-        kdf_params,
-        transport_kind: TransportKind::Tcp,
-        binding_mode: BindingMode::TlsExporter,
-        tls_exporter_or_zeros: &exporter,
-        supported_version: ProtocolVersion(2),
-    })
-    .expect("build v2 auth_message");
-    let derived = DerivedKeys::derive(password, &salt, &kdf_params).expect("derive SCRAM keys");
-    let proof = build_client_proof(&derived.client_key, &derived.stored_key, &auth_message);
-    let proof_bytes = rmp_serde::to_vec(&WireClientProof {
-        client_proof: proof.to_vec(),
-    })
-    .expect("encode client proof");
-    write_frame(&mut tls, &proof_bytes)
-        .await
-        .expect("write client proof");
-    application_frames += 1;
-
-    let auth_ok_bytes = read_frame(&mut tls, MAX_FRAME_SIZE_DEFAULT)
-        .await
-        .expect("read auth_ok after valid v2 proof");
-    application_frames += 1;
-    let auth_ok: WireAuthOk = rmp_serde::from_slice(&auth_ok_bytes).expect("decode auth_ok");
-    let server_signature: [u8; 32] = auth_ok
-        .server_signature
-        .as_slice()
-        .try_into()
-        .expect("32-byte server signature");
-    let auth_ok_pub_key: [u8; 32] = auth_ok
-        .server_pub_key
-        .as_slice()
-        .try_into()
-        .expect("32-byte auth_ok public key");
-    let identity_sig: [u8; 64] = auth_ok
-        .identity_sig
-        .as_slice()
-        .try_into()
-        .expect("64-byte identity signature");
-    let session_id: [u8; 32] = auth_ok
-        .session_id
-        .as_slice()
-        .try_into()
-        .expect("32-byte session id");
-    assert_eq!(
-        auth_ok_pub_key, server_pub_key,
-        "challenge/auth_ok identity continuity"
-    );
-    assert_eq!(
-        server_signature,
-        build_server_signature(&derived.server_key, &auth_message),
-        "auth_ok proves server accepted SCRAM proof"
-    );
-    let identity_input = build_identity_input(
-        &auth_ok_pub_key,
-        TransportKind::Tcp,
-        BindingMode::TlsExporter,
-        &exporter,
-        &auth_message,
-        &session_id,
-        auth_ok.expires_at_ns,
-    );
-    assert!(verify_identity(
-        &auth_ok_pub_key,
-        &identity_input,
-        &identity_sig
-    ));
-    assert_eq!(application_frames, 4, "hello, challenge, proof, auth_ok");
+    .expect("server closes invalid v2 hello promptly");
+    // Only an observable close counts: an oversized or truncated frame must fail the test.
+    match result {
+        Err(FrameError::PeerEof | FrameError::PeerClose) => {}
+        Err(FrameError::Io(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("invalid v2 hello must be closed without a challenge, got {other:?}"),
+    }
     let _ = tls.shutdown().await;
     handle.shutdown().await;
 }
@@ -384,6 +266,7 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     // Step 1 — auth_init. First-time client: TOFU mode (no pin yet,
     // `accept_new_host(true)`). The `process_auth_ok` callback delivers
     // the real Ed25519 pub-key hash, which we capture for assertion.
+    // Full SCRAM v1 path retained for the batch-pipeline MVP.
     let hs = HandshakeBuilder::new(
         username.clone(),
         TransportKind::Tcp,
@@ -395,6 +278,7 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     .expect("handshake builder");
 
     let init = hs.auth_init();
+    assert_eq!(init.version, 1, "MVP batch pipeline intentionally uses v1");
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),

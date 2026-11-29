@@ -94,6 +94,8 @@ mod unix_tests {
             let (mut reader, mut writer) = split(stream);
             let init: WireAuthInit =
                 rmp_serde::from_slice(&read_frame(&mut reader).await).expect("typed auth_init");
+            // This legacy fake peer intentionally speaks handshake v1.
+            assert_eq!(init.version, ProtocolVersion::V1.as_u8());
             let username = NormalizedUsername::from_raw(&init.user).expect("normalize username");
             let client_nonce: [u8; 32] = init
                 .client_nonce
@@ -136,7 +138,7 @@ mod unix_tests {
                     user: username.clone(),
                     client_nonce,
                     binding_mode: BindingMode::None,
-                    version: init.version,
+                    version: ProtocolVersion::V1.as_u8(),
                 },
                 [0; 32],
                 KDF,
@@ -147,6 +149,7 @@ mod unix_tests {
                 .as_ref()
                 .map(|state| state.snapshot_at(now_ns()))
                 .unwrap_or_else(|| IdentitySnapshot::single(current.clone()));
+            // v1 challenge: retain the legacy six-field layout for these auth_ok tests.
             let challenge = handshake.challenge();
             let challenge_wire = WireChallenge {
                 salt: challenge.salt.to_vec(),
@@ -172,6 +175,7 @@ mod unix_tests {
                     transport_kind: TransportKind::Unix,
                     binding_mode: BindingMode::None,
                     tls_exporter_or_zeros: &[0; 32],
+                    // The emulated peer's SCRAM transcript is explicitly v1.
                     supported_version: ProtocolVersion::V1,
                 },
             )

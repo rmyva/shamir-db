@@ -3,13 +3,17 @@
 //! Validates the complete protocol surface from `auth_init` through
 //! `auth_ok` verification, plus orthogonal scenarios (wrong password,
 //! unknown user, binding_mode policy mismatch, anti-downgrade).
+//!
+//! Full SCRAM integration fixtures in this file intentionally exercise v1;
+//! the v2-specific challenge layout and transcript cases live in
+//! `integration_challenge_versions.rs`.
 
 use shamir_connect::client::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
 use shamir_connect::common::time::UnixNanos;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::rotation::{build_rotation_in_progress_payload, ServerIdentityState};
 use shamir_connect::server::{
@@ -77,6 +81,7 @@ fn happy_path_full_round_trip() {
 
     // Step 1: client → server: auth_init
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
 
     // Server: parse + look up user
     let server_view = AuthInitView {
@@ -169,6 +174,7 @@ fn rejects_wrong_password() {
         .unwrap();
 
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -228,6 +234,7 @@ fn unknown_user_path_constant_time_returns_rejected() {
         .unwrap();
 
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -400,6 +407,7 @@ fn rv_client_f20c09bf_rotation_hint_never_auto_repins() {
     .build()
     .unwrap();
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server = ServerHandshake::new(
         policy,
         TransportKind::Tcp,
@@ -493,6 +501,7 @@ fn client_pin_mismatch_after_auth_ok_aborts() {
         .unwrap();
 
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -579,6 +588,7 @@ fn tofu_first_connect_invokes_pin_callback() {
         .unwrap();
 
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -662,6 +672,7 @@ fn tampered_identity_sig_aborts_client() {
         .unwrap();
 
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,

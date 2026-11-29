@@ -1,13 +1,13 @@
 //! Regression tests for RV-CONNECT-0FC58D93: the TOFU pin callback must
 //! fire only AFTER Ed25519 identity verification succeeds — a handshake
 //! with a valid SCRAM proof but invalid identity signature must capture
-//! zero pins.
+//! zero pins. This full exchange intentionally exercises handshake v1.
 
 use shamir_connect::client::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::{
     AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets,
@@ -68,6 +68,7 @@ fn round_trip_tofu(
         .unwrap();
 
     let auth_init = client.auth_init();
+    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,

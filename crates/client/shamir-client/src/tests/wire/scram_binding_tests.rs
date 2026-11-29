@@ -56,6 +56,7 @@ where
     let init: WireAuthInit =
         rmp_serde::from_slice(&read_frame(reader).await).expect("typed auth_init");
     assert_eq!(init.binding_mode, binding_mode as u8);
+    // This in-memory emulator is intentionally a v1 peer; keep all binding cases on the six-field exchange.
     assert_eq!(init.version, ProtocolVersion::V1.as_u8());
     let username = NormalizedUsername::from_raw(&init.user).expect("normalize username");
     let client_nonce: [u8; 32] = init
@@ -116,6 +117,7 @@ where
             transport_kind,
             binding_mode,
             tls_exporter_or_zeros: &exporter,
+            // v1 transcript: this test peer intentionally remains on the legacy handshake.
             supported_version: ProtocolVersion::V1,
         },
     )
@@ -182,7 +184,7 @@ async fn run_binding(
         binding_mode,
         exporter,
     );
-    // A client failure panics at once instead of waiting for the server to time out.
+    // Exercises the client run_scram v1 path against an in-memory v1 server peer.
     let client = async {
         run_scram(
             &mut client_r,

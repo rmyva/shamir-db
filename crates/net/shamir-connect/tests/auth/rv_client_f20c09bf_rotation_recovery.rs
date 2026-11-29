@@ -268,6 +268,7 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
         user: username.clone(),
         client_nonce: [12; 32],
         binding_mode: BindingMode::TlsExporter,
+        // This server-side SCRAM helper intentionally remains v1.
         version: 1,
     };
     let keys = DerivedKeys::derive(b"password", &[8; 16], &params()).expect("keys");

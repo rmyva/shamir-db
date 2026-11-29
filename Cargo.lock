@@ -3560,11 +3560,14 @@ dependencies = [
  "shamir-db",
  "shamir-query-builder",
  "shamir-query-types",
+ "shamir-scram-test-support",
  "shamir-server",
  "shamir-test-diag",
+ "shamir-transport-tcp",
  "shamir-types",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 
@@ -3919,6 +3922,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shamir-scram-test-support"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "shamir-connect",
+ "tokio",
+]
+
+[[package]]
 name = "shamir-sdk"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -3985,6 +3999,7 @@ dependencies = [
  "shamir-private-dir",
  "shamir-query-builder",
  "shamir-query-types",
+ "shamir-scram-test-support",
  "shamir-server-security",
  "shamir-sync",
  "shamir-test-diag",

@@ -388,6 +388,7 @@ impl Framer for ScriptedFramer {
 }
 
 fn auth_init_frame() -> Vec<u8> {
+    // Scripted server fixture for the v1 handshake path.
     let init = WireAuthInit {
         user: "nobody".into(),
         client_nonce: vec![0x5A; 32],
@@ -397,8 +398,8 @@ fn auth_init_frame() -> Vec<u8> {
     rmp_serde::to_vec(&init).expect("encode auth_init")
 }
 
-/// Shared client-side handshake state factory (real `process_challenge`
-/// machinery — no proof mocking).
+/// Shared client-side handshake state factory for the scripted v1 server
+/// harness (real `process_challenge` machinery — no proof mocking).
 fn client_for(user: &str) -> ClientHandshake {
     HandshakeBuilder::new(
         NormalizedUsername::from_raw(user).expect("normalized username"),
@@ -413,6 +414,7 @@ fn client_for(user: &str) -> ClientHandshake {
 
 async fn send_client_auth_init(reads_tx: &mpsc::Sender<Vec<u8>>, hs: &ClientHandshake) {
     let init = hs.auth_init();
+    assert_eq!(init.version, 1, "scripted client uses handshake v1");
     let wire_init = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),

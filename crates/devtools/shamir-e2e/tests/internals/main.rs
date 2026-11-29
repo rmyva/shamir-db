@@ -7,3 +7,4 @@ mod online_backup;
 mod restart_race_tests;
 mod rust_migration_tests;
 mod v2_passthrough_tests;
+mod v2_scram;

@@ -6,6 +6,8 @@
 //!   2. TLS exporter is identical on both ends.
 //!   3. SCRAM proof verifies and `auth_ok` is bit-exactly accepted by the
 //!      client (mutual auth, pin check, identity Ed25519 verify).
+//!
+//! This transport harness explicitly exercises the legacy v1 handshake.
 
 use std::sync::Arc;
 
@@ -92,6 +94,7 @@ async fn full_handshake_over_tcp_tls() {
         // 1) Receive auth_init
         let init_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
         let init: WireAuthInit = rmp_serde::from_slice(&init_bytes).unwrap();
+        assert_eq!(init.version, 1, "transport harness client is v1");
         let mut client_nonce = [0u8; 32];
         client_nonce.copy_from_slice(&init.client_nonce);
         let init_view = AuthInitView {

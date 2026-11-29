@@ -20,6 +20,7 @@ use shamir_connect::server::{
 
 #[test]
 fn legacy_challenge_path_keeps_original_fields_and_no_v2_identity() {
+    // Explicitly constructs a v1 fixture; it must remain six-field and unsigned.
     // Discriminates against populating v2 fields on the legacy v1 path or changing existing challenge values.
     let secrets = fixed_secrets();
     let policy = ListenerPolicy::new(BindingMode::TlsExporter);
@@ -62,6 +63,7 @@ fn legacy_challenge_path_keeps_original_fields_and_no_v2_identity() {
 
 #[test]
 fn legacy_v1_challenge_encodes_exactly_six_elements() {
+    // Explicit v1 hello and transcript fixture.
     let secrets = fixed_secrets();
     let server = ServerHandshake::new(
         ListenerPolicy::new(BindingMode::TlsExporter),
@@ -96,6 +98,7 @@ fn legacy_v1_challenge_encodes_exactly_six_elements() {
 
 #[test]
 fn v2_version_has_nine_fields_and_signed_transcript_verifies() {
+    // Explicitly exercises the v2 challenge identity and nine-field layout.
     let secrets = fixed_secrets();
     let until = UnixNanos::now().as_u64() + shamir_connect::server::rotation::ROTATION_OVERLAP_NS;
     let identity =
@@ -281,6 +284,7 @@ fn snapshot_signatures_and_rotation_payload_use_hello_time_signers() {
 
 #[test]
 fn v1_challenge_still_completes_legacy_full_flow() {
+    // End-to-end v1 compatibility assertion, distinct from the v2 cases above.
     let username = NormalizedUsername::from_raw("alice").unwrap();
     let password = b"v1 password";
     let params = fast_kdf();

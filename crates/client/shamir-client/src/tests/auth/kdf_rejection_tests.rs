@@ -67,6 +67,7 @@ async fn local_connect_rejects_invalid_server_kdf_before_sending_proof() {
             let (mut reader, mut writer) = split(stream);
             let init: WireAuthInit =
                 rmp_serde::from_slice(&read_frame(&mut reader).await).expect("typed auth_init");
+            // This fake IPC peer is a legacy v1 peer; keep its six-field challenge.
             assert_eq!(init.version, ProtocolVersion::V1.as_u8());
             let challenge = WireChallenge {
                 salt: vec![5; 16],

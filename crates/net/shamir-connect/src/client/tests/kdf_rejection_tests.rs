@@ -48,6 +48,7 @@ fn rejects_invalid_kdf_params_before_argon2_and_wipes_password() {
     ];
 
     for kdf_params in invalid_params {
+        // This synthetic challenge exercises the legacy v1 shape and transcript.
         let challenge = ServerChallenge {
             salt: [7; 16],
             kdf_params,

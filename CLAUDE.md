@@ -31,7 +31,7 @@ You are an engineer on **S.H.A.M.I.R.** — a production-grade, self-contained, 
 `crates/client/shamir-client-ts` (pure TypeScript, no `Cargo.toml` — kept out so the
 `crates/*/*` glob doesn't try to load it). Crates live in layer folders
 `crates/<group>/<crate>/` (names do not change; at most 7 crates per group). The
-default workspace ships **41 crates** (including the `shamir-client-node`
+default workspace ships **42 crates** (including the `shamir-client-node`
 napi-rs binding, a regular member; MSVC-only on Windows) plus the vendored
 `vendor/hnsw_rs` member:
 
@@ -46,7 +46,7 @@ napi-rs binding, a regular member; MSVC-only on Windows) plus the vendored
 | `net` | `shamir-connect`, `shamir-transport-http`, `shamir-transport-ipc`, `shamir-transport-tcp`, `shamir-transport-ws` |
 | `server` | `shamir-server`, `shamir-server-security`, `shamir-sync` |
 | `client` | `shamir-client`, `shamir-client-node` (and the TypeScript package `shamir-client-ts`) |
-| `devtools` | `shamir-bench-utils`, `shamir-test-diag`, `shamir-e2e` |
+| `devtools` | `shamir-bench-utils`, `shamir-test-diag`, `shamir-e2e`, `shamir-scram-test-support` |
 
 A new crate goes into the group of its layer; a group that would pass 7 crates is
 split by topic, not allowed to grow. CI selects crates by the nearest `Cargo.toml`,
@@ -58,6 +58,8 @@ design in `docs/dev-artifacts/design/flake-failure-logs.md`) — adopted
 per-test as a `[dev-dependencies]` entry, never a production dependency.
 
 `shamir-e2e` is test-only (`publish = false`): the client tests that boot a real server live there, so `shamir-client` carries no upward dev-dependencies.
+
+`shamir-scram-test-support` is test-only (`publish = false`): the shared v2 SCRAM test client used by `shamir-server` tests and `shamir-e2e`, so neither production code nor the `shamir-connect` API carries test-only additions.
 
 `shamir-wasm-admission` (`publish = false`) owns the runtime-free module admission
 pipeline — `admit_module`, the policy/limits/error/report types, `ModuleHash`, the
