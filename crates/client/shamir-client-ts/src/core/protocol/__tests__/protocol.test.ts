@@ -17,13 +17,13 @@ import { describe, it, expect, vi } from 'vitest';
 import type { Socket, Platform, Argon2Params } from '../../support/platform.js';
 import { WsFramer, encode, decode } from '../framing.js';
 import { runHandshake } from '../protocol.js';
+import { serverChallenge } from '../../support/__tests__/challenge-fixtures.js';
 import {
   buildAuthMessage,
   ARGON2_VERSION_13,
   BINDING_MODE_TLS_NO_EXPORT,
   BINDING_MODE_NONE,
   TRANSPORT_KIND_UNIX,
-  SUPPORTED_VERSION,
 } from '../scram.js';
 
 // ─── FakeSocket (mirrors client-demux.test.ts) ──────────────────────────────
@@ -208,14 +208,14 @@ function challengeFrame(overrides: Partial<{
   argon2Version: number;
   serverNonce: Uint8Array;
 }> = {}): Uint8Array {
-  return encode([
-    overrides.salt ?? SALT,
-    overrides.memoryKb ?? KDF.memoryKb,
-    overrides.time ?? KDF.time,
-    overrides.parallelism ?? KDF.parallelism,
-    overrides.argon2Version ?? KDF.argon2Version,
-    overrides.serverNonce ?? SERVER_NONCE,
-  ]);
+  return encode(serverChallenge(1, {
+    salt: overrides.salt ?? SALT,
+    memoryKb: overrides.memoryKb ?? KDF.memoryKb,
+    time: overrides.time ?? KDF.time,
+    parallelism: overrides.parallelism ?? KDF.parallelism,
+    argon2Version: overrides.argon2Version ?? KDF.argon2Version,
+    serverNonce: overrides.serverNonce ?? SERVER_NONCE,
+  }));
 }
 
 /**
@@ -249,6 +249,7 @@ function computeServerSignature(
     kdf,
     transportKind,
     bindingMode,
+    supportedVersion: 1,
   });
   // Our fake platform's argon2id is synchronous under the hood (the Platform
   // interface marks it async, but the impl returns immediately). Call it
@@ -314,8 +315,19 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     return { socket, framer, platform, p };
   }
 
-  // ─── happy path ────────────────────────────────────────────────────────
+  it('builds explicit v1 and v2 server challenge fixtures', () => {
+    const fields = {
+      salt: SALT,
+      memoryKb: KDF.memoryKb,
+      time: KDF.time,
+      parallelism: KDF.parallelism,
+      serverNonce: SERVER_NONCE,
+    };
+    expect(serverChallenge(1, fields)).toHaveLength(6);
+    expect(serverChallenge(2, fields)).toHaveLength(9);
+  });
 
+  // ─── happy path ────────────────────────────────────────────────────────
   it('happy path: returns HandshakeResult with correct fields', async () => {
     const platform = makeFakePlatform();
     const socket = new FakeSocket();
@@ -576,7 +588,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     expect(init.client_nonce).toBeInstanceOf(Uint8Array);
     expect(init.client_nonce.length).toBe(32);
     expect(init.binding_mode).toBe(BINDING_MODE_TLS_NO_EXPORT);
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(1);
   });
 
   // ─── challenge validation error paths ──────────────────────────────────

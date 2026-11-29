@@ -18,6 +18,7 @@ import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
 import { sha256 } from '@noble/hashes/sha256';
 import { openScramSession, buildIdentityInput, IDENTITY_V1 } from '../open.js';
+import { serverChallenge } from '../../../support/__tests__/challenge-fixtures.js';
 import { buildAuthMessage, ARGON2_VERSION_13 } from '../../scram.js';
 import { encode, decode } from '../../framing.js';
 import { ServerIdentityChangedError } from '../../../support/errors.js';
@@ -206,14 +207,13 @@ function makeFakePlatform(socket: FakeSocket): { platform: Platform; dialCount: 
 
 /** Build a valid Challenge frame body (msgpack array). */
 function challengeFrame(): Uint8Array {
-  return encode([
-    SALT,
-    KDF.memoryKb,
-    KDF.time,
-    KDF.parallelism,
-    KDF.argon2Version,
-    SERVER_NONCE,
-  ]);
+  return encode(serverChallenge(1, {
+    salt: SALT,
+    memoryKb: KDF.memoryKb,
+    time: KDF.time,
+    parallelism: KDF.parallelism,
+    serverNonce: SERVER_NONCE,
+  }));
 }
 
 /** The deterministic client_nonce the fake platform's randomBytes emits. */
@@ -230,6 +230,7 @@ function rebuildAuthMessage(): Uint8Array {
     transportKind: 0x02,
     bindingMode: 0x02,
     tlsExporterOrZeros: new Uint8Array(32),
+    supportedVersion: 1,
   });
 }
 

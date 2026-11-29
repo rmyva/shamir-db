@@ -9,6 +9,7 @@ import { createHash, createHmac } from 'node:crypto';
 import type { Socket, Platform } from '../../../support/platform.js';
 import { WsFramer, decode, encode } from '../../framing.js';
 import { runHandshake } from '../../protocol.js';
+import { serverChallenge } from '../../../support/__tests__/challenge-fixtures.js';
 import {
   TRANSPORT_KIND_TCP,
   TRANSPORT_KIND_WS,
@@ -140,14 +141,13 @@ describe('runHandshake with the tls_exporter binding', () => {
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
     socket.messageHandler(
-      frame([
-        SALT,
-        KDF.memoryKb,
-        KDF.time,
-        KDF.parallelism,
-        KDF.argon2Version,
-        SERVER_NONCE,
-      ]),
+      frame(serverChallenge(1, {
+        salt: SALT,
+        memoryKb: KDF.memoryKb,
+        time: KDF.time,
+        parallelism: KDF.parallelism,
+        serverNonce: SERVER_NONCE,
+      })),
     );
     const handshake = runHandshake(
       platform,
@@ -172,6 +172,7 @@ describe('runHandshake with the tls_exporter binding', () => {
         transportKind: 0x01,
         bindingMode: 0x01,
         tlsExporterOrZeros,
+        supportedVersion: 1,
       });
       const { clientProof } = await computeClientProof(
         platform,
@@ -193,14 +194,13 @@ describe('runHandshake with the tls_exporter binding', () => {
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
     socket.messageHandler(
-      frame([
-        SALT,
-        KDF.memoryKb,
-        KDF.time,
-        KDF.parallelism,
-        KDF.argon2Version,
-        SERVER_NONCE,
-      ]),
+      frame(serverChallenge(1, {
+        salt: SALT,
+        memoryKb: KDF.memoryKb,
+        time: KDF.time,
+        parallelism: KDF.parallelism,
+        serverNonce: SERVER_NONCE,
+      })),
     );
     const binding = browserWsBinding();
     binding.exporter.fill(0x7f);
@@ -220,6 +220,7 @@ describe('runHandshake with the tls_exporter binding', () => {
       kdf: KDF,
       transportKind: TRANSPORT_KIND_WS,
       bindingMode: 0x02,
+      supportedVersion: 1,
     });
     const { clientProof } = await computeClientProof(
       platform,

@@ -13,6 +13,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import type { Socket, Platform, Argon2Params } from '../../support/platform.js';
 import { encode, decode } from '../../protocol/framing.js';
+import { serverChallenge } from '../../support/__tests__/challenge-fixtures.js';
 import { ShamirClient } from '../client.js';
 import type { ConnectLocalOptions } from '../../types/index.js';
 import { ARGON2_VERSION_13, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE } from '../../protocol/scram.js';
@@ -149,7 +150,13 @@ const USERNAME = 'admin';
 const PASSWORD = 'correct horse battery staple';
 
 function challengeFrame(): Uint8Array {
-  return encode([SALT, KDF.memoryKb, KDF.time, KDF.parallelism, KDF.argon2Version, SERVER_NONCE]);
+  return encode(serverChallenge(1, {
+    salt: SALT,
+    memoryKb: KDF.memoryKb,
+    time: KDF.time,
+    parallelism: KDF.parallelism,
+    serverNonce: SERVER_NONCE,
+  }));
 }
 
 /** Builds a fake `Platform` whose `openIpcSocket` resolves to `socket`. */
@@ -187,6 +194,7 @@ function computeServerSignature(platform: Platform, clientNonce: Uint8Array): Ui
     kdf: KDF,
     transportKind: TRANSPORT_KIND_UNIX,
     bindingMode: BINDING_MODE_NONE,
+    supportedVersion: 1,
   });
   const syncArgon = platform.argon2id as unknown as (
     pw: Uint8Array,
@@ -251,6 +259,7 @@ describe('ShamirClient.connectLocal', () => {
           kdf: KDF,
           transportKind: TRANSPORT_KIND_UNIX,
           bindingMode: BINDING_MODE_NONE,
+          supportedVersion: 1,
         }),
         sessionId,
         expiresAtNs,
