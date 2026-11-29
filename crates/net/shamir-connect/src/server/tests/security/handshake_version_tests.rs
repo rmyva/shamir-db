@@ -44,8 +44,21 @@ fn version_two_auth_message_differs_only_in_final_byte() {
         )
         .unwrap()
     };
-    let v1 = make(1).auth_message_for_test().unwrap();
-    let v2 = make(2).auth_message_for_test().unwrap();
+    // Every handshake draws its own random server nonce: cut it out of the
+    // transcript before comparing the two versions.
+    let message = |version| {
+        let handshake = make(version);
+        let nonce = handshake.challenge().server_nonce;
+        let mut bytes = handshake.auth_message_for_test().unwrap();
+        let at = bytes
+            .windows(nonce.len())
+            .position(|window| window == &nonce[..])
+            .expect("the transcript carries the server nonce");
+        bytes.drain(at..at + nonce.len());
+        bytes
+    };
+    let v1 = message(1);
+    let v2 = message(2);
     assert_eq!(v1.len(), v2.len());
     assert_eq!(&v1[..v1.len() - 1], &v2[..v2.len() - 1]);
     assert_eq!(v1.last(), Some(&1));

@@ -143,7 +143,13 @@ fn v2_version_has_nine_fields_and_signed_transcript_verifies() {
     assert_eq!(slots.len(), 9);
     let decoded_rotation =
         shamir_connect::common::wire::ChallengeRotationWire::decode(&rotation_bytes).unwrap();
-    assert_eq!(decoded_rotation.previous_pub, vec![0x18; 32]);
+    // The wire carries the PUBLIC key of the previous signer, not its seed.
+    assert_eq!(
+        decoded_rotation.previous_pub,
+        Ed25519Keypair::from_seed(&[0x18; 32])
+            .public_bytes()
+            .to_vec()
+    );
     let pubkey = challenge.server_pub_key.unwrap();
     let signature = challenge.challenge_sig.unwrap();
     let input = build_challenge_identity_input(
