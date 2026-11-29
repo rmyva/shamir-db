@@ -66,15 +66,15 @@ fn execute_nested_read_keeps_queryentry_and_readquery_id_namespaces() {
     };
     let encoded = wire_encode(&request).expect("encode nested Execute");
     let actual = rmpv::decode::read_value(&mut std::io::Cursor::new(&encoded)).unwrap();
-    let eq = map![0u64 => map![0u64 => V::from("x")], 1u64 => map![0u64 => V::from(7i64)]];
+    let eq = map![0u64 => V::Array(vec![V::from("x")]), 1u64 => V::from(7i64)];
     let is_null = map![0u64 => map![0u64 => V::from("deleted")]];
     let like = map![0u64 => map![0u64 => V::from("name")], 1u64 => V::from("%a%")];
-    let filter_tree = map![19u64 => map![0u64 => eq, 1u64 => map![21u64 => map![0u64 => is_null, 1u64 => map![6u64 => like]]]]];
-    let read = map![0u64 => V::from("items"), 2u64 => filter_tree];
+    let filter_tree = map![19u64 => map![0u64 => V::Array(vec![eq, map![20u64 => map![0u64 => V::Array(vec![is_null, map![6u64 => like]])]]])]];
+    let read = map![0u64 => V::from("items"), 1u64 => map![0u64 => V::Array(vec![V::from(0u64)]), 1u64 => V::Boolean(false)], 2u64 => filter_tree];
     let entry = map![0u64 => map![0u64 => read], 1u64 => V::Boolean(true)];
     let query_entries = map!["items" => entry];
-    let batch = map![0u64 => V::Nil, 1u64 => V::Boolean(false), 2u64 => query_entries,
-        3u64 => V::Boolean(true), 4u64 => map![], 5u64 => V::Nil, 6u64 => V::Boolean(false)];
+    let batch = map![0u64 => V::Nil, 2u64 => V::Boolean(false), 7u64 => query_entries,
+        8u64 => V::Boolean(true), 10u64 => map![], 11u64 => V::Nil, 12u64 => V::Boolean(false)];
     let payload = map![0u64 => V::from(0u64), 1u64 => V::from("app"), 2u64 => batch];
     let expected = map![2u64 => payload];
     assert_eq!(actual, expected);
@@ -188,15 +188,14 @@ fn execute_wire_decode_rejects_malformed_nested_filter_id_shapes() {
     macro_rules! map { ($($key:expr => $value:expr),* $(,)?) => { rmpv::Value::Map(vec![$((rmpv::Value::from($key), $value)),*]) }; }
 
     let request_tree = |filter: rmpv::Value| {
-        let read = map![0u64 => rmpv::Value::from("items"), 2u64 => filter];
+        let read = map![0u64 => rmpv::Value::from("items"), 1u64 => map![0u64 => rmpv::Value::Array(vec![rmpv::Value::from(0u64)]), 1u64 => rmpv::Value::Boolean(false)], 2u64 => filter];
         let entry = map![0u64 => map![0u64 => read], 1u64 => rmpv::Value::Boolean(true)];
-        let batch = map![0u64 => rmpv::Value::Nil, 1u64 => rmpv::Value::Boolean(false),
-            2u64 => map!["items" => entry], 3u64 => rmpv::Value::Boolean(true),
-            4u64 => map![], 5u64 => rmpv::Value::Nil, 6u64 => rmpv::Value::Boolean(false)];
+        let batch = map![0u64 => rmpv::Value::Nil, 2u64 => rmpv::Value::Boolean(false),
+            7u64 => map!["items" => entry], 8u64 => rmpv::Value::Boolean(true),
+            10u64 => map![], 11u64 => rmpv::Value::Nil, 12u64 => rmpv::Value::Boolean(false)];
         map![2u64 => map![0u64 => rmpv::Value::from(0u64), 1u64 => rmpv::Value::from("app"), 2u64 => batch]]
     };
-    let eq_body =
-        || map![0u64 => map![0u64 => rmpv::Value::from("x")], 1u64 => rmpv::Value::from(7i64)];
+    let eq_body = || map![0u64 => rmpv::Value::Array(vec![rmpv::Value::from("x")]), 1u64 => rmpv::Value::from(7i64)];
     let filter_eq = || map![0u64 => eq_body()];
     let encoded_tree = |tree: rmpv::Value| {
         let mut bytes = Vec::new();
@@ -212,10 +211,9 @@ fn execute_wire_decode_rejects_malformed_nested_filter_id_shapes() {
     };
 
     let valid = encoded_tree(request_tree(filter_eq()));
-    assert!(matches!(
-        wire_decode::<DbRequest>(&valid),
-        Ok(DbRequest::Execute { .. })
-    ));
+    let decoded =
+        wire_decode::<DbRequest>(&valid).expect("valid nested ReadQuery/SelectItem::All decode");
+    assert!(matches!(decoded, DbRequest::Execute { .. }));
 
     refuses(request_tree(map![0u64 => eq_body(), 0u64 => eq_body()]));
     refuses(request_tree(map![0u64 => rmpv::Value::from("not a map")]));

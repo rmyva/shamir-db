@@ -76,7 +76,11 @@ impl Serialize for QueryEntry {
             }
             .serialize(serializer);
         }
-        let mut state = serializer.serialize_struct("QueryEntry", 5)?;
+        let emitted = 2
+            + usize::from(!self.after.is_empty())
+            + usize::from(self.when.is_some())
+            + usize::from(self.abort_on_skip);
+        let mut state = serializer.serialize_struct("QueryEntry", emitted)?;
         state.serialize_field("op", &self.op)?;
         state.serialize_field("return_result", &self.return_result)?;
         if self.after.is_empty() {

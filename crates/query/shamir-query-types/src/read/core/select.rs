@@ -2,18 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+#[path = "select_item_serde.rs"]
+mod select_item_serde;
+
 use crate::filter::{FieldPath, FilterValue};
 use crate::read::{AggFunc, AggregateField, SelectExpr};
-
-/// Called only for a present field; `serde(default)` handles absence as None.
-/// Deserialize FilterValue directly so JSON null / MessagePack nil become
-/// Some(Null), without Option's present-null-to-None normalization.
-fn deserialize_aggregate_input<'de, D>(deserializer: D) -> Result<Option<FilterValue>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    FilterValue::deserialize(deserializer).map(Some)
-}
 
 /// What to select/return from a query
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,8 +50,7 @@ impl Select {
 }
 
 /// Single select item
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     /// Select all fields (*)
     All,
@@ -66,7 +58,6 @@ pub enum SelectItem {
     /// Select a field with optional alias
     Field {
         path: FieldPath,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
     },
 
@@ -78,23 +69,13 @@ pub enum SelectItem {
         /// Uses the projection evaluator's FilterValue model to support refs and params.
         /// Missing input uses the legacy field/All source and is omitted on serialization.
         /// Present null is a literal NULL expression, not a missing input.
-        #[serde(
-            default,
-            deserialize_with = "deserialize_aggregate_input",
-            skip_serializing_if = "Option::is_none"
-        )]
         input: Option<FilterValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
-        #[serde(default)]
         distinct: bool,
     },
 
     /// Count all records
-    CountAll {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        alias: Option<String>,
-    },
+    CountAll { alias: Option<String> },
 
     /// Library aggregate dispatched by name through the funclib aggregate
     /// registry (`median`, `mode`, `stddev`, `variance`, `percentile`,
@@ -111,21 +92,13 @@ pub enum SelectItem {
         /// Uses the projection evaluator's FilterValue model to support refs and params.
         /// Missing input uses the legacy field/All source and is omitted on serialization.
         /// Present null is a literal NULL expression, not a missing input.
-        #[serde(
-            default,
-            deserialize_with = "deserialize_aggregate_input",
-            skip_serializing_if = "Option::is_none"
-        )]
         input: Option<FilterValue>,
         /// Static parameters for parameterised aggregates (e.g. `percentile`'s
         /// `p`, `string_agg`'s `sep`). Must be literal `FilterValue`s —
         /// dynamic `$ref`/`$fn`/etc. are rejected at execution time. Mirrors
         /// [`SelectItem::Function`]'s `args` field shape.
-        #[serde(default)]
         args: Vec<FilterValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
-        #[serde(default)]
         distinct: bool,
     },
 
@@ -136,9 +109,7 @@ pub enum SelectItem {
     Function {
         /// Folder-qualified scalar function name (e.g. `"strings/upper"`).
         name: String,
-        #[serde(default)]
         args: Vec<FilterValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
     },
 
@@ -152,10 +123,8 @@ pub enum SelectItem {
     /// `crates/engine/shamir-engine/src/query/read/select_projection.rs`'s
     /// `SelectProjection::new` and `crates/engine/shamir-engine/src/query/read/
     /// aggregate.rs`'s `build_aggregate_object`.
-    #[serde(rename = "expr")]
     Expression {
         expr: SelectExpr,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
     },
 }

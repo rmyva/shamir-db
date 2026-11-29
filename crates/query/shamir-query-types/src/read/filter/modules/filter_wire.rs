@@ -1,8 +1,63 @@
 //! Wire-only externally tagged representation of the supported Filter spike.
 
+use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
 use crate::read::filter::{FieldPath, Filter, FilterValue};
+
+fn integer(value: u64) -> Value {
+    Value::from(value)
+}
+
+fn indexed_fields(fields: Vec<Value>) -> Value {
+    Value::Map(
+        fields
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| (integer(index as u64), value))
+            .collect(),
+    )
+}
+
+fn field_value(field: &FieldPath) -> Value {
+    Value::Array(field.iter().cloned().map(Value::from).collect())
+}
+
+fn filter_value(value: &FilterValue) -> Result<Value, FilterWireError> {
+    rmpv::ext::to_value(value).map_err(|_| FilterWireError::NotConvertedInSpike)
+}
+
+/// Build the wire tree without recursively instantiating the `IndexedKeys`
+/// serializer adapter. The resulting dynamic MessagePack value is serialized
+/// once by the received serializer at the Filter entry point.
+pub(crate) fn wire_value(filter: &Filter) -> Result<Value, FilterWireError> {
+    let (variant, payload) = match filter {
+        Filter::Eq { field, value } => (
+            0,
+            indexed_fields(vec![field_value(field), filter_value(value)?]),
+        ),
+        Filter::Like { field, pattern } => (
+            6,
+            indexed_fields(vec![field_value(field), Value::from(pattern.clone())]),
+        ),
+        Filter::IsNull { field } => (9, indexed_fields(vec![field_value(field)])),
+        Filter::And { filters } => (
+            19,
+            indexed_fields(vec![Value::Array(
+                filters.iter().map(wire_value).collect::<Result<_, _>>()?,
+            )]),
+        ),
+        Filter::Or { filters } => (
+            20,
+            indexed_fields(vec![Value::Array(
+                filters.iter().map(wire_value).collect::<Result<_, _>>()?,
+            )]),
+        ),
+        Filter::Not { filter } => (21, indexed_fields(vec![wire_value(filter)?])),
+        _ => return Err(FilterWireError::NotConvertedInSpike),
+    };
+    Ok(Value::Map(vec![(integer(variant), payload)]))
+}
 
 fn de_field_path<'de, D>(deserializer: D) -> Result<FieldPath, D::Error>
 where
@@ -82,32 +137,6 @@ pub(crate) enum FilterWireError {
 }
 
 impl WireFilter {
-    pub(crate) fn from_filter(value: &Filter) -> Result<Self, FilterWireError> {
-        match value {
-            Filter::Eq { field, value } => Ok(Self::Eq(EqPayload {
-                field: field.clone(),
-                value: value.clone(),
-            })),
-            Filter::Like { field, pattern } => Ok(Self::Like(LikePayload {
-                field: field.clone(),
-                pattern: pattern.clone(),
-            })),
-            Filter::IsNull { field } => Ok(Self::IsNull(FieldPayload {
-                field: field.clone(),
-            })),
-            Filter::And { filters } => Ok(Self::And(FiltersPayload {
-                filters: filters.clone(),
-            })),
-            Filter::Or { filters } => Ok(Self::Or(FiltersPayload {
-                filters: filters.clone(),
-            })),
-            Filter::Not { filter } => Ok(Self::Not(NotPayload {
-                filter: filter.clone(),
-            })),
-            _ => Err(FilterWireError::NotConvertedInSpike),
-        }
-    }
-
     pub(crate) fn into_filter(self) -> Result<Filter, FilterWireError> {
         match self {
             Self::Eq(p) => Ok(Filter::Eq {

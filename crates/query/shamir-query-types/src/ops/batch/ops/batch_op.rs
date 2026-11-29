@@ -268,15 +268,8 @@ impl Serialize for BatchOp {
                     "only BatchOp::Read is supported in wire mode",
                 ));
             };
-            struct IndexedRead<'a>(&'a ReadQuery);
-            impl Serialize for IndexedRead<'_> {
-                fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
-                    self.0
-                        .serialize(crate::wire::codec::IndexedKeys(serializer))
-                }
-            }
             let mut map = serializer.serialize_map(Some(1))?;
-            map.serialize_entry(&0u32, &IndexedRead(query))?;
+            map.serialize_entry(&0u32, query)?;
             return map.end();
         }
         match self {
@@ -412,7 +405,33 @@ impl<'de> Deserialize<'de> for BatchOp {
                     f.write_str("a one-entry BatchOp wire map containing Read")
                 }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let Some(index) = map.next_key::<u32>()? else {
+                    struct UnsignedIdSeed;
+                    impl<'de> serde::de::DeserializeSeed<'de> for UnsignedIdSeed {
+                        type Value = u32;
+                        fn deserialize<D: Deserializer<'de>>(
+                            self,
+                            deserializer: D,
+                        ) -> Result<Self::Value, D::Error> {
+                            struct IdVisitor;
+                            impl<'de> Visitor<'de> for IdVisitor {
+                                type Value = u32;
+                                fn expecting(
+                                    &self,
+                                    f: &mut std::fmt::Formatter<'_>,
+                                ) -> std::fmt::Result {
+                                    f.write_str("an unsigned BatchOp wire variant id")
+                                }
+                                fn visit_u64<E: DeError>(self, value: u64) -> Result<u32, E> {
+                                    u32::try_from(value).map_err(E::custom)
+                                }
+                                fn visit_u32<E: DeError>(self, value: u32) -> Result<u32, E> {
+                                    Ok(value)
+                                }
+                            }
+                            deserializer.deserialize_identifier(IdVisitor)
+                        }
+                    }
+                    let Some(index) = map.next_key_seed(UnsignedIdSeed)? else {
                         return Err(DeError::custom("empty BatchOp wire map"));
                     };
                     if index != 0 {
@@ -431,7 +450,7 @@ impl<'de> Deserialize<'de> for BatchOp {
                         }
                     }
                     let query = map.next_value_seed(ReadQuerySeed)?;
-                    if map.next_key::<u32>()?.is_some() {
+                    if map.next_key_seed(UnsignedIdSeed)?.is_some() {
                         return Err(DeError::custom("BatchOp wire map must contain one entry"));
                     }
                     Ok(BatchOp::Read(query))

@@ -5,7 +5,7 @@ use shamir_types::types::value::QueryValue;
 
 use super::{Cond, FieldPath, FilterExpr, FnCall};
 
-#[path = "../filter_value_decoder.rs"]
+#[path = "../../filter_value_decoder.rs"]
 mod decoder;
 
 /// Value types supported in filters

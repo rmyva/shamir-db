@@ -205,11 +205,11 @@ pub enum Filter {
 impl Serialize for Filter {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if crate::wire::codec::mode::is_wire_mode() {
-            let value =
-                crate::read::filter::filter_wire::WireFilter::from_filter(self).map_err(|_| {
+            crate::read::filter::filter_wire::wire_value(self)
+                .map_err(|_| {
                     serde::ser::Error::custom("Filter variant not converted in wire spike")
-                })?;
-            value.serialize(crate::wire::codec::IndexedKeys(serializer))
+                })?
+                .serialize(serializer)
         } else {
             Filter::serialize(self, serializer)
         }

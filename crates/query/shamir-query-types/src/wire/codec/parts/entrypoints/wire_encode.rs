@@ -2,8 +2,8 @@
 
 use serde::Serialize;
 
-use super::mode::WireModeGuard;
-use super::IndexedKeys;
+use crate::wire::codec::mode::WireModeGuard;
+use crate::wire::codec::IndexedKeys;
 
 /// Serialize a value in indexed wire mode. Existing named callers remain unaffected.
 pub fn wire_encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {

@@ -144,11 +144,20 @@ fn batch_request_decodes_integer_keyed_map_matching_named_decode() {
     // QueryEntry flattens BatchOp: its wire body is the ReadQuery's named
     // fields plus QueryEntry's own named options (Filter is internally
     // tagged = `named` per the snapshot; BatchOp dispatch is by field name).
-    write_map_len(&mut buf, 2).unwrap();
+    write_map_len(&mut buf, 3).unwrap();
     write_str(&mut buf, "from").unwrap(); // ReadQuery 0
-    write_str(&mut buf, "users").unwrap(); // TableRef named = bare table string
-    write_str(&mut buf, "where").unwrap(); // ReadQuery 2 (r#where)
-                                           // Filter::Eq — internally tagged: STRING tag "op", then its named fields.
+    write_str(&mut buf, "users").unwrap();
+    write_str(&mut buf, "select").unwrap(); // ReadQuery 1
+    write_map_len(&mut buf, 2).unwrap(); // Select { items, distinct }
+    write_str(&mut buf, "items").unwrap();
+    write_array_len(&mut buf, 1).unwrap();
+    write_map_len(&mut buf, 1).unwrap(); // SelectItem::All real tagged shape
+    write_str(&mut buf, "type").unwrap();
+    write_str(&mut buf, "all").unwrap();
+    write_str(&mut buf, "distinct").unwrap();
+    write_bool(&mut buf, false).unwrap();
+    write_str(&mut buf, "where").unwrap();
+    // Filter::Eq — internally tagged: STRING tag "op", then its named fields.
     write_map_len(&mut buf, 3).unwrap();
     write_str(&mut buf, "op").unwrap();
     write_str(&mut buf, "eq").unwrap();

@@ -1,11 +1,17 @@
 //! Filter DTO module — pure data shapes. Evaluation logic lives in
 //! `shamir-engine::query::filter::{eval, eval_context}`.
 
+#[path = "modules/cond.rs"]
 pub mod cond;
+#[path = "modules/filter_enum.rs"]
 pub mod filter_enum;
+#[path = "modules/filter_expr.rs"]
 pub mod filter_expr;
+#[path = "modules/filter_value.rs"]
 pub mod filter_value;
+#[path = "modules/filter_wire.rs"]
 pub mod filter_wire;
+#[path = "modules/fn_call.rs"]
 pub mod fn_call;
 
 #[cfg(test)]
