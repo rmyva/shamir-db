@@ -2,6 +2,7 @@ use crate::client::handshake::scram::decode_challenge_v2;
 use crate::client::handshake::wire::decode_auth_ok_envelope;
 use crate::error::ClientError;
 use serde::Serialize;
+use shamir_connect::common::wire::ChallengeRotationWire;
 
 const OUTER_LAYOUT_VECTORS: &str = include_str!(
     "../../../../../../net/shamir-connect/test-vectors/challenge_outer_layout_v2.toml"
@@ -14,6 +15,16 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// The outer nine-slot layout plus, for a non-empty rotation slot, the inner triple (design 4.1 rule 4).
+fn decode_full_layout(bytes: &[u8]) -> Result<(), ClientError> {
+    let wire = decode_challenge_v2(bytes)?;
+    if !wire.challenge_rotation.is_empty() {
+        ChallengeRotationWire::decode(&wire.challenge_rotation)
+            .map_err(|error| ClientError::handshake_with("invalid challenge layout", error))?;
+    }
+    Ok(())
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {
@@ -66,7 +77,7 @@ fn auth_ok_continuity_precedes_recovery_decode() {
     let mismatch = envelope.ensure_continuity(&expected_server_key);
     assert!(matches!(
         mismatch,
-        Err(ClientError::Handshake { context, .. }) if context == "server identity continuity failure"
+        Err(ClientError::Handshake { context, .. }) if context.starts_with("server identity continuity failure")
     ));
 
     let matching_server_key: [u8; 32] = envelope.server_pub_key.as_slice().try_into().unwrap();
@@ -111,7 +122,7 @@ fn outer_challenge_layout_vectors_use_production_decoder() {
     assert!(rows.len() >= 20);
     for (name, expected, hex) in rows {
         let bytes = decode_hex(&hex);
-        let decoded = decode_challenge_v2(&bytes);
+        let decoded = decode_full_layout(&bytes);
         match expected.as_str() {
             "accept" => assert!(decoded.is_ok(), "{name}"),
             "reject" => match decoded {

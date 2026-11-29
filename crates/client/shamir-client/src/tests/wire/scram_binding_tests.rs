@@ -342,7 +342,7 @@ where
         server_pub_key: challenge.server_pub_key.unwrap().to_vec(),
         challenge_sig: challenge_sig.to_vec(),
         challenge_rotation: challenge_rotation
-            .map(|rotation| rotation.encode_bin().expect("encode rotation"))
+            .map(|rotation| rotation.encode().expect("encode rotation"))
             .unwrap_or_default(),
     };
     write_frame(

@@ -172,7 +172,7 @@ mod unix_tests {
                             transition_until_ns: rotation.transition_until_ns,
                             rotation_proof: rotation.rotation_proof.to_vec(),
                         }
-                        .encode_bin()
+                        .encode()
                         .expect("encode challenge rotation")
                     })
                     .unwrap_or_default(),
