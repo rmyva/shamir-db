@@ -149,13 +149,11 @@ fn direct_expr(op: QueryValue) -> QueryValue {
 fn buffered_filter_value_probe_distinguishes_direct_and_untagged_paths() {
     // FnCall is derived #[serde(untagged)]; FilterValue serializes untagged but
     // has a hand-written Deserialize/deserialize_any visitor for marker maps.
-    // FilterExpr is an ordinary derived struct and FilterExprOp is an external
-    // unit enum with lowercase variant names. Indexed struct fields do not
-    // rewrite dynamic "$expr" marker keys consumed by FilterValue's map visitor.
-    //
-    // BufferedValue::deserialize_enum accepts strings and integer identifiers.
-    // However, derived untagged FnCall first buffers private Content; its enum
-    // replay accepts strings or one-entry maps, not a bare integer identifier.
+    // FilterValue's `$expr` marker is a renamed field of an untagged struct
+    // variant (read/filter/filter_value.rs:12,40-43), not a dynamic map key.
+    // The indexed adapter rewrites that field key before the decoder can reach
+    // the nested FilterExpr.op. The probes below use hand-built QueryValues to
+    // isolate BufferedValue's enum-replay behavior; they are not adapter bytes.
     let direct_string =
         FilterValue::try_from_query_value(direct_expr(QueryValue::Str("add".into()))).unwrap();
     assert_eq!(
@@ -198,6 +196,42 @@ fn buffered_filter_value_probe_distinguishes_direct_and_untagged_paths() {
         FilterValue::FnCall {
             call: crate::filter::FnCall::complex("F", vec![direct_string])
         }
+    );
+}
+
+#[test]
+fn adapter_bytes_for_complex_expr_chain_are_rejected_by_production_decoder() {
+    let source = FilterValue::FnCall {
+        call: crate::filter::FnCall::Complex {
+            name: "F".to_owned(),
+            args: vec![FilterValue::Expr {
+                expr: FilterExpr::add(vec![FilterValue::Int(2), FilterValue::Int(3)]),
+            }],
+        },
+    };
+    // This is actual indexed-adapter MessagePack, not a hand-built QueryValue.
+    let bytes = super::wire_dict_spike::indexed(&source);
+    let decoded = rmp_serde::from_slice::<FilterValue>(&bytes);
+    assert_eq!(
+        decoded.unwrap_err().to_string(),
+        "invalid type: integer `0`, expected a string"
+    );
+}
+
+#[test]
+fn adapter_bytes_for_expr_marker_are_rejected_before_filter_expr_decode() {
+    let source = FilterValue::Expr {
+        expr: FilterExpr::add(vec![FilterValue::Int(2), FilterValue::Int(3)]),
+    };
+    let bytes = super::wire_dict_spike::indexed(&source);
+    let decoded = rmp_serde::from_slice::<FilterValue>(&bytes);
+    assert!(
+        decoded.is_err(),
+        "production FilterValue decoder result for adapter bytes {bytes:02x?}: {decoded:?}"
+    );
+    assert_eq!(
+        decoded.unwrap_err().to_string(),
+        "invalid type: integer `0`, expected a string"
     );
 }
 
@@ -398,9 +432,49 @@ macro_rules! internally_tagged_wire_probe {
         }
 
         #[derive(Debug, Clone, PartialEq)]
+        struct IndexedProbePayload(u8);
+
+        impl Serialize for IndexedProbePayload {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&0u32, &self.0)?;
+                map.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for IndexedProbePayload {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct PayloadVisitor;
+                impl<'de> Visitor<'de> for PayloadVisitor {
+                    type Value = IndexedProbePayload;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a single-entry map with unsigned key 0")
+                    }
+                    fn visit_map<M: MapAccess<'de>>(
+                        self,
+                        mut map: M,
+                    ) -> Result<Self::Value, M::Error> {
+                        let key = map
+                            .next_key_seed(UnsignedIndexSeed)?
+                            .ok_or_else(|| M::Error::custom("expected payload field 0"))?;
+                        if key != 0 {
+                            return Err(M::Error::custom("unexpected payload field index"));
+                        }
+                        let value = map.next_value::<u8>()?;
+                        if map.next_key_seed(UnsignedIndexSeed)?.is_some() {
+                            return Err(M::Error::custom("expected exactly one payload field"));
+                        }
+                        Ok(IndexedProbePayload(value))
+                    }
+                }
+                deserializer.deserialize_map(PayloadVisitor)
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
         enum $wire {
             $unit,
-            $payload_variant(TaggedProbePayload),
+            $payload_variant(IndexedProbePayload),
         }
 
         impl Serialize for $wire {
@@ -419,41 +493,45 @@ macro_rules! internally_tagged_wire_probe {
         impl<'de> Deserialize<'de> for $wire {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 struct WireVisitor;
-
                 impl<'de> Visitor<'de> for WireVisitor {
                     type Value = $wire;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("a unit index or single-entry indexed payload map")
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a unit index or single-entry indexed payload map")
                     }
-
+                    fn visit_u8<E: serde::de::Error>(self, index: u8) -> Result<Self::Value, E> {
+                        self.visit_u64(u64::from(index))
+                    }
+                    fn visit_u16<E: serde::de::Error>(self, index: u16) -> Result<Self::Value, E> {
+                        self.visit_u64(u64::from(index))
+                    }
+                    fn visit_u32<E: serde::de::Error>(self, index: u32) -> Result<Self::Value, E> {
+                        self.visit_u64(u64::from(index))
+                    }
                     fn visit_u64<E: serde::de::Error>(self, index: u64) -> Result<Self::Value, E> {
                         match index {
                             $unit_index => Ok($wire::$unit),
                             _ => Err(E::custom("unexpected unit variant index")),
                         }
                     }
-
                     fn visit_map<M: MapAccess<'de>>(
                         self,
                         mut map: M,
                     ) -> Result<Self::Value, M::Error> {
                         let index = map
-                            .next_key::<u32>()?
+                            .next_key_seed(UnsignedIndexSeed)?
                             .ok_or_else(|| M::Error::custom("expected one indexed map entry"))?;
                         let value = match index {
                             $payload_index => {
-                                $wire::$payload_variant(map.next_value::<TaggedProbePayload>()?)
+                                $wire::$payload_variant(map.next_value::<IndexedProbePayload>()?)
                             }
                             _ => return Err(M::Error::custom("unexpected payload variant index")),
                         };
-                        if map.next_key::<u32>()?.is_some() {
+                        if map.next_key_seed(UnsignedIndexSeed)?.is_some() {
                             return Err(M::Error::custom("expected exactly one indexed map entry"));
                         }
                         Ok(value)
                     }
                 }
-
                 deserializer.deserialize_any(WireVisitor)
             }
         }
@@ -463,21 +541,49 @@ macro_rules! internally_tagged_wire_probe {
                 match value {
                     $source::$unit => Self::$unit,
                     $source::$payload_variant { payload } => {
-                        Self::$payload_variant(payload.clone())
+                        Self::$payload_variant(IndexedProbePayload(payload.value))
                     }
                 }
             }
         }
-
         impl From<$wire> for $source {
             fn from(value: $wire) -> Self {
                 match value {
                     $wire::$unit => Self::$unit,
-                    $wire::$payload_variant(payload) => Self::$payload_variant { payload },
+                    $wire::$payload_variant(IndexedProbePayload(value)) => Self::$payload_variant {
+                        payload: TaggedProbePayload { value },
+                    },
                 }
             }
         }
     };
+}
+
+struct UnsignedIndexSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for UnsignedIndexSeed {
+    type Value = u32;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<u32, D::Error> {
+        struct IndexVisitor;
+        impl<'de> Visitor<'de> for IndexVisitor {
+            type Value = u32;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an unsigned integer index")
+            }
+            fn visit_u8<E: serde::de::Error>(self, v: u8) -> Result<u32, E> {
+                Ok(u32::from(v))
+            }
+            fn visit_u16<E: serde::de::Error>(self, v: u16) -> Result<u32, E> {
+                Ok(u32::from(v))
+            }
+            fn visit_u32<E: serde::de::Error>(self, v: u32) -> Result<u32, E> {
+                Ok(v)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u32, E> {
+                u32::try_from(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(IndexVisitor)
+    }
 }
 
 // Variant declarations and numeric identifiers are supplied together once.
@@ -486,33 +592,38 @@ internally_tagged_wire_probe!(TaggedProbe, IndexedTaggedProbe, Empty = 0, WithPa
 #[test]
 fn internally_tagged_enum_has_indexed_external_wire_mirror() {
     let empty = TaggedProbe::Empty;
-    let empty_source_bytes = rmp_serde::to_vec(&empty).unwrap();
+    let empty_source_bytes = rmp_serde::to_vec_named(&empty).unwrap();
     assert!(empty_source_bytes
         .windows(3)
         .any(|bytes| bytes == [0xa2, b'o', b'p']));
     assert!(empty_source_bytes
         .windows(6)
         .any(|bytes| bytes == [0xa5, b'e', b'm', b'p', b't', b'y']));
-
-    let empty_wire = IndexedTaggedProbe::from(&empty);
+    let decoded_empty_source = rmp_serde::from_slice::<TaggedProbe>(&empty_source_bytes).unwrap();
+    let empty_wire = IndexedTaggedProbe::from(&decoded_empty_source);
     let empty_bytes = rmp_serde::to_vec(&empty_wire).unwrap();
     assert_eq!(empty_bytes, [0]);
     let decoded_empty = rmp_serde::from_slice::<IndexedTaggedProbe>(&empty_bytes).unwrap();
-    assert_eq!(TaggedProbe::from(decoded_empty), empty);
+    assert_eq!(TaggedProbe::from(decoded_empty), decoded_empty_source);
 
     let payload = TaggedProbe::WithPayload {
         payload: TaggedProbePayload { value: 42 },
     };
-    let payload_source_bytes = rmp_serde::to_vec(&payload).unwrap();
+    let payload_source_bytes = rmp_serde::to_vec_named(&payload).unwrap();
     assert!(payload_source_bytes
         .windows(3)
         .any(|bytes| bytes == [0xa2, b'o', b'p']));
     assert!(payload_source_bytes.windows(13).any(|bytes| bytes
         == [0xac, b'w', b'i', b't', b'h', b'_', b'p', b'a', b'y', b'l', b'o', b'a', b'd']));
-
-    let payload_wire = IndexedTaggedProbe::from(&payload);
+    let decoded_payload_source =
+        rmp_serde::from_slice::<TaggedProbe>(&payload_source_bytes).unwrap();
+    let payload_wire = IndexedTaggedProbe::from(&decoded_payload_source);
     let payload_bytes = rmp_serde::to_vec(&payload_wire).unwrap();
     assert_eq!(&payload_bytes[..2], &[0x81, 1]);
+    assert_eq!(&payload_bytes[2..5], &[0x81, 0, 42]);
     let decoded_payload = rmp_serde::from_slice::<IndexedTaggedProbe>(&payload_bytes).unwrap();
-    assert_eq!(TaggedProbe::from(decoded_payload), payload);
+    assert_eq!(TaggedProbe::from(decoded_payload), decoded_payload_source);
+
+    assert!(rmp_serde::from_slice::<IndexedTaggedProbe>(&[0xff]).is_err());
+    assert!(rmp_serde::from_slice::<IndexedTaggedProbe>(&[0x81, 0xff, 0x81, 0x00, 42]).is_err());
 }
