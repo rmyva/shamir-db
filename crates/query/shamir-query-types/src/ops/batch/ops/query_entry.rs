@@ -35,37 +35,103 @@ use crate::batch::tree_visitor::BatchTreeVisitor;
 /// // Delete
 /// { "delete_from": "users", "where": { "op": "eq", "field": "id", "value": 1 } }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QueryEntry {
     /// The operation to execute (flattened for shorthand syntax).
-    #[serde(flatten)]
     pub op: BatchOp,
-
     /// Whether to include this result in the response.
-    ///
-    /// - `true` (default): Include in `results`
-    /// - `false`: Exclude (useful for intermediate queries)
-    #[serde(default = "default_return")]
     pub return_result: bool,
-
-    /// Explicit ordering dependencies: aliases (in this batch) that MUST
-    /// execute before this entry. Complements the auto-extracted `$query`
-    /// dependencies. Enables DDL→DML ordering (e.g. insert after create_table).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Explicit ordering dependencies.
     pub after: Vec<String>,
-
-    /// Conditional-execution gate (Epic03/B, #645). When present, the op
-    /// executes iff `filter` evaluates to `true` against an empty synthetic
-    /// record (only `$query`/`$fn`/`$param`/literals are meaningful — see
-    /// `docs/dev-artifacts/design/oql-03-conditional-execution-adr.md`
-    /// Decision 1). `None` (the default) is today's unconditional-execution
-    /// behavior — omitted from the wire for full backward compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Conditional-execution gate.
     pub when: Option<Filter>,
-
     /// Abort the enclosing transactional batch if this entry would be skipped.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub abort_on_skip: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NamedQueryEntry {
+    #[serde(flatten)]
+    op: BatchOp,
+    #[serde(default = "default_return")]
+    return_result: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    after: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    when: Option<Filter>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    abort_on_skip: bool,
+}
+
+impl Serialize for QueryEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !crate::wire::codec::mode::is_wire_mode() {
+            return NamedQueryEntry {
+                op: self.op.clone(),
+                return_result: self.return_result,
+                after: self.after.clone(),
+                when: self.when.clone(),
+                abort_on_skip: self.abort_on_skip,
+            }
+            .serialize(serializer);
+        }
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("QueryEntry", 5)?;
+        state.serialize_field("op", &self.op)?;
+        state.serialize_field("return_result", &self.return_result)?;
+        if self.after.is_empty() {
+            state.skip_field("after")?;
+        } else {
+            state.serialize_field("after", &self.after)?;
+        }
+        if let Some(when) = &self.when {
+            state.serialize_field("when", when)?;
+        } else {
+            state.skip_field("when")?;
+        }
+        if self.abort_on_skip {
+            state.serialize_field("abort_on_skip", &self.abort_on_skip)?;
+        } else {
+            state.skip_field("abort_on_skip")?;
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for QueryEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !crate::wire::codec::mode::is_wire_mode() {
+            let entry = NamedQueryEntry::deserialize(deserializer)?;
+            return Ok(Self {
+                op: entry.op,
+                return_result: entry.return_result,
+                after: entry.after,
+                when: entry.when,
+                abort_on_skip: entry.abort_on_skip,
+            });
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireQueryEntry {
+            op: BatchOp,
+            #[serde(default = "default_return")]
+            return_result: bool,
+            #[serde(default)]
+            after: Vec<String>,
+            #[serde(default)]
+            when: Option<Filter>,
+            #[serde(default)]
+            abort_on_skip: bool,
+        }
+        let entry = WireQueryEntry::deserialize(deserializer)?;
+        Ok(Self {
+            op: entry.op,
+            return_result: entry.return_result,
+            after: entry.after,
+            when: entry.when,
+            abort_on_skip: entry.abort_on_skip,
+        })
+    }
 }
 
 fn default_return() -> bool {

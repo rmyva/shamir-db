@@ -262,6 +262,23 @@ struct CancelCursorAdminWire {
 
 impl Serialize for BatchOp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if crate::wire::codec::mode::is_wire_mode() {
+            let BatchOp::Read(query) = self else {
+                return Err(serde::ser::Error::custom(
+                    "only BatchOp::Read is supported in wire mode",
+                ));
+            };
+            struct IndexedRead<'a>(&'a ReadQuery);
+            impl Serialize for IndexedRead<'_> {
+                fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+                    self.0
+                        .serialize(crate::wire::codec::IndexedKeys(serializer))
+                }
+            }
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(&0u32, &IndexedRead(query))?;
+            return map.end();
+        }
         match self {
             BatchOp::Read(q) => q.serialize(serializer),
             BatchOp::Insert(i) => i.serialize(serializer),
@@ -387,6 +404,41 @@ impl Serialize for BatchOp {
 }
 impl<'de> Deserialize<'de> for BatchOp {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::wire::codec::mode::is_wire_mode() {
+            struct WireReadVisitor;
+            impl<'de> Visitor<'de> for WireReadVisitor {
+                type Value = BatchOp;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a one-entry BatchOp wire map containing Read")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let Some(index) = map.next_key::<u32>()? else {
+                        return Err(DeError::custom("empty BatchOp wire map"));
+                    };
+                    if index != 0 {
+                        return Err(DeError::custom(
+                            "only BatchOp::Read is supported in wire mode",
+                        ));
+                    }
+                    struct ReadQuerySeed;
+                    impl<'de> serde::de::DeserializeSeed<'de> for ReadQuerySeed {
+                        type Value = ReadQuery;
+                        fn deserialize<D: Deserializer<'de>>(
+                            self,
+                            deserializer: D,
+                        ) -> Result<Self::Value, D::Error> {
+                            ReadQuery::deserialize(crate::wire::codec::StrictIds::new(deserializer))
+                        }
+                    }
+                    let query = map.next_value_seed(ReadQuerySeed)?;
+                    if map.next_key::<u32>()?.is_some() {
+                        return Err(DeError::custom("BatchOp wire map must contain one entry"));
+                    }
+                    Ok(BatchOp::Read(query))
+                }
+            }
+            return deserializer.deserialize_map(WireReadVisitor);
+        }
         struct OpVisitor;
         impl<'de> Visitor<'de> for OpVisitor {
             type Value = BatchOp;
