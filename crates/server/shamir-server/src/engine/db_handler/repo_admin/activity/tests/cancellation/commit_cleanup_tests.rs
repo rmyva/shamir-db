@@ -197,7 +197,7 @@ async fn manual_locked(
     let table = db.get_table(DB, REPO, TABLE).await.unwrap();
     let token = table.table_token();
     let mvcc = table.mvcc_store_for_test().unwrap();
-    let (ctx, snapshot) = db
+    let (ctx, snapshot, _) = db
         .tx_begin_as(owner_actor.clone(), DB, REPO, "pessimistic")
         .await
         .unwrap();
@@ -408,7 +408,82 @@ async fn drop_before_the_pipeline_releases() {
     guard.mark("cleanup owned release");
 }
 
-/// Engine releases lock-only commit locks; cleanup releaser stays unused. Current-thread runtime. Kills double-release-after-success.
+/// Catches rollback failing to release the exclusive MVCC lock: the writer remains waiting or its
+/// `n=-1` write never lands. The old `yield_now/is_finished` probe was insufficient; wait for the
+/// second tx's LockState::Lock activity to prove it is parked on the held key before rollback.
+#[tokio::test]
+async fn pessimistic_writer_proceeds_after_owner_rollback() {
+    let guard =
+        FlakeGuard::with_watchdog("pessimistic_writer_proceeds_after_owner_rollback", TIMEOUT);
+    tokio::time::timeout(TIMEOUT, async {
+        let (db, handler, actor) = fixture().await;
+        let owner = session(1, 1, true);
+        let key = seed_row(&handler, &session(9, 9, true), 1).await;
+        let (_, mvcc) = storage(&handler).await;
+        let baseline = mvcc.locks_len();
+        let id = manual_locked(
+            &db,
+            &handler,
+            &actor,
+            &owner,
+            key,
+            release_real(&db, Arc::new(AtomicUsize::new(0))),
+        )
+        .await;
+        let pending = spawn_waiter(&Arc::new(handler.clone()), session(2, 2, true), 1);
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let mut waiting = false;
+                handler.activity_requests.for_each(|entry| {
+                    if entry.cancel.waiting() == shamir_tx::WaitState::Lock {
+                        waiting = true;
+                    }
+                });
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second writer never registered while waiting for the lock");
+        assert!(matches!(
+            wire(
+                &handler,
+                &owner,
+                DbRequest::TxRollback {
+                    db: DB.into(),
+                    tx_handle: id
+                }
+            )
+            .await,
+            DbResponse::TxRolledBack { .. }
+        ));
+        expect_waiter_proceeds(pending).await;
+        let rows = wire(
+            &handler,
+            &session(9, 9, true),
+            execute({
+                let mut batch = Batch::new();
+                batch.query("read", shamir_query_builder::Query::from(TABLE));
+                batch.build()
+            }),
+        )
+        .await;
+        let DbResponse::Batch { response } = rows else {
+            panic!("read after second writer: {rows:?}")
+        };
+        assert_eq!(
+            response.results["read"].records[0].get_value_i64("n"),
+            Some(-1)
+        );
+        wait_for_lock_release(&mvcc, baseline).await;
+    })
+    .await
+    .expect("pessimistic writer scenario timed out");
+    guard.mark("blocked writer succeeded after rollback");
+}
+
 #[tokio::test]
 async fn successful_commit_never_calls_the_releaser() {
     let guard = FlakeGuard::with_watchdog("successful_commit_never_calls_the_releaser", TIMEOUT);
@@ -423,15 +498,19 @@ async fn successful_commit_never_calls_the_releaser() {
     guard.mark("successful commit avoided cleanup releaser");
 }
 
-/// Begin binds the repository the context opened on: a rename+recreate during
-/// the begin seam leaves no transaction and answers server_busy. Kills the
-/// bind-post-resolved-repo mutant (identity compare omitted).
+/// The pre-fix handler cached the old gate before the facade call; the facade opened the old
+/// repository before this moved pause, then rename+recreate made the post-name lookup see the
+/// replacement. Its old pre/post ptr_eq therefore returned server_busy instead of TxOpened.
+/// The facade's returned RepoInstance must be parked: binding the replacement after open would
+/// fail the gate identity assertions below.
 #[tokio::test]
 async fn begin_binds_the_repository_it_opened_on() {
     let guard = FlakeGuard::with_watchdog("begin_binds_the_repository_it_opened_on", TIMEOUT);
     tokio::time::timeout(TIMEOUT, async {
         let (db, handler, owner_actor) = fixture().await;
         let owner = session(1, 1, true);
+        let original_repo = db.get_db(DB).unwrap().get_repo(REPO).unwrap();
+        let original_gate = original_repo.tx_gate().await.unwrap();
         let reached = Arc::new(tokio::sync::Barrier::new(2));
         let resume = Arc::new(tokio::sync::Barrier::new(2));
         let task_handler = handler.clone();
@@ -454,10 +533,54 @@ async fn begin_binds_the_repository_it_opened_on() {
         .await
         .unwrap();
         resume.wait().await;
-        assert!(
-            matches!(task.await.unwrap(), DbResponse::Error { code, .. } if code == "server_busy")
-        );
-        assert!(handler.tx_registry().is_empty());
+        let DbResponse::TxOpened { tx_handle, .. } = task.await.unwrap() else {
+            panic!("begin across the swap must park the opened instance")
+        };
+        let parked = handler
+            .tx_registry()
+            .get_owned(tx_handle, &owner.session_id)
+            .unwrap();
+        let bound_gate = parked.bound_repo().unwrap().tx_gate().await.unwrap();
+        let replacement_gate = db
+            .get_db(DB)
+            .unwrap()
+            .get_repo(REPO)
+            .unwrap()
+            .tx_gate()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&original_gate, &bound_gate));
+        assert!(!Arc::ptr_eq(&replacement_gate, &bound_gate));
+        let mut by_name = Batch::new();
+        by_name.query("read", shamir_query_builder::Query::with_repo(REPO, TABLE));
+        assert!(matches!(
+            wire(
+                &handler,
+                &owner,
+                DbRequest::TxExecute {
+                    query_version: CURRENT_QUERY_LANG_VERSION,
+                    db: DB.into(),
+                    tx_handle,
+                    batch: by_name.build(),
+                },
+            )
+            .await,
+            DbResponse::Error { code, .. } if code == "tx_wrong_repo"
+        ));
+        assert!(matches!(
+            wire(
+                &handler,
+                &owner,
+                DbRequest::TxExecute {
+                    query_version: CURRENT_QUERY_LANG_VERSION,
+                    db: DB.into(),
+                    tx_handle,
+                    batch: Batch::new().build(),
+                },
+            )
+            .await,
+            DbResponse::Error { code, .. } if code == "tx_not_found"
+        ));
 
         let tx_handle = match wire(&handler, &owner, begin_request()).await {
             DbResponse::TxOpened { tx_handle, .. } => tx_handle,
@@ -479,7 +602,7 @@ async fn begin_binds_the_repository_it_opened_on() {
     })
     .await
     .expect("begin scenario timeout");
-    guard.mark("begin kept its resolved repository binding");
+    guard.mark("begin parked the repository it opened on");
 }
 
 /// Bound repository survives rename and releases its row lock. Default current-thread runtime, matching tx_release_tests. Kills by-name-commit and commit-does-not-release.
