@@ -57,7 +57,7 @@ function outer(options: { root?: 'fix' | 'array16' | 'array32'; bins?: ('bin8' |
   const count = options.count ?? 9;
   return cat([arrHeader(options.root ?? 'fix', count), ...slots.slice(0, count), ...Array.from({ length: Math.max(0, count - slots.length) }, () => Uint8Array.of(0xc0)), ...(options.trailer ? [options.trailer] : [])]);
 }
-let signature = new Uint8Array(64);
+let signature: Uint8Array = new Uint8Array(64);
 class FakeSocket implements Socket {
   sent: Uint8Array[] = []; message: (b: Uint8Array) => void = () => {}; closeHandler: (_e?: Error) => void = () => {};
   send(b: Uint8Array): void { this.sent.push(b); }
@@ -103,15 +103,26 @@ describe('raw outer challenge marker layouts', () => {
     expect(socket.sent).toHaveLength(2);
   });
 
-  it.each([
-    ['root map', Uint8Array.of(0x80)],
-    ['arity eight', undefined, 8], ['arity ten', undefined, 10],
-    ['binary slot as array', undefined, 9, 0, Uint8Array.of(0x90)],
-    ['signed integer', undefined, 9, 1, Uint8Array.of(0xd0, 1)],
-    ['uint64 above u32', undefined, 9, 1, Uint8Array.of(0xcf, 0, 0, 0, 1, 0, 0, 0, 0)],
-    ['trailing bytes', undefined, 9, undefined, undefined, Uint8Array.of(0xc0)],
-    ['truncated field', undefined, 9, 0, Uint8Array.of(0xc4, 16, 1)],
-  ] as const)('rejects malformed outer layout: %s', async (_name, raw, count, overrideSlot, overrideBytes, trailer) => {
+  interface MalformedCase {
+    name: string;
+    raw?: Uint8Array;
+    count?: number;
+    overrideSlot?: number;
+    overrideBytes?: Uint8Array;
+    trailer?: Uint8Array;
+  }
+  const malformedCases: MalformedCase[] = [
+    { name: 'root map', raw: Uint8Array.of(0x80) },
+    { name: 'arity eight', count: 8 },
+    { name: 'arity ten', count: 10 },
+    { name: 'binary slot as array', count: 9, overrideSlot: 0, overrideBytes: Uint8Array.of(0x90) },
+    { name: 'signed integer', count: 9, overrideSlot: 1, overrideBytes: Uint8Array.of(0xd0, 1) },
+    { name: 'uint64 above u32', count: 9, overrideSlot: 1, overrideBytes: Uint8Array.of(0xcf, 0, 0, 0, 1, 0, 0, 0, 0) },
+    { name: 'trailing bytes', count: 9, trailer: Uint8Array.of(0xc0) },
+    { name: 'truncated field', count: 9, overrideSlot: 0, overrideBytes: Uint8Array.of(0xc4, 16, 1) },
+  ];
+
+  it.each(malformedCases)('rejects malformed outer layout: $name', async ({ raw, count, overrideSlot, overrideBytes, trailer }) => {
     const bytes = raw ?? outer({ count, overrideSlot, overrideBytes, trailer });
     const { p, socket, run } = await attempt(bytes);
     await expect(run).rejects.toBeInstanceOf(ChallengeLayoutError);

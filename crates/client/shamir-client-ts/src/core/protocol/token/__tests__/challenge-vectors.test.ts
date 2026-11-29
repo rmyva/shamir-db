@@ -26,6 +26,10 @@ function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function readAuthInit(socket: { sent: Uint8Array[] }): { version: number } {
+  return decode(socket.sent[0]!.subarray(4)) as { version: number };
+}
+
 function signEd25519(message: Uint8Array, seed: Uint8Array): Uint8Array {
   const messageCopy: Uint8Array<ArrayBuffer> = Uint8Array.from(message);
   const seedCopy: Uint8Array<ArrayBuffer> = Uint8Array.from(seed);

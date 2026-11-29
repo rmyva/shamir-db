@@ -235,7 +235,7 @@ function challengeFrame(
   transportKind = 0x02,
   bindingMode = BINDING_MODE_TLS_NO_EXPORT,
   exporter: Uint8Array = new Uint8Array(32),
-  clientNonce = new Uint8Array(32).map((_, i) => (i * 31 + 7) & 0xff),
+  clientNonce: Uint8Array = new Uint8Array(32).map((_, i) => (i * 31 + 7) & 0xff),
 ): Uint8Array {
   const serverNonce: Uint8Array = new Uint8Array(SERVER_NONCE);
   const fields: { salt: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number; serverNonce: Uint8Array } = {

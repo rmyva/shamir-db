@@ -225,7 +225,7 @@ function handBuiltChallengeIdentityInput(): Uint8Array {
 }
 
 /** Build a valid signed v2 Challenge frame body (msgpack array). */
-function challengeFrame(challengeRotation = new Uint8Array(0)): Uint8Array {
+function challengeFrame(challengeRotation: Uint8Array = new Uint8Array(0)): Uint8Array {
   const challengeSig = ed.sign(handBuiltChallengeIdentityInput(), PRIV);
   return encode(serverChallenge(2, {
     salt: SALT,

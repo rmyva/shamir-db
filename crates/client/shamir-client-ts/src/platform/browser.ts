@@ -40,7 +40,7 @@ class BrowserSocket implements Socket {
       const bytes = new Uint8Array(ev.data as ArrayBuffer);
       for (const h of this.messageHandlers) h(bytes);
     });
-    ws.addEventListener('close', (event: CloseEvent) => {
+    ws.addEventListener('close', (event: { wasClean: boolean; code: number }) => {
       const clean = event.wasClean || event.code === 1000 || event.code === 1001;
       const error = clean ? undefined : new Error(`abnormal WebSocket close (${event.code})`);
       for (const h of this.closeHandlers) h(error);
