@@ -272,7 +272,12 @@ fn explained_commands_print_the_documented_sections() {
 fn explained_commands_change_nothing_on_disk() {
     let fixture = super::harness::boot("explained_commands_change_nothing_on_disk");
     let data_dir = super::harness::secure_fixture::data_dir(&fixture).to_path_buf();
-    let before = hash_tree(&data_dir);
+    let mut before = hash_tree(&data_dir);
+    // The fixture server is alive and audits its own login in the background:
+    // `audit.log` may grow between the snapshots (observed on a slow Windows
+    // runner: empty before, one entry after). It is compared as APPEND-ONLY
+    // below; every other file must stay byte-identical.
+    let before_audit = std::fs::read(data_dir.join("audit.log")).unwrap_or_default();
     assert!(
         !before.is_empty(),
         "the fixture data directory must hold files to hash"
@@ -283,10 +288,17 @@ fn explained_commands_change_nothing_on_disk() {
         let run = super::harness::run_shell(&fixture, &argv);
         super::harness::assert_exit(&run, 0);
     }
-    let after = hash_tree(&data_dir);
+    let mut after = hash_tree(&data_dir);
+    let after_audit = std::fs::read(data_dir.join("audit.log")).unwrap_or_default();
+    before.remove("audit.log");
+    after.remove("audit.log");
     assert_eq!(
         before, after,
         "an explained command changed the fixture data directory"
+    );
+    assert!(
+        after_audit.starts_with(&before_audit),
+        "an explained command rewrote the audit log instead of the server appending to it"
     );
 }
 
