@@ -484,7 +484,19 @@ fn shell_transport_typed_refusals() {
     ping_ok(&fixture);
 }
 
-// ── `connect --auth` routing and `--resume` (design §3.2/§4.1) ───────
+/// The production shell's explicit `connect` command completes SCRAM against
+/// the fixture's real TLS server using the out-of-band captured v2 pin.
+#[test]
+fn shell_transport_explicit_connect_completes_v2_scram() {
+    let fixture = boot("shell_transport_explicit_connect_completes_v2_scram");
+    write_profile(&fixture);
+
+    let run = run_shell_ok(&fixture, &["connect"]);
+    assert_no_leak(&fixture, &run);
+    let record = parse_one_record(&run);
+    expect_result(&record, "connect", None);
+    assert_eq!(record.pointer("/data/connected"), Some(&Value::Bool(true)));
+}
 
 /// Production auth-kind routing as `parser.rs` dispatches it: browser/http-login defer; resume routes are the typed refusal (exit 6) BEFORE any dial (server never contacted).
 #[test]

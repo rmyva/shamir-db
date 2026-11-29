@@ -1,13 +1,18 @@
 //! Drives `run_scram` over an in-memory duplex pipe against an emulated SCRAM
 //! server for both channel-binding shapes (TCP + TLS exporter, Unix + none).
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::client::transport::{
     ChannelBinding, WireAuthInit, WireAuthOk, WireChallenge, WireClientProof,
 };
 use crate::client::{run_scram, ScramRequest};
-use shamir_connect::common::crypto::Ed25519Keypair;
+use crate::error::ClientError;
+use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
+use shamir_connect::common::identity::{
+    build_challenge_identity_input, ChallengeIdentityTransport,
+};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::{build_client_proof, DerivedKeys};
 use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
@@ -16,7 +21,230 @@ use shamir_connect::server::{
     AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets,
     UserRecord,
 };
-use tokio::io::split;
+use tokio::io::{split, AsyncWriteExt};
+
+const TEST_EXPORTER: [u8; 32] = [0x5A; 32];
+const LOW_KDF: KdfParams = KdfParams {
+    memory_kb: 19_456,
+    time: 2,
+    parallelism: 1,
+    argon2_version: 0x13,
+};
+
+#[derive(Clone, Copy)]
+enum ChallengeCase {
+    TamperedSignature,
+    ForeignSignedKey,
+    V1Layout,
+    MalformedOuter,
+    WrongExporter,
+    SubstituteSalt,
+    SubstituteMemory,
+    SubstituteNonce,
+    SubstitutePublicKey,
+}
+
+async fn run_negative_case(case: ChallengeCase) {
+    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+    let (mut client_r, mut client_w) = split(client_end);
+    let (mut server_r, mut server_w) = split(server_end);
+    let phase = AtomicU8::new(0);
+    let server = async move {
+        let init: WireAuthInit = rmp_serde::from_slice(&read_frame(&mut server_r).await).unwrap();
+        assert_eq!(init.version, 2);
+        let client_nonce: [u8; 32] = init.client_nonce.as_slice().try_into().unwrap();
+        let key = if matches!(case, ChallengeCase::ForeignSignedKey) {
+            Ed25519Keypair::from_seed(&[8; 32])
+        } else {
+            Ed25519Keypair::from_seed(&[9; 32])
+        };
+        let server_nonce = [0x33; 32];
+        let salt = [0x44; 16];
+        let exporter = if matches!(case, ChallengeCase::WrongExporter) {
+            [0x5B; 32]
+        } else {
+            TEST_EXPORTER
+        };
+        let input = build_challenge_identity_input(
+            &key.public_bytes(),
+            &client_nonce,
+            &server_nonce,
+            &salt,
+            LOW_KDF,
+            ChallengeIdentityTransport {
+                transport_kind: TransportKind::Tcp,
+                binding_mode: BindingMode::TlsExporter,
+                tls_exporter_or_zeros: &exporter,
+            },
+        );
+        let mut signature = key.sign(&input);
+        if matches!(case, ChallengeCase::TamperedSignature) {
+            signature[0] ^= 1;
+        }
+        let frame = if matches!(case, ChallengeCase::V1Layout) {
+            #[derive(serde::Serialize)]
+            struct V1Challenge {
+                #[serde(with = "serde_bytes")]
+                salt: Vec<u8>,
+                memory_kb: u32,
+                time: u32,
+                parallelism: u32,
+                argon2_version: u8,
+                #[serde(with = "serde_bytes")]
+                server_nonce: Vec<u8>,
+            }
+            rmp_serde::to_vec(&V1Challenge {
+                salt: salt.to_vec(),
+                memory_kb: LOW_KDF.memory_kb,
+                time: LOW_KDF.time,
+                parallelism: LOW_KDF.parallelism,
+                argon2_version: LOW_KDF.argon2_version,
+                server_nonce: server_nonce.to_vec(),
+            })
+            .unwrap()
+        } else if matches!(case, ChallengeCase::MalformedOuter) {
+            vec![0x81, 0xa1, b'x']
+        } else {
+            let mut wire = WireChallenge {
+                salt: salt.to_vec(),
+                memory_kb: LOW_KDF.memory_kb,
+                time: LOW_KDF.time,
+                parallelism: LOW_KDF.parallelism,
+                argon2_version: LOW_KDF.argon2_version,
+                server_nonce: server_nonce.to_vec(),
+                server_pub_key: key.public_bytes().to_vec(),
+                challenge_sig: signature.to_vec(),
+                challenge_rotation: Vec::new(),
+            };
+            match case {
+                ChallengeCase::SubstituteSalt => wire.salt[0] ^= 1,
+                ChallengeCase::SubstituteMemory => wire.memory_kb += 1,
+                ChallengeCase::SubstituteNonce => wire.server_nonce[0] ^= 1,
+                ChallengeCase::SubstitutePublicKey => wire.server_pub_key[0] ^= 1,
+                _ => {}
+            }
+            rmp_serde::to_vec(&wire).unwrap()
+        };
+        write_frame(&mut server_w, &frame).await;
+        match shamir_transport_tcp::framing::read_frame(&mut server_r, 64 * 1024).await {
+            Ok(payload) => payload.len(),
+            Err(
+                shamir_transport_tcp::framing::FrameError::PeerEof
+                | shamir_transport_tcp::framing::FrameError::PeerClose,
+            ) => 0,
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+    };
+    let binding = ChannelBinding::tcp_tls_exporter(TEST_EXPORTER);
+    let client = async {
+        let result = run_scram(
+            &mut client_r,
+            &mut client_w,
+            ScramRequest {
+                username: NormalizedUsername::from_raw("scram-pin-negative").unwrap(),
+                binding,
+                trusted_pin: Some(sha256(&Ed25519Keypair::from_seed(&[9; 32]).public_bytes())),
+                protocol_version: ProtocolVersion(2),
+                accept_new_host: false,
+                password: PASSWORD,
+                phase: Some(&phase),
+            },
+        )
+        .await;
+        client_w
+            .shutdown()
+            .await
+            .expect("close client write half after challenge result");
+        result
+    };
+    let (payload_bytes, result) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        payload_bytes, 0,
+        "no application payload may follow the rejected challenge"
+    );
+    match result {
+        Err(ClientError::Handshake {
+            source: Some(source),
+            ..
+        }) => {
+            let expected_layout = matches!(
+                case,
+                ChallengeCase::V1Layout | ChallengeCase::MalformedOuter
+            );
+            let typed = source
+                .downcast_ref::<shamir_connect::Error>()
+                .expect("typed shamir_connect handshake error");
+            if expected_layout {
+                assert!(
+                    matches!(typed, shamir_connect::Error::ChallengeLayout),
+                    "expected ChallengeLayout, got {typed:?}"
+                );
+            } else {
+                assert!(
+                    matches!(typed, shamir_connect::Error::ServerIdentityChanged),
+                    "expected ServerIdentityChanged, got {typed:?}"
+                );
+            }
+        }
+        other => panic!("expected typed handshake error, got {other:?}"),
+    }
+    // PHASE_SCRAM is currently 3; keep this assertion local because the
+    // production constant is intentionally scoped to `crate::client`.
+    assert_eq!(
+        phase.load(Ordering::Relaxed),
+        3,
+        "challenge rejection must remain in PHASE_SCRAM before PHASE_KDF"
+    );
+}
+
+#[tokio::test]
+async fn scram_pin_tampered_challenge_signature_sends_no_proof() {
+    run_negative_case(ChallengeCase::TamperedSignature).await;
+}
+
+#[tokio::test]
+async fn scram_pin_foreign_signed_key_sends_no_proof() {
+    run_negative_case(ChallengeCase::ForeignSignedKey).await;
+}
+
+#[tokio::test]
+async fn scram_pin_v1_challenge_to_v2_hello_is_rejected_without_proof() {
+    run_negative_case(ChallengeCase::V1Layout).await;
+}
+
+#[tokio::test]
+async fn scram_pin_malformed_outer_layout_is_rejected_without_proof() {
+    run_negative_case(ChallengeCase::MalformedOuter).await;
+}
+
+#[tokio::test]
+async fn scram_pin_wrong_exporter_signature_sends_no_proof() {
+    run_negative_case(ChallengeCase::WrongExporter).await;
+}
+
+#[tokio::test]
+async fn scram_pin_substituted_signed_salt_sends_no_proof() {
+    run_negative_case(ChallengeCase::SubstituteSalt).await;
+}
+
+#[tokio::test]
+async fn scram_pin_substituted_signed_memory_sends_no_proof() {
+    run_negative_case(ChallengeCase::SubstituteMemory).await;
+}
+
+#[tokio::test]
+async fn scram_pin_substituted_signed_nonce_sends_no_proof() {
+    run_negative_case(ChallengeCase::SubstituteNonce).await;
+}
+
+#[tokio::test]
+async fn scram_pin_substituted_signed_public_key_sends_no_proof() {
+    run_negative_case(ChallengeCase::SubstitutePublicKey).await;
+}
 
 const PASSWORD: &[u8] = b"correct horse battery staple";
 const SALT: [u8; 16] = [5; 16];

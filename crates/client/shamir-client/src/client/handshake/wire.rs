@@ -23,11 +23,11 @@ pub(crate) struct WireChallenge {
     pub argon2_version: u8,
     #[serde(with = "serde_bytes")]
     pub server_nonce: Vec<u8>,
-    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, with = "serde_bytes")]
     pub server_pub_key: Vec<u8>,
-    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, with = "serde_bytes")]
     pub challenge_sig: Vec<u8>,
-    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, with = "serde_bytes")]
     pub challenge_rotation: Vec<u8>,
 }
 
@@ -104,33 +104,26 @@ pub(crate) struct WireAuthOk {
 }
 
 pub(crate) struct WireAuthOkEnvelope {
-    pub server_signature: Vec<u8>,
     pub server_pub_key: Vec<u8>,
-    pub identity_sig: Vec<u8>,
-    pub session_id: Vec<u8>,
-    pub expires_at_ns: u64,
-    pub resumption_ticket: Vec<u8>,
-    pub resumption_expires_at_ns: u64,
-    pub server_query_version: u8,
-    pub kdf_upgrade_required: Option<bool>,
-    rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
+    frame: Vec<u8>,
 }
 
 impl WireAuthOkEnvelope {
-    pub(crate) fn parse_recovery(mut self) -> Result<WireAuthOk, crate::error::ClientError> {
-        let rotation_in_progress = self.rotation_in_progress.take();
-        Ok(WireAuthOk {
-            server_signature: self.server_signature,
-            server_pub_key: self.server_pub_key,
-            identity_sig: self.identity_sig,
-            session_id: self.session_id,
-            expires_at_ns: self.expires_at_ns,
-            resumption_ticket: self.resumption_ticket,
-            resumption_expires_at_ns: self.resumption_expires_at_ns,
-            server_query_version: self.server_query_version,
-            rotation_in_progress,
-            kdf_upgrade_required: self.kdf_upgrade_required,
-        })
+    pub(crate) fn ensure_continuity(
+        &self,
+        server_pub_key: &[u8; 32],
+    ) -> Result<(), crate::error::ClientError> {
+        if self.server_pub_key.as_slice() != server_pub_key {
+            return Err(crate::error::ClientError::handshake_with(
+                "server identity continuity failure",
+                shamir_connect::Error::ServerIdentityChanged,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_recovery(self) -> Result<WireAuthOk, crate::error::ClientError> {
+        Ok(rmp_serde::from_slice(&self.frame)?)
     }
 }
 
@@ -140,36 +133,13 @@ pub(crate) fn decode_auth_ok_envelope(
     #[derive(Deserialize)]
     struct Head {
         #[serde(with = "serde_bytes")]
-        server_signature: Vec<u8>,
-        #[serde(with = "serde_bytes")]
         server_pub_key: Vec<u8>,
-        #[serde(with = "serde_bytes")]
-        identity_sig: Vec<u8>,
-        #[serde(with = "serde_bytes")]
-        session_id: Vec<u8>,
-        expires_at_ns: u64,
-        #[serde(default, with = "serde_bytes")]
-        resumption_ticket: Vec<u8>,
-        #[serde(default)]
-        resumption_expires_at_ns: u64,
-        #[serde(default)]
-        server_query_version: u8,
-        #[serde(default)]
-        rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-        #[serde(default)]
-        kdf_upgrade_required: Option<bool>,
+        #[serde(default, rename = "rotation_in_progress")]
+        _rotation_in_progress: Option<serde::de::IgnoredAny>,
     }
     let head: Head = rmp_serde::from_slice(bytes)?;
     Ok(WireAuthOkEnvelope {
-        server_signature: head.server_signature,
         server_pub_key: head.server_pub_key,
-        identity_sig: head.identity_sig,
-        session_id: head.session_id,
-        expires_at_ns: head.expires_at_ns,
-        resumption_ticket: head.resumption_ticket,
-        resumption_expires_at_ns: head.resumption_expires_at_ns,
-        server_query_version: head.server_query_version,
-        kdf_upgrade_required: head.kdf_upgrade_required,
-        rotation_in_progress: head.rotation_in_progress,
+        frame: bytes.to_vec(),
     })
 }

@@ -36,7 +36,9 @@ pub(crate) struct ScramOutcome {
     pub(crate) kdf_upgrade_required: bool,
 }
 
-fn decode_challenge_v2(bytes: &[u8]) -> Result<WireChallenge, ClientError> {
+pub(in crate::client::handshake) fn decode_challenge_v2(
+    bytes: &[u8],
+) -> Result<WireChallenge, ClientError> {
     fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
         let end = pos.checked_add(n)?;
         let value = bytes.get(*pos..end)?;
@@ -339,11 +341,8 @@ where
         .await
         .map_err(|e| ClientError::transport("read auth_ok", e))?;
     let ok_envelope = decode_auth_ok_envelope(&ok_bytes)?;
-    if version == ProtocolVersion(2) && ok_envelope.server_pub_key.as_slice() != server_pub_key {
-        return Err(ClientError::handshake_with(
-            "server identity continuity failure",
-            shamir_connect::Error::ServerIdentityChanged,
-        ));
+    if version == ProtocolVersion(2) {
+        ok_envelope.ensure_continuity(&server_pub_key)?;
     }
     let ok_wire = ok_envelope.parse_recovery()?;
     let verified = verify_auth_ok(

@@ -206,8 +206,14 @@ mod unix_tests {
                 &client_keys.stored_key,
                 &auth_message,
             );
+            let proof_bytes =
+                match shamir_transport_tcp::framing::read_frame(&mut reader, 64 * 1024).await {
+                    Ok(bytes) => bytes,
+                    Err(_) if matches!(mode, "long-window" | "unrelated-pin") => return,
+                    Err(error) => panic!("expected client proof for mode {mode}, got {error}"),
+                };
             let wire_proof: WireClientProof =
-                rmp_serde::from_slice(&read_frame(&mut reader).await).expect("typed client proof");
+                rmp_serde::from_slice(&proof_bytes).expect("typed client proof");
             let proof: [u8; 32] = wire_proof
                 .client_proof
                 .as_slice()
@@ -396,7 +402,7 @@ mod unix_tests {
             ("proof", "bad-proof"),
             ("signature", "bad-old-signature"),
             ("window", "long-window"),
-            ("unrelated", "valid"),
+            ("unrelated", "unrelated-pin"),
         ] {
             let path = temp
                 .path()

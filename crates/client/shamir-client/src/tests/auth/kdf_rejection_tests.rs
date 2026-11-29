@@ -6,10 +6,15 @@ use zeroize::Zeroizing;
 
 use crate::client::transport::{WireAuthInit, WireChallenge};
 use crate::{Client, ClientError, ConnectLocalOptions};
+use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_connect::common::error::Error;
 use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::limits;
-use shamir_connect::common::types::ProtocolVersion;
+use shamir_connect::common::types::{limits, ProtocolVersion};
+use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::username::NormalizedUsername;
+use shamir_connect::server::{
+    AuthInitView, IdentitySnapshot, ListenerPolicy, ServerHandshake, ServerSecrets,
+};
 use shamir_transport_ipc::IpcListener;
 use tokio::io::{split, AsyncReadExt};
 use tokio::time::timeout;
@@ -68,17 +73,41 @@ async fn local_connect_rejects_invalid_server_kdf_before_sending_proof() {
             let (mut reader, mut writer) = split(stream);
             let init: WireAuthInit =
                 rmp_serde::from_slice(&read_frame(&mut reader).await).expect("typed auth_init");
-            // This fake IPC peer is a legacy v1 peer; keep its six-field challenge.
-            assert_eq!(init.version, ProtocolVersion::V1.as_u8());
+            assert_eq!(init.version, ProtocolVersion(2).as_u8());
+            let username = NormalizedUsername::from_raw(&init.user).expect("normalize username");
+            let client_nonce: [u8; 32] = init.client_nonce.as_slice().try_into().expect("nonce");
+            let secrets = ServerSecrets {
+                server_secret: [1; 32],
+                lockout_secret: [2; 32],
+            };
+            let handshake = ServerHandshake::new(
+                ListenerPolicy::new(BindingMode::None),
+                TransportKind::Unix,
+                &secrets,
+                AuthInitView {
+                    user: username,
+                    client_nonce,
+                    binding_mode: BindingMode::None,
+                    version: init.version,
+                },
+                [0; 32],
+                params,
+                |_| None,
+            )
+            .expect("construct fake server handshake");
+            let snapshot = IdentitySnapshot::single(Ed25519Keypair::from_seed(&[9; 32]));
+            let signed = handshake
+                .challenge_signed(&snapshot)
+                .expect("sign challenge");
             let challenge = WireChallenge {
-                salt: vec![5; 16],
-                memory_kb: params.memory_kb,
-                time: params.time,
-                parallelism: params.parallelism,
-                argon2_version: params.argon2_version,
-                server_nonce: vec![7; 32],
-                server_pub_key: Vec::new(),
-                challenge_sig: Vec::new(),
+                salt: signed.salt.to_vec(),
+                memory_kb: signed.kdf_params.memory_kb,
+                time: signed.kdf_params.time,
+                parallelism: signed.kdf_params.parallelism,
+                argon2_version: signed.kdf_params.argon2_version,
+                server_nonce: signed.server_nonce.to_vec(),
+                server_pub_key: signed.server_pub_key.unwrap().to_vec(),
+                challenge_sig: signed.challenge_sig.unwrap().to_vec(),
                 challenge_rotation: Vec::new(),
             };
             let bytes = rmp_serde::to_vec(&challenge).expect("serialize challenge");

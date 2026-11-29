@@ -8,16 +8,6 @@ use crate::common::{boot, exercise, options};
 async fn session_over_plain_tcp_runs_batches_and_serves_a_concurrent_second_client() {
     let matrix = boot().await;
 
-    let first = Client::connect(options(matrix.tcp))
-        .await
-        .expect("production TCP v2 handshake");
-    assert_ne!(
-        first.server_pub_key_pin(),
-        [0u8; 32],
-        "TCP v2 TOFU pin capture"
-    );
-    first.close().await;
-
     let client = Client::connect_plain(options(matrix.plain))
         .await
         .expect("connect_plain first");

@@ -8,12 +8,6 @@ use crate::common::{boot, exercise, options};
 async fn session_over_websocket_runs_batches_and_serves_a_concurrent_second_client() {
     let matrix = boot().await;
 
-    let tcp_v2 = Client::connect(options(matrix.tcp))
-        .await
-        .expect("production TCP v2 handshake");
-    assert_ne!(tcp_v2.server_pub_key_pin(), [0u8; 32], "TCP v2 pin");
-    tcp_v2.close().await;
-
     let first = Client::connect_ws(options(matrix.ws))
         .await
         .expect("connect_ws first");
