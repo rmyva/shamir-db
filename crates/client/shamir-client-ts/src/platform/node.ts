@@ -42,10 +42,12 @@ export class NodeSocket implements Socket {
       const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       for (const h of this.messageHandlers) h(bytes);
     });
-    ws.on('close', () => {
+    ws.on('close', (code: number, reason: Buffer) => {
       if (this.closeFired) return;
       this.closeFired = true;
-      for (const h of this.closeHandlers) h(undefined);
+      const clean = code === 1000 || code === 1001;
+      const error = clean ? undefined : new Error(`abnormal WebSocket close (${code}): ${reason.toString()}`);
+      for (const h of this.closeHandlers) h(error);
     });
     ws.on('error', (err: Error) => {
       if (this.closeFired) return;
@@ -177,7 +179,7 @@ export class NodeIpcSocket implements Socket {
     socket.on('close', () => {
       if (this.closeFired) return;
       this.closeFired = true;
-      for (const h of this.closeHandlers) h(undefined);
+      for (const h of this.closeHandlers) h(this.buffer.length > 0 ? new Error('truncated frame at close') : undefined);
     });
     socket.on('error', (err: Error) => {
       if (this.closeFired) return;
@@ -194,6 +196,14 @@ export class NodeIpcSocket implements Socket {
     for (;;) {
       if (this.buffer.length < 4) return;
       const declared = this.buffer.readUInt32BE(0);
+      if (declared === 0) {
+        const trailing = this.buffer.subarray(4);
+        this.buffer = Buffer.alloc(0);
+        this.closeFired = true;
+        for (const h of this.closeHandlers) h(trailing.length ? new Error('bytes after close marker') : undefined);
+        this.socket.destroy();
+        return;
+      }
       const total = 4 + declared;
       if (this.buffer.length < total) return;
       // `new Uint8Array(typedArray)` copies — the slice below aliases

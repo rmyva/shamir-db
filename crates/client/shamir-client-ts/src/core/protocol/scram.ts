@@ -10,6 +10,7 @@
  */
 
 import type { Platform } from '../support/platform.js';
+import { Point } from '@noble/ed25519';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
 import { ChallengeLayoutError, ServerIdentityChangedError } from '../support/errors.js';
@@ -99,6 +100,31 @@ function challengeIdentityInput(platform: Platform, inputs: ChallengeIdentityInp
   return out;
 }
 
+function verifyEd25519Strict(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): boolean {
+  // Noble 2.3.0 exports Point (also aliased as ExtendedPoint). fromHex(...,
+  // false) enforces RFC8032 canonical point encodings; isSmallOrder rejects
+  // the identity and other small-subgroup points, while isTorsionFree rejects
+  // non-prime-subgroup points. This mirrors dalek's verify_strict: canonical
+  // A/R, non-weak A, canonical S, exact equation.
+  try {
+    if (signature.length !== 64 || publicKey.length !== 32) return false;
+    const a = Point.fromHex(publicKey, false);
+    const rBytes = signature.subarray(0, 32);
+    const r = Point.fromHex(rBytes, false);
+    if (a.isSmallOrder() || r.isSmallOrder() || !a.isTorsionFree() || !r.isTorsionFree()) return false;
+    let s = 0n;
+    for (let i = 31; i >= 0; i--) s = (s << 8n) | BigInt(signature[32 + i]!);
+    const order = ed.CURVE.n;
+    if (s >= order) return false;
+    const digest = sha512(ed.etc.concatBytes(rBytes, publicKey, message));
+    let k = 0n;
+    for (let i = 63; i >= 0; i--) k = (k << 8n) | BigInt(digest[i]!);
+    k %= order;
+    const multiply = (p: Point, n: bigint): Point => n === 0n ? Point.ZERO : p.multiply(n, false);
+    return multiply(Point.BASE, s).equals(r.add(multiply(a, k)));
+  } catch { return false; }
+}
+
 /** Verify v2 challenge signature and direct pin before password-derived work. */
 export function verifyChallengeIdentity(platform: Platform, inputs: ChallengeIdentityInputs): void {
   if (inputs.serverPubKey.length !== 32 || inputs.challengeSig.length !== 64 ||
@@ -111,23 +137,25 @@ export function verifyChallengeIdentity(platform: Platform, inputs: ChallengeIde
   if (inputs.challengeSig.length !== 64) throw new ServerIdentityChangedError('identity_sig_invalid');
   if (ed.etc.sha512Sync === undefined) ed.etc.sha512Sync = (...m) => sha512(ed.etc.concatBytes(...m));
   let challengeValid = false;
-  try { challengeValid = ed.verify(inputs.challengeSig, challengeIdentityInput(platform, inputs), inputs.serverPubKey, { zip215: false }); } catch { challengeValid = false; }
+  try { challengeValid = verifyEd25519Strict(inputs.challengeSig, challengeIdentityInput(platform, inputs), inputs.serverPubKey); } catch { challengeValid = false; }
   if (!challengeValid) throw new ServerIdentityChangedError('identity_sig_invalid');
-  const pinnedMatches = inputs.trustedPin !== undefined && platform.timingSafeEqual(receivedPin, inputs.trustedPin);
-  if (inputs.trustedPin === undefined || pinnedMatches) return;
+  const trustedPin = inputs.trustedPin;
+  const pinnedMatches = trustedPin !== undefined && platform.timingSafeEqual(receivedPin, trustedPin);
+  if (trustedPin === undefined || pinnedMatches) return;
   const chain = inputs.rotation;
-  if (chain === undefined || !platform.timingSafeEqual(platform.sha256(chain.previousPub), inputs.trustedPin)) {
-    throw new ServerIdentityChangedError('pin_mismatch');
-  }
+  if (chain === undefined) throw new ServerIdentityChangedError('pin_mismatch');
   if (chain.previousPub.length !== 32 || chain.rotationProof.length !== 64) {
     throw new ServerIdentityChangedError('pin_mismatch', 'invalid rotation chain lengths');
+  }
+  if (!platform.timingSafeEqual(platform.sha256(chain.previousPub), trustedPin)) {
+    throw new ServerIdentityChangedError('pin_mismatch', 'rotation anchor does not match configured pin');
   }
   const rotationInput = concat([
     new TextEncoder().encode('SHAMIR-ROTATE-PROOF-v1'),
     platform.sha256(chain.previousPub), inputs.serverPubKey, u64beChallenge(chain.transitionUntilNs),
   ]);
   let rotationValid = false;
-  try { rotationValid = ed.verify(chain.rotationProof, rotationInput, chain.previousPub, { zip215: false }); } catch { rotationValid = false; }
+  try { rotationValid = verifyEd25519Strict(chain.rotationProof, rotationInput, chain.previousPub); } catch { rotationValid = false; }
   const nowNs = BigInt(Date.now()) * 1_000_000n;
   const maxWindow = (7n * 24n * 60n * 60n + 60n * 60n) * 1_000_000_000n;
   if (!rotationValid || chain.transitionUntilNs <= nowNs || chain.transitionUntilNs > nowNs + maxWindow) {

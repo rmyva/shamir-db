@@ -125,6 +125,27 @@ describe('NodeIpcSocket frame reassembly', () => {
     expect(net.written[0]).toEqual(Buffer.from(payload));
   });
 
+  it('reports an incomplete frame as an error when IPC closes', () => {
+    const net = new FakeNetSocket();
+    const sock = new NodeIpcSocket(net as unknown as NetSocket);
+    const onClose = vi.fn();
+    sock.onClose(onClose);
+    net.emit('data', Buffer.from([0, 0, 0, 20, 1]));
+    net.emit('close');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose.mock.calls[0][0]).toBeInstanceOf(Error);
+  });
+
+  it('consumes a zero-length close marker before destroying IPC socket', () => {
+    const net = new FakeNetSocket();
+    const sock = new NodeIpcSocket(net as unknown as NetSocket);
+    const onClose = vi.fn();
+    sock.onClose(onClose);
+    net.emit('data', Buffer.alloc(4));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose.mock.calls[0][0]).toBeUndefined();
+  });
+
   it('fires onClose exactly once on a close event', () => {
     const net = new FakeNetSocket();
     const sock = new NodeIpcSocket(net as unknown as NetSocket);

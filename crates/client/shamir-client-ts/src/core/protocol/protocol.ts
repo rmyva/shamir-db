@@ -82,8 +82,12 @@ function parseRotationChain(bytes: Uint8Array): { previousPub: Uint8Array; trans
   if (count !== 3) throw new ChallengeLayoutError('rotation chain must have three elements');
   const bin = (): Uint8Array => {
     const marker = read();
-    const len = marker === 0xc4 ? uintN(1) : marker === 0xc5 ? uintN(2) : marker === 0xc6 ? uintN(4) : -1n;
-    if (len < 0n || len > BigInt(bytes.length - offset)) throw new ChallengeLayoutError('invalid rotation bin');
+    let len: bigint;
+    if (marker === 0xc4) len = uintN(1);
+    else if (marker === 0xc5) len = uintN(2);
+    else if (marker === 0xc6) len = uintN(4);
+    else throw new ChallengeLayoutError('rotation chain fields must be bin');
+    if (len > BigInt(bytes.length - offset)) throw new ChallengeLayoutError('invalid rotation bin');
     const value = bytes.slice(offset, offset + Number(len)); offset += Number(len); return value;
   };
   const previousPub = bin();
@@ -112,8 +116,16 @@ function parseChallengeV2(bytes: Uint8Array): ChallengeV2 {
   const arrayLength = (): number => {
     const marker = byte();
     if ((marker & 0xf0) === 0x90) return marker & 0x0f;
-    if (marker === 0xdc) return Number(uintN(2));
-    if (marker === 0xdd) { const n = uintN(4); if (n > 0xffff_ffffn) throw new ChallengeLayoutError('array too large'); return Number(n); }
+    if (marker === 0xdc) {
+      const count = uintN(2);
+      if (count > BigInt(bytes.length)) throw new ChallengeLayoutError('array length exceeds frame');
+      return Number(count);
+    }
+    if (marker === 0xdd) {
+      const count = uintN(4);
+      if (count > BigInt(bytes.length)) throw new ChallengeLayoutError('array length exceeds frame');
+      return Number(count);
+    }
     throw new ChallengeLayoutError('expected MessagePack array');
   };
   const bin = (): Uint8Array => {
@@ -234,6 +246,8 @@ export async function runHandshake(
   const kdf: KdfParams = { memoryKb: challenge.memoryKb, time: challenge.time,
     parallelism: challenge.parallelism, argon2Version: challenge.argon2Version };
   const rotationChain = parseRotationChain(rotation);
+  // Preserve the established KDF-policy error classification for a valid wire
+  // layout; identity verification still precedes every password-derived step.
   validateKdfParams(kdf);
   const signedExporter = resolved.bindingMode === BINDING_MODE_TLS_EXPORTER ? resolved.exporter : new Uint8Array(32);
   verifyChallengeIdentity(platform, {

@@ -6,7 +6,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
-import type { Socket, Platform } from '../../../support/platform.js';
+import type { Socket, Platform, Argon2Params } from '../../../support/platform.js';
 import { WsFramer, decode, encode } from '../../framing.js';
 import { runHandshake } from '../../protocol.js';
 import { serverChallenge } from '../../../support/__tests__/challenge-fixtures.js';
@@ -21,16 +21,23 @@ import {
   computeClientProof,
 } from '../../scram.js';
 import type { KdfParams } from '../../scram.js';
+import type { ChannelBinding } from '../binding.js';
 import { browserWsBinding, tlsExporterBinding } from '../binding.js';
+import { buildIdentityInput } from '../open.js';
 
 if (ed.etc.sha512Sync === undefined) ed.etc.sha512Sync = (...m) => sha512(ed.etc.concatBytes(...m));
 const TEST_SEED = new Uint8Array(32).fill(0x51);
 const TEST_PUB = ed.getPublicKey(TEST_SEED);
+function signEd25519(message: Uint8Array, seed: Uint8Array) {
+  const messageForSigning: Uint8Array<ArrayBuffer> = Uint8Array.from(message);
+  const seedForSigning: Uint8Array<ArrayBuffer> = Uint8Array.from(seed);
+  return ed.sign(messageForSigning, seedForSigning);
+}
 function challengeV2(clientNonce: Uint8Array, exporter: Uint8Array, transportKind: number, bindingMode: number, fields: { salt: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number; serverNonce: Uint8Array }) {
   const u32 = (n: number) => Uint8Array.of(n >>> 24, n >>> 16, n >>> 8, n);
-  const parts = [new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1'), sha256(TEST_PUB), clientNonce, fields.serverNonce, fields.salt, u32(fields.memoryKb), u32(fields.time), u32(fields.parallelism), Uint8Array.of(fields.argon2Version, transportKind, bindingMode), exporter];
+  const parts: Uint8Array[] = [new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1'), sha256(TEST_PUB), clientNonce, fields.serverNonce, fields.salt, u32(fields.memoryKb), u32(fields.time), u32(fields.parallelism), Uint8Array.of(fields.argon2Version, transportKind, bindingMode), exporter];
   const input = new Uint8Array(parts.reduce((s, p) => s + p.length, 0)); let off = 0; for (const p of parts) { input.set(p, off); off += p.length; }
-  return serverChallenge(2, { ...fields, serverPubKey: TEST_PUB, challengeSig: ed.sign(input, TEST_SEED) });
+  return serverChallenge(2, { ...fields, serverPubKey: TEST_PUB, challengeSig: signEd25519(input, TEST_SEED), challengeRotation: new Uint8Array(0) });
 }
 
 class FakeSocket implements Socket {
@@ -87,7 +94,7 @@ const platform = {
     new Uint8Array(createHmac('sha256', key).update(data).digest()),
   sha256: (data: Uint8Array) =>
     new Uint8Array(createHash('sha256').update(data).digest()),
-  argon2id: async (password: Uint8Array, salt: Uint8Array) =>
+  argon2id: async (password: Uint8Array, salt: Uint8Array, _params: Argon2Params) =>
     new Uint8Array(createHash('sha256').update(password).update(salt).digest()),
   timingSafeEqual: (a: Uint8Array, b: Uint8Array) =>
     a.length === b.length && a.every((v, i) => v === b[i]),
@@ -150,55 +157,43 @@ describe('runHandshake with the tls_exporter binding', () => {
   });
 
   it('accepts a challenge signed for the exact TCP TLS exporter (P1)', async () => {
-    const exporter = new Uint8Array(32).fill(9);
+    const exporter: Uint8Array = new Uint8Array(32).fill(9);
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
-    socket.messageHandler(
-      frame(challengeV2(CLIENT_NONCE, exporter, 0x01, 0x01, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE })),
-    );
-    const handshake = runHandshake(
-      platform,
-      framer,
-      USER,
-      PASSWORD,
-      tlsExporterBinding(0x01, exporter),
-    );
-    await new Promise((r) => setTimeout(r, 20));
-    expect(socket.sent.length).toBe(2);
-    const sent = decode(socket.sent[1].subarray(4)) as {
-      client_proof: Uint8Array;
+    const sessionId = new Uint8Array(32).fill(0x44);
+    const expiresAtNs = 1_830_000_000_000_000_000n;
+    const clientNonce: Uint8Array = new Uint8Array(CLIENT_NONCE);
+    const serverNonce: Uint8Array = new Uint8Array(SERVER_NONCE);
+    const salt: Uint8Array = new Uint8Array(SALT);
+    const signedChallengeFields: { salt: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number; serverNonce: Uint8Array } = {
+      salt, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism,
+      argon2Version: KDF.argon2Version, serverNonce,
     };
-    socket.simulateClose(new Error('stop'));
-    await expect(handshake).rejects.toThrow();
-
-    const proofFor = async (tlsExporterOrZeros: Uint8Array) => {
-      const authMessage = buildAuthMessage(USER, CLIENT_NONCE, {
-        serverNonce: SERVER_NONCE,
-        salt: SALT,
-        kdf: KDF,
-        transportKind: 0x01,
-        bindingMode: 0x01,
-        tlsExporterOrZeros,
-        supportedVersion: 2,
-      });
-      const { clientProof } = await computeClientProof(
-        platform,
-        PASSWORD,
-        SALT,
-        KDF,
-        authMessage,
-      );
-      return clientProof;
-    };
-
-    expect(new Uint8Array(sent.client_proof)).toEqual(await proofFor(exporter));
-    expect(new Uint8Array(sent.client_proof)).not.toEqual(
-      await proofFor(new Uint8Array(32)),
-    );
+    socket.messageHandler(frame(challengeV2(clientNonce, exporter, 0x01, 0x01, signedChallengeFields)));
+    const authMessage = buildAuthMessage(USER, clientNonce, {
+      serverNonce, salt, kdf: KDF, transportKind: 0x01, bindingMode: 0x01,
+      tlsExporterOrZeros: new Uint8Array(exporter), supportedVersion: 2,
+    });
+    const { serverKey } = await computeClientProof(platform, PASSWORD, salt, KDF, authMessage);
+    const serverSignature = new Uint8Array(createHmac('sha256', serverKey).update(authMessage).digest());
+    const identityInputForOk = buildIdentityInput(platform, {
+      serverPubKey: TEST_PUB, transportKind: 0x01, bindingMode: 0x01, tlsExporterOrZeros: exporter,
+      authMessage, sessionId, expiresAtNs,
+    });
+    const expectedIdentity = signEd25519(identityInputForOk, TEST_SEED);
+    socket.messageHandler(frame([serverSignature, TEST_PUB, expectedIdentity, sessionId, expiresAtNs]));
+    const handshake = runHandshake(platform, framer, USER, PASSWORD, tlsExporterBinding(0x01, exporter));
+    const result = await handshake;
+    expect(result.sessionId).toEqual(sessionId);
+    expect(result.serverPubKey).toEqual(TEST_PUB);
+    expect(socket.sent).toHaveLength(2);
+    const sent = decode(socket.sent[1].subarray(4)) as { client_proof: Uint8Array };
+    const { clientProof: expectedProof } = await computeClientProof(platform, PASSWORD, SALT, KDF, authMessage);
+    expect(sent.client_proof).toEqual(expectedProof);
   });
 
   it('rejects a challenge signed for a different TLS exporter before Argon2 or proof (N8)', async () => {
-    const exporter = new Uint8Array(32).fill(9);
+    const exporter: Uint8Array = new Uint8Array(32).fill(9);
     const signedExporter = new Uint8Array(32).fill(0x7f);
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
@@ -210,7 +205,7 @@ describe('runHandshake with the tls_exporter binding', () => {
       ...platform,
       argon2id: async (password: Uint8Array, salt: Uint8Array) => {
         argon2Calls += 1;
-        return platform.argon2id(password, salt);
+        return platform.argon2id(password, salt, { memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism });
       },
     } as Platform;
     const handshake = runHandshake(
@@ -222,7 +217,7 @@ describe('runHandshake with the tls_exporter binding', () => {
     );
     await expect(handshake).rejects.toThrow(/identity_sig_invalid/);
     expect(argon2Calls).toBe(0);
-    expect(socket.sent).toHaveLength(1);
+    expect(socket.sent).toHaveLength(1); // No password-derived app payload reached the fake peer.
   });
 
   it('hashes zeros for a non-exporter binding even if the exporter field is set', async () => {

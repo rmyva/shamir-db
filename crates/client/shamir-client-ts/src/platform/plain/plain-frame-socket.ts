@@ -29,7 +29,7 @@ export class PlainFrameSocket implements Socket {
       this.buffered += chunk.length;
       this.drain();
     });
-    socket.on('close', () => this.fireClose(undefined));
+    socket.on('close', () => this.fireClose(this.buffered > 0 ? new Error('truncated frame at close') : undefined));
     socket.on('error', (err: Error) => this.fireClose(err));
   }
 
@@ -44,6 +44,10 @@ export class PlainFrameSocket implements Socket {
       const head = this.chunks[0].length >= PREFIX_LEN ? this.chunks[0] : Buffer.concat(this.chunks, PREFIX_LEN);
       const declared = head.readUInt32BE(0);
       if (declared === 0) {
+        const trailing = this.buffered - PREFIX_LEN;
+        this.chunks = trailing > 0 ? [Buffer.concat(this.chunks, this.buffered).subarray(PREFIX_LEN)] : [];
+        this.buffered = trailing;
+        this.fireClose(trailing > 0 ? new Error('bytes after close marker') : undefined);
         this.socket.destroy();
         return;
       }

@@ -225,7 +225,7 @@ function handBuiltChallengeIdentityInput(): Uint8Array {
 }
 
 /** Build a valid signed v2 Challenge frame body (msgpack array). */
-function challengeFrame(): Uint8Array {
+function challengeFrame(challengeRotation = new Uint8Array(0)): Uint8Array {
   const challengeSig = ed.sign(handBuiltChallengeIdentityInput(), PRIV);
   return encode(serverChallenge(2, {
     salt: SALT,
@@ -236,6 +236,7 @@ function challengeFrame(): Uint8Array {
     serverNonce: SERVER_NONCE,
     serverPubKey: PUB,
     challengeSig,
+    challengeRotation,
   }));
 }
 
@@ -385,6 +386,7 @@ describe('server identity pin (auth_ok identity_sig)', () => {
 
     expect(new Uint8Array(opened.trustedPin)).toEqual(expectedPin);
     expect(opened.binding.bindingMode).toBe(2);
+    expect(opened.trustedPin).toEqual(expectedPin);
   });
 
   it('accepts first contact without a pin (trust-on-first-use default) and captures the pin', async () => {
@@ -430,7 +432,32 @@ describe('server identity pin (auth_ok identity_sig)', () => {
     expect(socket.closed).toBe(true);
   });
 
-  it('rejects a configured pin mismatch during challenge verification before sending client_proof', async () => {
+  it('publishes the challenge-key pin only after final identity verification', async () => {
+    const socket = new FakeSocket();
+    const { platform } = makeFakePlatform(socket);
+    setup(socket, authOkBody(validIdentitySig()));
+    const opened = await openScramSession(platform, { ...HOST });
+    expect(new Uint8Array(opened.trustedPin)).toEqual(sha256(PUB));
+    expect(opened.serverPubKey).toEqual(PUB);
+    expect(socket.sent).toHaveLength(2);
+  });
+
+  it('keeps TOFU pin private until final identity verification succeeds', async () => {
+    const socket = new FakeSocket();
+    const { platform } = makeFakePlatform(socket);
+    const invalidSig = validIdentitySig(); invalidSig[0] ^= 1;
+    setup(socket, authOkBody(invalidSig));
+    const opened = await openScramSession(platform, { ...HOST }).catch((error: unknown) => {
+      expect(error).toBeInstanceOf(ServerIdentityChangedError);
+      return undefined;
+    });
+    expect(opened).toBeUndefined();
+    const frameBeforeClose = socket.sent.length;
+    expect(frameBeforeClose).toBe(2);
+    expect(socket.closed).toBe(true);
+  });
+
+  it('refuses a configured pin mismatch during challenge verification before sending client_proof', async () => {
     const socket = new FakeSocket();
     const { platform } = makeFakePlatform(socket);
     setup(socket, authOkBody(validIdentitySig()));
@@ -461,6 +488,39 @@ describe('server identity pin (auth_ok identity_sig)', () => {
     expect(init.binding_mode).toBe(2);
     // The sole sent frame is auth_init; no client_proof was sent.
     expect(socket.sent.slice(1)).toHaveLength(0);
+  });
+
+  it('verifies the rotation proof but rejects the previous pin at auth_ok (TS recovery limitation)', async () => {
+    const socket = new FakeSocket();
+    const { platform } = makeFakePlatform(socket);
+    const previousPriv = new Uint8Array(32).fill(0x29);
+    const previousPub = ed.getPublicKey(previousPriv);
+    const transitionUntilNs = BigInt(Date.now() + 60_000) * 1_000_000n;
+    const rotationInput = concatBytes([
+      new TextEncoder().encode('SHAMIR-ROTATE-PROOF-v1'),
+      sha256(previousPub),
+      PUB,
+      u64be(transitionUntilNs),
+    ]);
+    const rotationProof = ed.sign(rotationInput, previousPriv);
+    const rotationChain = encode([previousPub, transitionUntilNs, rotationProof]);
+    socket.pushFrame(challengeFrame(rotationChain));
+    socket.pushFrame(authOkBody(validIdentitySig()));
+
+    const result = await openScramSession(platform, {
+      ...HOST,
+      trustedPin: sha256(previousPub),
+    }).catch((error: unknown) => {
+      expect(error).toBeInstanceOf(ServerIdentityChangedError);
+      expect((error as ServerIdentityChangedError).reason).toBe('pin_mismatch');
+      return undefined;
+    });
+
+    expect(result).toBeUndefined();
+    expect(socket.sent).toHaveLength(2);
+    expect(decode(socket.sent[0].subarray(4))).toMatchObject({ user: USERNAME, binding_mode: 2 });
+    expect(decode(socket.sent[1].subarray(4))).toHaveProperty('client_proof');
+    expect(socket.closed).toBe(true);
   });
 
   it('refuses first contact without acceptNewHost before opening a socket', async () => {

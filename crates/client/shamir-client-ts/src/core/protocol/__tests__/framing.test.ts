@@ -234,6 +234,24 @@ describe('WsFramer.send', () => {
     expect([buf[0], buf[1], buf[2], buf[3]]).toEqual([0, 0, 0x01, 0x2c]); // 300 = 0x012c
   });
 
+  it('preserves a clean close only when no bytes of a frame are buffered', async () => {
+    const sock = new FakeSocket();
+    const framer = new WsFramer(sock);
+    const pending = framer.recv();
+    sock.simulateClose();
+    await expect(pending).rejects.toMatchObject({ name: 'CleanReceiveCloseError' });
+  });
+
+  it('rejects a partial frame as a protocol error even when the socket then closes cleanly', async () => {
+    const sock = new FakeSocket();
+    const framer = new WsFramer(sock);
+    const pending = framer.recv();
+    const partial = new Uint8Array([0, 0, 0, 20, 0x91]);
+    sock.pushRaw(partial);
+    sock.simulateClose();
+    await expect(pending).rejects.not.toMatchObject({ name: 'CleanReceiveCloseError' });
+  });
+
   it('throws when sending after close', () => {
     const sock = new FakeSocket();
     const framer = new WsFramer(sock);

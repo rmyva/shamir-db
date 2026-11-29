@@ -240,6 +240,7 @@ export class WsFramer {
   }> = [];
   private closed = false;
   private closeErr: Error | null = null;
+  private sawPartialFrame = false;
 
   constructor(socket: Socket) {
     this.socket = socket;
@@ -253,18 +254,21 @@ export class WsFramer {
     });
 
     socket.onClose((err?: Error) => {
-      this.fail(err ?? new CleanReceiveCloseError());
+      const receiveErr = err ?? (this.sawPartialFrame ? new Error('truncated frame at close') : new CleanReceiveCloseError());
+      this.fail(receiveErr);
     });
   }
 
   private onBinary(bytes: Uint8Array): void {
     if (bytes.length < 4) {
+      this.sawPartialFrame = true;
       throw new Error(`frame too short: ${bytes.length} bytes`);
     }
     const declared =
       ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
     const body = bytes.subarray(4);
     if (declared !== body.length) {
+      this.sawPartialFrame = true;
       throw new Error(
         `length prefix mismatch: declared=${declared} actual=${body.length}`,
       );
