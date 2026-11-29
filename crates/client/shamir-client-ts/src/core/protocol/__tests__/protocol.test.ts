@@ -76,6 +76,9 @@ function challengeIdentityInput(
 
 class FakeSocket implements Socket {
   sent: Uint8Array[] = [];
+  /** Sole peer-received byte sink; tests inspect parsed frames, not send-call counts. */
+  peerReceived = new Uint8Array(0);
+  challengeDelivered = false;
   messageHandler: (_data: Uint8Array) => void = () => {};
   closeHandler: (_err?: Error) => void = () => {};
   private _closed = false;
@@ -83,6 +86,16 @@ class FakeSocket implements Socket {
   send(data: Uint8Array): void {
     if (this._closed) throw new Error('connection closed');
     this.sent.push(data);
+    // Deliberately deliver partial writes to the peer sink; the stream framing
+    // parser below reassembles them before classifying client messages.
+    for (let offset = 0; offset < data.length;) {
+      const count = Math.min(3, data.length - offset);
+      const next = new Uint8Array(this.peerReceived.length + count);
+      next.set(this.peerReceived);
+      next.set(data.subarray(offset, offset + count), this.peerReceived.length);
+      this.peerReceived = next;
+      offset += count;
+    }
   }
   onMessage(h: (data: Uint8Array) => void): void {
     this.messageHandler = h;
@@ -101,6 +114,7 @@ class FakeSocket implements Socket {
   }
 
   pushFrame(body: Uint8Array): void {
+    this.challengeDelivered = true;
     const buf = new Uint8Array(4 + body.length);
     const len = body.length >>> 0;
     buf[0] = (len >>> 24) & 0xff;
@@ -115,6 +129,32 @@ class FakeSocket implements Socket {
     this._closed = true;
     this.closeHandler(err);
   }
+}
+
+/** Parse the peer's sole received-byte sink as length-prefixed client frames. */
+function peerFrames(socket: FakeSocket): Uint8Array[] {
+  const frames: Uint8Array[] = [];
+  let offset = 0;
+  while (offset < socket.peerReceived.length) {
+    if (socket.peerReceived.length - offset < 4) throw new Error('partial frame header at peer');
+    const length = new DataView(socket.peerReceived.buffer, socket.peerReceived.byteOffset + offset, 4).getUint32(0);
+    offset += 4;
+    if (socket.peerReceived.length - offset < length) throw new Error('partial frame body at peer');
+    frames.push(socket.peerReceived.slice(offset, offset + length));
+    offset += length;
+  }
+  return frames;
+}
+
+function expectOnlyAuthInitAfterChallenge(socket: FakeSocket): void {
+  expect(socket.challengeDelivered).toBe(true);
+  const frames = peerFrames(socket);
+  expect(frames).toHaveLength(1);
+  expect(decode(frames[0]!)).toMatchObject({ version: 2 });
+  expect(frames.some((body) => {
+    const value = decode(body);
+    return value !== null && typeof value === 'object' && 'client_proof' in value;
+  })).toBe(false);
 }
 
 
@@ -346,7 +386,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
     expect(argon2id).not.toHaveBeenCalled();
     expect(readAuthInit(socket).version).toBe(2);
-    expect(socket.sent).toHaveLength(1);
+    expectOnlyAuthInitAfterChallenge(socket);
   });
   it('requires exactly 9 challenge elements before Argon2id or proof', async () => {
     const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
@@ -360,9 +400,8 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
     expect(argon).not.toHaveBeenCalled();
     expect(readAuthInit(socket).version).toBe(2);
-    expect(socket.sent).toHaveLength(1);
+    expectOnlyAuthInitAfterChallenge(socket);
   });
-
   it('rejects a challenge with a field of the wrong MessagePack type as ChallengeLayoutError', async () => {
     const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
     const fields = serverChallenge(2, {
@@ -384,8 +423,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
     expect(argon).not.toHaveBeenCalled();
-    expect(readAuthInit(socket).version).toBe(2);
-    expect(socket.sent).toHaveLength(1);
+    expectOnlyAuthInitAfterChallenge(socket);
   });
 
   it('rejects a valid rogue signer against a configured pin before proof (N1)', async () => {
@@ -397,7 +435,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, undefined, undefined, wrongPin);
     expect(readAuthInit(socket).version).toBe(2);
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
-    expect(socket.sent).toHaveLength(1);
+    expectOnlyAuthInitAfterChallenge(socket);
     expect(argon).not.toHaveBeenCalled();
   });
   it('rejects an invalid challenge signature before Argon2id and proof (N2)', async () => {
@@ -408,9 +446,9 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     socket.pushFrame(encode(decoded));
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, undefined, undefined, fakeSha256(TEST_IDENTITY_PUB));
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    expectOnlyAuthInitAfterChallenge(socket);
     expect(argon).not.toHaveBeenCalled();
     expect(readAuthInit(socket).version).toBe(2);
-    expect(socket.sent).toHaveLength(1);
   });
   it.each([
     { name: 'N4 nonce', field: 'nonce' },
@@ -457,9 +495,9 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, actualBinding);
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    expectOnlyAuthInitAfterChallenge(socket);
     expect(argon).not.toHaveBeenCalled();
     expect(readAuthInit(socket).version).toBe(2);
-    expect(socket.sent).toHaveLength(1);
   });
 
   it('rejects a valid challenge signature for a different local TLS exporter before proof (N8)', async () => {
@@ -484,8 +522,9 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
       transportKind: 0x01, bindingMode: BINDING_MODE_TLS_EXPORTER, exporter: localExporter,
     });
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    expectOnlyAuthInitAfterChallenge(socket);
     expect(argon).not.toHaveBeenCalled();
-    expect(socket.sent).toHaveLength(1);
+    expect(readAuthInit(socket).version).toBe(2);
   });
 
   it('accepts a valid challenge signature with a nonzero local TLS exporter (P1)', async () => {
@@ -839,7 +878,15 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     socket.pushFrame(authOkBody(signature, new Uint8Array(32).fill(0x99), new Uint8Array(32), BigInt(1)));
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    // auth_ok continuity is checked after SCRAM proof by protocol order; the
+    // peer sink confirms exactly auth_init + client_proof, and no later frame.
+    expect(socket.challengeDelivered).toBe(true);
+    const received = peerFrames(socket);
+    expect(received).toHaveLength(2);
+    expect(decode(received[0]!)).toMatchObject({ version: 2 });
+    expect(decode(received[1]!)).toHaveProperty('client_proof');
   });
+
   it('rejects when session_id length is not 32', async () => {
     const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
     const nonce: Uint8Array = platform.randomBytes(32);
