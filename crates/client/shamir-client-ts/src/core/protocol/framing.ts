@@ -219,7 +219,11 @@ export function decode(buffer: Uint8Array): unknown {
   return rawDecode(buffer, { useBigInt64: true });
 }
 
-/** Default post-auth frame ceiling — matches MAX_FRAME_SIZE_DEFAULT (16 MiB). */
+export class CleanReceiveCloseError extends Error {
+  constructor() { super('connection closed cleanly'); this.name = 'CleanReceiveCloseError'; Object.setPrototypeOf(this, CleanReceiveCloseError.prototype); }
+}
+
+
 export const MAX_FRAME_SIZE_DEFAULT = 16 * 1024 * 1024;
 
 /**
@@ -249,7 +253,7 @@ export class WsFramer {
     });
 
     socket.onClose((err?: Error) => {
-      this.fail(err ?? new Error('connection closed'));
+      this.fail(err ?? new CleanReceiveCloseError());
     });
   }
 

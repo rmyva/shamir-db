@@ -215,7 +215,7 @@ export async function openSession(
       resumptionExpiresAtNs,
       serverQueryVersion,
       authMessage,
-    } = await runHandshake(platform, framer, username, password, link.binding);
+    } = await runHandshake(platform, framer, username, password, link.binding, undefined, policy.trustedPin);
     const trustedPin = verifyAuthOkIdentity(platform, {
       serverPubKey,
       identitySig,

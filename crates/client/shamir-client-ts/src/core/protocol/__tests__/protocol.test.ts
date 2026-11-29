@@ -1,8 +1,9 @@
 /**
  * Unit tests for runHandshake() — the 4-message SCRAM-Argon2id handshake.
  *
- * No live server, no real crypto. We drive a real `WsFramer` wrapping a
- * `FakeSocket`, and inject a deterministic `FakePlatform`.
+ * No live server. A real `WsFramer` wraps a `FakeSocket`; the injected
+ * `FakePlatform` uses deterministic SCRAM primitives, while challenge identity
+ * signatures are created with real Ed25519.
  *
  * rmp_serde POSITIONAL ARRAY wire formats (documented in protocol.ts):
  *   Challenge = [salt(16), memory_kb, time, parallelism,
@@ -17,7 +18,15 @@ import { describe, it, expect, vi } from 'vitest';
 import type { Socket, Platform, Argon2Params } from '../../support/platform.js';
 import { WsFramer, encode, decode } from '../framing.js';
 import { runHandshake } from '../protocol.js';
+import { ChallengeLayoutError, HandshakeVersionMismatchError, ServerIdentityChangedError } from '../../support/errors.js';
 import { serverChallenge } from '../../support/__tests__/challenge-fixtures.js';
+import * as ed from '@noble/ed25519';
+import { sha512 } from '@noble/hashes/sha512';
+import { sha256 } from '@noble/hashes/sha256';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { verifyChallengeIdentity } from '../scram.js';
 import {
   buildAuthMessage,
   ARGON2_VERSION_13,
@@ -26,7 +35,45 @@ import {
   TRANSPORT_KIND_UNIX,
 } from '../scram.js';
 
-// ─── FakeSocket (mirrors client-demux.test.ts) ──────────────────────────────
+if (ed.etc.sha512Sync === undefined) ed.etc.sha512Sync = (...m) => sha512(ed.etc.concatBytes(...m));
+const TEST_IDENTITY_SEED = new Uint8Array(32).fill(0x39);
+const TEST_IDENTITY_PUB = ed.getPublicKey(TEST_IDENTITY_SEED);
+
+function fixtureHex(hex: string): Uint8Array {
+  if (hex.length % 2 !== 0) throw new Error('fixture hex must have even length');
+  return Uint8Array.from(hex.match(/.{2}/g)?.map((byte) => Number.parseInt(byte, 16)) ?? []);
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+const vectorDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../../../crates/net/shamir-connect/test-vectors');
+const challengeIdentityVector = JSON.parse(readFileSync(resolve(vectorDir, 'challenge_identity_v2.json'), 'utf8')) as {
+  inputs: { ed25519_seed_hex: string; client_nonce_hex: string; server_nonce_hex: string; salt_hex: string; memory_kb: number; time: number; parallelism: number; argon2_version: number; transport_kind: number; binding_mode: number; tls_exporter_hex: string };
+  expected: { server_pub_key_hex: string; server_pub_key_sha256_hex: string; challenge_identity_input_hex: string; challenge_sig_hex: string };
+};
+const challengeLayoutVector = JSON.parse(readFileSync(resolve(vectorDir, 'challenge_layout_v2.json'), 'utf8')) as {
+  rows: Array<{ name: string; expected: 'accept' | 'reject'; hex: string }>;
+};
+
+function challengeIdentityInput(
+  clientNonce: Uint8Array,
+  fields: { salt: Uint8Array; serverNonce: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number },
+  transportKind: number,
+  bindingMode: number,
+  pubKeyHash: Uint8Array,
+  exporter = new Uint8Array(32),
+): Uint8Array {
+  const u32 = (n: number) => Uint8Array.of(n >>> 24, n >>> 16, n >>> 8, n);
+  const chunks = [new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1'), pubKeyHash, clientNonce,
+    fields.serverNonce, fields.salt, u32(fields.memoryKb), u32(fields.time), u32(fields.parallelism),
+    Uint8Array.of(fields.argon2Version, transportKind, bindingMode), exporter];
+  const input = new Uint8Array(chunks.reduce((sum, part) => sum + part.length, 0));
+  let off = 0;
+  for (const part of chunks) { input.set(part, off); off += part.length; }
+  return input;
+}
 
 class FakeSocket implements Socket {
   sent: Uint8Array[] = [];
@@ -156,14 +203,15 @@ function fakeArgon2(password: Uint8Array, salt: Uint8Array, p: Argon2Params): Ui
   return fakeHmac(new TextEncoder().encode('argon2'), cat);
 }
 
+function fakeSha256(data: Uint8Array): Uint8Array {
+  return new Uint8Array(sha256(data));
+}
+
 function makeFakePlatform(): Platform {
-  // NOTE: argon2id is declared async on the Platform interface, but the body
-  // here is purely synchronous. We deliberately do NOT mark the method async
-  // so a sync-cast in computeServerSignature gets the raw Uint8Array back.
-  // The protocol awaits the result; awaiting a non-thenable just yields it.
+  // The fake HMAC/KDF are deterministic; Ed25519 challenge signatures are real.
   const platform: Platform = {
     hmacSha256: (k, d) => fakeHmac(k, d),
-    sha256: (d) => fakeHmac(new Uint8Array(0), d),
+    sha256: (d) => fakeSha256(d),
     randomBytes: (n) => {
       // Deterministic but content-varied nonce so it isn't all zeros.
       const out = new Uint8Array(n);
@@ -199,23 +247,35 @@ const KDF = {
   argon2Version: ARGON2_VERSION_13,
 };
 
-/** Build a valid Challenge frame body (msgpack array). */
-function challengeFrame(overrides: Partial<{
-  salt: Uint8Array;
-  memoryKb: number;
-  time: number;
-  parallelism: number;
-  argon2Version: number;
-  serverNonce: Uint8Array;
-}> = {}): Uint8Array {
-  return encode(serverChallenge(1, {
+function signedChallengeFrame(
+  clientNonce: Uint8Array,
+  fields: { salt: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number; serverNonce: Uint8Array },
+  transportKind: number,
+  bindingMode: number,
+  exporter: Uint8Array,
+  seed: Uint8Array,
+): { body: Uint8Array; publicKey: Uint8Array } {
+  const publicKey = ed.getPublicKey(seed);
+  const signatureInput = challengeIdentityInput(clientNonce, fields, transportKind, bindingMode, fakeSha256(publicKey), exporter);
+  return { body: encode(serverChallenge(2, { ...fields, serverPubKey: publicKey, challengeSig: ed.sign(signatureInput, seed) })), publicKey };
+}
+
+function challengeFrame(
+  overrides: Partial<{ salt: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number; serverNonce: Uint8Array }> = {},
+  transportKind = 0x02,
+  bindingMode = BINDING_MODE_TLS_NO_EXPORT,
+  exporter = new Uint8Array(32),
+  clientNonce = new Uint8Array(32).map((_, i) => (i * 31 + 7) & 0xff),
+): Uint8Array {
+  const fields = {
     salt: overrides.salt ?? SALT,
     memoryKb: overrides.memoryKb ?? KDF.memoryKb,
     time: overrides.time ?? KDF.time,
     parallelism: overrides.parallelism ?? KDF.parallelism,
     argon2Version: overrides.argon2Version ?? KDF.argon2Version,
     serverNonce: overrides.serverNonce ?? SERVER_NONCE,
-  }));
+  };
+  return signedChallengeFrame(clientNonce, fields, transportKind, bindingMode, exporter, TEST_IDENTITY_SEED).body;
 }
 
 /**
@@ -239,37 +299,28 @@ function computeServerSignature(
   salt: Uint8Array,
   kdf: typeof KDF,
   serverNonce: Uint8Array,
-  transportKind?: number,
-  bindingMode?: number,
+  transportKind = 0x02,
+  bindingMode = BINDING_MODE_TLS_NO_EXPORT,
+  exporter = new Uint8Array(32),
 ): Uint8Array {
-  const normalizedUser = username.normalize('NFC');
-  const authMessage = buildAuthMessage(normalizedUser, clientNonce, {
-    serverNonce,
-    salt,
-    kdf,
-    transportKind,
-    bindingMode,
-    supportedVersion: 1,
+  const authMessage = buildAuthMessage(username.normalize('NFC'), clientNonce, {
+    serverNonce, salt, kdf, transportKind, bindingMode,
+    tlsExporterOrZeros: exporter, supportedVersion: 2,
   });
-  // Our fake platform's argon2id is synchronous under the hood (the Platform
-  // interface marks it async, but the impl returns immediately). Call it
-  // through a sync cast so this helper stays synchronous.
-  const syncArgon = platform.argon2id as unknown as (
-    pw: Uint8Array, s: Uint8Array, p: Argon2Params,
-  ) => Uint8Array;
-  const salted = syncArgon(
-    new TextEncoder().encode(password),
-    salt,
-    { memoryKb: kdf.memoryKb, time: kdf.time, parallelism: kdf.parallelism },
-  );
-  const serverKey = platform.hmacSha256(
-    salted,
-    new TextEncoder().encode('Server Key'),
-  );
+  const syncArgon = platform.argon2id as unknown as (pw: Uint8Array, s: Uint8Array, p: Argon2Params) => Uint8Array;
+  const salted = syncArgon(new TextEncoder().encode(password), salt, {
+    memoryKb: kdf.memoryKb, time: kdf.time, parallelism: kdf.parallelism,
+  });
+  const serverKey = platform.hmacSha256(salted, new TextEncoder().encode('Server Key'));
   return platform.hmacSha256(serverKey, authMessage);
 }
 
-/** Extract the client_nonce the protocol put in its auth_init frame. */
+
+function authOkBody(serverSignature: Uint8Array, serverPubKey: Uint8Array, sessionId: Uint8Array, expiresAtNs: bigint, tail: unknown[] = []): Uint8Array {
+  return encode([serverSignature, serverPubKey, new Uint8Array(64), sessionId, expiresAtNs, ...tail]);
+}
+
+
 function readAuthInit(socket: FakeSocket): {
   user: string;
   client_nonce: Uint8Array;
@@ -289,6 +340,72 @@ function readAuthInit(socket: FakeSocket): {
 
 // ─── tests ──────────────────────────────────────────────────────────────────
 
+const VECTOR_USERNAME = 'vector-user';
+const VECTOR_PASSWORD = 'vector-password';
+
+describe('shared v2 challenge vectors', () => {
+
+  it('consumes the challenge identity fixture with independent transcript and Ed25519 checks', () => {
+    const input = challengeIdentityVector.inputs;
+    const expected = challengeIdentityVector.expected;
+    const seed = fixtureHex(input.ed25519_seed_hex);
+    const serverPubKey = ed.getPublicKey(seed);
+    const exporter = fixtureHex(input.tls_exporter_hex);
+    const clientNonce = fixtureHex(input.client_nonce_hex);
+    const serverNonce = fixtureHex(input.server_nonce_hex);
+    const salt = fixtureHex(input.salt_hex);
+    const pubKeyHash = new Uint8Array(sha256(serverPubKey));
+    const u32be = (n: number) => Uint8Array.of(n >>> 24, n >>> 16, n >>> 8, n);
+    const chunks = [new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1'), pubKeyHash, clientNonce, serverNonce, salt,
+      u32be(input.memory_kb), u32be(input.time), u32be(input.parallelism),
+      Uint8Array.of(input.argon2_version, input.transport_kind, input.binding_mode), exporter];
+    const transcript = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+    let offset = 0;
+    for (const chunk of chunks) { transcript.set(chunk, offset); offset += chunk.length; }
+    const signature = ed.sign(transcript, seed);
+    expect(toHex(transcript)).toBe(expected.challenge_identity_input_hex);
+    expect(toHex(serverPubKey)).toBe(expected.server_pub_key_hex);
+    expect(toHex(pubKeyHash)).toBe(expected.server_pub_key_sha256_hex);
+    expect(toHex(signature)).toBe(expected.challenge_sig_hex);
+    expect(ed.verify(fixtureHex(expected.challenge_sig_hex), fixtureHex(expected.challenge_identity_input_hex), fixtureHex(expected.server_pub_key_hex), { zip215: false })).toBe(true);
+
+    const platform: Platform = { ...makeFakePlatform(), sha256: (bytes) => new Uint8Array(sha256(bytes)) };
+    verifyChallengeIdentity(platform, {
+      serverPubKey, challengeSig: fixtureHex(expected.challenge_sig_hex), clientNonce, serverNonce, salt,
+      kdf: { memoryKb: input.memory_kb, time: input.time, parallelism: input.parallelism, argon2Version: input.argon2_version },
+      transportKind: input.transport_kind, bindingMode: input.binding_mode, tlsExporterOrZeros: exporter,
+      trustedPin: fixtureHex(expected.server_pub_key_sha256_hex),
+    });
+  });
+
+  it.each(challengeLayoutVector.rows)('applies $name rotation-layout vector through a signed outer challenge ($expected)', async (row) => {
+    const platform = makeFakePlatform();
+    const socket = new FakeSocket();
+    const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    const rotation = fixtureHex(row.hex);
+    const fields = { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism,
+      argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE };
+    const publicKey = ed.getPublicKey(TEST_IDENTITY_SEED);
+    const identityInput = challengeIdentityInput(nonce, fields, 0x02, BINDING_MODE_TLS_NO_EXPORT, fakeSha256(publicKey));
+    const outer = encode(serverChallenge(2, { ...fields, serverPubKey: publicKey, challengeSig: ed.sign(identityInput, TEST_IDENTITY_SEED), challengeRotation: rotation }));
+    socket.pushFrame(outer);
+    socket.pushFrame(encode({ error: 'fixture complete' }));
+    const argon = vi.fn(platform.argon2id);
+    platform.argon2id = argon;
+    const attempt = runHandshake(platform, framer, VECTOR_USERNAME, VECTOR_PASSWORD, undefined, undefined, fakeSha256(publicKey));
+    if (row.expected === 'accept') {
+      await expect(attempt).rejects.toThrow('authentication failed: fixture complete');
+      expect(argon).toHaveBeenCalledTimes(1);
+      expect(socket.sent).toHaveLength(2);
+    } else {
+      await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+      expect(argon).not.toHaveBeenCalled();
+      expect(socket.sent).toHaveLength(1);
+    }
+  });
+});
+
 describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
   const USERNAME = 'alice';
   const PASSWORD = 'correct horse battery staple';
@@ -303,31 +420,122 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
   function buildHandshake(opts: {
     challengeBody?: Uint8Array;
     authOkBody: Uint8Array;
+    transportKind?: number;
+    bindingMode?: number;
+    exporter?: Uint8Array;
   }): { socket: FakeSocket; framer: WsFramer; platform: Platform; p: Promise<unknown> } {
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
     const platform = makeFakePlatform();
 
-    socket.pushFrame(opts.challengeBody ?? challengeFrame());
+    socket.pushFrame(opts.challengeBody ?? challengeFrame({}, opts.transportKind ?? 0x02, opts.bindingMode ?? BINDING_MODE_TLS_NO_EXPORT, opts.exporter ?? new Uint8Array(32), platform.randomBytes(32)));
     socket.pushFrame(opts.authOkBody);
 
     const p = runHandshake(platform, framer, USERNAME, PASSWORD);
     return { socket, framer, platform, p };
   }
 
-  it('builds explicit v1 and v2 server challenge fixtures', () => {
-    const fields = {
-      salt: SALT,
-      memoryKb: KDF.memoryKb,
-      time: KDF.time,
-      parallelism: KDF.parallelism,
-      serverNonce: SERVER_NONCE,
-    };
-    expect(serverChallenge(1, fields)).toHaveLength(6);
-    expect(serverChallenge(2, fields)).toHaveLength(9);
+  // The test signer uses the same marker-independent transcript fields as v2 auth_init.
+
+  it('rejects a 6-element v1 challenge as a typed layout failure before proof (N3)', async () => {
+    const socket = new FakeSocket();
+    const framer = new WsFramer(socket);
+    const platform = makeFakePlatform();
+    const nonce = platform.randomBytes(32);
+    const argon2id = vi.fn(platform.argon2id);
+    platform.argon2id = argon2id;
+    const oldShape = encode(serverChallenge(1, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, serverNonce: SERVER_NONCE }));
+    socket.pushFrame(oldShape);
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(argon2id).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(socket.sent).toHaveLength(1);
+  });
+  it('requires exactly 9 challenge elements before Argon2id or proof', async () => {
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    const eightFields = serverChallenge(2, {
+      salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism,
+      serverNonce: SERVER_NONCE, serverPubKey: TEST_IDENTITY_PUB, challengeSig: new Uint8Array(64),
+    }).slice(0, 8);
+    socket.pushFrame(encode(eightFields));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(argon).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(socket.sent).toHaveLength(1);
   });
 
-  // ─── happy path ────────────────────────────────────────────────────────
+  it('rejects a challenge with a field of the wrong MessagePack type as ChallengeLayoutError', async () => {
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const fields = serverChallenge(2, {
+      salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism,
+      serverNonce: SERVER_NONCE, serverPubKey: TEST_IDENTITY_PUB, challengeSig: new Uint8Array(64),
+    });
+    fields[0] = 7;
+    socket.pushFrame(encode(fields));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(socket.sent).toHaveLength(1);
+  });
+
+  it('rejects a malformed challenge array as ChallengeLayoutError before proof', async () => {
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    const invalid = new Uint8Array(9); invalid[0] = 0x81;
+    socket.pushFrame(invalid);
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(argon).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(socket.sent).toHaveLength(1);
+  });
+
+  it('rejects a valid rogue signer against a configured pin before proof (N1)', async () => {
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    socket.pushFrame(challengeFrame({}, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), nonce));
+    const wrongPin = new Uint8Array(32).fill(0x77);
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, undefined, undefined, wrongPin);
+    expect(readAuthInit(socket).version).toBe(2);
+    await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    expect(socket.sent).toHaveLength(1);
+  });
+  it('rejects an invalid challenge signature before Argon2id and proof (N2)', async () => {
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    const actualBody = challengeFrame({}, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), platform.randomBytes(32));
+    const decoded = decode(actualBody) as unknown[]; (decoded[7] as Uint8Array)[0] ^= 1;
+    socket.pushFrame(encode(decoded));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    expect(argon).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(socket.sent).toHaveLength(1);
+  });
+  it('reports a clean close before challenge as handshake version mismatch', async () => {
+    const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const attempt = runHandshake(makeFakePlatform(), framer, USERNAME, PASSWORD);
+    socket.simulateClose();
+    await expect(attempt).rejects.toBeInstanceOf(HandshakeVersionMismatchError);
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(socket.sent).toHaveLength(1);
+  });
+  it('rejects MessagePack trailing bytes as ChallengeLayoutError', async () => {
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    const body = challengeFrame({}, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), nonce);
+    const extra = new Uint8Array(body.length + 1); extra.set(body); extra[body.length] = 0;
+    socket.pushFrame(extra);
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(socket.sent).toHaveLength(1);
+  });
+
+
+
   it('happy path: returns HandshakeResult with correct fields', async () => {
     const platform = makeFakePlatform();
     const socket = new FakeSocket();
@@ -352,18 +560,16 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     );
 
     const sessionId = new Uint8Array(32).fill(0x01);
-    const serverPubKey = new Uint8Array(32).fill(0x02);
+    const serverPubKey = TEST_IDENTITY_PUB;
     const expiresAtNs = BigInt('1830000000000000000');
-
-    socket.pushFrame(challengeFrame());
-    socket.pushFrame(
-      encode([serverSig, serverPubKey, new Uint8Array(64), sessionId, expiresAtNs]),
-    );
+    const challenge = signedChallengeFrame(expectedClientNonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(serverSig, challenge.publicKey, sessionId, expiresAtNs));
 
     const result = await runHandshake(runPlatform, framer, USERNAME, PASSWORD);
 
-    expect(result.sessionId).toEqual(sessionId);
-    expect(result.serverPubKey).toEqual(serverPubKey);
+    expect(readAuthInit(socket).version).toBe(2);
+    expect(result.serverPubKey).toEqual(challenge.publicKey);
     expect(result.expiresAtNs).toBe(expiresAtNs);
     expect(typeof result.expiresAtNs).toBe('bigint');
     // No index-7 → default 0.
@@ -391,25 +597,13 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     );
 
     const sessionId = new Uint8Array(32).fill(0x03);
-    const serverPubKey = new Uint8Array(32).fill(0x04);
     const expiresAtNs = BigInt('9999999999999999999');
-
-    socket.pushFrame(challengeFrame());
-    // 8-element array: index 7 = server_query_version.
-    socket.pushFrame(
-      encode([
-        serverSig,
-        serverPubKey,
-        new Uint8Array(64),
-        sessionId,
-        expiresAtNs,
-        undefined,
-        undefined,
-        2, // serverQueryVersion
-      ]),
-    );
+    const challenge = signedChallengeFrame(expectedClientNonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(serverSig, challenge.publicKey, sessionId, expiresAtNs, [undefined, undefined, 2]));
 
     const result = await runHandshake(runPlatform, framer, USERNAME, PASSWORD);
+    expect(readAuthInit(socket).version).toBe(2);
     expect(result.serverQueryVersion).toBe(2);
     expect(result.sessionId).toEqual(sessionId);
   });
@@ -434,130 +628,65 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const expectedClientNonce = platform.randomBytes(32);
     const runPlatform = makeFakePlatform();
     const serverSig = computeServerSignature(
-      runPlatform,
-      USERNAME,
-      PASSWORD,
-      expectedClientNonce,
-      SALT,
-      KDF,
-      SERVER_NONCE,
-      TRANSPORT_KIND_UNIX,
-      BINDING_MODE_NONE,
+      runPlatform, USERNAME, PASSWORD, expectedClientNonce, SALT, KDF, SERVER_NONCE, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE,
     );
 
     const sessionId = new Uint8Array(32).fill(0x07);
-    const serverPubKey = new Uint8Array(32).fill(0x08);
     const expiresAtNs = BigInt('1111111111111111111');
 
-    socket.pushFrame(challengeFrame());
-    socket.pushFrame(
-      encode([serverSig, serverPubKey, new Uint8Array(64), sessionId, expiresAtNs]),
-    );
+    const challenge = signedChallengeFrame(expectedClientNonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(serverSig, challenge.publicKey, sessionId, expiresAtNs));
 
     const result = await runHandshake(
-      runPlatform,
-      framer,
-      USERNAME,
-      PASSWORD,
-      TRANSPORT_KIND_UNIX,
-      BINDING_MODE_NONE,
+      runPlatform, framer, USERNAME, PASSWORD, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE, new Uint8Array(32),
     );
     expect(result.sessionId).toEqual(sessionId);
-
     const sentInit = readAuthInit(socket);
+    expect(sentInit.version).toBe(2);
     expect(sentInit.binding_mode).toBe(BINDING_MODE_NONE);
     expect(sentInit.binding_mode).not.toBe(BINDING_MODE_TLS_NO_EXPORT);
   });
 
-  it('rejects a server_signature computed with the WS defaults when the handshake ran with UNIX params', async () => {
-    const platform = makeFakePlatform();
-    const socket = new FakeSocket();
-    const framer = new WsFramer(socket);
-
+  it('rejects a server_signature computed for the wrong binding profile before proof acceptance', async () => {
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
     const expectedClientNonce = platform.randomBytes(32);
-    const runPlatform = makeFakePlatform();
-    // Deliberately compute the signature WITHOUT transportKind/bindingMode
-    // (falls back to TRANSPORT_KIND_WS/BINDING_MODE_TLS_NO_EXPORT) while
-    // running the handshake WITH the UNIX params below — the auth_message
-    // bytes differ, so signature verification must fail.
     const wrongServerSig = computeServerSignature(
-      runPlatform,
-      USERNAME,
-      PASSWORD,
-      expectedClientNonce,
-      SALT,
-      KDF,
-      SERVER_NONCE,
+      platform, USERNAME, PASSWORD, expectedClientNonce, SALT, KDF, SERVER_NONCE,
+      0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32).fill(0x01),
     );
+    const unixBody = signedChallengeFrame(expectedClientNonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(unixBody.body);
+    socket.pushFrame(encode([wrongServerSig, unixBody.publicKey, new Uint8Array(64), new Uint8Array(32), 1n]));
+    await expect(runHandshake(platform, framer, USERNAME, PASSWORD, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE, new Uint8Array(32)))
+      .rejects.toThrow(/server signature verification failed/);
+  });
 
-    socket.pushFrame(challengeFrame());
-    socket.pushFrame(
-      encode([
-        wrongServerSig,
-        new Uint8Array(32).fill(0x09),
-        new Uint8Array(64),
-        new Uint8Array(32).fill(0x0a),
-        BigInt('1111111111111111111'),
-      ]),
-    );
-
-    await expect(
-      runHandshake(
-        runPlatform,
-        framer,
-        USERNAME,
-        PASSWORD,
-        TRANSPORT_KIND_UNIX,
-        BINDING_MODE_NONE,
-      ),
-    ).rejects.toThrow(/server signature verification failed/);
+  it('rejects a server_signature computed for a different transcript exporter before proof', async () => {
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32); const exporter = new Uint8Array(32).fill(0x22);
+    const binding = { transportKind: 0x01, bindingMode: 0x01, exporter };
+    const sig = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE, 0x01, 0x01, new Uint8Array(32).fill(0x11));
+    const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x01, 0x01, exporter, TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body); socket.pushFrame(encode([sig, challenge.publicKey, new Uint8Array(64), new Uint8Array(32), 1n]));
+    await expect(runHandshake(platform, framer, USERNAME, PASSWORD, binding)).rejects.toThrow(/server signature verification failed/);
+    expect(socket.sent).toHaveLength(1);
   });
 
   it('happy path: surfaces resumption ticket + expires when present', async () => {
-    const platform = makeFakePlatform();
-    const socket = new FakeSocket();
-    const framer = new WsFramer(socket);
-
-    const expectedClientNonce = platform.randomBytes(32);
-    const runPlatform = makeFakePlatform();
-    const serverSig = computeServerSignature(
-      runPlatform,
-      USERNAME,
-      PASSWORD,
-      expectedClientNonce,
-      SALT,
-      KDF,
-      SERVER_NONCE,
-    );
-
-    const sessionId = new Uint8Array(32).fill(0x05);
-    const serverPubKey = new Uint8Array(32).fill(0x06);
-    const expiresAtNs = BigInt('1234567890123456789');
-    const ticket = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
-    const ticketExpires = BigInt('9999999999999999999');
-
-    socket.pushFrame(challengeFrame());
-    socket.pushFrame(
-      encode([
-        serverSig,
-        serverPubKey,
-        new Uint8Array(64),
-        sessionId,
-        expiresAtNs,
-        ticket,
-        ticketExpires,
-      ]),
-    );
-
-    const result = await runHandshake(runPlatform, framer, USERNAME, PASSWORD);
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32); const sessionId = new Uint8Array(32).fill(5);
+    const expiresAtNs = 1234567890123456789n; const ticket = new Uint8Array([1,2,3]); const ticketExpires = 9999999999999999999n;
+    const signature = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE);
+    const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(signature, challenge.publicKey, sessionId, expiresAtNs, [ticket, ticketExpires]));
+    const result = await runHandshake(platform, framer, USERNAME, PASSWORD);
+    expect(readAuthInit(socket).version).toBe(2);
     expect(result.resumptionTicket).toEqual(ticket);
     expect(result.resumptionExpiresAtNs).toBe(ticketExpires);
-    expect(typeof result.resumptionExpiresAtNs).toBe('bigint');
-    // index 7 absent → 0.
-    expect(result.serverQueryVersion).toBe(0);
+    expect(result.serverPubKey).toEqual(challenge.publicKey);
   });
-
-  // ─── auth_init frame contents ──────────────────────────────────────────
 
   it('auth_init (first sent frame) carries NFC user, client_nonce, binding_mode, version', async () => {
     const platform = makeFakePlatform();
@@ -576,10 +705,9 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
       SERVER_NONCE,
     );
 
-    socket.pushFrame(challengeFrame());
-    socket.pushFrame(
-      encode([serverSig, new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    );
+    const challenge = signedChallengeFrame(expectedClientNonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(serverSig, challenge.publicKey, new Uint8Array(32), BigInt(1)));
 
     await runHandshake(runPlatform, framer, USERNAME, PASSWORD);
 
@@ -588,146 +716,145 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     expect(init.client_nonce).toBeInstanceOf(Uint8Array);
     expect(init.client_nonce.length).toBe(32);
     expect(init.binding_mode).toBe(BINDING_MODE_TLS_NO_EXPORT);
-    expect(init.version).toBe(1);
+    expect(init.version).toBe(2);
   });
 
-  // ─── challenge validation error paths ──────────────────────────────────
+  it('asserts the v2 hello version on a completed happy-path handshake', async () => {
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const nonce = platform.randomBytes(32);
+    const signature = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE);
+    const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body); socket.pushFrame(authOkBody(signature, challenge.publicKey, new Uint8Array(32), 1n));
+    await runHandshake(platform, framer, USERNAME, PASSWORD);
+    expect(readAuthInit(socket).version).toBe(2);
+  });
+
+
 
   it('rejects when memory_kb exceeds 262144', async () => {
-    const { p } = buildHandshake({
-      challengeBody: challengeFrame({ memoryKb: 262145 }),
-      authOkBody: encode([new Uint8Array(32), new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    });
-    await expect(p).rejects.toThrow('kdf_params_rejected');
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    socket.pushFrame(challengeFrame({ memoryKb: 262145 }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), platform.randomBytes(32)));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toThrow('kdf_params_rejected');
+    expect(argon).not.toHaveBeenCalled(); expect(readAuthInit(socket).version).toBe(2); expect(socket.sent).toHaveLength(1);
   });
 
   it('rejects when time exceeds 8', async () => {
-    const { p } = buildHandshake({
-      challengeBody: challengeFrame({ time: 9 }),
-      authOkBody: encode([new Uint8Array(32), new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    });
-    await expect(p).rejects.toThrow('kdf_params_rejected');
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    socket.pushFrame(challengeFrame({ time: 9 }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), platform.randomBytes(32)));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toThrow('kdf_params_rejected'); expect(argon).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2); expect(socket.sent).toHaveLength(1);
   });
 
   it('rejects when parallelism exceeds 8', async () => {
-    const { p } = buildHandshake({
-      challengeBody: challengeFrame({ parallelism: 9 }),
-      authOkBody: encode([new Uint8Array(32), new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    });
-    await expect(p).rejects.toThrow('kdf_params_rejected');
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    socket.pushFrame(challengeFrame({ parallelism: 9 }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), platform.randomBytes(32)));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toThrow('kdf_params_rejected'); expect(argon).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2); expect(socket.sent).toHaveLength(1);
   });
 
   it('rejects when argon2_version is not 0x13', async () => {
-    const { p } = buildHandshake({
-      challengeBody: challengeFrame({ argon2Version: 0x10 }),
-      authOkBody: encode([new Uint8Array(32), new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    });
-    await expect(p).rejects.toThrow('kdf_params_rejected');
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
+    socket.pushFrame(challengeFrame({ argon2Version: 0x10 }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), platform.randomBytes(32)));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toThrow('kdf_params_rejected'); expect(argon).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2); expect(socket.sent).toHaveLength(1);
   });
 
   it.each([
     { memoryKb: 19455 }, { memoryKb: 262145 }, { time: 1 }, { time: 9 },
     { parallelism: 0 }, { parallelism: 9 }, { argon2Version: 0x10 },
   ])('rejects invalid challenge KDF params %# before Argon2/proof', async (override) => {
-    const socket = new FakeSocket();
-    const framer = new WsFramer(socket);
-    const platform = makeFakePlatform();
-    const argon2id = vi.fn(platform.argon2id);
-    platform.argon2id = argon2id;
-    socket.pushFrame(challengeFrame(override));
+    const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+    const argon2id = vi.fn(platform.argon2id); platform.argon2id = argon2id;
+    const nonce = platform.randomBytes(32);
+    const rejected = challengeFrame(override, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), nonce);
+    socket.pushFrame(rejected);
     const handshake = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(handshake).rejects.toThrow('kdf_params_rejected');
     expect(argon2id).not.toHaveBeenCalled();
+    expect(readAuthInit(socket).version).toBe(2);
     expect(socket.sent).toHaveLength(1);
   });
 
-  it('accepts inclusive KDF bounds without expensive Argon2', async () => {
+  it('accepts inclusive KDF bounds with valid signed v2 challenges', async () => {
     for (const params of [
       { memoryKb: 19456, time: 2, parallelism: 1, argon2Version: 0x13 },
       { memoryKb: 262144, time: 8, parallelism: 8, argon2Version: 0x13 },
     ]) {
-      const socket = new FakeSocket();
-      const framer = new WsFramer(socket);
-      const platform = makeFakePlatform();
-      const argon2id = vi.fn(platform.argon2id);
-      platform.argon2id = argon2id;
-      socket.pushFrame(challengeFrame(params));
-      socket.pushFrame(encode({ error: 'stop after proof' }));
-      const handshake = runHandshake(platform, framer, USERNAME, PASSWORD);
-      await expect(handshake).rejects.toThrow('authentication failed: stop after proof');
-      expect(argon2id).toHaveBeenCalledWith(expect.any(Uint8Array), SALT, {
-        memoryKb: params.memoryKb, time: params.time, parallelism: params.parallelism,
-      });
+      const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
+      const nonce = platform.randomBytes(32);
+      const argon2id = vi.fn(platform.argon2id); platform.argon2id = argon2id;
+      const boundaryFields = { ...params, salt: SALT, serverNonce: SERVER_NONCE };
+      const serverSig = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, boundaryFields, SERVER_NONCE, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32));
+      const signedBoundary = signedChallengeFrame(nonce, boundaryFields, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+      socket.pushFrame(signedBoundary.body);
+      socket.pushFrame(encode([serverSig, signedBoundary.publicKey, new Uint8Array(64), new Uint8Array(32), 1n]));
+      const result = await runHandshake(platform, framer, USERNAME, PASSWORD);
+      expect(result.serverPubKey).toEqual(signedBoundary.publicKey);
+      expect(readAuthInit(socket).version).toBe(2);
+      expect(argon2id).toHaveBeenCalledWith(expect.any(Uint8Array), SALT, { memoryKb: params.memoryKb, time: params.time, parallelism: params.parallelism });
       expect(socket.sent).toHaveLength(2);
     }
   });
 
   it('rejects when salt length is not 16', async () => {
-    const { p } = buildHandshake({
-      challengeBody: challengeFrame({ salt: new Uint8Array(15) }),
-      authOkBody: encode([new Uint8Array(32), new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    });
-    await expect(p).rejects.toThrow(/challenge salt must be 16 bytes/);
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    socket.pushFrame(challengeFrame({ salt: new Uint8Array(15) }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), nonce));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(readAuthInit(socket).version).toBe(2); expect(socket.sent).toHaveLength(1);
   });
 
   it('rejects when server_nonce length is not 32', async () => {
-    const { p } = buildHandshake({
-      challengeBody: challengeFrame({ serverNonce: new Uint8Array(31) }),
-      authOkBody: encode([new Uint8Array(32), new Uint8Array(32), new Uint8Array(64), new Uint8Array(32), BigInt(1)]),
-    });
-    await expect(p).rejects.toThrow(/challenge server_nonce must be 32 bytes/);
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    socket.pushFrame(challengeFrame({ serverNonce: new Uint8Array(31) }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), nonce));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
+    expect(readAuthInit(socket).version).toBe(2); expect(socket.sent).toHaveLength(1);
   });
 
   // ─── auth_ok validation error paths ────────────────────────────────────
 
   it('rejects when verifyServerSignature fails (MITM)', async () => {
-    // Craft a valid-looking AuthOk but with a signature that will NOT match.
-    const bogusSig = new Uint8Array(32).fill(0xde);
-    const { p } = buildHandshake({
-      authOkBody: encode([
-        bogusSig,
-        new Uint8Array(32),
-        new Uint8Array(64),
-        new Uint8Array(32),
-        BigInt(1),
-      ]),
-    });
-    await expect(p).rejects.toThrow(/server signature verification failed \(MITM\?\)/);
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    const signature = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE);
+    const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(new Uint8Array(32).fill(0xde), challenge.publicKey, new Uint8Array(32), BigInt(1)));
+    await expect(runHandshake(platform, framer, USERNAME, PASSWORD)).rejects.toThrow(/server signature verification failed \(MITM\?\)/);
   });
 
+  it('rejects auth_ok key continuity mismatch before accepting handshake', async () => {
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    const signature = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE);
+    const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(authOkBody(signature, new Uint8Array(32).fill(0x99), new Uint8Array(32), BigInt(1)));
+    const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
+    await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
+    expect(socket.sent).toHaveLength(2); // auth_init + proof only; mismatch is terminal, with no retry/recovery frame.
+  });
   it('rejects when session_id length is not 32', async () => {
-    // Signature must verify first; use the deterministic platform.
-    const platform = makeFakePlatform();
-    const socket = new FakeSocket();
-    const framer = new WsFramer(socket);
-
-    const expectedClientNonce = platform.randomBytes(32);
-    const runPlatform = makeFakePlatform();
-    const serverSig = computeServerSignature(
-      runPlatform,
-      USERNAME,
-      PASSWORD,
-      expectedClientNonce,
-      SALT,
-      KDF,
-      SERVER_NONCE,
-    );
-
-    socket.pushFrame(challengeFrame());
-    socket.pushFrame(
-      encode([
-        serverSig,
-        new Uint8Array(32),
-        new Uint8Array(64),
-        new Uint8Array(16), // wrong length
-        BigInt(1),
-      ]),
-    );
-
-    await expect(
-      runHandshake(runPlatform, framer, USERNAME, PASSWORD),
-    ).rejects.toThrow(/auth_ok\.session_id must be 32 bytes/);
+    const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
+    const nonce = platform.randomBytes(32);
+    const serverSig = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE);
+    const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
+    socket.pushFrame(challenge.body);
+    socket.pushFrame(encode([serverSig, challenge.publicKey, new Uint8Array(64), new Uint8Array(16), BigInt(1)]));
+    await expect(runHandshake(platform, framer, USERNAME, PASSWORD)).rejects.toThrow(/auth_ok\.session_id must be 32 bytes/);
   });
+
 
   it('rejects when msg4 is an error map instead of an array', async () => {
     const { p } = buildHandshake({

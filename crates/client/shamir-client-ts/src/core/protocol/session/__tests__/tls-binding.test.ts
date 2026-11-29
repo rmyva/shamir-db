@@ -10,6 +10,9 @@ import type { Socket, Platform } from '../../../support/platform.js';
 import { WsFramer, decode, encode } from '../../framing.js';
 import { runHandshake } from '../../protocol.js';
 import { serverChallenge } from '../../../support/__tests__/challenge-fixtures.js';
+import * as ed from '@noble/ed25519';
+import { sha512 } from '@noble/hashes/sha512';
+import { sha256 } from '@noble/hashes/sha256';
 import {
   TRANSPORT_KIND_TCP,
   TRANSPORT_KIND_WS,
@@ -19,6 +22,16 @@ import {
 } from '../../scram.js';
 import type { KdfParams } from '../../scram.js';
 import { browserWsBinding, tlsExporterBinding } from '../binding.js';
+
+if (ed.etc.sha512Sync === undefined) ed.etc.sha512Sync = (...m) => sha512(ed.etc.concatBytes(...m));
+const TEST_SEED = new Uint8Array(32).fill(0x51);
+const TEST_PUB = ed.getPublicKey(TEST_SEED);
+function challengeV2(clientNonce: Uint8Array, exporter: Uint8Array, transportKind: number, bindingMode: number, fields: { salt: Uint8Array; memoryKb: number; time: number; parallelism: number; argon2Version: number; serverNonce: Uint8Array }) {
+  const u32 = (n: number) => Uint8Array.of(n >>> 24, n >>> 16, n >>> 8, n);
+  const parts = [new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1'), sha256(TEST_PUB), clientNonce, fields.serverNonce, fields.salt, u32(fields.memoryKb), u32(fields.time), u32(fields.parallelism), Uint8Array.of(fields.argon2Version, transportKind, bindingMode), exporter];
+  const input = new Uint8Array(parts.reduce((s, p) => s + p.length, 0)); let off = 0; for (const p of parts) { input.set(p, off); off += p.length; }
+  return serverChallenge(2, { ...fields, serverPubKey: TEST_PUB, challengeSig: ed.sign(input, TEST_SEED) });
+}
 
 class FakeSocket implements Socket {
   sent: Uint8Array[] = [];
@@ -136,18 +149,12 @@ describe('runHandshake with the tls_exporter binding', () => {
     await expect(handshake).rejects.toThrow();
   });
 
-  it('puts the exporter into the auth_message behind client_proof', async () => {
+  it('accepts a challenge signed for the exact TCP TLS exporter (P1)', async () => {
     const exporter = new Uint8Array(32).fill(9);
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
     socket.messageHandler(
-      frame(serverChallenge(1, {
-        salt: SALT,
-        memoryKb: KDF.memoryKb,
-        time: KDF.time,
-        parallelism: KDF.parallelism,
-        serverNonce: SERVER_NONCE,
-      })),
+      frame(challengeV2(CLIENT_NONCE, exporter, 0x01, 0x01, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE })),
     );
     const handshake = runHandshake(
       platform,
@@ -172,7 +179,7 @@ describe('runHandshake with the tls_exporter binding', () => {
         transportKind: 0x01,
         bindingMode: 0x01,
         tlsExporterOrZeros,
-        supportedVersion: 1,
+        supportedVersion: 2,
       });
       const { clientProof } = await computeClientProof(
         platform,
@@ -190,17 +197,39 @@ describe('runHandshake with the tls_exporter binding', () => {
     );
   });
 
+  it('rejects a challenge signed for a different TLS exporter before Argon2 or proof (N8)', async () => {
+    const exporter = new Uint8Array(32).fill(9);
+    const signedExporter = new Uint8Array(32).fill(0x7f);
+    const socket = new FakeSocket();
+    const framer = new WsFramer(socket);
+    socket.messageHandler(
+      frame(challengeV2(CLIENT_NONCE, signedExporter, 0x01, 0x01, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE })),
+    );
+    let argon2Calls = 0;
+    const trackedPlatform = {
+      ...platform,
+      argon2id: async (password: Uint8Array, salt: Uint8Array) => {
+        argon2Calls += 1;
+        return platform.argon2id(password, salt);
+      },
+    } as Platform;
+    const handshake = runHandshake(
+      trackedPlatform,
+      framer,
+      USER,
+      PASSWORD,
+      tlsExporterBinding(0x01, exporter),
+    );
+    await expect(handshake).rejects.toThrow(/identity_sig_invalid/);
+    expect(argon2Calls).toBe(0);
+    expect(socket.sent).toHaveLength(1);
+  });
+
   it('hashes zeros for a non-exporter binding even if the exporter field is set', async () => {
     const socket = new FakeSocket();
     const framer = new WsFramer(socket);
     socket.messageHandler(
-      frame(serverChallenge(1, {
-        salt: SALT,
-        memoryKb: KDF.memoryKb,
-        time: KDF.time,
-        parallelism: KDF.parallelism,
-        serverNonce: SERVER_NONCE,
-      })),
+      frame(challengeV2(CLIENT_NONCE, new Uint8Array(32), 0x02, 0x02, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE })),
     );
     const binding = browserWsBinding();
     binding.exporter.fill(0x7f);
@@ -220,7 +249,7 @@ describe('runHandshake with the tls_exporter binding', () => {
       kdf: KDF,
       transportKind: TRANSPORT_KIND_WS,
       bindingMode: 0x02,
-      supportedVersion: 1,
+      supportedVersion: 2,
     });
     const { clientProof } = await computeClientProof(
       platform,

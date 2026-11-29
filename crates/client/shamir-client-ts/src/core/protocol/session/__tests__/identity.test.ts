@@ -205,14 +205,37 @@ function makeFakePlatform(socket: FakeSocket): { platform: Platform; dialCount: 
 
 // ─── wire-frame builders ────────────────────────────────────────────────────
 
-/** Build a valid Challenge frame body (msgpack array). */
+const CHALLENGE_ID_V1_BYTES = new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1');
+
+/** Independently build the signed v2 challenge transcript, without production helpers. */
+function handBuiltChallengeIdentityInput(): Uint8Array {
+  const u32be = (n: number) => Uint8Array.of(n >>> 24, n >>> 16, n >>> 8, n);
+  return concatBytes([
+    CHALLENGE_ID_V1_BYTES,
+    sha256(PUB),
+    clientNonce(),
+    SERVER_NONCE,
+    SALT,
+    u32be(KDF.memoryKb),
+    u32be(KDF.time),
+    u32be(KDF.parallelism),
+    Uint8Array.of(KDF.argon2Version, 0x02, 0x02),
+    new Uint8Array(32),
+  ]);
+}
+
+/** Build a valid signed v2 Challenge frame body (msgpack array). */
 function challengeFrame(): Uint8Array {
-  return encode(serverChallenge(1, {
+  const challengeSig = ed.sign(handBuiltChallengeIdentityInput(), PRIV);
+  return encode(serverChallenge(2, {
     salt: SALT,
     memoryKb: KDF.memoryKb,
     time: KDF.time,
     parallelism: KDF.parallelism,
+    argon2Version: KDF.argon2Version,
     serverNonce: SERVER_NONCE,
+    serverPubKey: PUB,
+    challengeSig,
   }));
 }
 
@@ -230,7 +253,7 @@ function rebuildAuthMessage(): Uint8Array {
     transportKind: 0x02,
     bindingMode: 0x02,
     tlsExporterOrZeros: new Uint8Array(32),
-    supportedVersion: 1,
+    supportedVersion: 2,
   });
 }
 
@@ -407,7 +430,7 @@ describe('server identity pin (auth_ok identity_sig)', () => {
     expect(socket.closed).toBe(true);
   });
 
-  it('refuses a wrong pin with the typed error and sends nothing after the server hello', async () => {
+  it('rejects a configured pin mismatch during challenge verification before sending client_proof', async () => {
     const socket = new FakeSocket();
     const { platform } = makeFakePlatform(socket);
     setup(socket, authOkBody(validIdentitySig()));
@@ -424,8 +447,8 @@ describe('server identity pin (auth_ok identity_sig)', () => {
 
     expect(caught).toBeInstanceOf(ServerIdentityChangedError);
     expect((caught as ServerIdentityChangedError).reason).toBe('pin_mismatch');
-    // auth_init + client_proof — nothing sent after the server's frames.
-    expect(socket.sent.length).toBe(2);
+    // The configured pin does not match the correctly signed challenge key.
+    expect(socket.sent).toHaveLength(1);
     expect(socket.closed).toBe(true);
 
     const init = decode(socket.sent[0].subarray(4)) as {
@@ -436,9 +459,8 @@ describe('server identity pin (auth_ok identity_sig)', () => {
     expect(init.user).toBe(USERNAME);
     expect(new Uint8Array(init.client_nonce).length).toBe(32);
     expect(init.binding_mode).toBe(2);
-
-    const proof = decode(socket.sent[1].subarray(4)) as { client_proof: Uint8Array };
-    expect(proof.client_proof).toBeDefined();
+    // The sole sent frame is auth_init; no client_proof was sent.
+    expect(socket.sent.slice(1)).toHaveLength(0);
   });
 
   it('refuses first contact without acceptNewHost before opening a socket', async () => {
