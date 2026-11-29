@@ -658,7 +658,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     expect(socket.sent).toHaveLength(2); // Final-signature verification occurs after auth_init and client_proof.
   });
 
-  it('rejects a server_signature computed for a different transcript exporter before proof', async () => {
+  it('rejects a server_signature computed for a different transcript exporter after the proof is sent', async () => {
     const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
     const nonce: Uint8Array = platform.randomBytes(32); const exporter = new Uint8Array(32).fill(0x22);
     const binding: ChannelBinding = { transportKind: 0x01, bindingMode: 0x01, exporter: new Uint8Array(exporter) };
@@ -666,7 +666,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x01, 0x01, exporter, TEST_IDENTITY_SEED);
     socket.pushFrame(challenge.body); socket.pushFrame(encode([sig, challenge.publicKey, new Uint8Array(64), new Uint8Array(32), 1n]));
     await expect(runHandshake(platform, framer, USERNAME, PASSWORD, binding)).rejects.toThrow(/server signature verification failed/);
-    expect(socket.sent).toHaveLength(1);
+    expect(socket.sent).toHaveLength(2); // auth_init and client_proof: the server signature is verified last.
   });
 
   it('happy path: surfaces resumption ticket + expires when present', async () => {

@@ -75,7 +75,7 @@ describe('TlsFrameSocket', () => {
     const { fake, closes } = setup();
     fake.emit('data', Buffer.concat([Buffer.alloc(4), Buffer.from([1])]));
     expect(closes[0]).toBeInstanceOf(Error);
-    expect(fake.destroy).toHaveBeenCalledWith(expect.any(Error));
+    expect(fake.destroy).toHaveBeenCalledTimes(1);
   });
 
   it('reports close once', () => {

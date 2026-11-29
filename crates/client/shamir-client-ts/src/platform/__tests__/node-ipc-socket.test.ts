@@ -29,6 +29,11 @@ class FakeNetSocket extends EventEmitter {
   end(): void {
     this.emit('close');
   }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.emit('close');
+  }
 }
 
 /** `[u32_be length][payload]` — the same framing `WsFramer` expects. */
@@ -144,6 +149,7 @@ describe('NodeIpcSocket frame reassembly', () => {
     net.emit('data', Buffer.alloc(4));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onClose.mock.calls[0][0]).toBeUndefined();
+    expect(net.destroyed).toBe(true);
   });
 
   it('fires onClose exactly once on a close event', () => {
