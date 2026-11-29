@@ -15,7 +15,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use tokio::io::AsyncRead;
 use zeroize::Zeroizing;
 
-use shamir_connect::common::types::BindingMode;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion};
 use shamir_connect::common::username::NormalizedUsername;
 
 use crate::client::handshake::{
@@ -124,6 +124,7 @@ impl Client {
                 username,
                 binding: dialed.binding,
                 trusted_pin: opts.trusted_pin,
+                protocol_version: ProtocolVersion(2),
                 accept_new_host: opts.accept_new_host,
                 password: &opts.password,
                 phase: Some(phase),

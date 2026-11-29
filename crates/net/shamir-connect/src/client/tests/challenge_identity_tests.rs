@@ -10,6 +10,128 @@ use crate::common::rotation::build_rotation_proof_input;
 use crate::common::types::{BindingMode, TransportKind};
 use crate::common::username::NormalizedUsername;
 use crate::common::wire::ChallengeRotationPayload;
+use serde::Deserialize;
+
+#[test]
+fn challenge_identity_matches_committed_reference_vector() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        inputs: Inputs,
+        expected: Expected,
+    }
+    #[derive(serde::Deserialize)]
+    struct Inputs {
+        ed25519_seed_hex: String,
+        client_nonce_hex: String,
+        server_nonce_hex: String,
+        salt_hex: String,
+        memory_kb: u32,
+        time: u32,
+        parallelism: u32,
+        argon2_version: u8,
+        transport_kind: u8,
+        binding_mode: u8,
+        tls_exporter_hex: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Expected {
+        server_pub_key_hex: String,
+        server_pub_key_sha256_hex: String,
+        challenge_identity_input_hex: String,
+        challenge_sig_hex: String,
+    }
+    let vector: Vector = toml::from_str(include_str!(
+        "../../../test-vectors/challenge_identity_v2.toml"
+    ))
+    .unwrap();
+    let seed: [u8; 32] = hex::decode(vector.inputs.ed25519_seed_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let client_nonce: [u8; 32] = hex::decode(vector.inputs.client_nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let server_nonce: [u8; 32] = hex::decode(vector.inputs.server_nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let salt: [u8; 16] = hex::decode(vector.inputs.salt_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let exporter: [u8; 32] = hex::decode(vector.inputs.tls_exporter_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let transport = TransportKind::from_u8(vector.inputs.transport_kind).unwrap();
+    let binding = BindingMode::from_u8(vector.inputs.binding_mode).unwrap();
+    let params = KdfParams {
+        memory_kb: vector.inputs.memory_kb,
+        time: vector.inputs.time,
+        parallelism: vector.inputs.parallelism,
+        argon2_version: vector.inputs.argon2_version,
+    };
+    let signer = Ed25519Keypair::from_seed(&seed);
+    let transcript = build_challenge_identity_input(
+        &signer.public_bytes(),
+        &client_nonce,
+        &server_nonce,
+        &salt,
+        params,
+        ChallengeIdentityTransport {
+            transport_kind: transport,
+            binding_mode: binding,
+            tls_exporter_or_zeros: &exporter,
+        },
+    );
+    assert_eq!(
+        hex::encode(signer.public_bytes()),
+        vector.expected.server_pub_key_hex
+    );
+    assert_eq!(
+        hex::encode(sha256(&signer.public_bytes())),
+        vector.expected.server_pub_key_sha256_hex
+    );
+    assert_eq!(
+        hex::encode(&transcript),
+        vector.expected.challenge_identity_input_hex
+    );
+    assert_eq!(
+        hex::encode(sign_identity(&signer, &transcript)),
+        vector.expected.challenge_sig_hex
+    );
+}
+
+#[derive(Deserialize)]
+struct LayoutVector {
+    rows: Vec<LayoutRow>,
+}
+
+#[derive(Deserialize)]
+struct LayoutRow {
+    name: String,
+    expected: String,
+    hex: String,
+}
+
+#[test]
+fn committed_challenge_rotation_layout_vectors_match_marker_decoder() {
+    let vectors: LayoutVector = toml::from_str(include_str!(
+        "../../../test-vectors/challenge_layout_v2.toml"
+    ))
+    .unwrap();
+    assert!(vectors.rows.len() >= 20);
+    for row in vectors.rows {
+        let bytes = hex::decode(&row.hex).unwrap();
+        let result = crate::common::wire::ChallengeRotationWire::decode(&bytes);
+        match row.expected.as_str() {
+            "accept" => assert!(result.is_ok(), "{}", row.name),
+            "reject" => assert!(result.is_err(), "{}", row.name),
+            other => panic!("unexpected vector result {other}"),
+        }
+    }
+}
 
 const NOW: u64 = 1_000_000_000;
 

@@ -139,7 +139,7 @@ async fn sdk_full_lifecycle_over_local_ipc() {
     // identity pinning is layered on SCRAM, not on TLS, so it still
     // applies over a transport with no TLS at all.
     let pin = client.server_pub_key_pin();
-    assert_ne!(pin, [0u8; 32], "TOFU pin captured");
+    assert_ne!(pin, [0u8; 32], "production v2 TOFU pin capture");
 
     // Resumption ticket should have been issued by default, same as TCP.
     assert!(

@@ -94,8 +94,8 @@ mod unix_tests {
             let (mut reader, mut writer) = split(stream);
             let init: WireAuthInit =
                 rmp_serde::from_slice(&read_frame(&mut reader).await).expect("typed auth_init");
-            // This legacy fake peer intentionally speaks handshake v1.
-            assert_eq!(init.version, ProtocolVersion::V1.as_u8());
+            // Production client now requests v2.
+            assert_eq!(init.version, ProtocolVersion(2).as_u8());
             let username = NormalizedUsername::from_raw(&init.user).expect("normalize username");
             let client_nonce: [u8; 32] = init
                 .client_nonce
@@ -138,7 +138,7 @@ mod unix_tests {
                     user: username.clone(),
                     client_nonce,
                     binding_mode: BindingMode::None,
-                    version: ProtocolVersion::V1.as_u8(),
+                    version: ProtocolVersion(2).as_u8(),
                 },
                 [0; 32],
                 KDF,
@@ -149,8 +149,12 @@ mod unix_tests {
                 .as_ref()
                 .map(|state| state.snapshot_at(now_ns()))
                 .unwrap_or_else(|| IdentitySnapshot::single(current.clone()));
-            // v1 challenge: retain the legacy six-field layout for these auth_ok tests.
-            let challenge = handshake.challenge();
+            // Signed v2 challenge drives the production client's pre-proof pin check.
+            let challenge = handshake
+                .challenge_signed(&snapshot)
+                .expect("signed challenge");
+            let challenge_sig = challenge.challenge_sig.unwrap();
+            assert!(challenge_sig.iter().any(|byte| *byte != 0));
             let challenge_wire = WireChallenge {
                 salt: challenge.salt.to_vec(),
                 memory_kb: challenge.kdf_params.memory_kb,
@@ -158,6 +162,20 @@ mod unix_tests {
                 parallelism: challenge.kdf_params.parallelism,
                 argon2_version: challenge.kdf_params.argon2_version,
                 server_nonce: challenge.server_nonce.to_vec(),
+                server_pub_key: challenge.server_pub_key.unwrap().to_vec(),
+                challenge_sig: challenge_sig.to_vec(),
+                challenge_rotation: challenge
+                    .challenge_rotation
+                    .map(|rotation| {
+                        shamir_connect::common::wire::ChallengeRotationWire {
+                            previous_pub: rotation.previous_pub.to_vec(),
+                            transition_until_ns: rotation.transition_until_ns,
+                            rotation_proof: rotation.rotation_proof.to_vec(),
+                        }
+                        .encode_bin()
+                        .expect("encode challenge rotation")
+                    })
+                    .unwrap_or_default(),
             };
             write_frame(
                 &mut writer,
@@ -165,6 +183,7 @@ mod unix_tests {
             )
             .await;
 
+            // Emulated peer mirrors the client's version parameter.
             let auth_message = shamir_connect::common::AuthMessage::build(
                 shamir_connect::common::auth_message::AuthMessageInputs {
                     username: &username,
@@ -175,8 +194,8 @@ mod unix_tests {
                     transport_kind: TransportKind::Unix,
                     binding_mode: BindingMode::None,
                     tls_exporter_or_zeros: &[0; 32],
-                    // The emulated peer's SCRAM transcript is explicitly v1.
-                    supported_version: ProtocolVersion::V1,
+                    // The emulated peer's SCRAM transcript matches the v2 hello.
+                    supported_version: ProtocolVersion(2),
                 },
             )
             .expect("build auth message");

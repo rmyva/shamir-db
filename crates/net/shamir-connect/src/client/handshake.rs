@@ -203,14 +203,19 @@ pub struct AuthInit {
 }
 
 impl ClientHandshake {
-    /// Produce the `auth_init` message.
-    pub fn auth_init(&self) -> AuthInit {
+    /// Produce the `auth_init` message using the caller's explicit protocol version.
+    pub fn auth_init_version(&self, version: ProtocolVersion) -> AuthInit {
         AuthInit {
             user: self.username.as_str().to_string(),
             client_nonce: self.client_nonce,
             binding_mode: self.binding_mode.as_u8(),
-            version: ProtocolVersion::V1.as_u8(),
+            version: version.as_u8(),
         }
+    }
+
+    /// Produce the legacy v1 `auth_init` message for compatibility callers.
+    pub fn auth_init(&self) -> AuthInit {
+        self.auth_init_version(ProtocolVersion::V1)
     }
 
     /// Verify signed challenge identity before any password derivation.
@@ -278,6 +283,16 @@ impl ClientHandshake {
         challenge: &ServerChallenge,
         password: &mut [u8],
     ) -> Result<(ClientProof, DerivedKeys, AuthMessage)> {
+        self.process_challenge_version(challenge, password, ProtocolVersion::V1)
+    }
+
+    /// Process challenge with the protocol version used to create `auth_init`.
+    pub fn process_challenge_version(
+        &self,
+        challenge: &ServerChallenge,
+        password: &mut [u8],
+        version: ProtocolVersion,
+    ) -> Result<(ClientProof, DerivedKeys, AuthMessage)> {
         // Wipe on every exit path, including early-error returns
         // (RV-CONNECT-226DEDF4).
         let pw = WipeOnDrop::new(password);
@@ -302,7 +317,7 @@ impl ClientHandshake {
             transport_kind: self.transport_kind,
             binding_mode: self.binding_mode,
             tls_exporter_or_zeros: &self.tls_exporter_or_zeros,
-            supported_version: ProtocolVersion::V1,
+            supported_version: version,
         })?;
 
         // (3) Argon2id derive (~2s) + HMAC + SHA-256

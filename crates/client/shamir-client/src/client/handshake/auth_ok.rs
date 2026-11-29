@@ -19,6 +19,7 @@ pub(super) fn verify_auth_ok(
     derived: &DerivedKeys,
     auth_message: &AuthMessage,
     trusted_pin: Option<[u8; 32]>,
+    challenge_server_pub_key: Option<[u8; 32]>,
 ) -> Result<VerifiedAuthOk, ClientError> {
     let server_signature: [u8; 32] = wire
         .server_signature
@@ -30,6 +31,14 @@ pub(super) fn verify_auth_ok(
         .as_slice()
         .try_into()
         .map_err(|_| ClientError::Protocol("server_pub_key size".into()))?;
+    if let Some(challenge_server_pub_key) = challenge_server_pub_key {
+        if server_pub_key != challenge_server_pub_key {
+            return Err(ClientError::handshake_with(
+                "server identity continuity failure",
+                shamir_connect::Error::ServerIdentityChanged,
+            ));
+        }
+    }
     let identity_sig: [u8; 64] = wire
         .identity_sig
         .as_slice()

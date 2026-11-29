@@ -8,7 +8,8 @@ use crate::client::transport::{WireAuthInit, WireChallenge};
 use crate::{Client, ClientError, ConnectLocalOptions};
 use shamir_connect::common::error::Error;
 use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{limits, ProtocolVersion};
+use shamir_connect::common::types::limits;
+use shamir_connect::common::types::ProtocolVersion;
 use shamir_transport_ipc::IpcListener;
 use tokio::io::{split, AsyncReadExt};
 use tokio::time::timeout;
@@ -76,6 +77,9 @@ async fn local_connect_rejects_invalid_server_kdf_before_sending_proof() {
                 parallelism: params.parallelism,
                 argon2_version: params.argon2_version,
                 server_nonce: vec![7; 32],
+                server_pub_key: Vec::new(),
+                challenge_sig: Vec::new(),
+                challenge_rotation: Vec::new(),
             };
             let bytes = rmp_serde::to_vec(&challenge).expect("serialize challenge");
             write_frame(&mut writer, &bytes).await;

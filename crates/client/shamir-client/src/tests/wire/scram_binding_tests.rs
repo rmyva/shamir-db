@@ -56,8 +56,7 @@ where
     let init: WireAuthInit =
         rmp_serde::from_slice(&read_frame(reader).await).expect("typed auth_init");
     assert_eq!(init.binding_mode, binding_mode as u8);
-    // This in-memory emulator is intentionally a v1 peer; keep all binding cases on the six-field exchange.
-    assert_eq!(init.version, ProtocolVersion::V1.as_u8());
+    assert_eq!(init.version, ProtocolVersion(2).as_u8());
     let username = NormalizedUsername::from_raw(&init.user).expect("normalize username");
     let client_nonce: [u8; 32] = init
         .client_nonce
@@ -92,7 +91,18 @@ where
         |_| Some(record),
     )
     .expect("construct ServerHandshake");
-    let challenge = handshake.challenge();
+    let identity_snapshot = IdentitySnapshot::single(Ed25519Keypair::from_seed(&[9; 32]));
+    let challenge = handshake
+        .challenge_signed(&identity_snapshot)
+        .expect("signed challenge");
+    let challenge_rotation = challenge.challenge_rotation.map(|rotation| {
+        shamir_connect::common::wire::ChallengeRotationWire {
+            previous_pub: rotation.previous_pub.to_vec(),
+            transition_until_ns: rotation.transition_until_ns,
+            rotation_proof: rotation.rotation_proof.to_vec(),
+        }
+    });
+    let challenge_sig = challenge.challenge_sig.unwrap();
     let challenge_wire = WireChallenge {
         salt: challenge.salt.to_vec(),
         memory_kb: challenge.kdf_params.memory_kb,
@@ -100,6 +110,11 @@ where
         parallelism: challenge.kdf_params.parallelism,
         argon2_version: challenge.kdf_params.argon2_version,
         server_nonce: challenge.server_nonce.to_vec(),
+        server_pub_key: challenge.server_pub_key.unwrap().to_vec(),
+        challenge_sig: challenge_sig.to_vec(),
+        challenge_rotation: challenge_rotation
+            .map(|rotation| rotation.encode_bin().expect("encode rotation"))
+            .unwrap_or_default(),
     };
     write_frame(
         writer,
@@ -117,8 +132,8 @@ where
             transport_kind,
             binding_mode,
             tls_exporter_or_zeros: &exporter,
-            // v1 transcript: this test peer intentionally remains on the legacy handshake.
-            supported_version: ProtocolVersion::V1,
+            // v2 transcript is derived from the explicit hello version.
+            supported_version: ProtocolVersion(2),
         },
     )
     .expect("build auth message");
@@ -138,11 +153,7 @@ where
         .expect("proof width");
     assert_eq!(proof, expected_proof);
     let ProofOutcome::Accepted(auth_ok) = handshake
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(Ed25519Keypair::from_seed(&[9; 32])),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &identity_snapshot, SESSION_MAX_AGE_NS)
         .expect("verify SCRAM")
     else {
         panic!("valid proof rejected");
@@ -184,7 +195,7 @@ async fn run_binding(
         binding_mode,
         exporter,
     );
-    // Exercises the client run_scram v1 path against an in-memory v1 server peer.
+    // Exercises production run_scram v2 identity verification on each binding.
     let client = async {
         run_scram(
             &mut client_r,
@@ -193,6 +204,7 @@ async fn run_binding(
                 username: NormalizedUsername::from_raw("scram-binding").unwrap(),
                 binding,
                 trusted_pin: None,
+                protocol_version: ProtocolVersion(2),
                 accept_new_host: true,
                 password: PASSWORD,
                 phase: None,

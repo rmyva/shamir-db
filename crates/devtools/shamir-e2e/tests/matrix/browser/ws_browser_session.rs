@@ -11,7 +11,11 @@ async fn session_over_browser_ws_runs_a_batch() {
     let client = Client::connect_ws_browser(browser_session_options(&matrix))
         .await
         .expect("connect_ws_browser");
-    assert_ne!(client.server_pub_key_pin(), [0u8; 32], "TOFU pin captured");
+    assert_ne!(
+        client.server_pub_key_pin(),
+        [0u8; 32],
+        "production v2 TOFU pin captured"
+    );
     assert!(
         client.resumption_ticket().is_some(),
         "server should issue a resumption ticket"

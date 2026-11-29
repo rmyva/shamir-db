@@ -353,6 +353,8 @@ fn handshake_source(source: Option<Box<dyn std::error::Error + Send + Sync>>) ->
                 ShellError::Server
             }
             ConnectError::UnsupportedVersion => ShellError::Unsupported,
+            ConnectError::HandshakeVersionMismatch => ShellError::Unsupported,
+            ConnectError::ChallengeLayout => ShellError::ChallengeLayout,
             // Every other handshake cause (KDF limits, input, storage, …)
             // stays inside the authentication/connection boundary without
             // forwarding its text.

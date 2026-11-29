@@ -32,6 +32,7 @@ pub(crate) enum ShellError {
     MissingTty,
     Connection,
     Authentication,
+    ChallengeLayout,
     Denied,
     Server,
     /// Typed peer refusal `not_found` (the P2 exact-key point read missed).
@@ -140,6 +141,7 @@ impl ShellError {
             ShellError::MissingTty => "interactive_mode_unavailable",
             ShellError::Connection => "connection_failed",
             ShellError::Authentication => "authentication_failed",
+            ShellError::ChallengeLayout => "challenge_layout_invalid",
             ShellError::Denied => "permission_denied",
             ShellError::Server => "server_error",
             ShellError::NotFound => "not_found",
@@ -204,6 +206,7 @@ impl ShellError {
             }
             ShellError::Connection => "connection to the server failed",
             ShellError::Authentication => "authentication failed",
+            ShellError::ChallengeLayout => "server sent an invalid SCRAM challenge layout",
             ShellError::Denied => "permission denied by the server",
             ShellError::Server => "the operation failed on the server",
             ShellError::NotFound => "the addressed resource was not found",
@@ -327,7 +330,7 @@ impl ShellError {
             | ShellError::InvalidMode => 1,
             ShellError::ExportSessionOnly => 1,
             ShellError::Connection => 2,
-            ShellError::Authentication => 3,
+            ShellError::Authentication | ShellError::ChallengeLayout => 3,
             ShellError::Denied | ShellError::TokenRequestDenied => 4,
             ShellError::Server
             | ShellError::ProjectionLimit
