@@ -8,9 +8,11 @@ use tokio_util::sync::CancellationToken;
 use crate::logical_import::common::assert_no_leftovers;
 use crate::logical_import::common::assert_target_untouched;
 use crate::logical_import::common::build_fixture;
+use crate::logical_import::common::change_record_key;
 use crate::logical_import::common::export_args;
 use crate::logical_import::common::export_now;
 use crate::logical_import::common::handcrafted_bytes;
+use crate::logical_import::common::handcrafted_records_bytes;
 use crate::logical_import::common::import_args;
 use crate::logical_import::common::import_now;
 use crate::logical_import::common::runtime;
@@ -51,11 +53,147 @@ fn raw_key_that_is_not_16_bytes_is_refused() {
     assert_no_leftovers(&root, &target);
 }
 
-/// An existing non-empty target directory is refused: no receipt, no
-/// publish, target contents untouched, no lock or stage left behind. The
-/// landed driver inspects the target only through the idempotent-retry
-/// path, so this surfaces as the receipt refusal for a directory that was
-/// never imported.
+/// Test the actual import entry with artifacts differing in exactly one record
+/// key. The duplicate is the writer's container with the second key rewritten
+/// (the verifier refuses it at the second record, before the trailer); the
+/// control is built by the writer with a distinct second key and imports.
+#[test]
+fn duplicate_key_is_typed_refusal_before_publication_and_key_change_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let base = handcrafted_records_bytes(&[
+        ("main", "rows", vec![0x01; 16]),
+        ("main", "rows", vec![0x02; 16]),
+    ])
+    .unwrap();
+    let duplicate = change_record_key(&base, 1, &[0x02; 16], vec![0x01; 16]);
+    // Built by the format writer, not by surgery: the trailer digests of a
+    // rewritten container are not recomputed, so only the writer yields a
+    // control that passes to publication.
+    let control = handcrafted_records_bytes(&[
+        ("main", "rows", vec![0x01; 16]),
+        ("main", "rows", vec![0x03; 16]),
+    ])
+    .unwrap();
+    let duplicate_path = write_bytes(&root.join("duplicate.mpack"), &duplicate);
+    let control_path = write_bytes(&root.join("control.mpack"), &control);
+    let target = root.join("duplicate-target");
+
+    // Old code: DumpReader rejects this in the verifier's generic SeedError
+    // path; preflight reports only Artifact. It does not provide the required
+    // DuplicateRecordKey variant, table name or bounded key preview.
+    let duplicate_error = import_now(
+        &import_args(&duplicate_path, &target),
+        CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        duplicate_error,
+        LogicalImportError::DuplicateRecordKey { .. }
+    ));
+    let message = duplicate_error.to_string();
+    assert!(message.contains("main/rows"));
+    assert!(message.contains("\\x01\\x01"));
+    assert!(message.contains("(16 bytes)"));
+    assert_no_leftovers(&root, &target);
+
+    // The valid control differs from the duplicate artifact only at key[1].
+    let control_target = root.join("control-target");
+    let report = import_now(
+        &import_args(&control_path, &control_target),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(report.published);
+    assert!(control_target.join("shamir_db_meta.redb").exists());
+}
+
+/// The typed refusal also holds when the target already exists (preflight
+/// runs before the receipt is read): the directory keeps its exact bytes.
+#[test]
+fn duplicate_key_into_an_existing_target_leaves_its_bytes_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let base = handcrafted_records_bytes(&[
+        ("main", "rows", vec![0x01; 16]),
+        ("main", "rows", vec![0x02; 16]),
+    ])
+    .unwrap();
+    let duplicate = change_record_key(&base, 1, &[0x02; 16], vec![0x01; 16]);
+    let artifact = write_bytes(&root.join("duplicate.mpack"), &duplicate);
+    let target = root.join("existing-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), b"precious").unwrap();
+    let error = import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap_err();
+    assert!(matches!(
+        error,
+        LogicalImportError::DuplicateRecordKey { .. }
+    ));
+    assert_eq!(
+        std::fs::read(target.join("keep.txt")).unwrap(),
+        b"precious".to_vec(),
+        "existing target bytes unchanged"
+    );
+    assert_eq!(
+        std::fs::read_dir(&target).unwrap().count(),
+        1,
+        "nothing added to the existing target"
+    );
+    assert_target_untouched(&root, &target);
+}
+
+/// Equal raw keys are scoped to a table: the same key in another table is
+/// accepted. Old preflight checks only key length/table existence and accepts
+/// this; a faulty global key tracker would reject it.
+#[test]
+fn same_key_in_different_tables_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let artifact = write_bytes(
+        &root.join("cross-table.mpack"),
+        &handcrafted_records_bytes(&[
+            ("main", "other", vec![0x07; 16]),
+            ("main", "rows", vec![0x07; 16]),
+        ])
+        .unwrap(),
+    );
+    let target = root.join("target");
+    let report = import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+    assert!(report.published);
+    assert!(target.join("shamir_db_meta.redb").exists());
+}
+
+/// The format's record order is strict as well as unique. This catches a
+/// preflight that notices equality but overlooks descending keys. Old code
+/// reports only Artifact from DumpReader; it lacks typed table/key context.
+#[test]
+fn out_of_order_key_is_typed_refusal_without_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let base = handcrafted_records_bytes(&[
+        ("main", "rows", vec![0x01; 16]),
+        ("main", "rows", vec![0x02; 16]),
+    ])
+    .unwrap();
+    let bytes = change_record_key(&base, 1, &[0x02; 16], vec![0x00; 16]);
+    let artifact = write_bytes(&root.join("out-of-order.mpack"), &bytes);
+    let target = root.join("target");
+    let error = import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap_err();
+    assert!(matches!(
+        error,
+        LogicalImportError::OutOfOrderRecordKey { .. }
+    ));
+    let message = error.to_string();
+    assert!(message.contains("main/rows"));
+    assert!(message.contains("\\x00\\x00"));
+    assert!(message.contains("(16 bytes)"));
+    assert_no_leftovers(&root, &target);
+}
+
+/// An existing non-empty target directory is refused: no receipt, no publish,
+/// target contents untouched, no lock or stage left behind. The landed driver
+/// inspects the target only through the idempotent-retry path, so this surfaces
+/// as the receipt refusal for a directory that was never imported.
 #[test]
 fn non_empty_target_is_refused_without_touching_it() {
     let dir = tempfile::tempdir().unwrap();

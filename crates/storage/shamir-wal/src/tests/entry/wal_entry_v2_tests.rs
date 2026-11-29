@@ -2,9 +2,11 @@ use bincode::Options;
 use bytes::Bytes;
 use shamir_types::types::record_id::RecordId;
 
+use crate::event_header::{WalEventHeader, WalExtraChange};
 use crate::wal_entry_v2::{
     WalEntryV2, WalOpV2, WAL_V2_MAGIC, WAL_V2_VERSION, WAL_V2_VERSION_LEGACY,
 };
+use shamir_types::access::Actor;
 
 fn rid(n: u8) -> RecordId {
     let mut a = [0u8; 16];
@@ -141,6 +143,132 @@ fn decode_rejects_unknown_version() {
     assert!(WalEntryV2::decode(&bytes).is_err());
 }
 
+#[test]
+fn encoded_lengths_match_the_entry_encoder_for_every_op_variant_and_boundary() {
+    let op_cases = vec![
+        WalOpV2::Put {
+            table_id_interned: 0,
+            rid: rid(1),
+            body: Bytes::new(),
+        },
+        WalOpV2::Delete {
+            table_id_interned: 4,
+            rid: rid(2),
+        },
+        WalOpV2::IndexPut {
+            table_id_interned: 3,
+            idx_id: 7,
+            key: Bytes::from_static(b"key"),
+            value: Bytes::from_static(b"value"),
+        },
+        WalOpV2::IndexDel {
+            table_id_interned: 3,
+            idx_id: 7,
+            key: Bytes::from_static(b"key"),
+        },
+        WalOpV2::InternerOverlayMerge {
+            entries: vec![
+                (1, String::new()),
+                (2, "x".into()),
+                (3, "n".repeat(127)),
+                (4, "n".repeat(128)),
+                (5, "n".repeat(65_535)),
+            ],
+        },
+        WalOpV2::CounterDelta {
+            table_id_interned: 9,
+            delta: -1,
+        },
+    ];
+    let empty = WalEntryV2::new(1, 2, vec![]).encoded_len().unwrap();
+    for op in op_cases {
+        let entry = WalEntryV2::new(1, 2, vec![op.clone()]);
+        // Subtracting the empty entry removes the fixed body and ops length prefix;
+        // this catches any encoded_len model drifting from the actual encoder.
+        assert_eq!(entry.encoded_len().unwrap() - empty, op.encoded_len());
+        assert_eq!(
+            op.encoded_len(),
+            WalEntryV2::new(1, 2, vec![op]).encode().unwrap().len() - empty
+        );
+    }
+    for body_len in [0, 1, 127, 128, 65_535, 65_536] {
+        let entry = WalEntryV2::new(
+            1,
+            2,
+            vec![WalOpV2::Put {
+                table_id_interned: 0,
+                rid: rid(9),
+                body: Bytes::from(vec![b'x'; body_len]),
+            }],
+        );
+        // Length-prefix transition boundaries expose hand-derived byte formulas.
+        assert_eq!(entry.encoded_len().unwrap(), entry.encode().unwrap().len());
+    }
+}
+
+#[test]
+fn encoded_entry_length_matches_encoder_with_event_delta_and_overlay() {
+    let base = WalEntryV2::new(
+        1,
+        2,
+        vec![WalOpV2::Put {
+            table_id_interned: 3,
+            rid: rid(1),
+            body: Bytes::from_static(b"body"),
+        }],
+    );
+    let event = WalEventHeader {
+        repo: "repo-name".into(),
+        actor: Actor::System,
+        tx_id: 5,
+        timestamp_ns: 8,
+        table_names: vec![(3, "table-name".into())],
+        extra_changes: vec![WalExtraChange {
+            table_id_interned: 3,
+            change_index: 0,
+            key: Bytes::from_static(b"not-a-rid"),
+            value: Some(Bytes::from_static(b"body")),
+        }],
+    };
+    for (with_event, with_delta, with_overlay) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let mut entry = base.clone();
+        if with_overlay {
+            entry.ops.push(WalOpV2::InternerOverlayMerge {
+                entries: vec![(4, "overlay".into())],
+            });
+        }
+        if with_delta {
+            entry.interner_delta = vec![
+                (3, String::new(), 4),
+                (3, "x".into(), 8),
+                (3, "n".repeat(127), 5),
+                (3, "n".repeat(128), 6),
+                (3, "n".repeat(65_535), 7),
+            ];
+        }
+        if with_event {
+            entry.event = Some(event.clone());
+        }
+        // Event, delta, and overlay combinations track the encoder exactly.
+        assert_eq!(entry.encoded_len().unwrap(), entry.encode().unwrap().len());
+    }
+}
+
+/// Catches encoder drift by testing the public entry measurement directly.
+#[test]
+fn empty_entry_encoded_length_matches_encoder() {
+    let entry = WalEntryV2::new(1, 2, vec![]);
+    assert_eq!(entry.encoded_len().unwrap(), entry.encode().unwrap().len());
+}
+
+/// Catches the old hand-derived size-bound comments, not a behavior contract.
 #[test]
 fn size_bound_on_large_batch() {
     // 100 small Put ops, each 50 bytes body — roughly 5KB raw.

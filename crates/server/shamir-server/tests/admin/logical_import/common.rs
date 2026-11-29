@@ -24,10 +24,10 @@ use shamir_server::logical_dump::{self, LogicalExportArgs};
 use shamir_server::logical_import::{self, ImportReport, LogicalImportArgs, LogicalImportError};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{
-    from_query_value, DatabaseItem, DumpReader, DumpScope, DumpWriter, Durability, EncryptionMode,
-    IdentityItem, IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem, RecordItem,
-    RepositoryEngine, RepositoryItem, RepositoryVersion, SectionInventory, SectionKind, SeedError,
-    TableItem,
+    decode_canonical, encode_canonical, from_query_value, DatabaseItem, DumpReader, DumpScope,
+    DumpWriter, Durability, EncryptionMode, IdentityItem, IdentityKind, LogicalDumpHeader,
+    LogicalValue, PortableItem, RecordItem, RepositoryEngine, RepositoryItem, RepositoryVersion,
+    SectionInventory, SectionKind, SectionRecord, SeedError, TableItem, Trailer,
 };
 use shamir_types::types::value::QueryValue;
 use tokio::runtime::{Builder, Runtime};
@@ -545,6 +545,193 @@ pub fn handcrafted_bytes(database_owner: Option<&str>, record_key: Option<Vec<u8
     }
     writer.finish().expect("trailer writes");
     bytes
+}
+
+pub fn handcrafted_records_bytes(records: &[(&str, &str, Vec<u8>)]) -> Result<Vec<u8>, SeedError> {
+    let mut bytes = Vec::new();
+    let mut writer = DumpWriter::new(&mut bytes, fixture_header())?;
+    for section in SectionKind::ORDERED {
+        writer.start_section(section)?;
+        match section {
+            SectionKind::Identities => {
+                writer.write_item(&PortableItem::Identity(IdentityItem {
+                    logical_name: "alice".into(),
+                    kind: IdentityKind::User,
+                    disabled_on_import: true,
+                }))?
+            }
+            SectionKind::Database => writer.write_item(&PortableItem::Database(DatabaseItem {
+                name: "app".into(),
+                owner: None,
+                group: None,
+                mode: 0o644,
+                settings: Vec::new(),
+            }))?,
+            SectionKind::Repositories => {
+                writer.write_item(&PortableItem::Repository(RepositoryItem {
+                    name: "main".into(),
+                    engine: RepositoryEngine::Fjall,
+                    durability: Durability::Default,
+                    owner: None,
+                    group: None,
+                    mode: 0o600,
+                }))?
+            }
+            SectionKind::Tables => {
+                for table in ["other", "rows"] {
+                    writer.write_item(&PortableItem::Table(TableItem {
+                        repository: "main".into(),
+                        name: table.into(),
+                        enable_indexes: false,
+                        schema_version: 0,
+                        schema: LogicalValue::Null,
+                        schema_validator: None,
+                        buffer_ttl_ms: None,
+                        owner: None,
+                        group: None,
+                        mode: 0o600,
+                    }))?;
+                }
+            }
+            SectionKind::Records => {
+                for (repository, table, raw_key) in records {
+                    writer.write_item(&PortableItem::Record(RecordItem {
+                        repository: (*repository).into(),
+                        table: (*table).into(),
+                        raw_key: raw_key.clone(),
+                        value: LogicalValue::Map(vec![("v".into(), LogicalValue::Int(1))]),
+                    }))?;
+                }
+            }
+            _ => {}
+        }
+        writer.end_section()?;
+    }
+    writer.finish()?;
+    Ok(bytes)
+}
+
+fn fixture_header() -> LogicalDumpHeader {
+    LogicalDumpHeader {
+        format_version: 1,
+        required_features: Vec::new(),
+        source_storage_epoch: None,
+        application_schema_version: None,
+        snapshot_instant: 1_700_000_000,
+        repository_versions: vec![RepositoryVersion {
+            repository: "main".into(),
+            version: 1,
+        }],
+        scope: DumpScope {
+            repository: None,
+            table: None,
+            schema_only: false,
+            include_artifacts: false,
+        },
+        encryption: EncryptionMode::None,
+        sections: SectionKind::ORDERED
+            .into_iter()
+            .map(|section| SectionInventory {
+                section,
+                expected_items: if section == SectionKind::End {
+                    Some(0)
+                } else {
+                    None
+                },
+            })
+            .collect(),
+    }
+}
+
+/// Rewrite one record's key while preserving a valid container, section
+/// digest, frame checksums, and trailer digest. The seed DumpWriter rejects
+/// malformed order, so start from its valid artifact and use canonical codec
+/// helpers only for this negative-fixture mutation.
+pub fn change_record_key(
+    bytes: &[u8],
+    record_index: usize,
+    expected_key: &[u8],
+    replacement_key: Vec<u8>,
+) -> Vec<u8> {
+    let (frames_start, frames) = walk_frames(bytes);
+    let mut payloads: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|frame| {
+            let length = u32::from_be_bytes(bytes[frame.start..frame.start + 4].try_into().unwrap())
+                as usize;
+            bytes[frame.start + 4..frame.start + 4 + length].to_vec()
+        })
+        .collect();
+    let trailer_index = payloads.len() - 1;
+    let mut record_index_seen = 0usize;
+    for payload in payloads.iter_mut().take(trailer_index) {
+        let mut item: SectionRecord<PortableItem> = decode_canonical(payload).unwrap();
+        if let SectionRecord::Item {
+            section: SectionKind::Records,
+            item: PortableItem::Record(record),
+        } = &mut item
+        {
+            if record_index_seen == record_index {
+                assert_eq!(record.raw_key, expected_key, "selected raw key before edit");
+                record.raw_key = replacement_key.clone();
+            }
+            record_index_seen += 1;
+        }
+        *payload = encode_canonical(&item).unwrap();
+    }
+    assert!(record_index_seen > record_index, "requested record exists");
+
+    let mut section_digest = Sha256::new();
+    for payload in payloads.iter().take(trailer_index) {
+        if matches!(
+            decode_canonical::<SectionRecord<PortableItem>>(payload).unwrap(),
+            SectionRecord::Item {
+                section: SectionKind::Records,
+                ..
+            }
+        ) {
+            section_digest.update(payload);
+        }
+    }
+    for payload in payloads.iter_mut().take(trailer_index) {
+        let mut item: SectionRecord<PortableItem> = decode_canonical(payload).unwrap();
+        if let SectionRecord::End {
+            section: SectionKind::Records,
+            digest,
+            ..
+        } = &mut item
+        {
+            *digest = section_digest.clone().finalize().into();
+            *payload = encode_canonical(&item).unwrap();
+        }
+    }
+
+    let record_digest: [u8; 32] = section_digest.finalize().into();
+    let mut output = bytes[..frames_start].to_vec();
+    for (sequence, payload) in payloads.iter().take(trailer_index).enumerate() {
+        append_frame(&mut output, sequence as u64, payload);
+    }
+    let mut trailer: Trailer = decode_canonical(&payloads[trailer_index]).unwrap();
+    trailer.prefix_sha256 = Sha256::digest(&output).into();
+    trailer
+        .sections
+        .iter_mut()
+        .find(|section| section.section == SectionKind::Records)
+        .expect("records section report exists")
+        .digest = record_digest;
+    payloads[trailer_index] = encode_canonical(&trailer).unwrap();
+    append_frame(&mut output, trailer_index as u64, &payloads[trailer_index]);
+    output
+}
+
+fn append_frame(output: &mut Vec<u8>, sequence: u64, payload: &[u8]) {
+    output.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    output.extend_from_slice(payload);
+    let mut checksum = Sha256::new();
+    checksum.update(sequence.to_be_bytes());
+    checksum.update((payload.len() as u32).to_be_bytes());
+    checksum.update(payload);
+    output.extend_from_slice(&checksum.finalize());
 }
 
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> PathBuf {

@@ -114,6 +114,12 @@ impl<R: Read> DumpReader<R> {
         &self.state.header
     }
 
+    pub(super) fn take_record_order_violation(
+        &mut self,
+    ) -> Option<Box<super::state::RecordOrderViolation>> {
+        self.state.take_record_order_violation()
+    }
+
     pub fn next_item(&mut self) -> Result<Option<PortableItem>, SeedError> {
         if self.terminal {
             return Err(invalid(

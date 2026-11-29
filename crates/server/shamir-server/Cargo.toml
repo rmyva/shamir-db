@@ -46,6 +46,7 @@ shamir-db = { path = "../../engine/shamir-db" }
 shamir-query-types = { path = "../../query/shamir-query-types" }
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
 shamir-tx = { path = "../../storage/shamir-tx" }
+shamir-wal = { path = "../../storage/shamir-wal" }
 shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 # High-level TLS+SCRAM client — powers the `access-tree --connect` online
 # mode so the one binary can introspect a *running* server, not just a
