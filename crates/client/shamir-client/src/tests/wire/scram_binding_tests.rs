@@ -190,7 +190,8 @@ async fn run_negative_case(case: ChallengeCase) {
                 );
             }
         }
-        other => panic!("expected typed handshake error, got {other:?}"),
+        Ok(_) => panic!("expected typed handshake error, got a completed handshake"),
+        Err(other) => panic!("expected typed handshake error, got {other:?}"),
     }
     // PHASE_SCRAM is currently 3; keep this assertion local because the
     // production constant is intentionally scoped to `crate::client`.

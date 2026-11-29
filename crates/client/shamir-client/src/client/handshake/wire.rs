@@ -130,16 +130,38 @@ impl WireAuthOkEnvelope {
 pub(crate) fn decode_auth_ok_envelope(
     bytes: &[u8],
 ) -> Result<WireAuthOkEnvelope, crate::error::ClientError> {
-    #[derive(Deserialize)]
-    struct Head {
-        #[serde(with = "serde_bytes")]
-        server_pub_key: Vec<u8>,
-        #[serde(default, rename = "rotation_in_progress")]
-        _rotation_in_progress: Option<serde::de::IgnoredAny>,
+    // `auth_ok` is a positional array (see `WireAuthOk`): the key is element 1 and the
+    // length varies with the defaulted tail, so only the leading elements are read.
+    struct Head(Vec<u8>);
+    impl<'de> Deserialize<'de> for Head {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct HeadVisitor;
+            impl<'de> serde::de::Visitor<'de> for HeadVisitor {
+                type Value = Head;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an auth_ok array")
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Head, A::Error> {
+                    seq.next_element::<serde::de::IgnoredAny>()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                    let key = seq
+                        .next_element::<serde_bytes::ByteBuf>()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(Head(key.into_vec()))
+                }
+            }
+            deserializer.deserialize_seq(HeadVisitor)
+        }
     }
     let head: Head = rmp_serde::from_slice(bytes)?;
     Ok(WireAuthOkEnvelope {
-        server_pub_key: head.server_pub_key,
+        server_pub_key: head.0,
         frame: bytes.to_vec(),
     })
 }
