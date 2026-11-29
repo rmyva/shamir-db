@@ -26,18 +26,76 @@ use shamir_connect::server::lockout::{
 use shamir_connect::server::rate_limit::InMemoryRateLimiter;
 use shamir_db::ShutdownReport;
 use shamir_private_dir::create_private_dir;
-use shamir_test_diag::{ring::shared_ring, try_install_global_tracing_ring};
+use shamir_test_diag::{ring::shared_ring, try_install_global_tracing_ring, FlakeGuard};
 use tokio_util::sync::CancellationToken;
 
-use super::rollback_cleanup::{join_meta_snapshot, log_rollback_cleanup};
+use super::rollback_cleanup::{join_meta_snapshot_settled, log_rollback_cleanup};
 use crate::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig, TlsConfig,
 };
 use crate::db_handler::NodeMode;
 use crate::server::meta_sinks::spawn_meta_snapshot_task;
+use crate::server::server_handle::last_rollback_summary;
 use crate::server::server_launcher::audit_teardown::inject_teardown_error;
 use crate::server::{BootstrapMode, ServerLauncher};
 
+#[test]
+fn rollback_meta_snapshot_join_is_clean_when_task_completes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        // The task runs until its token is cancelled (the rollback cancels the
+        // root token first); an uncancelled task would only time out the join.
+        let shutdown = CancellationToken::new();
+        let task = spawn_meta_snapshot_task(
+            Arc::new(InMemoryLockoutStore::new()),
+            Arc::new(InMemoryRateLimiter::new(0)),
+            shutdown.clone(),
+        );
+        shutdown.cancel();
+        let mut cleanup = ShutdownReport::default();
+        assert_eq!(
+            join_meta_snapshot_settled("test-meta-clean", Some(task), &mut cleanup).await,
+            crate::server::server_handle::Settlement::Settled,
+            "clean metadata task must settle"
+        );
+        assert!(cleanup.is_clean(), "clean metadata join: {cleanup:?}");
+    });
+}
+
+/// A panicked metadata task is a failed join, not proof of settlement.
+/// Mutant: treating every completed JoinHandle as clean.
+#[test]
+fn rollback_meta_snapshot_join_preserves_join_error() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        let task = spawn_meta_snapshot_task(
+            Arc::new(InMemoryLockoutStore::new()),
+            Arc::new(InMemoryRateLimiter::new(0)),
+            CancellationToken::new(),
+        );
+        task.handle.abort();
+        let mut cleanup = ShutdownReport::default();
+        assert_eq!(
+            join_meta_snapshot_settled("test-meta-panic", Some(task), &mut cleanup).await,
+            crate::server::server_handle::Settlement::Unsettled(
+                shamir_db::ShutdownWaitStage::MetaSnapshotJoin
+            ),
+            "panicked metadata task must be unsettled"
+        );
+        assert!(
+            !cleanup.is_clean(),
+            "join error must reach cleanup: {cleanup:?}"
+        );
+    });
+}
+
+/// The timeout case is exercised by `rollback_meta_snapshot_join_is_bounded_with_a_saturated_blocking_pool`.
 #[test]
 fn launch_rollback_cleanup_logs_errors_and_repository_failures() {
     let _ = try_install_global_tracing_ring();
@@ -95,8 +153,19 @@ impl LockoutSnapshotSink for SaveSignal {
     }
 }
 
+/// Releases the blocking-pool fixture even if an assertion unwinds.
+struct ReleaseBlockingJob(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for ReleaseBlockingJob {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
 /// Polls a future exactly once without waiting for it.
-async fn poll_once<F: Future<Output = ()> + Unpin>(future: &mut F) -> Poll<()> {
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
 }
 
@@ -127,16 +196,18 @@ fn rollback_meta_snapshot_join_is_bounded_with_a_saturated_blocking_pool() {
     runtime.block_on(async {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_on_drop = ReleaseBlockingJob(Some(release_tx));
         let occupant_done = Arc::new(AtomicBool::new(false));
         let job_done = Arc::clone(&occupant_done);
-        // Detached on purpose: the sender's drop releases the job.
+        // Detached on purpose: the guard releases it after the timeout assertions.
         drop(tokio::task::spawn_blocking(move || {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
             job_done.store(true, Ordering::SeqCst);
         }));
+        let occupant_deadline = tokio::time::Instant::now() + ROLLBACK_BOUND;
         started_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(occupant_deadline.saturating_duration_since(tokio::time::Instant::now()))
             .expect("the occupying job must start on the only blocking thread");
 
         let shutdown = CancellationToken::new();
@@ -156,7 +227,12 @@ fn rollback_meta_snapshot_join_is_bounded_with_a_saturated_blocking_pool() {
             tokio::task::yield_now().await;
         }
 
-        let mut join = Box::pin(join_meta_snapshot("test-rollback-meta-join", Some(task)));
+        let mut cleanup = ShutdownReport::default();
+        let mut join = Box::pin(join_meta_snapshot_settled(
+            "test-rollback-meta-join",
+            Some(task),
+            &mut cleanup,
+        ));
         assert!(
             poll_once(&mut join).await.is_pending(),
             "the join must wait for the stuck task"
@@ -167,24 +243,28 @@ fn rollback_meta_snapshot_join_is_bounded_with_a_saturated_blocking_pool() {
             "the join must still be waiting just before its 5 s bound"
         );
         tokio::time::advance(Duration::from_millis(20)).await;
-        let returned = poll_once(&mut join).await;
-        let still_occupied = !occupant_done.load(Ordering::SeqCst);
-        drop(release_tx);
-        assert!(
-            returned.is_ready(),
-            "the join must return once its bound passed, with the pool saturated"
+        assert_eq!(
+            poll_once(&mut join).await,
+            Poll::Ready(crate::server::server_handle::Settlement::Unsettled(
+                shamir_db::ShutdownWaitStage::MetaSnapshotJoin,
+            )),
+            "the 5 s timeout must settle as a typed metadata-join failure"
+        );
+        drop(join);
+        assert_eq!(
+            cleanup.first_expired_owner_wait().map(|wait| wait.stage),
+            Some(shamir_db::ShutdownWaitStage::MetaSnapshotJoin),
+            "the first typed expiry must be the driven meta-snapshot stage: {cleanup:?}"
+        );
+        assert_eq!(
+            cleanup.first_expired_owner_wait().map(|wait| wait.budget),
+            Some(Duration::from_secs(5)),
+            "the expired meta-snapshot join must report its 5 s budget: {cleanup:?}"
         );
         assert!(
-            still_occupied,
-            "the join must return while the pool is still occupied"
+            !occupant_done.load(Ordering::SeqCst),
+            "the single blocking worker is still occupied at the 5 s expiry"
         );
-        // The occupant is released: the final snapshot job queued behind it must
-        // now run and save. A task that never submitted the job (or submitted
-        // something else) leaves this wait to its bound.
-        saved_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the final snapshot job must have been queued behind the occupant");
-
         let records = shared_ring().snapshot();
         assert!(
             records.iter().any(|record| record.level == "ERROR"
@@ -195,6 +275,11 @@ fn rollback_meta_snapshot_join_is_bounded_with_a_saturated_blocking_pool() {
                     .contains("error=\"meta snapshot task did not stop within 5s")),
             "the expired join must be logged at ERROR: {records:?}"
         );
+
+        drop(release_on_drop);
+        saved_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the queued final snapshot must run after releasing the worker");
     });
 }
 
@@ -260,14 +345,215 @@ fn rollback_boot_config(data_dir: PathBuf, port: u16) -> Config {
 /// that discards teardown's entries or logs a different report object fails
 /// the log assertion. The teardown's own failure-to-entry mapping is pinned by
 /// the audit-teardown tests; this test pins the report-object identity, the
-/// logging path, the stage name, the boot error and the store release.
+/// logging path, the stage name, the boot error and the lock-retaining retry.
+///
+/// This injected-error case covers preservation of the original BootError and
+/// the lock-retaining retry. It does not establish that a meta snapshot owns
+/// the lock: the injected teardown error is a possible holder/reason only.
 ///
 /// Mutants killed: the rollback logging a FABRICATED report instead of the
 /// real one; the cleanup log dropped entirely; the boot error swallowed; and
 /// the rollback leaking the stores (the relaunch then cannot take the
 /// data_dir's fjall locks and fails).
 #[test]
-fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
+fn a_clean_failed_launch_after_the_stores_open_releases_lock_for_retry() {
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the port blocker");
+    let port = blocker.local_addr().expect("blocker address").port();
+    let temp = tempfile::tempdir().expect("test root");
+    let data_dir = temp.path().join("data");
+    create_private_dir(&data_dir).expect("private data directory");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let deadline = std::time::Instant::now() + ROLLBACK_BOUND;
+
+    let launch = runtime
+        .block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                ServerLauncher {
+                    config: rollback_boot_config(data_dir.clone(), port),
+                    bootstrap: BootstrapMode::Skip,
+                    node_mode: NodeMode::ReadWrite,
+                }
+                .launch(),
+            )
+            .await
+        })
+        .expect("failed launch bounded");
+    let error = match launch {
+        Ok(_) => panic!("the held port must fail the launch after the stores opened"),
+        Err(error) => error,
+    };
+    let original_message = error.to_string();
+    assert!(
+        original_message.contains("listener bind")
+            && original_message.contains("HTTP bind")
+            && original_message.contains(&port.to_string()),
+        "the original listener-bind boot error must be preserved: {original_message}"
+    );
+
+    drop(blocker);
+    runtime
+        .block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                ServerLauncher {
+                    config: rollback_boot_config(data_dir.clone(), 0),
+                    bootstrap: BootstrapMode::Skip,
+                    node_mode: NodeMode::ReadWrite,
+                }
+                .launch(),
+            )
+            .await
+        })
+        .expect("same-process relaunch bounded")
+        .unwrap_or_else(|error| {
+            panic!(
+                "clean rollback releases lock and stores: {error:?}; rollback summary: {}",
+                last_rollback_summary()
+            )
+        });
+}
+
+/// A failed launch whose own rollback stages settle cleanly still cannot release
+/// the instance lock when the final barrier finds a held store root.
+/// Two independent mutants are killed. Moving the barrier inside the failing
+/// launch frame is killed by requiring the barrier's held-root vector to contain
+/// ONLY `stale_store`: the outer barrier runs after boot-owned store references
+/// have dropped. Unconditionally calling `release_clean` despite the unsettled
+/// barrier is killed by unlocking this fixture before same-directory retry,
+/// which must still return `AlreadyRunning`.
+#[test]
+fn failed_launch_keeps_instance_lock_when_final_store_barrier_is_not_released() {
+    let guard = FlakeGuard::with_watchdog(
+        "failed_launch_keeps_instance_lock_when_final_store_barrier_is_not_released",
+        Duration::from_secs(300),
+    );
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port blocker");
+    let port = blocker.local_addr().expect("blocker address").port();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let expected_bind_error = runtime
+        .block_on(tokio::net::TcpListener::bind(addr))
+        .expect_err("the retained blocker owns this address");
+    let expected_error =
+        crate::server::BootError::Bind(format!("HTTP bind {addr}: {expected_bind_error}"));
+    let expected_error_text = expected_error.to_string();
+    let temp = tempfile::tempdir().expect("test root");
+    let data_dir = temp.path().join("data");
+    create_private_dir(&data_dir).expect("private data directory");
+
+    // Boot ignores an unrelated fjall-shaped root, but the final release
+    // barrier discovers it and sees the lock held by this test.
+    let stale = data_dir.join("stale_store");
+    std::fs::create_dir_all(&stale).expect("stale store dir");
+    std::fs::write(stale.join("version"), b"v").expect("version marker");
+    std::fs::write(stale.join("lock"), b"").expect("lock file");
+    let held_store_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(stale.join("lock"))
+        .expect("open stale store lock");
+    held_store_lock
+        .try_lock()
+        .expect("test holds stale store lock");
+    let _unlock_on_drop = UnlockStoreLock(held_store_lock);
+    guard.mark("stale fjall-shaped store lock held");
+
+    let deadline = std::time::Instant::now() + ROLLBACK_BOUND;
+    let launch = runtime
+        .block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                ServerLauncher {
+                    config: rollback_boot_config(data_dir.clone(), port),
+                    bootstrap: BootstrapMode::Skip,
+                    node_mode: NodeMode::ReadWrite,
+                }
+                .launch(),
+            )
+            .await
+        })
+        .expect("failed launch bounded");
+    drop(blocker);
+    let error = match launch {
+        Ok(_) => panic!("held listener port must cause a failed launch"),
+        Err(error) => error,
+    };
+    let error_text = error.to_string();
+    assert!(
+        matches!(&error, crate::server::BootError::Bind(_)),
+        "the original BootError variant must remain Bind: {error:?}"
+    );
+    assert_eq!(
+        error_text, expected_error_text,
+        "the original listener-bind failure's text must be returned unchanged"
+    );
+    guard.mark("original listener-bind BootError returned after rollback");
+
+    let summary = last_rollback_summary();
+    assert!(
+        summary.contains("stage=listener bind")
+            && summary.contains("settlement_before_store_barrier=Settled")
+            && summary.contains(&format!("store_release=StillLocked([{:?}])", stale))
+            && summary.contains("final_settlement=Unsettled(StoreReleaseProbe)")
+            && summary.contains("cleanup=ShutdownReport")
+            && summary.contains("StoreReleaseProbe")
+            && summary.contains("stores still held after the release timeout")
+            && summary.contains("stale_store"),
+        "rollback summary must show settled stages followed by the held-store barrier: {summary}"
+    );
+    guard.mark("rollback summary records Settled stages and StillLocked barrier");
+
+    // Release the fixture lock before retry: the retry's AlreadyRunning result
+    // must come from the retained data-directory lock, not the stale store.
+    _unlock_on_drop.unlock().expect("release stale store lock");
+    let retry = runtime.block_on(async {
+        tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            ServerLauncher {
+                config: rollback_boot_config(data_dir.clone(), 0),
+                bootstrap: BootstrapMode::Skip,
+                node_mode: NodeMode::ReadWrite,
+            }
+            .launch(),
+        )
+        .await
+    });
+    let retry_error = match retry {
+        Ok(Err(error)) => error,
+        Ok(Ok(_)) => panic!("non-Released final barrier must retain the instance lock"),
+        Err(_) => panic!("same-directory retry must not hang"),
+    };
+    assert!(
+        matches!(&retry_error, crate::server::BootError::AlreadyRunning(path) if path == &data_dir),
+        "retry must be AlreadyRunning for the same data directory: {retry_error:?}"
+    );
+    guard.mark("same-directory retry returned AlreadyRunning");
+}
+
+/// Unlocks the fixture's file even if the test unwinds before its explicit release.
+struct UnlockStoreLock(std::fs::File);
+
+impl UnlockStoreLock {
+    fn unlock(&self) -> std::io::Result<()> {
+        self.0.unlock()
+    }
+}
+
+impl Drop for UnlockStoreLock {
+    fn drop(&mut self) {
+        let _ = self.unlock();
+    }
+}
+
+#[test]
+fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup_and_retry_is_already_running() {
     let _ = try_install_global_tracing_ring();
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the port blocker");
     let port = blocker.local_addr().expect("blocker address").port();
@@ -305,10 +591,12 @@ fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
         Ok(_handle) => panic!("the held port must fail the launch after the stores opened"),
         Err(error) => error,
     };
+    let original_message = error.to_string();
     assert!(
-        matches!(&error, crate::server::BootError::Bind(message)
-            if message.contains(&port.to_string())),
-        "the launch must fail on the listener bind with the held port: {error}"
+        original_message.contains("listener bind")
+            && original_message.contains("HTTP bind")
+            && original_message.contains(&port.to_string()),
+        "the original listener-bind boot error must be preserved: {original_message}"
     );
 
     let records = shared_ring().snapshot();
@@ -323,37 +611,28 @@ fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
          \"listener bind\": {records:?}"
     );
 
-    // The stores opened before the failure and must be RELEASED by the
-    // rollback: a relaunch on the same data_dir takes the fjall locks again.
-    let relaunch_data_dir = data_dir.clone();
-    let handle = runtime
+    // Injected cleanup failure keeps the lock despite releasing the fjall stores.
+    // A same-process relaunch must fail specifically on the data-directory lock.
+    let retry_error = match runtime
         .block_on(async {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                Box::pin(
-                    ServerLauncher {
-                        config: rollback_boot_config(relaunch_data_dir, 0),
-                        bootstrap: BootstrapMode::Skip,
-                        node_mode: NodeMode::ReadWrite,
-                    }
-                    .launch(),
-                ),
+                ServerLauncher {
+                    config: rollback_boot_config(data_dir.clone(), 0),
+                    bootstrap: BootstrapMode::Skip,
+                    node_mode: NodeMode::ReadWrite,
+                }
+                .launch(),
             )
             .await
         })
-        .expect("relaunch bounded")
-        .expect("the relaunch must take the stores back: the rollback released them");
-    let clean = runtime
-        .block_on(async {
-            tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                crate::runtime::drain_server(handle, std::time::Duration::from_secs(30)),
-            )
-            .await
-        })
-        .expect("relaunch shutdown bounded");
+        .expect("rollback retry bounded")
+    {
+        Ok(_) => panic!("unclean rollback must retain its instance lock"),
+        Err(error) => error,
+    };
     assert!(
-        clean.is_clean(),
-        "the relaunch shutdown must be clean: {clean:?}"
+        matches!(&retry_error, crate::server::BootError::AlreadyRunning(path) if path == &data_dir),
+        "the failed retry must be AlreadyRunning for this data directory: {retry_error}"
     );
 }

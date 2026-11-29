@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_db::{ShamirDb, ShutdownReport};
+use shamir_db::{ShamirDb, ShutdownReport, ShutdownWaitStage};
 use shamir_sync::durability::tx::ReleaseTails;
 use shamir_tunables::runtime::RuntimeTunables;
 use tokio::task::JoinHandle;
@@ -16,10 +16,15 @@ use super::shutdown_probes::{
     fire_release_zero_budget_probe, fire_repo_flush_probe, fire_scheduled_join_probe,
 };
 
-use super::release_tail_drain::drain_release_tails;
-use super::shutdown_owner::{
-    early_stage_bound, stage_bound, ShutdownOwner, CONN_DRAIN_TIMEOUT, REPO_FLUSH_BUDGET,
+use super::release_source_stop::{
+    stop_release_sources_and_drain_tails, ProducerSettlement, ProducerStatus, ReleaseStopBounds,
 };
+use super::shutdown_owner::{
+    drain_listener_tasks, early_stage_bound, record_expired_owner_wait, stage_bound, DataDirLock,
+    ShutdownOwner, CONN_DRAIN_TIMEOUT, REPO_FLUSH_BUDGET,
+};
+use super::{HttpListenerOutcome, Settlement};
+
 use crate::audit_appender::FjallAuditAppender;
 use crate::boot::config::diagnostics::logical::export_online::OnlineExport;
 use crate::db_handler::CancelRefusalAudit;
@@ -27,9 +32,7 @@ use crate::db_handler::MutationTasks;
 use crate::http_rest::RestGate;
 use crate::scheduler::Scheduler;
 use crate::server::server_launcher::audit_teardown::{teardown_audit, AuditTeardown};
-use crate::server::store_release_barrier::{
-    release_stores_until, ReleaseOutcome, UnverifiedReason,
-};
+use crate::server::store_release_barrier::release_stores_until;
 
 /// Each late-stage WAIT ends at the earlier instant: stage start + its cap, or
 /// outer deadline - reserve (500 ms metadata / 250 ms store release). These
@@ -150,7 +153,7 @@ pub struct ServerHandle {
     /// HTTP REST gate maintenance workers, retained until connections have drained.
     pub(in crate::engine::server) http_gates: Vec<Arc<RestGate>>,
     /// Per-listener accept-loop join handles.
-    pub(in crate::engine::server) listener_tasks: Vec<JoinHandle<()>>,
+    pub(in crate::engine::server) listener_tasks: Vec<JoinHandle<HttpListenerOutcome>>,
     /// Background task scheduler.
     pub(in crate::engine::server) scheduler: Scheduler,
     /// Audit-log appender (drained on shutdown).
@@ -190,7 +193,7 @@ pub struct ServerHandle {
     pub(in crate::engine::server) cursor_reaper: Option<crate::cursor_registry::CursorReaperTask>,
     /// R3-2b — the online logical-export job service, when a root is
     /// configured. Held until shutdown: the export root's exclusive lock
-    /// must outlive every job, and `shutdown_with_report` waits (bounded)
+    /// must outlive every job, and the shutdown waits (bounded)
     /// for a draining worker BEFORE the store flush (a freeze holds the
     /// gate). `None` without a configured root. Dropped BEFORE the
     /// store-release probe: the service owns `Arc<ShamirDb>` and the durable
@@ -198,13 +201,16 @@ pub struct ServerHandle {
     /// report every store `StillLocked` on an idle export-enabled server.
     pub(in crate::engine::server) online_export: Option<Arc<OnlineExport>>,
     /// The interactive-tx registry (release-tail producer host): shutdown
-    /// empties it after the reaper join and before the release-tail close,
-    /// so every lingering transaction's `Drop` release is REGISTERED while
-    /// admission is still open.
+    /// stops it (reaper join), empties it and closes the tail admission —
+    /// the ONE ordered stop in `release_source_stop` — all BEFORE the
+    /// repository flush, so every lingering transaction's `Drop` release is
+    /// REGISTERED while admission is still open and no release can run after
+    /// the flush.
     pub(in crate::engine::server) tx_registry: Arc<crate::tx_registry::TxRegistry>,
     pub(in crate::engine::server) owned_mutation_tasks: Option<Arc<MutationTasks>>,
-    /// Owner of the interactive-tx record-lock release tails, drained before
-    /// the repository flush and after the reaper teardown.
+    /// Owner of the interactive-tx record-lock release tails, stopped,
+    /// cleared and drained BEFORE the repository flush via
+    /// `release_source_stop`.
     pub(in crate::engine::server) tx_release_tails: Option<Arc<ReleaseTails>>,
     /// Follower-replication supervisor (386-c). Held here so its follower
     /// loops survive past boot (dropping it would kill every loop). On
@@ -230,14 +236,17 @@ pub struct ServerHandle {
     /// opened (created / adopted / unchanged / version-updated).
     pub(in crate::engine::server) format_stamp: shamir_sync::format_stamp::StampOutcome,
     /// RAII single-instance guard: an advisory OS file lock on
-    /// `<data_dir>/.shamir.lock`. The kernel releases it automatically
-    /// when this `File` is dropped (or the process crashes), so a second
-    /// `shamir-server` that tries to open the same `data_dir` gets
-    /// `BootError::AlreadyRunning` instead of silently corrupting the
-    /// fjall stores. Do NOT explicitly unlock — drop is the release.
-    /// `None` once [`ServerHandle::take_shutdown_owner`] moved it out for the
-    /// embedding path.
-    pub(in crate::engine::server) data_dir_lock: Option<std::fs::File>,
+    /// `<data_dir>/.shamir.lock`, wrapped in [`DataDirLock`]. The kernel
+    /// releases it automatically when the inner `File` is dropped (or the
+    /// process crashes), so a second `shamir-server` that tries to open the
+    /// same `data_dir` gets `BootError::AlreadyRunning` instead of silently
+    /// corrupting the fjall stores. The wrapper releases the lock ONLY via
+    /// [`DataDirLock::release_clean`] at the end of a completed clean drain;
+    /// dropping this handle — or dropping/cancelling the shutdown future —
+    /// LEAKS the file on purpose, so the OS keeps the lock until the process
+    /// exits. `None` once [`ServerHandle::take_shutdown_owner`] moved it out
+    /// for the embedding path.
+    pub(in crate::engine::server) data_dir_lock: Option<DataDirLock>,
     /// Instance-level runtime tunables. Initialized from `instance_defaults`
     /// consts — reads are a single atomic load (instant, non-blocking).
     /// Consumer wiring to accept-loop sleep sites is deferred to a follow-up
@@ -289,14 +298,14 @@ fn report_unsubmitted_release_probe(report: &mut ShutdownReport, reason: &str) {
     ));
 }
 
-/// Store-root names for the release report: bounded tokens, never full paths.
-fn store_names(locked: &[std::path::PathBuf]) -> String {
-    locked
-        .iter()
-        .filter_map(|dir| dir.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(", ")
+/// NEW item (rust-guard: an EXISTING item's visibility must not widen): the
+/// owner-drain store-release outcome reporter calls the private probe
+/// reporter through this wrapper instead of widening it.
+pub(in crate::engine::server) fn report_unsubmitted_release_probe_for_owner(
+    report: &mut ShutdownReport,
+    reason: &str,
+) {
+    report_unsubmitted_release_probe(report, reason);
 }
 
 impl ServerHandle {
@@ -305,12 +314,31 @@ impl ServerHandle {
         self.format_stamp
     }
 
-    /// Stop accepting connections, then drain the scheduler and audit log.
-    /// Returns repository checkpoint failures; ignored reports preserve caller behaviour.
-    pub async fn shutdown(mut self) -> ShutdownReport {
-        let mut report = self.pending_shutdown_report();
-        let mut owner = self.take_shutdown_owner();
-        self.shutdown_with_report(&mut report, &mut owner).await;
+    /// Stop accepting connections, then drain EVERYTHING the binary's own
+    /// path drains: a THIN wrapper over
+    /// [`crate::boot::runtime::drain_server`] (the same owner extraction,
+    /// bounded teardown and post-deadline owner drain `serve` uses).
+    ///
+    /// PUBLIC FUTURE vs INNER TIMED TEARDOWN: the future callers await
+    /// resolves only after the INNER timed teardown AND the owner drain have
+    /// finished; the owner (worker + lock) is OUTSIDE the inner bound, and
+    /// dropping the PUBLIC future drops the guard, which LEAKS the lock and
+    /// may signal cancellation — it does not synchronously stop native work.
+    ///
+    /// WHAT REALLY HAPPENS IF THIS FUTURE IS DROPPED OR CANCELLED: the
+    /// shutdown owner — the scheduled-backup worker and the data-directory
+    /// instance lock ([`DataDirLock`]) — lives OUTSIDE this future (borrowed
+    /// through `&mut`), so dropping it half way does NOT cancel the worker's
+    /// task and does NOT release the instance lock. The lock file is LEAKED
+    /// instead: the OS keeps the advisory data-directory lock until the
+    /// process exits, over the possibly still-running backup job. ONLY a
+    /// future awaited to a COMPLETED clean drain releases the lock (the
+    /// owner drain's `release_clean`); a drain whose owner wait expired also
+    /// leaks it, and the report then names the expired stage (exit code 70,
+    /// the abnormal-report semantics).
+    pub async fn shutdown(self) -> ShutdownReport {
+        let report =
+            crate::boot::runtime::drain_server(self, crate::boot::runtime::drain_deadline()).await;
         crate::observability::record_shutdown(&report);
         report
     }
@@ -324,9 +352,11 @@ impl ServerHandle {
     /// `runtime::serve` extracts this BEFORE wrapping shutdown in its deadline,
     /// so expiry cannot drop a running native backup thread or release the data directory.
     /// Callers retaining the handle until consumption (`shutdown`,
-    /// `shutdown_with_report`) are unaffected: they still join the worker and
+    /// `shutdown`) are unaffected: they still join the worker and
     /// drop the lock themselves.
     pub(crate) fn take_shutdown_owner(&mut self) -> ShutdownOwner {
+        let schedule_started = self.backup_schedule_task.is_some();
+        let reaper_started = self.interactive_tx_reaper.is_some();
         ShutdownOwner {
             schedule_task: self.backup_schedule_task.take(),
             owned_mutation_tasks: self.owned_mutation_tasks.clone(),
@@ -338,30 +368,22 @@ impl ServerHandle {
             tx_release_tails: self.tx_release_tails.clone(),
             tx_reaper: self.interactive_tx_reaper.take(),
             tx_registry: Some(Arc::clone(&self.tx_registry)),
+            listener_tasks: std::mem::take(&mut self.listener_tasks),
+            conn_tasks: self.conn_tasks.clone(),
+            connections_status: ProducerStatus::Pending,
+            listeners_status: ProducerStatus::Pending,
+            schedule_status: if schedule_started {
+                ProducerStatus::Pending
+            } else {
+                ProducerStatus::NotStarted
+            },
+            reaper_status: if reaper_started {
+                ProducerStatus::Pending
+            } else {
+                ProducerStatus::NotStarted
+            },
             data_dir_lock: self.data_dir_lock.take(),
         }
-    }
-
-    /// cancel-safe: NO — joins and flushes may be incomplete; caller retains
-    /// repository outcomes and marks deadline expiry as unclean. `owner` is
-    /// borrowed, not taken: dropping this future must never drop the
-    /// scheduled worker or the instance lock.
-    ///
-    /// The outer-deadline-less entry: the token GC and replication joins
-    /// ([`CONN_DRAIN_TIMEOUT`]), the meta-snapshot join
-    /// ([`META_SNAPSHOT_JOIN_TIMEOUT`]) and the store-release probe
-    /// ([`STORE_RELEASE_TIMEOUT`]) spend their own constants. The scheduled
-    /// worker join stays unbounded here by design (cleanup and lock ordering;
-    /// tracked as SHUTDOWN-ORACLES), so a starved pool can still stall it.
-    /// Callers that wrap this future in a deadline
-    /// use [`Self::shutdown_with_budget`] instead, so the late stages can
-    /// report what they could not settle BEFORE that deadline erases them.
-    pub(crate) async fn shutdown_with_report(
-        self,
-        report: &mut ShutdownReport,
-        owner: &mut ShutdownOwner,
-    ) {
-        self.shutdown_with_budget(report, owner, None).await;
     }
 
     /// The teardown and the instant the caller's outer deadline expires.
@@ -371,13 +393,23 @@ impl ServerHandle {
     /// LATE_RESERVE`; early waits share it, while late stages reserve metadata,
     /// release-probe, and report time.
     ///
-    /// cancel-safe: NO — same as [`Self::shutdown_with_report`].
+    /// cancel-safe: NO — joins and flushes may be incomplete; caller retains
+    /// repository outcomes and marks deadline expiry as unclean. `owner` is
+    /// borrowed, not taken: dropping this future must never drop the
+    /// scheduled worker or the instance lock (the lock would be LEAKED by
+    /// [`DataDirLock`]'s `Drop`, keeping the data directory locked until the
+    /// process exits).
+    /// Returns the typed settlement of the teardown's OWN settlement points
+    /// (`Settled` = the bounded teardown ran to completion and every point
+    /// proved its work ended: quiescence, the release-source stop and the
+    /// store-release probe). Any error anywhere keeps the report unclean, so
+    /// the final lock decision in `ShutdownOwner::drain` still fails closed.
     pub(crate) async fn shutdown_with_budget(
         mut self,
         report: &mut ShutdownReport,
         owner: &mut ShutdownOwner,
         deadline_at: Option<tokio::time::Instant>,
-    ) {
+    ) -> Settlement {
         // 1. Tell all accept loops and refusal-audit producers to stop.
         // CancellationToken::cancel() is persistent: every existing waiter
         // resolves on its next poll, and new callers observe cancellation.
@@ -390,55 +422,43 @@ impl ServerHandle {
                 .checked_sub(LATE_RESERVE)
                 .unwrap_or_else(tokio::time::Instant::now)
         });
-        let (listener_deadline, listener_budget) =
-            early_stage_bound(early_cutoff, CONN_DRAIN_TIMEOUT);
-        // One fixed early cutoff shared by each bounded wait.
+        let (_, listener_budget) = early_stage_bound(early_cutoff, CONN_DRAIN_TIMEOUT);
         let mut quiesced = true;
-        for mut task in self.listener_tasks {
-            let abort = task.abort_handle();
-            match tokio::time::timeout_at(listener_deadline, &mut task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    report.add_error(format!("listener task failed: {error}"));
-                    quiesced = false;
-                }
-                Err(_) => {
-                    abort.abort();
-                    let joined = tokio::time::timeout_at(
-                        early_cutoff
-                            .unwrap_or_else(|| tokio::time::Instant::now() + CONN_ABORT_TIMEOUT),
-                        &mut task,
-                    )
-                    .await
-                    .is_ok();
-                    report.add_error(format!(
-                        "HTTP listener drain exceeded {listener_budget:?}; aborted"
-                    ));
-                    quiesced &= joined;
-                }
-            }
-        }
-        // One drain budget for listeners and accepted connections together, so
-        // the stage stays inside the runtime shutdown deadline.
+        owner.listeners_status = drain_listener_tasks(
+            &mut owner.listener_tasks,
+            early_cutoff,
+            listener_budget,
+            report,
+        )
+        .await;
+        let listeners_settled = owner.listeners_status == ProducerStatus::Settled;
         let cutoff =
             early_cutoff.unwrap_or_else(|| tokio::time::Instant::now() + CONN_DRAIN_TIMEOUT);
         let remaining = cutoff.saturating_duration_since(tokio::time::Instant::now());
-        let abort_remaining = cutoff
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(CONN_ABORT_TIMEOUT);
-        let drain = drain_connections(&self.conn_tasks, remaining, abort_remaining, report);
-        match tokio::time::timeout_at(cutoff, drain).await {
-            Ok(drained) => quiesced &= drained,
+        let abort_remaining = remaining.min(CONN_ABORT_TIMEOUT);
+        let drain = drain_connections(&owner.conn_tasks, remaining, abort_remaining, report);
+        let connections_settled = match tokio::time::timeout_at(cutoff, drain).await {
+            Ok(settled) => settled && owner.conn_tasks.live() == 0,
             Err(_) => {
-                // The drain future was dropped before it could signal the
-                // forced abort: signal it here (idempotent).
-                self.conn_tasks.abort_all();
+                owner.conn_tasks.abort_all();
                 report.add_error(
                     "connection drain and abort exceeded shared early shutdown cutoff".to_string(),
                 );
-                quiesced = false;
+                false
             }
-        }
+        };
+        owner.connections_status = if connections_settled {
+            ProducerStatus::Settled
+        } else {
+            ProducerStatus::Unsettled(ShutdownWaitStage::TeardownQuiescence)
+        };
+        quiesced &= connections_settled && listeners_settled;
+        let mut settlement = if quiesced {
+            Settlement::Settled
+        } else {
+            Settlement::Unsettled(ShutdownWaitStage::TeardownQuiescence)
+        };
+
         // Gates stop after transport and connection tasks drain, so the final
         // audit flush includes their notices.
         for gate in &self.http_gates {
@@ -549,29 +569,33 @@ impl ServerHandle {
         // — and it borrows the owner, so a deadline can abandon this teardown
         // without abandoning the worker (`ShutdownOwner::drain` then awaits it
         // after the deadline).
-        if deadline_at.is_some() {
+        let schedule_started = owner.schedule_status != ProducerStatus::NotStarted;
+        let schedule_settlement = if deadline_at.is_some() {
             let (schedule_deadline, schedule_budget) =
                 early_stage_bound(early_cutoff, REPO_FLUSH_BUDGET);
             #[cfg(test)]
             fire_scheduled_join_probe();
-            if tokio::time::timeout_at(schedule_deadline, owner.join_schedule(report))
+            owner
+                .join_schedule(Some((schedule_deadline, schedule_budget)), report)
                 .await
-                .is_err()
-            {
-                report.add_error(format!(
-                    "backup schedule join exceeded shutdown budget {schedule_budget:?}"
-                ));
-                // The repository flush must remain after the scheduled run. Keep the
-                // owner intact for the post-deadline join and do not flush ahead of it.
-                quiesced = false;
-            }
         } else {
-            // Keep the probe at the actual unbounded join too: backup-schedule
-            // tests call ServerHandle::shutdown(), which has no outer deadline.
             #[cfg(test)]
             fire_scheduled_join_probe();
-            owner.join_schedule(report).await;
+            owner.join_schedule(None, report).await
+        };
+        if schedule_settlement != Settlement::Settled {
+            quiesced = false;
         }
+        owner.schedule_status = match schedule_settlement {
+            Settlement::Settled if !schedule_started => ProducerStatus::NotStarted,
+            Settlement::Settled => ProducerStatus::Settled,
+            Settlement::Unsettled(ShutdownWaitStage::ScheduledBackupJoin)
+                if owner.schedule_task.is_some() =>
+            {
+                ProducerStatus::Pending
+            }
+            Settlement::Unsettled(stage) => ProducerStatus::Unsettled(stage),
+        };
         tracing::debug!(stage = "mutation_worker_join", "shutdown stage");
         if let Some(tracker) = &self.owned_mutation_tasks {
             tracker.close();
@@ -611,20 +635,63 @@ impl ServerHandle {
         // directory — must not survive into the store-release probe, or an
         // idle export-enabled server would report `StillLocked` / exit 70.
         drop(self.online_export.take());
-        // 3c. Same reasoning for the interactive-tx record-lock release
-        //     tails: they write into MVCC stores, so an unsettled tail skips
-        //     the flush like every other quiescence failure.
+        // 3c. Stop every interactive-tx release SOURCE before the flush (ONE
+        //     ordered stop, `release_source_stop`, shared with the launch
+        //     rollback arms): join the reaper through the owner (a deadline
+        //     expiry leaves it there for the owner drain), empty the registry
+        //     so every lingering transaction's `Drop` release is REGISTERED
+        //     while tail admission is still open, THEN close + drain the
+        //     tails. The flush below can no longer overlap a release: a
+        //     release run by an unstopped source after the flush was the
+        //     reviewed weakness (the collector stopped at stage 7 while the
+        //     repositories flushed at stage 4). An unsettled reaper or tail
+        //     marks the shutdown unclean like every other quiescence failure.
         {
-            let (tail_deadline, tail_budget) = early_stage_bound(early_cutoff, RELEASE_TAIL_DRAIN);
-            quiesced &= drain_release_tails(
-                self.tx_release_tails.as_deref(),
-                false,
-                tail_deadline,
-                tail_budget,
+            let reaper_bound = if deadline_at.is_some() {
+                Some(early_stage_bound(early_cutoff, CONN_DRAIN_TIMEOUT))
+            } else {
+                None
+            };
+            // A REAL report reserve: without it the drain can run right up to
+            // the outer deadline, the outer expiry fires first, and the
+            // drain's own expiry verdict is never recorded (only the generic
+            // deadline message survives). 250 ms lets the drain record its
+            // entry before the outer timeout.
+            let (tail_deadline, tail_budget) =
+                stage_bound(deadline_at, RELEASE_TAIL_DRAIN, Duration::from_millis(250));
+            let (release_reaper_deadline, release_reaper_budget) = match reaper_bound {
+                Some((deadline, budget)) => (deadline, budget),
+                None => stage_bound(None, CONN_DRAIN_TIMEOUT, Duration::ZERO),
+            };
+            let release_stop = stop_release_sources_and_drain_tails(
+                &mut owner.tx_reaper,
+                Some(&self.tx_registry),
+                self.tx_release_tails.as_ref(),
+                ReleaseStopBounds {
+                    reaper: Some((release_reaper_deadline, release_reaper_budget)),
+                    tail_deadline,
+                    tail_budget,
+                },
                 "before the repository flush",
+                ProducerSettlement::graceful(
+                    owner.connections_status,
+                    owner.listeners_status,
+                    owner.reaper_status,
+                    owner.schedule_status,
+                ),
                 report,
             )
             .await;
+            // The owner drain repeats this stop with the reaper status it holds:
+            // a stop that already proved the reaper settled must say so there.
+            owner.reaper_status = match release_stop {
+                Settlement::Settled => ProducerStatus::Settled,
+                Settlement::Unsettled(stage) => ProducerStatus::Unsettled(stage),
+            };
+            if let Settlement::Unsettled(stage) = release_stop {
+                record_expired_owner_wait(stage, tail_budget, report);
+            }
+            quiesced &= release_stop == Settlement::Settled;
         }
         // 4. Flush all repo MemBuffers to durable backing so buffered
         //    commits in the last ~500 ms window are not lost on graceful
@@ -708,6 +775,8 @@ impl ServerHandle {
         //    applies without a reserve. Join errors stay ignored exactly as
         //    before: only an EXPIRY means the store may still be locked.
         if let Some(snap) = self.meta_snapshot_task {
+            #[cfg(test)]
+            crate::server::server_handle::fire_meta_snapshot_join_probe();
             let reserve_after = if deadline_at.is_some() {
                 Duration::from_millis(500)
             } else {
@@ -715,35 +784,33 @@ impl ServerHandle {
             };
             let (bound_at, bound) =
                 stage_bound(deadline_at, META_SNAPSHOT_JOIN_TIMEOUT, reserve_after);
-            if tokio::time::timeout_at(bound_at, snap.handle)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    ?bound,
-                    "shutdown: the meta snapshot task did not stop in time",
-                );
-                report.add_error(format!(
-                    "{ERR_META_SNAPSHOT_UNSETTLED} {bound:?}: the periodic metadata snapshot \
-                     task has not dropped its `server_meta` store handle, so the `server_meta` \
-                     store may still be locked and an immediate reboot on the same data \
-                     directory can fail"
-                ));
+            match tokio::time::timeout_at(bound_at, snap.handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    report.add_error(format!("meta snapshot task join failed: {error}"));
+                    settlement = settlement
+                        .worst(Settlement::Unsettled(ShutdownWaitStage::MetaSnapshotJoin));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        ?bound,
+                        "shutdown: the meta snapshot task did not stop in time",
+                    );
+                    report.add_error(format!(
+                        "{ERR_META_SNAPSHOT_UNSETTLED} {bound:?}: the periodic metadata snapshot \
+                         task has not dropped its `server_meta` store handle, so the `server_meta` \
+                         store may still be locked and an immediate reboot on the same data \
+                         directory can fail"
+                    ));
+                    record_expired_owner_wait(ShutdownWaitStage::MetaSnapshotJoin, bound, report);
+                    settlement = settlement
+                        .worst(Settlement::Unsettled(ShutdownWaitStage::MetaSnapshotJoin));
+                }
             }
         }
-        // 7. Join the interactive-tx reaper (a release-tail producer) through
-        //     the owner, so the post-deadline fallback drain joins it too
-        //     before its own tail drain. Dropping it aborts lingering txs.
-        tracing::debug!(stage = "reapers", "shutdown stage");
-        if deadline_at.is_some() {
-            let (reaper_deadline, reaper_budget) =
-                early_stage_bound(early_cutoff, CONN_DRAIN_TIMEOUT);
-            owner
-                .join_tx_reaper(Some((reaper_deadline, reaper_budget)), report)
-                .await;
-        } else {
-            owner.join_tx_reaper(None, report).await;
-        }
+        // 7. (moved to stage 3c) the interactive-tx reaper is a release-tail
+        //     producer: it is joined, the registry emptied and the tails
+        //     drained BEFORE the flush, via `release_source_stop`.
         // 8. Join cursor reaper so its Arc drops and pinned snapshots unpin.
         if let Some(reaper) = self.cursor_reaper {
             if deadline_at.is_some() {
@@ -758,38 +825,9 @@ impl ServerHandle {
                 let _ = reaper.handle.await;
             }
         }
-        // 8b. The reaper join above drops lingering transactions whose `Drop`
-        //     releases can start after the flush. The tail producers are
-        //     now stopped (reaper joined in stage 7): EXPLICITLY empty the
-        //     registry so every lingering transaction — one a timed-out
-        //     reaper join left behind, or one a caller still holds — has its
-        //     `Drop` release REGISTERED while tail admission is still open,
-        //     THEN close + drain the tails. Closing first would refuse (and
-        //     without the lossless handoff, drop) those releases.
-        drop(self.tx_registry.remove_all());
-        {
-            // A REAL report reserve: without it the drain can run right up to
-            // the outer deadline, the outer expiry fires first, and the
-            // drain's own expiry verdict is never recorded (only the generic
-            // deadline message survives). 250 ms lets the drain record its
-            // entry before the outer timeout.
-            let (tail_deadline, tail_budget) =
-                stage_bound(deadline_at, RELEASE_TAIL_DRAIN, Duration::from_millis(250));
-            if !drain_release_tails(
-                self.tx_release_tails.as_deref(),
-                true,
-                tail_deadline,
-                tail_budget,
-                "after the reaper teardown",
-                report,
-            )
-            .await
-            {
-                tracing::error!(
-                    "shutdown: release tails started by reaper teardown did not settle"
-                );
-            }
-        }
+        // 8b. (moved to stage 3c) the registry clear and the closing tail
+        //     drain are part of the ONE ordered release-source stop, run
+        //     before the flush.
         // 9. Drop this handle's store references, then probe directory-lock release.
         let data_dir = self.data_dir;
         // The test seam holds `Arc<ShamirDbHandler>` (and the handler holds the
@@ -823,61 +861,28 @@ impl ServerHandle {
             fire_release_zero_budget_probe();
             tracing::warn!("shutdown: no budget remained to start the store-release probe");
             report_unsubmitted_release_probe(report, "no shutdown budget remained");
+            // No probe result = no proof: the store-release stage is unsettled.
+            settlement =
+                settlement.worst(Settlement::Unsettled(ShutdownWaitStage::StoreReleaseProbe));
         } else {
-            match release_stores_until(&data_dir, release_deadline).await {
-                ReleaseOutcome::Released => {}
-                ReleaseOutcome::StillLocked(still_locked) => {
-                    let stores = store_names(&still_locked);
-                    tracing::warn!(
-                        ?still_locked,
-                        timeout = ?release_budget,
-                        "shutdown: stores still held after the release timeout (last observed held)",
-                    );
-                    report.add_error(format!(
-                        "stores still held after the release timeout {release_budget:?}: \
-                         {stores} — the last completed probe observed these stores held; an immediate \
-                         relaunch of the same data directory can fail with `Locked`"
-                    ));
-                }
-                ReleaseOutcome::Unverified(UnverifiedReason::BudgetExpired) => {
-                    // UNKNOWN if no usable observation exists. A timed-out
-                    // retry after a completed held observation is StillLocked;
-                    // abort stops only a queued probe, not a running filesystem call.
-                    tracing::warn!("shutdown: release probe deadline expired before submission");
-                    report_unsubmitted_release_probe(
-                        report,
-                        "the deadline expired before submission",
-                    );
-                }
-                ReleaseOutcome::Unverified(reason) => {
-                    let (summary, detail) = match reason {
-                        UnverifiedReason::PoolStarved => (
-                            "the store-release blocking job did not complete before its deadline",
-                            "the blocking job may still be queued or running; if running, its filesystem call may continue after this UNKNOWN verdict",
-                        ),
-                        UnverifiedReason::DiscoveryGap => (
-                            "store discovery was incomplete",
-                            "the store set could not be fully discovered, or a discovered marker could no longer be verified",
-                        ),
-                        UnverifiedReason::ProbeError => (
-                            "the store-release blocking job ended without a result",
-                            "discovery or a lock probe did not complete successfully",
-                        ),
-                        UnverifiedReason::BudgetExpired => unreachable!("handled above"),
-                    };
-                    tracing::warn!(
-                        ?reason,
-                        timeout = ?release_budget,
-                        "shutdown: store release could not be verified in time",
-                    );
-                    report.add_error(format!(
-                        "store release could not be verified within {release_budget:?}: {summary}; \
-                         {detail}, so whether every store released its directory lock is UNKNOWN; \
-                         an immediate relaunch of the same data directory can fail with `Locked`"
-                    ));
-                }
-            }
+            let outcome = release_stores_until(&data_dir, release_deadline).await;
+            settlement = settlement.worst(super::shutdown_owner::report_store_release_outcome(
+                outcome,
+                release_budget,
+                report,
+            ));
         }
+        // The report's unclean state already marks every quiescence failure
+        // (listeners, connections, replication, audit, GC, export): record
+        // the generic typed stage once so the settlement names it too.
+        if !quiesced {
+            settlement = settlement.worst(record_expired_owner_wait(
+                ShutdownWaitStage::TeardownQuiescence,
+                CONN_DRAIN_TIMEOUT,
+                report,
+            ));
+        }
+        settlement
     }
 
     /// Returns the first bound TCP+TLS-exporter address for connection tests.
