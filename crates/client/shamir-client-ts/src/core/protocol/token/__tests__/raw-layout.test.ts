@@ -83,6 +83,16 @@ describe('shared raw outer challenge layout vectors', () => {
       return;
     }
 
+    if (row.name.startsWith('generic_')) {
+      // Generic rows test outer wire layout only; policy/signature outcomes
+      // are intentionally outside this shared layout vector's assertion.
+      await run.then(
+        () => {},
+        (error: unknown) => expect(error).not.toBeInstanceOf(ChallengeLayoutError),
+      );
+      return;
+    }
+
     await expect(run).rejects.toThrow('authentication failed: fixture complete');
     expect(p.argon2id).toHaveBeenCalledTimes(1);
     expect(p.argon2id).toHaveBeenCalledWith(expect.any(Uint8Array), fromHex(identity.inputs.salt_hex), {

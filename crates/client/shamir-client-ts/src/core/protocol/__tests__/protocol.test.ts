@@ -79,6 +79,8 @@ class FakeSocket implements Socket {
   /** Sole peer-received byte sink; tests inspect parsed frames, not send-call counts. */
   peerReceived = new Uint8Array(0);
   challengeDelivered = false;
+  onAuthInit: ((init: unknown) => void) | undefined;
+  private authInitDelivered = false;
   messageHandler: (_data: Uint8Array) => void = () => {};
   closeHandler: (_err?: Error) => void = () => {};
   private _closed = false;
@@ -95,6 +97,17 @@ class FakeSocket implements Socket {
       next.set(data.subarray(offset, offset + count), this.peerReceived.length);
       this.peerReceived = next;
       offset += count;
+      const authInitHandler = this.onAuthInit;
+      if (!this.authInitDelivered && authInitHandler !== undefined && this.peerReceived.length >= 4) {
+        const length = new DataView(this.peerReceived.buffer, this.peerReceived.byteOffset, 4).getUint32(0);
+        if (this.peerReceived.length >= 4 + length) {
+          const init = decode(this.peerReceived.slice(4, 4 + length));
+          if (init !== null && typeof init === 'object' && 'version' in init) {
+            this.authInitDelivered = true;
+            authInitHandler(init);
+          }
+        }
+      }
     }
   }
   onMessage(h: (data: Uint8Array) => void): void {
@@ -114,7 +127,6 @@ class FakeSocket implements Socket {
   }
 
   pushFrame(body: Uint8Array): void {
-    this.challengeDelivered = true;
     const buf = new Uint8Array(4 + body.length);
     const len = body.length >>> 0;
     buf[0] = (len >>> 24) & 0xff;
@@ -123,6 +135,11 @@ class FakeSocket implements Socket {
     buf[3] = len & 0xff;
     buf.set(body, 4);
     this.messageHandler(buf);
+  }
+
+  sendChallenge(body: Uint8Array): void {
+    this.challengeDelivered = true;
+    this.pushFrame(body);
   }
 
   simulateClose(err?: Error): void {
@@ -381,7 +398,10 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const argon2id = vi.fn(platform.argon2id);
     platform.argon2id = argon2id;
     const oldShape = encode(serverChallenge(1, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, serverNonce: SERVER_NONCE }));
-    socket.pushFrame(oldShape);
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(oldShape);
+    };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
     expect(argon2id).not.toHaveBeenCalled();
@@ -395,7 +415,10 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
       salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism,
       serverNonce: SERVER_NONCE, serverPubKey: TEST_IDENTITY_PUB, challengeSig: new Uint8Array(64), challengeRotation: new Uint8Array(0),
     }).slice(0, 8);
-    socket.pushFrame(encode(eightFields));
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(encode(eightFields));
+    };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
     expect(argon).not.toHaveBeenCalled();
@@ -419,7 +442,10 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const socket = new FakeSocket(); const framer = new WsFramer(socket); const platform = makeFakePlatform();
     const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
     const invalid = new Uint8Array(9); invalid[0] = 0x81;
-    socket.pushFrame(invalid);
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(invalid);
+    };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(attempt).rejects.toBeInstanceOf(ChallengeLayoutError);
     expect(argon).not.toHaveBeenCalled();
@@ -430,7 +456,10 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const platform = makeFakePlatform(); const socket = new FakeSocket(); const framer = new WsFramer(socket);
     const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
     const nonce: Uint8Array = platform.randomBytes(32);
-    socket.pushFrame(challengeFrame({}, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), new Uint8Array(nonce)));
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(challengeFrame({}, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), new Uint8Array(nonce)));
+    };
     const wrongPin = new Uint8Array(32).fill(0x77);
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, undefined, undefined, wrongPin);
     expect(readAuthInit(socket).version).toBe(2);
@@ -443,7 +472,10 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const argon = vi.fn(platform.argon2id); platform.argon2id = argon;
     const actualBody = challengeFrame({}, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), platform.randomBytes(32));
     const decoded = decode(actualBody) as unknown[]; (decoded[7] as Uint8Array)[0] ^= 1;
-    socket.pushFrame(encode(decoded));
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(encode(decoded));
+    };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, undefined, undefined, fakeSha256(TEST_IDENTITY_PUB));
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
     expectOnlyAuthInitAfterChallenge(socket);
@@ -482,12 +514,15 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     );
     expect(ed.verify(challengeSignature, identityInput, TEST_IDENTITY_PUB, { zip215: false })).toBe(true);
     expect(ed.verify(challengeSignature, actualIdentityInput, TEST_IDENTITY_PUB, { zip215: false })).toBe(false);
-    socket.pushFrame(encode(serverChallenge(2, {
-      ...actualFields,
-      serverPubKey: TEST_IDENTITY_PUB,
-      challengeSig: challengeSignature,
-      challengeRotation: new Uint8Array(0),
-    })));
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(encode(serverChallenge(2, {
+        ...actualFields,
+        serverPubKey: TEST_IDENTITY_PUB,
+        challengeSig: challengeSignature,
+        challengeRotation: new Uint8Array(0),
+      })));
+    };
     const actualBinding: ChannelBinding = {
       transportKind: 0x02,
       bindingMode: BINDING_MODE_TLS_NO_EXPORT,
@@ -514,10 +549,13 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     expect(ed.verify(challengeSignature, signatureInput, TEST_IDENTITY_PUB, { zip215: false })).toBe(true);
     expect(ed.verify(challengeSignature, challengeIdentityInput(nonce, fields, 0x01, BINDING_MODE_TLS_EXPORTER,
       fakeSha256(TEST_IDENTITY_PUB), localExporter), TEST_IDENTITY_PUB, { zip215: false })).toBe(false);
-    socket.pushFrame(encode(serverChallenge(2, {
-      ...fields, serverPubKey: TEST_IDENTITY_PUB,
-      challengeSig: challengeSignature, challengeRotation: new Uint8Array(0),
-    })));
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(encode(serverChallenge(2, {
+        ...fields, serverPubKey: TEST_IDENTITY_PUB,
+        challengeSig: challengeSignature, challengeRotation: new Uint8Array(0),
+      })));
+    };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, {
       transportKind: 0x01, bindingMode: BINDING_MODE_TLS_EXPORTER, exporter: localExporter,
     });
@@ -874,12 +912,15 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const nonce: Uint8Array = platform.randomBytes(32);
     const signature = computeServerSignature(platform, USERNAME, PASSWORD, nonce, SALT, KDF, SERVER_NONCE);
     const challenge = signedChallengeFrame(nonce, { salt: SALT, memoryKb: KDF.memoryKb, time: KDF.time, parallelism: KDF.parallelism, argon2Version: KDF.argon2Version, serverNonce: SERVER_NONCE }, 0x02, BINDING_MODE_TLS_NO_EXPORT, new Uint8Array(32), TEST_IDENTITY_SEED);
-    socket.pushFrame(challenge.body);
-    socket.pushFrame(authOkBody(signature, new Uint8Array(32).fill(0x99), new Uint8Array(32), BigInt(1)));
+    socket.onAuthInit = (init) => {
+      expect(init).toMatchObject({ version: 2 });
+      socket.sendChallenge(challenge.body);
+      socket.pushFrame(authOkBody(signature, new Uint8Array(32).fill(0x99), new Uint8Array(32), BigInt(1)));
+    };
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD);
     await expect(attempt).rejects.toBeInstanceOf(ServerIdentityChangedError);
     // auth_ok continuity is checked after SCRAM proof by protocol order; the
-    // peer sink confirms exactly auth_init + client_proof, and no later frame.
+    // peer sink confirms exactly auth_init + client_proof, with no later frame.
     expect(socket.challengeDelivered).toBe(true);
     const received = peerFrames(socket);
     expect(received).toHaveLength(2);
