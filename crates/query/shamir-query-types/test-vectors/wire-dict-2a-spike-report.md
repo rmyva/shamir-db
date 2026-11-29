@@ -2,6 +2,8 @@
 
 ## Result
 
+CI found the same fixture mismatch on Ubuntu, Windows, and macOS. Source tracing proves the fixture was wrong: `struct_sequence_is_rejected_but_map_roundtrip_is_meaningful` calls `one_field_map(0, 9)`, whose map length, key, and value encode as `810009`, while the existing `numeric_struct_map` fixture `810007` represents the separate value-7 test. The value-7 input and fixture remain unchanged; a distinct value-9 fixture was added and only its assertion now references it. This correction has not been rerun in CI or tests; do not treat the fixture fix as passing.
+
 The worktree contains test-only prototypes in `crates/query/shamir-query-types/src/wire/tests/value_types/wire_dict_spike.rs` (serializer adapter) and `crates/query/shamir-query-types/src/wire/tests/value_types/wire_dict_strict_decode.rs` (generic Serde `Deserializer` wrapper, `Strict<D>`). `wire_dict_strict_decode` is registered in `crates/query/shamir-query-types/src/wire/tests/mod.rs`. The adapter is incomplete and does not establish a production wire codec. No production DTOs, codecs, handlers, clients, or design/protocol snapshot were changed. No tests were run. Before this report-only edit, `cargo fmt -p shamir-query-types`, the all-target check, and one Clippy run passed; the required layout gate failed because the script attempted to read the pre-relocation tracked path, and the visibility gate exited 0 with no output. These gates must be rerun after this report edit in the required order: fmt, check, one Clippy, layout, then vis. Source inspection and fixture assertions are not evidence of runtime success or passed tests.
 
 The only local-model `Deserialize` tests exercise derived `Record`, `RecordNewtype`, and `Choice` types (strict decoder tests lines 367–446), not production types. Separate production DTO probes are authored as described in the Round 2 handoff below, but have not been run. Serializer cursor/skip and unit/newtype variant tests are implemented (adapter tests lines 249–285), but tuple-variant and struct-variant callbacks still delegate to the underlying serializer, retaining string variant identifiers; the actual adapter is incomplete. Root/key checks are synthetic byte predicates, not Serde decode oracles (synthetic predicate lines 326–354).
@@ -47,6 +49,7 @@ Fixture file `crates/query/shamir-query-types/test-vectors/wire-dict-spike.json`
 | `root_numeric_unit` | `8100c0` |
 | `root_named_unit` | `81a178c0` |
 | `numeric_struct_map` | `810007` |
+| `numeric_struct_map_value_9` | `810009` |
 | `named_struct_negative` | `81a576616c756507` |
 | `signed_negative_fixint_key_negative` | `81ff07` |
 | `uint8_struct_map` | `81cc0007` |
@@ -114,5 +117,5 @@ Before this report-only edit, `cargo fmt -p shamir-query-types` exited 0 after s
 
 No unique commit was created; no files were staged or committed, and no tests are claimed to pass.
 
-**Provisional recommendation:** proceed with A only as a correctness-first follow-up investigation; this spike is not acceptance or cost evidence.
+**Recommendation:** Retain the value-7 fixture for the value-7 test and use the new `numeric_struct_map_value_9` fixture for the value-9 assertion; rerun CI/tests through the orchestrator.
 

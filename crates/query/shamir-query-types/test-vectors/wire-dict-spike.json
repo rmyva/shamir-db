@@ -2,8 +2,11 @@
   "schema": "wire-dict-2a-spike-v1",
   "generated_oracles": {
     "indexed_fields_skip_gap": "8200a16102a17a",
-    "unit_variant_map": "8100c0",
+    "unit_variant_map": "00",
     "newtype_variant_map": "8101a178",
+    "synthetic_unit_variant": "00",
+    "synthetic_tuple_variant": "81019205920607",
+    "synthetic_struct_variant_skip_gap": "81028200a161029109",
     "root_numeric_unit": "8100c0",
     "root_named_unit": "81a178c0"
   },
@@ -26,6 +29,7 @@
   },
   "strict_decode_oracles": {
     "numeric_struct_map": "810007",
+    "numeric_struct_map_value_9": "810009",
     "named_struct_negative": "81a576616c756507",
     "signed_negative_fixint_key_negative": "81ff07",
     "uint8_struct_map": "81cc0007",

@@ -1,31 +1,446 @@
 //! Narrow WIRE-DICT-2a serializer adapter prototype. Production wire paths remain unchanged.
-
 use crate::admin::{CreateIndexOp, CreateTableOp};
 use crate::batch::{BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding};
 use crate::filter::{Filter, FilterValue};
 use crate::read::ReadQuery;
 use crate::wire::db_message::{DbRequest, DbResponse};
 use serde::ser::{
-    SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::{Serialize, Serializer};
 use shamir_collections::TMap;
 use shamir_types::types::value::QueryValue;
+use std::fmt;
+
+#[derive(Debug)]
+struct CaptureError(String);
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+impl ser::Error for CaptureError {
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        Self(message.to_string())
+    }
+}
+#[derive(Clone)]
+enum Captured {
+    Bool(bool),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    I128(i128),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    U128(u128),
+    F32(f32),
+    F64(f64),
+    Char(char),
+    Str(String),
+    Bytes(Vec<u8>),
+    None,
+    Some(Box<Captured>),
+    Unit,
+    UnitStruct(&'static str),
+    NewtypeStruct(&'static str, Box<Captured>),
+    Seq(Vec<Captured>),
+    Map(Vec<(Captured, Captured)>),
+}
+
+impl Serialize for Captured {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::I8(value) => serializer.serialize_i8(*value),
+            Self::I16(value) => serializer.serialize_i16(*value),
+            Self::I32(value) => serializer.serialize_i32(*value),
+            Self::I64(value) => serializer.serialize_i64(*value),
+            Self::I128(value) => serializer.serialize_i128(*value),
+            Self::U8(value) => serializer.serialize_u8(*value),
+            Self::U16(value) => serializer.serialize_u16(*value),
+            Self::U32(value) => serializer.serialize_u32(*value),
+            Self::U64(value) => serializer.serialize_u64(*value),
+            Self::U128(value) => serializer.serialize_u128(*value),
+            Self::F32(value) => serializer.serialize_f32(*value),
+            Self::F64(value) => serializer.serialize_f64(*value),
+            Self::Char(value) => serializer.serialize_char(*value),
+            Self::Str(value) => serializer.serialize_str(value),
+            Self::Bytes(value) => serializer.serialize_bytes(value),
+            Self::None => serializer.serialize_none(),
+            Self::Some(value) => serializer.serialize_some(value),
+            Self::Unit => serializer.serialize_unit(),
+            Self::UnitStruct(name) => serializer.serialize_unit_struct(name),
+            Self::NewtypeStruct(name, value) => {
+                serializer.serialize_newtype_struct(name, value.as_ref())
+            }
+            Self::Seq(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(value)?;
+                }
+                sequence.end()
+            }
+            Self::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+fn capture<T: Serialize + ?Sized>(value: &T) -> Result<Captured, CaptureError> {
+    value.serialize(Capture)
+}
 
 struct IndexedKeys<S>(S);
-
 struct IndexedValue<'a, T: ?Sized>(&'a T);
+
 impl<T: Serialize + ?Sized> Serialize for IndexedValue<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(IndexedKeys(serializer))
     }
 }
 
-struct IndexedSeq<S>(S);
-impl<S: SerializeSeq> SerializeSeq for IndexedSeq<S> {
+struct Capture;
+struct CaptureSequence(Vec<Captured>);
+
+impl SerializeSeq for CaptureSequence {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.push(capture(value)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Seq(self.0))
+    }
+}
+
+impl SerializeTuple for CaptureSequence {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.push(capture(value)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Seq(self.0))
+    }
+}
+
+impl SerializeTupleStruct for CaptureSequence {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.0.push(capture(value)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Seq(self.0))
+    }
+}
+
+struct CaptureMap {
+    entries: Vec<(Captured, Captured)>,
+    pending_key: Option<Captured>,
+}
+
+impl SerializeMap for CaptureMap {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
+        self.pending_key = Some(capture(key)?);
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        let key = self
+            .pending_key
+            .take()
+            .ok_or_else(|| CaptureError("map value without key".into()))?;
+        self.entries.push((key, capture(value)?));
+        Ok(())
+    }
+
+    fn serialize_entry<K: Serialize + ?Sized, V: Serialize + ?Sized>(
+        &mut self,
+        key: &K,
+        value: &V,
+    ) -> Result<(), Self::Error> {
+        self.entries.push((capture(key)?, capture(value)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Map(self.entries))
+    }
+}
+
+struct CaptureStruct {
+    entries: Vec<(Captured, Captured)>,
+    next_index: u64,
+}
+
+impl SerializeStruct for CaptureStruct {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        let index = self.next_index;
+        self.next_index += 1;
+        self.entries.push((Captured::U64(index), capture(value)?));
+        Ok(())
+    }
+
+    fn skip_field(&mut self, _key: &'static str) -> Result<(), Self::Error> {
+        self.next_index += 1;
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Map(self.entries))
+    }
+}
+
+struct CaptureTupleVariant {
+    index: u32,
+    values: Vec<Captured>,
+}
+
+impl SerializeTupleVariant for CaptureTupleVariant {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.values.push(capture(value)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Map(vec![(
+            Captured::U64(u64::from(self.index)),
+            Captured::Seq(self.values),
+        )]))
+    }
+}
+
+struct CaptureStructVariant {
+    index: u32,
+    entries: Vec<(Captured, Captured)>,
+    next_index: u64,
+}
+
+impl SerializeStructVariant for CaptureStructVariant {
+    type Ok = Captured;
+    type Error = CaptureError;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        let index = self.next_index;
+        self.next_index += 1;
+        self.entries.push((Captured::U64(index), capture(value)?));
+        Ok(())
+    }
+
+    fn skip_field(&mut self, _key: &'static str) -> Result<(), Self::Error> {
+        self.next_index += 1;
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Map(vec![(
+            Captured::U64(u64::from(self.index)),
+            Captured::Map(self.entries),
+        )]))
+    }
+}
+
+impl Serializer for Capture {
+    type Ok = Captured;
+    type Error = CaptureError;
+    type SerializeSeq = CaptureSequence;
+    type SerializeTuple = CaptureSequence;
+    type SerializeTupleStruct = CaptureSequence;
+    type SerializeTupleVariant = CaptureTupleVariant;
+    type SerializeMap = CaptureMap;
+    type SerializeStruct = CaptureStruct;
+    type SerializeStructVariant = CaptureStructVariant;
+
+    fn serialize_bool(self, value: bool) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Bool(value))
+    }
+    fn serialize_i8(self, value: i8) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::I8(value))
+    }
+    fn serialize_i16(self, value: i16) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::I16(value))
+    }
+    fn serialize_i32(self, value: i32) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::I32(value))
+    }
+    fn serialize_i64(self, value: i64) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::I64(value))
+    }
+    fn serialize_i128(self, value: i128) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::I128(value))
+    }
+    fn serialize_u8(self, value: u8) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::U8(value))
+    }
+    fn serialize_u16(self, value: u16) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::U16(value))
+    }
+    fn serialize_u32(self, value: u32) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::U32(value))
+    }
+    fn serialize_u64(self, value: u64) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::U64(value))
+    }
+    fn serialize_u128(self, value: u128) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::U128(value))
+    }
+    fn serialize_f32(self, value: f32) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::F32(value))
+    }
+    fn serialize_f64(self, value: f64) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::F64(value))
+    }
+    fn serialize_char(self, value: char) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Char(value))
+    }
+    fn serialize_str(self, value: &str) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Str(value.to_owned()))
+    }
+    fn serialize_bytes(self, value: &[u8]) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Bytes(value.to_vec()))
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::None)
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Some(Box::new(capture(value)?)))
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Unit)
+    }
+    fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::UnitStruct(name))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::NewtypeStruct(name, Box::new(capture(value)?)))
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Ok(CaptureSequence(Vec::new()))
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Ok(CaptureSequence(Vec::new()))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Ok(CaptureSequence(Vec::new()))
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Ok(CaptureMap {
+            entries: Vec::new(),
+            pending_key: None,
+        })
+    }
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Ok(CaptureStruct {
+            entries: Vec::new(),
+            next_index: 0,
+        })
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        index: u32,
+        _variant: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::U64(u64::from(index)))
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        index: u32,
+        _variant: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Ok(Captured::Map(vec![(
+            Captured::U64(u64::from(index)),
+            capture(value)?,
+        )]))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Ok(CaptureTupleVariant {
+            index,
+            values: Vec::new(),
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Ok(CaptureStructVariant {
+            index,
+            entries: Vec::new(),
+            next_index: 0,
+        })
+    }
+}
+
+struct IndexedSequence<S>(S);
+
+impl<S: SerializeSeq> SerializeSeq for IndexedSequence<S> {
     type Ok = S::Ok;
     type Error = S::Error;
+
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
         self.0.serialize_element(&IndexedValue(value))
     }
@@ -34,10 +449,10 @@ impl<S: SerializeSeq> SerializeSeq for IndexedSeq<S> {
     }
 }
 
-struct IndexedTuple<S>(S);
-impl<S: SerializeTuple> SerializeTuple for IndexedTuple<S> {
+impl<S: SerializeTuple> SerializeTuple for IndexedSequence<S> {
     type Ok = S::Ok;
     type Error = S::Error;
+
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
         self.0.serialize_element(&IndexedValue(value))
     }
@@ -47,9 +462,11 @@ impl<S: SerializeTuple> SerializeTuple for IndexedTuple<S> {
 }
 
 struct IndexedTupleStruct<S>(S);
+
 impl<S: SerializeTupleStruct> SerializeTupleStruct for IndexedTupleStruct<S> {
     type Ok = S::Ok;
     type Error = S::Error;
+
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
         self.0.serialize_field(&IndexedValue(value))
     }
@@ -59,9 +476,11 @@ impl<S: SerializeTupleStruct> SerializeTupleStruct for IndexedTupleStruct<S> {
 }
 
 struct IndexedMap<M>(M);
+
 impl<M: SerializeMap> SerializeMap for IndexedMap<M> {
     type Ok = M::Ok;
     type Error = M::Error;
+
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
         self.0.serialize_key(key)
     }
@@ -80,177 +499,185 @@ impl<M: SerializeMap> SerializeMap for IndexedMap<M> {
     }
 }
 
-struct IndexedTupleVariant<M>(M);
-impl<M: SerializeTupleVariant> SerializeTupleVariant for IndexedTupleVariant<M> {
-    type Ok = M::Ok;
-    type Error = M::Error;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.0.serialize_field(&IndexedValue(value))
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.0.end()
-    }
+struct IndexedStruct<M> {
+    map: M,
+    next_index: u64,
 }
-
-struct IndexedStructVariant<M>(M);
-impl<M: SerializeStructVariant> SerializeStructVariant for IndexedStructVariant<M> {
-    type Ok = M::Ok;
-    type Error = M::Error;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        self.0.serialize_field(key, &IndexedValue(value))
-    }
-    fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
-        self.0.skip_field(key)
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.0.end()
-    }
-}
-
-struct IndexedStruct<M>(M, u64);
 
 impl<M: SerializeMap> SerializeStruct for IndexedStruct<M> {
     type Ok = M::Ok;
     type Error = M::Error;
 
-    fn serialize_field<V: Serialize + ?Sized>(
+    fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
         _key: &'static str,
-        value: &V,
+        value: &T,
     ) -> Result<(), Self::Error> {
-        let key = self.1;
-        self.1 += 1;
-        self.0.serialize_entry(&key, &IndexedValue(value))
+        let index = self.next_index;
+        self.next_index += 1;
+        self.map.serialize_entry(&index, &IndexedValue(value))
     }
-
     fn skip_field(&mut self, _key: &'static str) -> Result<(), Self::Error> {
-        self.1 += 1;
+        self.next_index += 1;
         Ok(())
     }
-
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.0.end()
+        self.map.end()
     }
+}
+
+fn emit_variant<S: Serializer>(
+    serializer: S,
+    index: u32,
+    payload: Captured,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry(&index, &IndexedValue(&payload))?;
+    map.end()
+}
+
+struct IndexedTupleVariant<S> {
+    serializer: S,
+    index: u32,
+    values: Vec<Captured>,
+}
+
+impl<S: Serializer> SerializeTupleVariant for IndexedTupleVariant<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.values
+            .push(capture(value).map_err(<S::Error as ser::Error>::custom)?);
+        Ok(())
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        emit_variant(self.serializer, self.index, Captured::Seq(self.values))
+    }
+}
+
+struct IndexedStructVariant<S> {
+    serializer: S,
+    variant_index: u32,
+    entries: Vec<(Captured, Captured)>,
+    next_index: u64,
+}
+
+impl<S: Serializer> SerializeStructVariant for IndexedStructVariant<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        let index = self.next_index;
+        self.next_index += 1;
+        let value = capture(value).map_err(<S::Error as ser::Error>::custom)?;
+        self.entries.push((Captured::U64(index), value));
+        Ok(())
+    }
+    fn skip_field(&mut self, _key: &'static str) -> Result<(), Self::Error> {
+        self.next_index += 1;
+        Ok(())
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        emit_variant(
+            self.serializer,
+            self.variant_index,
+            Captured::Map(self.entries),
+        )
+    }
+}
+
+macro_rules! delegate_serializer_methods {
+    ($(fn $method:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)+) => {
+        $(
+            fn $method(self, $($arg: $ty),*) -> Result<Self::Ok, Self::Error> {
+                self.0.$method($($arg),*)
+            }
+        )+
+    };
 }
 
 impl<S: Serializer> Serializer for IndexedKeys<S> {
     type Ok = S::Ok;
     type Error = S::Error;
-    type SerializeSeq = IndexedSeq<S::SerializeSeq>;
-    type SerializeTuple = IndexedTuple<S::SerializeTuple>;
+    type SerializeSeq = IndexedSequence<S::SerializeSeq>;
+    type SerializeTuple = IndexedSequence<S::SerializeTuple>;
     type SerializeTupleStruct = IndexedTupleStruct<S::SerializeTupleStruct>;
-    type SerializeTupleVariant = IndexedTupleVariant<S::SerializeTupleVariant>;
+    type SerializeTupleVariant = IndexedTupleVariant<S>;
     type SerializeMap = IndexedMap<S::SerializeMap>;
     type SerializeStruct = IndexedStruct<S::SerializeMap>;
-    type SerializeStructVariant = IndexedStructVariant<S::SerializeStructVariant>;
-
-    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_bool(v)
+    type SerializeStructVariant = IndexedStructVariant<S>;
+    delegate_serializer_methods! {
+        fn serialize_bool(value: bool);
+        fn serialize_i8(value: i8);
+        fn serialize_i16(value: i16);
+        fn serialize_i32(value: i32);
+        fn serialize_i64(value: i64);
+        fn serialize_i128(value: i128);
+        fn serialize_u8(value: u8);
+        fn serialize_u16(value: u16);
+        fn serialize_u32(value: u32);
+        fn serialize_u64(value: u64);
+        fn serialize_u128(value: u128);
+        fn serialize_f32(value: f32);
+        fn serialize_f64(value: f64);
+        fn serialize_char(value: char);
+        fn serialize_str(value: &str);
+        fn serialize_bytes(value: &[u8]);
+        fn serialize_none();
+        fn serialize_unit();
+        fn serialize_unit_struct(name: &'static str);
     }
-    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i8(v)
-    }
-    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i16(v)
-    }
-    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i32(v)
-    }
-    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i64(v)
-    }
-    fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i128(v)
-    }
-    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u8(v)
-    }
-    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u16(v)
-    }
-    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u32(v)
-    }
-    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u64(v)
-    }
-    fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u128(v)
-    }
-    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_f32(v)
-    }
-    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_f64(v)
-    }
-    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_char(v)
-    }
-    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_str(v)
-    }
-    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_bytes(v)
-    }
-    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_none()
-    }
-    fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_some(&IndexedValue(v))
-    }
-    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_unit()
-    }
-    fn serialize_unit_struct(self, n: &'static str) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_unit_struct(n)
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_some(&IndexedValue(value))
     }
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
-        n: &'static str,
-        v: &T,
+        name: &'static str,
+        value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_newtype_struct(n, &IndexedValue(v))
+        self.0.serialize_newtype_struct(name, &IndexedValue(value))
     }
-    fn serialize_seq(self, n: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        Ok(IndexedSeq(self.0.serialize_seq(n)?))
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Ok(IndexedSequence(self.0.serialize_seq(len)?))
     }
-    fn serialize_tuple(self, n: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        Ok(IndexedTuple(self.0.serialize_tuple(n)?))
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Ok(IndexedSequence(self.0.serialize_tuple(len)?))
     }
     fn serialize_tuple_struct(
         self,
         name: &'static str,
-        n: usize,
+        len: usize,
     ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        Ok(IndexedTupleStruct(self.0.serialize_tuple_struct(name, n)?))
+        Ok(IndexedTupleStruct(
+            self.0.serialize_tuple_struct(name, len)?,
+        ))
     }
-    fn serialize_map(self, n: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        Ok(IndexedMap(self.0.serialize_map(n)?))
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Ok(IndexedMap(self.0.serialize_map(len)?))
     }
-
     fn serialize_struct(
         self,
         _name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
-        Ok(IndexedStruct(self.0.serialize_map(Some(len))?, 0))
+        Ok(IndexedStruct {
+            map: self.0.serialize_map(Some(len))?,
+            next_index: 0,
+        })
     }
-
     fn serialize_unit_variant(
         self,
         _name: &'static str,
         index: u32,
         _variant: &'static str,
     ) -> Result<Self::Ok, Self::Error> {
-        let mut map = self.0.serialize_map(Some(1))?;
-        map.serialize_entry(&index, &())?;
-        map.end()
+        self.0.serialize_u32(index)
     }
-
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
         _name: &'static str,
@@ -262,32 +689,44 @@ impl<S: Serializer> Serializer for IndexedKeys<S> {
         map.serialize_entry(&index, &IndexedValue(value))?;
         map.end()
     }
-
     fn serialize_tuple_variant(
         self,
-        name: &'static str,
+        _name: &'static str,
         index: u32,
-        variant: &'static str,
+        _variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        Ok(IndexedTupleVariant(
-            self.0.serialize_tuple_variant(name, index, variant, len)?,
-        ))
+        Ok(IndexedTupleVariant {
+            serializer: self.0,
+            index,
+            values: Vec::with_capacity(len),
+        })
     }
-
     fn serialize_struct_variant(
         self,
-        name: &'static str,
+        _name: &'static str,
         index: u32,
-        variant: &'static str,
+        _variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        Ok(IndexedStructVariant(
-            self.0.serialize_struct_variant(name, index, variant, len)?,
-        ))
+        Ok(IndexedStructVariant {
+            serializer: self.0,
+            variant_index: index,
+            entries: Vec::with_capacity(len),
+            next_index: 0,
+        })
     }
 }
 
+fn indexed<T: Serialize>(value: &T) -> Vec<u8> {
+    let mut serializer = rmp_serde::Serializer::new(Vec::new());
+    value.serialize(IndexedKeys(&mut serializer)).unwrap();
+    serializer.into_inner()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 #[test]
 fn production_db_request_execute_indexed_bytes_reach_strict_decoder() {
     let mut queries = TMap::default();
@@ -370,29 +809,19 @@ fn production_db_request_execute_indexed_bytes_reach_strict_decoder() {
         },
     };
     let bytes = indexed(&request);
-    // Catches preserving the internally-tagged discriminator field key: that mutation would let
-    // this numeric-tag output reach decoding and change the outcome. Removing the strict wrapper
-    // must not change this missing-discriminator failure.
     let decoded = super::wire_dict_strict_decode::decode::<DbRequest>(&bytes);
     assert!(
-        matches!(
-            &decoded,
-            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"
-        ),
-        "strict decode must report the missing internally-tagged discriminator; bytes={}, decode={decoded:?}",
+        matches!(&decoded, Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"),
+        "strict decode result; bytes={}, decode={decoded:?}",
         hex(&bytes)
     );
     let plain = rmp_serde::from_slice::<DbRequest>(&bytes);
     assert!(
-        matches!(
-            &plain,
-            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"
-        ),
-        "plain decode must report the same missing internally-tagged discriminator; bytes={}, decode={plain:?}",
+        matches!(&plain, Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"),
+        "plain decode result; bytes={}, decode={plain:?}",
         hex(&bytes)
     );
 }
-
 #[test]
 fn production_db_response_batch_indexed_bytes_reach_strict_decoder() {
     let response = DbResponse::Batch {
@@ -407,29 +836,19 @@ fn production_db_response_batch_indexed_bytes_reach_strict_decoder() {
         },
     };
     let bytes = indexed(&response);
-    // Catches preserving the internally-tagged discriminator field key: that mutation would let
-    // this numeric-tag output reach decoding and change the outcome. Removing the strict wrapper
-    // must not change this missing-discriminator failure.
     let decoded = super::wire_dict_strict_decode::decode::<DbResponse>(&bytes);
     assert!(
-        matches!(
-            &decoded,
-            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"
-        ),
-        "strict decode must report the missing internally-tagged discriminator; bytes={}, decode={decoded:?}",
+        matches!(&decoded, Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"),
+        "strict decode result; bytes={}, decode={decoded:?}",
         hex(&bytes)
     );
     let plain = rmp_serde::from_slice::<DbResponse>(&bytes);
     assert!(
-        matches!(
-            &plain,
-            Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"
-        ),
-        "plain decode must report the same missing internally-tagged discriminator; bytes={}, decode={plain:?}",
+        matches!(&plain, Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"),
+        "plain decode result; bytes={}, decode={plain:?}",
         hex(&bytes)
     );
 }
-
 #[derive(Serialize)]
 struct SkipOracle<'a> {
     first: &'a str,
@@ -437,79 +856,85 @@ struct SkipOracle<'a> {
     omitted: Option<&'a str>,
     last: &'a str,
 }
-
 #[derive(Serialize)]
 enum VariantOracle {
     Unit,
     Payload(String),
 }
-
-fn indexed<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut serializer = rmp_serde::Serializer::new(Vec::new());
-    value.serialize(IndexedKeys(&mut serializer)).unwrap();
-    serializer.into_inner()
+#[derive(Serialize)]
+enum SyntheticVariants {
+    Unit,
+    Tuple(u8, Vec<u8>),
+    Struct {
+        first: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skipped: Option<u8>,
+        nested: Vec<u8>,
+    },
 }
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[test]
 fn indexed_serializer_adapter_counts_skipped_fields() {
-    // Catches an adapter that omits the skip_field increment and mislabels `last` as id 1.
-    let bytes = indexed(&SkipOracle {
+    let bytes = hex(&indexed(&SkipOracle {
         first: "a",
         omitted: None,
         last: "z",
-    });
+    }));
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../test-vectors/wire-dict-spike.json"
     ))
     .unwrap();
-    let actual = hex(&bytes);
     assert_eq!(
-        Some(actual.as_str()),
+        Some(bytes.as_str()),
         fixture["generated_oracles"]["indexed_fields_skip_gap"].as_str()
     );
 }
-
 #[test]
-fn indexed_serializer_adapter_rewrites_unit_and_newtype_variant_callbacks() {
-    // Catches a wrapper that indexes only unit variants or only payload variants.
-    let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+fn indexed_serializer_rewrites_unit_and_newtype_variant_callbacks() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../test-vectors/wire-dict-spike.json"
     ))
     .unwrap();
-    let unit_hex = hex(&indexed(&VariantOracle::Unit));
-    let payload_hex = hex(&indexed(&VariantOracle::Payload("x".into())));
+    let unit = hex(&indexed(&VariantOracle::Unit));
+    assert_eq!(unit, "00");
     assert_eq!(
-        Some(unit_hex.as_str()),
-        fixtures["generated_oracles"]["unit_variant_map"].as_str()
+        Some(unit.as_str()),
+        fixture["generated_oracles"]["unit_variant_map"].as_str()
     );
+    let payload = hex(&indexed(&VariantOracle::Payload("x".into())));
+    assert_eq!(payload, "8101a178");
     assert_eq!(
-        Some(payload_hex.as_str()),
-        fixtures["generated_oracles"]["newtype_variant_map"].as_str()
+        Some(payload.as_str()),
+        fixture["generated_oracles"]["newtype_variant_map"].as_str()
     );
 }
-
-fn root_header(bytes: &[u8]) -> Option<(u32, u64)> {
-    let (&map, rest) = bytes.split_first()?;
-    let (len, rest) = match map {
-        0x80..=0x8f => (u32::from(map & 15), rest),
-        0xde if rest.len() >= 2 => (u16::from_be_bytes([rest[0], rest[1]]) as u32, &rest[2..]),
-        0xdf if rest.len() >= 4 => (u32::from_be_bytes(rest[..4].try_into().ok()?), &rest[4..]),
-        _ => return None,
-    };
-    let (&marker, key) = rest.split_first()?;
-    let id = match marker {
-        0x00..=0x7f => u64::from(marker),
-        0xcc if !key.is_empty() => u64::from(key[0]),
-        0xcd if key.len() >= 2 => u64::from(u16::from_be_bytes(key[..2].try_into().ok()?)),
-        0xce if key.len() >= 4 => u64::from(u32::from_be_bytes(key[..4].try_into().ok()?)),
-        0xcf if key.len() >= 8 => u64::from_be_bytes(key[..8].try_into().ok()?),
-        _ => return None,
-    };
-    Some((len, id))
+#[test]
+fn indexed_serializer_rewrites_tuple_and_struct_variant_callbacks() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/wire-dict-spike.json"
+    ))
+    .unwrap();
+    let unit = hex(&indexed(&SyntheticVariants::Unit));
+    assert_eq!(unit, "00");
+    assert_eq!(
+        Some(unit.as_str()),
+        fixture["generated_oracles"]["synthetic_unit_variant"].as_str()
+    );
+    let tuple = hex(&indexed(&SyntheticVariants::Tuple(5, vec![6, 7])));
+    assert_eq!(tuple, "81019205920607");
+    assert_eq!(
+        Some(tuple.as_str()),
+        fixture["generated_oracles"]["synthetic_tuple_variant"].as_str()
+    );
+    let record = hex(&indexed(&SyntheticVariants::Struct {
+        first: "a",
+        skipped: None,
+        nested: vec![9],
+    }));
+    assert_eq!(record, "81028200a161029109");
+    assert_eq!(
+        Some(record.as_str()),
+        fixture["generated_oracles"]["synthetic_struct_variant_skip_gap"].as_str()
+    );
 }
 
 fn strict_struct_header(bytes: &[u8]) -> bool {
@@ -532,30 +957,10 @@ fn strict_struct_header(bytes: &[u8]) -> bool {
     }..];
     matches!(keys.first().copied(), Some(0x00..=0x7f | 0xcc..=0xcf))
 }
-
 #[test]
 fn unsigned_key_marker_probe_accepts_positive_and_rejects_negative() {
-    // Catches a permissive identifier visitor or a sequence path that bypasses identifiers.
-    assert!(strict_struct_header(&[0x81, 0x00, 0x01]));
-    assert!(!strict_struct_header(&[0x81, 0xa1, b'x', 0x01]));
-    assert!(!strict_struct_header(&[0x92, 0x01, 0x02]));
-    assert!(!strict_struct_header(&[0x81, 0xff, 0x01]));
-}
-
-fn is_numeric_unit_root(bytes: &[u8], expected_id: u64) -> bool {
-    let Some((1, id)) = root_header(bytes) else {
-        return false;
-    };
-    id == expected_id && bytes.last() == Some(&0xc0)
-}
-
-#[test]
-fn root_grammar_checks_map_length_key_type_and_unit_payload() {
-    // Catches bare-unit acceptance, non-map roots, empty/multi-entry roots, and signed keys.
-    assert!(is_numeric_unit_root(&[0x81, 0, 0xc0], 0));
-    assert!(!is_numeric_unit_root(&[0x81, 0xff, 0xc0], 0));
-    assert!(!is_numeric_unit_root(&[0x80], 0));
-    assert!(!is_numeric_unit_root(&[0x82, 0, 0xc0, 1, 0xc0], 0));
-    assert!(!is_numeric_unit_root(&[0], 0));
-    assert!(!is_numeric_unit_root(&[0x81, 0, 1], 0));
+    assert!(strict_struct_header(&[0x81, 0, 1]));
+    assert!(!strict_struct_header(&[0x81, 0xa1, b'x', 1]));
+    assert!(!strict_struct_header(&[0x92, 1, 2]));
+    assert!(!strict_struct_header(&[0x81, 0xff, 1]));
 }

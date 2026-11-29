@@ -403,7 +403,7 @@ fn option_and_newtype_record_decoding_keep_strict_wrapper_recursive() {
 fn struct_sequence_is_rejected_but_map_roundtrip_is_meaningful() {
     // Catches a mutation that routes struct decoding through positional sequences.
     let bytes = one_field_map(0, 9);
-    assert_fixture("numeric_struct_map", &bytes);
+    assert_fixture("numeric_struct_map_value_9", &bytes);
     assert_eq!(decode::<Record>(&bytes).unwrap(), Record { value: 9 });
     let sequence = rmp_serde::to_vec(&(9u8,)).unwrap();
     assert_fixture("positional_struct_negative", &sequence);
