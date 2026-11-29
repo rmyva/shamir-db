@@ -11,7 +11,7 @@ pub const MAX_FILTER_DEPTH: usize = 64;
 
 /// A complete filter expression (WHERE/HAVING)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "op", rename_all = "snake_case")]
 pub enum Filter {
     // Comparison operators
     Eq {
@@ -200,6 +200,33 @@ pub enum Filter {
         cmp: String,
         value: FilterValue,
     },
+}
+
+impl Serialize for Filter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if crate::wire::codec::mode::is_wire_mode() {
+            let value =
+                crate::read::filter::filter_wire::WireFilter::from_filter(self).map_err(|_| {
+                    serde::ser::Error::custom("Filter variant not converted in wire spike")
+                })?;
+            value.serialize(crate::wire::codec::IndexedKeys(serializer))
+        } else {
+            Filter::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Filter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::wire::codec::mode::is_wire_mode() {
+            let value = crate::read::filter::filter_wire::WireFilter::deserialize(deserializer)?;
+            value
+                .into_filter()
+                .map_err(|_| serde::de::Error::custom("Filter variant not converted in wire spike"))
+        } else {
+            Filter::deserialize(deserializer)
+        }
+    }
 }
 
 /// Comparison operator for [`Filter::ValueCompare`] — a value-vs-value

@@ -57,7 +57,7 @@ fn default_query_version() -> u32 {
 /// field — so the derived `Debug` here is safe for logging on every
 /// variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)] // dispatch enum: rarely on the stack; mirrors BatchOp::Read(ReadQuery)
 pub enum DbRequest {
     /// Health check — no DB lookup, no version negotiation.
@@ -383,6 +383,26 @@ pub enum DbRequest {
         #[serde(with = "record_id_wire")]
         key: RecordId,
     },
+}
+
+impl Serialize for DbRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if crate::wire::codec::mode::is_wire_mode() {
+            crate::wire::codec::wire_db_request::serialize(self, serializer)
+        } else {
+            DbRequest::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DbRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::wire::codec::mode::is_wire_mode() {
+            crate::wire::codec::wire_db_request::deserialize(deserializer)
+        } else {
+            DbRequest::deserialize(deserializer)
+        }
+    }
 }
 
 /// Fixed 16-byte msgpack `bin` codec for [`RecordId`] on the wire.

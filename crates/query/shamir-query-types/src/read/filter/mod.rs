@@ -5,6 +5,7 @@ pub mod cond;
 pub mod filter_enum;
 pub mod filter_expr;
 pub mod filter_value;
+pub mod filter_wire;
 pub mod fn_call;
 
 #[cfg(test)]
