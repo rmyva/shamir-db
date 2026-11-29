@@ -14,7 +14,6 @@ import {
   TRANSPORT_KIND_UNIX,
   BINDING_MODE_TLS_NO_EXPORT,
   BINDING_MODE_NONE,
-  SUPPORTED_VERSION,
 } from '../../scram.js';
 import { browserWsBinding, ipcBinding, tcpPlainBinding } from '../binding.js';
 
@@ -131,7 +130,7 @@ describe('runHandshake auth_init per binding profile', () => {
     expect(init.binding_mode).toBe(BINDING_MODE_TLS_NO_EXPORT);
     expect(init.binding_mode).toBe(0x02);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 
@@ -142,7 +141,7 @@ describe('runHandshake auth_init per binding profile', () => {
     expect(init.binding_mode).toBe(BINDING_MODE_NONE);
     expect(init.binding_mode).toBe(0x00);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 
@@ -153,7 +152,7 @@ describe('runHandshake auth_init per binding profile', () => {
     expect(init.binding_mode).toBe(BINDING_MODE_NONE);
     expect(init.binding_mode).toBe(0x00);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 
@@ -170,7 +169,7 @@ describe('runHandshake auth_init per binding profile', () => {
     );
     expect(init.binding_mode).toBe(0);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 });

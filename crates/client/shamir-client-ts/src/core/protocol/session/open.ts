@@ -154,12 +154,8 @@ export function verifyAuthOkIdentity(
   if (sessionId.length !== 32) {
     throw new Error('auth_ok.session_id must be 32 bytes');
   }
-  // (2) Pin check — mismatch is fatal.
-  const receivedPin = platform.sha256(serverPubKey);
-  if (
-    inputs.trustedPin !== undefined &&
-    !platform.timingSafeEqual(inputs.trustedPin, receivedPin)
-  ) {
+  const serverPin = platform.sha256(serverPubKey);
+  if (inputs.trustedPin !== undefined && !platform.timingSafeEqual(inputs.trustedPin, serverPin)) {
     throw new ServerIdentityChangedError('pin_mismatch');
   }
   // (3) Ed25519 strict verify of identity_sig.
@@ -188,7 +184,7 @@ export function verifyAuthOkIdentity(
     throw new ServerIdentityChangedError('identity_sig_invalid');
   }
   // (4) First contact (TOFU): all checks passed — offer the pin.
-  return receivedPin;
+  return serverPin;
 }
 
 /**
@@ -215,7 +211,7 @@ export async function openSession(
       resumptionExpiresAtNs,
       serverQueryVersion,
       authMessage,
-    } = await runHandshake(platform, framer, username, password, link.binding);
+    } = await runHandshake(platform, framer, username, password, link.binding, undefined, policy.trustedPin);
     const trustedPin = verifyAuthOkIdentity(platform, {
       serverPubKey,
       identitySig,

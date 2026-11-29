@@ -17,7 +17,6 @@ import {
   ARGON2_VERSION_13,
   TRANSPORT_KIND_WS,
   BINDING_MODE_TLS_NO_EXPORT,
-  SUPPORTED_VERSION,
   type KdfParams,
   type AuthMessageChallenge,
 } from '../scram.js';
@@ -69,6 +68,7 @@ const CHALLENGE: AuthMessageChallenge = {
   serverNonce: FIXED_SERVER_NONCE,
   salt: FIXED_SALT,
   kdf: KDF,
+  supportedVersion: 1,
 };
 
 // ─── tests ────────────────────────────────────────────────────────────────────
@@ -111,7 +111,7 @@ describe('buildAuthMessage', () => {
     expect(msg[base]).toBe(ARGON2_VERSION_13);
     expect(msg[base + 1]).toBe(TRANSPORT_KIND_WS);
     expect(msg[base + 2]).toBe(BINDING_MODE_TLS_NO_EXPORT);
-    expect(msg[base + 3 + 32]).toBe(SUPPORTED_VERSION);
+    expect(msg[base + 3 + 32]).toBe(1);
   });
 
   it('throws if clientNonce is not 32 bytes', () => {

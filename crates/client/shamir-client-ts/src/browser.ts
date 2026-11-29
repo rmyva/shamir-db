@@ -75,6 +75,8 @@ export {
   ShamirDbError,
   ShamirTimeoutError,
   ServerIdentityChangedError,
+  ChallengeLayoutError,
+  HandshakeVersionMismatchError,
   isRetryableCode,
   isVersionConflict,
   RETRYABLE_ERROR_CODES,

@@ -13,6 +13,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import type { Socket, Platform, Argon2Params } from '../../support/platform.js';
 import { encode, decode } from '../../protocol/framing.js';
+import { serverChallenge } from '../../support/__tests__/challenge-fixtures.js';
 import { ShamirClient } from '../client.js';
 import type { ConnectLocalOptions } from '../../types/index.js';
 import { ARGON2_VERSION_13, TRANSPORT_KIND_UNIX, BINDING_MODE_NONE } from '../../protocol/scram.js';
@@ -148,8 +149,43 @@ const KDF = { memoryKb: 65536, time: 3, parallelism: 1, argon2Version: ARGON2_VE
 const USERNAME = 'admin';
 const PASSWORD = 'correct horse battery staple';
 
-function challengeFrame(): Uint8Array {
-  return encode([SALT, KDF.memoryKb, KDF.time, KDF.parallelism, KDF.argon2Version, SERVER_NONCE]);
+function challengeFrame(clientNonce: Uint8Array): Uint8Array {
+  const u32be = (n: number): Uint8Array => Uint8Array.of(
+    (n >>> 24) & 0xff,
+    (n >>> 16) & 0xff,
+    (n >>> 8) & 0xff,
+    n & 0xff,
+  );
+  // Independently construct the v2 challenge-signature input required by
+  // runHandshake; IPC uses UNIX/none binding and an all-zero exporter.
+  const challengeInput = [
+    new TextEncoder().encode('SHAMIR-CHALLENGE-ID-v1'),
+    sha256(SERVER_PUB),
+    clientNonce,
+    SERVER_NONCE,
+    SALT,
+    u32be(KDF.memoryKb),
+    u32be(KDF.time),
+    u32be(KDF.parallelism),
+    Uint8Array.of(KDF.argon2Version),
+    Uint8Array.of(0x03, 0x00),
+    new Uint8Array(32),
+  ];
+  const input = new Uint8Array(challengeInput.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of challengeInput) {
+    input.set(part, offset);
+    offset += part.length;
+  }
+  return encode(serverChallenge(2, {
+    salt: SALT,
+    memoryKb: KDF.memoryKb,
+    time: KDF.time,
+    parallelism: KDF.parallelism,
+    serverNonce: SERVER_NONCE,
+    serverPubKey: SERVER_PUB,
+    challengeSig: ed.sign(input, SERVER_PRIV),
+  }));
 }
 
 /** Builds a fake `Platform` whose `openIpcSocket` resolves to `socket`. */
@@ -187,6 +223,7 @@ function computeServerSignature(platform: Platform, clientNonce: Uint8Array): Ui
     kdf: KDF,
     transportKind: TRANSPORT_KIND_UNIX,
     bindingMode: BINDING_MODE_NONE,
+    supportedVersion: 2,
   });
   const syncArgon = platform.argon2id as unknown as (
     pw: Uint8Array,
@@ -251,6 +288,7 @@ describe('ShamirClient.connectLocal', () => {
           kdf: KDF,
           transportKind: TRANSPORT_KIND_UNIX,
           bindingMode: BINDING_MODE_NONE,
+          supportedVersion: 2,
         }),
         sessionId,
         expiresAtNs,
@@ -258,7 +296,7 @@ describe('ShamirClient.connectLocal', () => {
       SERVER_PRIV,
     );
 
-    socket.pushFrame(challengeFrame());
+    socket.pushFrame(challengeFrame(clientNonce));
     socket.pushFrame(
       encode([serverSig, serverPubKey, identitySig, sessionId, expiresAtNs]),
     );

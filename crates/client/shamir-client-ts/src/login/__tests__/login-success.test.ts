@@ -8,10 +8,16 @@ import { once } from 'node:events';
 import { inspect } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { buildLoginTranscript, encodeScope, freezeScope, type Challenge } from '../protocol.js';
+import { serverChallenge } from '../../core/support/__tests__/challenge-fixtures.js';
 import { nodeLoginCrypto } from '../node/node-crypto.js';
 import { login } from '../../index.js';
 import { ApiToken } from '../../entry/api-token.js';
 import { decode as decodeWire, encode as encodeWire } from '@msgpack/msgpack';
+import * as ed from '@noble/ed25519';
+import { sha512 } from '@noble/hashes/sha512';
+if (ed.etc.sha512Sync === undefined) {
+  ed.etc.sha512Sync = (...m) => sha512(ed.etc.concatBytes(...m));
+}
 type Fields = Record<string, unknown>;
 function encodeMessage(value: unknown): Uint8Array { return encodeWire(value, { useBigInt64: true }); }
 function decodeRecord(buffer: Uint8Array): Fields {
@@ -139,6 +145,73 @@ const fromHex = (hex: string): Uint8Array => new Uint8Array(Buffer.from(hex, 'he
 const toHex = (value: Uint8Array): string => Buffer.from(value).toString('hex');
 
 describe('published server login vectors', () => {
+  it('uses one v2 challenge fixture shape', () => {
+    const vector = loadVector<{
+      inputs: {
+        client_nonce_hex: string;
+        server_nonce_hex: string;
+        salt_hex: string;
+        memory_kb: number;
+        time: number;
+        parallelism: number;
+        argon2_version: number;
+        transport_kind: number;
+        binding_mode: number;
+        tls_exporter_hex: string;
+      };
+      expected: {
+        server_pub_key_hex: string;
+        server_pub_key_sha256_hex: string;
+        challenge_identity_input_hex: string;
+        challenge_sig_hex: string;
+      };
+    }>('challenge_identity_v2.json');
+    const salt = fromHex(vector.inputs.salt_hex);
+    const serverNonce = fromHex(vector.inputs.server_nonce_hex);
+    const serverPubKey = fromHex(vector.expected.server_pub_key_hex);
+    const challengeSig = fromHex(vector.expected.challenge_sig_hex);
+    const challengeIdentityInput = Buffer.concat([
+      Buffer.from('SHAMIR-CHALLENGE-ID-v1', 'ascii'),
+      sha256(serverPubKey),
+      fromHex(vector.inputs.client_nonce_hex),
+      serverNonce,
+      salt,
+      u32(vector.inputs.memory_kb),
+      u32(vector.inputs.time),
+      u32(vector.inputs.parallelism),
+      Buffer.from([vector.inputs.argon2_version, vector.inputs.transport_kind, vector.inputs.binding_mode]),
+      fromHex(vector.inputs.tls_exporter_hex),
+    ]);
+    expect(toHex(sha256(serverPubKey))).toBe(vector.expected.server_pub_key_sha256_hex);
+    expect(toHex(challengeIdentityInput)).toBe(vector.expected.challenge_identity_input_hex);
+    // The signature is checked independently of the fixture helper: pure Ed25519 over the input.
+    expect(ed.verify(challengeSig, challengeIdentityInput, serverPubKey)).toBe(true);
+    const challengeRotation = new Uint8Array(0);
+    const expected = [
+      salt,
+      vector.inputs.memory_kb,
+      vector.inputs.time,
+      vector.inputs.parallelism,
+      vector.inputs.argon2_version,
+      serverNonce,
+      serverPubKey,
+      challengeSig,
+      challengeRotation,
+    ];
+    const fixture = serverChallenge(2, {
+      salt,
+      memoryKb: vector.inputs.memory_kb,
+      time: vector.inputs.time,
+      parallelism: vector.inputs.parallelism,
+      argon2Version: vector.inputs.argon2_version,
+      serverNonce,
+      serverPubKey,
+      challengeSig,
+      challengeRotation,
+    });
+    expect(fixture).toEqual(expected);
+  });
+
   it('reproduces all published HTTP transcript bytes using production builders', () => {
     type TranscriptInput = {
       protocol_version: number; binding_mode: number; security: number; listener_id_hex: string;

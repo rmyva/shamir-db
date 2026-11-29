@@ -156,6 +156,25 @@ export class ShamirTimeoutError extends Error {
   }
 }
 
+/** The server closed before the challenge; the handshake version may not match. */
+export class HandshakeVersionMismatchError extends Error {
+  readonly code = 'handshake_version_mismatch';
+  constructor() {
+    super('server closed before challenge; handshake version may not match');
+    this.name = 'HandshakeVersionMismatchError';
+    Object.setPrototypeOf(this, HandshakeVersionMismatchError.prototype);
+  }
+}
+
+export class ChallengeLayoutError extends Error {
+  readonly code = 'challenge_layout';
+  constructor(detail: string) {
+    super(`invalid challenge layout: ${detail}`);
+    this.name = 'ChallengeLayoutError';
+    Object.setPrototypeOf(this, ChallengeLayoutError.prototype);
+  }
+}
+
 /**
  * The server's Ed25519 identity did not match what the client pinned, or the
  * server's `identity_sig` did not verify. Mirrors the Rust reference's
@@ -169,20 +188,13 @@ export class ShamirTimeoutError extends Error {
 export class ServerIdentityChangedError extends Error {
   readonly code = 'server_identity_changed';
   readonly retryable = false;
-  /**
-   * `"pin_mismatch"`: SHA256(server_pub_key) != trustedPin.
-   * `"identity_sig_invalid"`: the Ed25519 signature over the handshake
-   * identity input did not verify with the server's public key.
-   */
   readonly reason: 'pin_mismatch' | 'identity_sig_invalid';
 
   constructor(reason: 'pin_mismatch' | 'identity_sig_invalid', detail?: string) {
-    super(
-      `server identity changed (${reason})${detail === undefined ? '' : `: ${detail}`}`,
-    );
+    super(`server identity changed (${reason})${detail === undefined ? '' : `: ${detail}`}`);
     this.name = 'ServerIdentityChangedError';
     this.reason = reason;
-    // Restore prototype chain (TS target < ES2015 interop safety).
     Object.setPrototypeOf(this, ServerIdentityChangedError.prototype);
   }
 }
+

@@ -71,6 +71,13 @@ describe('TlsFrameSocket', () => {
     expect(closes).toEqual([undefined]);
   });
 
+  it('treats bytes after the close marker as a receive error', () => {
+    const { fake, closes } = setup();
+    fake.emit('data', Buffer.concat([Buffer.alloc(4), Buffer.from([1])]));
+    expect(closes[0]).toBeInstanceOf(Error);
+    expect(fake.destroy).toHaveBeenCalledTimes(1);
+  });
+
   it('reports close once', () => {
     const { fake, closes } = setup();
     fake.emit('error', new Error('boom'));
