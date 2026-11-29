@@ -19,12 +19,12 @@
       "adapter_effect": "IndexedStruct replaces the first field key with numeric key 0"
     },
     "db_request_execute_nested_filter_create_table_index": {
-      "encoded_hex": null,
-      "status": "probe authored; no runtime bytes or decode outcome established"
+      "encoded_hex": "8400a765786563757465010402a3617070038600c002c20783a47265616484a466726f6da66576656e7473a673656c6563748200918100a3616c6c01c2a577686572658300a265710191a673746174757302a6616374697665ad72657475726e5f726573756c74c3a57461626c6584ac6372656174655f7461626c65a66576656e7473a47265706fa46d61696ead69665f6e6f745f657869737473c3ad72657475726e5f726573756c74c3a5696e64657887ac6372656174655f696e646578b16964785f6576656e74735f737461747573a57461626c65a66576656e7473a66669656c64739191a6737461747573a6756e69717565c3a6736f72746564c2a47265706fa46d61696ead72657475726e5f726573756c74c308c30a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400c00",
+      "status": "exact test-only indexed-adapter bytes; decode errors are asserted below"
     },
     "db_response_batch_minimal": {
-      "encoded_hex": null,
-      "status": "probe authored; no runtime bytes or decode outcome established"
+      "encoded_hex": "8200a56261746368018400c0018002900400",
+      "status": "exact test-only indexed-adapter bytes; decode errors are asserted below"
     }
   },
   "strict_decode_oracles": {

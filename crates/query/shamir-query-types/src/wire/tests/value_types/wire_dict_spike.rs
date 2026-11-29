@@ -718,7 +718,7 @@ impl<S: Serializer> Serializer for IndexedKeys<S> {
     }
 }
 
-fn indexed<T: Serialize>(value: &T) -> Vec<u8> {
+pub(super) fn indexed<T: Serialize>(value: &T) -> Vec<u8> {
     let mut serializer = rmp_serde::Serializer::new(Vec::new());
     value.serialize(IndexedKeys(&mut serializer)).unwrap();
     serializer.into_inner()
@@ -809,6 +809,17 @@ fn production_db_request_execute_indexed_bytes_reach_strict_decoder() {
         },
     };
     let bytes = indexed(&request);
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/wire-dict-spike.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        hex(&bytes),
+        fixture["production_dto_probes"]["db_request_execute_nested_filter_create_table_index"]
+            ["encoded_hex"]
+            .as_str()
+            .unwrap()
+    );
     let decoded = super::wire_dict_strict_decode::decode::<DbRequest>(&bytes);
     assert!(
         matches!(&decoded, Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `op`"),
@@ -836,6 +847,16 @@ fn production_db_response_batch_indexed_bytes_reach_strict_decoder() {
         },
     };
     let bytes = indexed(&response);
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/wire-dict-spike.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        hex(&bytes),
+        fixture["production_dto_probes"]["db_response_batch_minimal"]["encoded_hex"]
+            .as_str()
+            .unwrap()
+    );
     let decoded = super::wire_dict_strict_decode::decode::<DbResponse>(&bytes);
     assert!(
         matches!(&decoded, Err(rmp_serde::decode::Error::Syntax(message)) if message == "missing field `kind`"),
