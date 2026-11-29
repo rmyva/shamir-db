@@ -49,7 +49,7 @@ struct AuthOkWire {
 
 #[test]
 fn auth_ok_continuity_precedes_recovery_decode() {
-    let bytes = rmp_serde::to_vec_named(&AuthOkWire {
+    let bytes = rmp_serde::to_vec(&AuthOkWire {
         server_signature: vec![1; 64],
         server_pub_key: vec![2; 32],
         identity_sig: vec![3; 64],

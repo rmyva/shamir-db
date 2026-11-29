@@ -326,11 +326,11 @@ fn shell_transport_tcp_ping_and_catalogue() {
     assert_profile_clean(&fixture, &path);
     seed_catalogue(&fixture);
     run_catalogue_matrix(&fixture);
-    // The explicit `connect` command completes SCRAM v2 with the captured pin.
     let run = run_shell_ok(&fixture, &["connect"]);
     assert_no_leak(&fixture, &run);
-    expect_result(&parse_one_record(&run), "connect", None);
-    assert_eq!(parse_one_record(&run).pointer("/data/connected"), Some(&Value::Bool(true)));
+    let record = parse_one_record(&run);
+    expect_result(&record, "connect", None);
+    assert_eq!(record.pointer("/data/connected"), Some(&Value::Bool(true)));
 }
 
 /// The IPC transport profile: the same matrix over the local IPC endpoint (SCRAM + pin, no TLS — §3.2 T4).

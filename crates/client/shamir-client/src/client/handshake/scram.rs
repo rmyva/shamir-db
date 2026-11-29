@@ -278,7 +278,7 @@ where
             None
         } else {
             Some(
-                ChallengeRotationWire::decode_bin(&ch_wire.challenge_rotation)
+                ChallengeRotationWire::decode(&ch_wire.challenge_rotation)
                     .map_err(|error| ClientError::handshake_with(error.to_string(), error))?
                     .into_payload()
                     .map_err(|error| ClientError::handshake_with(error.to_string(), error))?,
