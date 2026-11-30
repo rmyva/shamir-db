@@ -262,7 +262,7 @@ fn helper_rotation_payload_verifies_during_overlap() {
         transport_kind: TransportKind::Tcp,
         binding_mode: BindingMode::TlsNoExport,
         tls_exporter_or_zeros: &[0; 32],
-        supported_version: ProtocolVersion::V1,
+        supported_version: ProtocolVersion(2),
     })
     .expect("build handshake auth message");
     let identity_input = build_identity_input(
@@ -337,7 +337,7 @@ fn fixture(
             user: NormalizedUsername::from_raw("hints-test").expect("username"),
             client_nonce: [12; 32],
             binding_mode: shamir_connect::common::types::BindingMode::TlsNoExport,
-            version: shamir_connect::common::types::ProtocolVersion::V1.as_u8(),
+            version: shamir_connect::common::types::ProtocolVersion(2).as_u8(),
         },
         [0; 32],
         current_kdf,

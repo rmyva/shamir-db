@@ -6,7 +6,7 @@
 //! `accept_loop_ipc`) and `shamir-transport-ipc`'s `IpcListener`. Boots a
 //! server with a SINGLE `kind: unix` listener, connects with a bare
 //! `UnixStream` (Unix) / Named Pipe client (Windows) — no TLS at all —
-//! runs the full SCRAM-Argon2id handshake with `transport_kind = 0x03`,
+//! runs a full v2 SCRAM-Argon2id handshake with `transport_kind = 0x03`,
 //! `binding_mode = 0x00` / zeroed channel binding, and executes one batch
 //! against the database. Mirrors `plain_tcp_e2e.rs`.
 
@@ -17,13 +17,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tokio::io::split;
+use tokio::io::{split, AsyncReadExt};
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::crypto::sha256;
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -54,18 +53,6 @@ struct WireAuthInit {
     client_nonce: Vec<u8>,
     binding_mode: u8,
     version: u8,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,10 +125,37 @@ async fn ipc_accept_loop_scram_batch() {
         .expect("the single unix listener must be bound")
         .to_string();
 
+    // The legacy raw-v1 hello is refused before any application frame is sent.
+    let mut raw_reader = connect_ipc(&server_addr).await;
+    let raw_v1_hello = WireAuthInit {
+        user: "admin".to_owned(),
+        client_nonce: vec![0x51; 32],
+        binding_mode: BindingMode::None.as_u8(),
+        version: 1,
+    };
+    let mut raw_refused_bytes = Vec::new();
+    {
+        let (mut raw_r, mut raw_w) = split(&mut raw_reader);
+        write_frame(&mut raw_w, &rmp_serde::to_vec(&raw_v1_hello).unwrap())
+            .await
+            .expect("send raw v1 hello");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            raw_r.read_to_end(&mut raw_refused_bytes),
+        )
+        .await
+        .expect("server closes raw v1 connection")
+        .expect("read raw v1 refusal");
+    }
+    assert!(
+        raw_refused_bytes.is_empty(),
+        "raw v1 refusal must be EOF with no application frame or bytes"
+    );
+
+    let username = NormalizedUsername::from_raw("admin").expect("username");
     // -----------------------------------------------------------------
     // Client side: bare IPC connection, no TLS handshake at all.
     // -----------------------------------------------------------------
-    let username = NormalizedUsername::from_raw("admin").expect("username");
     let stream = connect_ipc(&server_addr).await;
     let (mut r, mut w) = split(stream);
 
@@ -156,7 +170,7 @@ async fn ipc_accept_loop_scram_batch() {
         .build()
         .expect("handshake builder");
 
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -170,25 +184,11 @@ async fn ipc_accept_loop_scram_batch() {
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = common::decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.clone();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
 
     let proof_wire = WireClientProof {

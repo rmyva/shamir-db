@@ -32,11 +32,10 @@ use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::crypto::sha256;
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, FrameError, MAX_FRAME_SIZE_DEFAULT};
@@ -62,18 +61,6 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
@@ -90,9 +77,8 @@ struct WireAuthOk {
     #[serde(with = "serde_bytes")]
     session_id: Vec<u8>,
     expires_at_ns: u64,
-    /// Resumption ticket — present iff the server issued one. v1 server
-    /// always issues; an empty `Vec` here means the issuance failed
-    /// (warned in server logs) and the client must re-auth from scratch.
+    /// Resumption ticket — present iff issued. An empty `Vec` means issuance
+    /// failed (warned in server logs) and the client must re-auth from scratch.
     #[serde(default, with = "serde_bytes")]
     resumption_ticket: Vec<u8>,
     #[serde(default)]
@@ -266,7 +252,7 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     // Step 1 — auth_init. First-time client: TOFU mode (no pin yet,
     // `accept_new_host(true)`). The `process_auth_ok` callback delivers
     // the real Ed25519 pub-key hash, which we capture for assertion.
-    // Full SCRAM v1 path retained for the batch-pipeline MVP.
+    // Full SCRAM v2 path preserves the batch-pipeline MVP.
     let hs = HandshakeBuilder::new(
         username.clone(),
         TransportKind::Tcp,
@@ -277,8 +263,8 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     .build()
     .expect("handshake builder");
 
-    let init = hs.auth_init();
-    assert_eq!(init.version, 1, "MVP batch pipeline intentionally uses v1");
+    let init = hs.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, 2, "MVP batch pipeline uses v2");
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -293,26 +279,12 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = common::decode_signed_challenge(&ch_bytes, &hs);
 
     // Step 3 — derive proof.
     let mut password_buf = password.clone();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
 
     // Step 4 — send proof.

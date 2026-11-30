@@ -2,10 +2,9 @@ use super::super::http_rest::common::{Harness, ADMIN_PASSWORD};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_query_builder::{batch::Batch, ddl};
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
@@ -130,17 +129,6 @@ pub(super) async fn assert_token_sid_rejected_over_scram(harness: &Harness, toke
         binding_mode: u8,
         version: u8,
     }
-    #[derive(Deserialize)]
-    struct Challenge {
-        #[serde(with = "serde_bytes")]
-        salt: Vec<u8>,
-        memory_kb: u32,
-        time: u32,
-        parallelism: u32,
-        argon2_version: u8,
-        #[serde(with = "serde_bytes")]
-        server_nonce: Vec<u8>,
-    }
     #[derive(Serialize)]
     struct ClientProof {
         #[serde(with = "serde_bytes")]
@@ -206,7 +194,7 @@ pub(super) async fn assert_token_sid_rejected_over_scram(harness: &Harness, toke
         .build()
         .expect("handshake builder");
     let (mut r, mut w) = tokio::io::split(tls);
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init = AuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -222,24 +210,10 @@ pub(super) async fn assert_token_sid_rejected_over_scram(harness: &Harness, toke
         .await
         .expect("challenge timeout")
         .expect("read challenge");
-    let challenge: Challenge = rmp_serde::from_slice(&bytes).expect("decode challenge");
-    let mut salt = [0; 16];
-    salt.copy_from_slice(&challenge.salt);
-    let mut server_nonce = [0; 32];
-    server_nonce.copy_from_slice(&challenge.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: challenge.memory_kb,
-            time: challenge.time,
-            parallelism: challenge.parallelism,
-            argon2_version: challenge.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = crate::common::decode_signed_challenge(&bytes, &hs);
     let mut password = ADMIN_PASSWORD.to_vec();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password)
+        .process_challenge_version(&challenge, &mut password, ProtocolVersion(2))
         .expect("process challenge");
     let bytes = rmp_serde::to_vec(&ClientProof {
         client_proof: proof.to_vec(),

@@ -13,10 +13,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -38,17 +37,6 @@ pub(crate) struct WireAuthInit {
     pub(crate) client_nonce: Vec<u8>,
     pub(crate) binding_mode: u8,
     pub(crate) version: u8,
-}
-#[derive(Serialize, Deserialize)]
-pub(crate) struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    pub(crate) salt: Vec<u8>,
-    pub(crate) memory_kb: u32,
-    pub(crate) time: u32,
-    pub(crate) parallelism: u32,
-    pub(crate) argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    pub(crate) server_nonce: Vec<u8>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WireClientProof {
@@ -162,7 +150,8 @@ pub(crate) async fn login(
         .accept_new_host(true)
         .build()
         .unwrap();
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, ProtocolVersion(2).as_u8());
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -174,24 +163,12 @@ pub(crate) async fn login(
         .unwrap();
 
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = crate::common::decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.to_vec();
-    let (proof, derived, am) = hs.process_challenge(&challenge, &mut password_buf).unwrap();
+    let (proof, derived, am) = hs
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
+        .unwrap();
     write_frame(
         &mut w,
         &rmp_serde::to_vec(&WireClientProof {

@@ -4,11 +4,10 @@
 //! `auth_ok` verification, plus orthogonal scenarios (wrong password,
 //! unknown user, binding_mode policy mismatch, anti-downgrade).
 //!
-//! Full SCRAM integration fixtures in this file intentionally exercise v1;
-//! the v2-specific challenge layout and transcript cases live in
-//! `integration_challenge_versions.rs`.
+//! Full SCRAM integration fixtures exercise handshake v2, including signed
+//! challenge verification before password derivation.
 
-use shamir_connect::client::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::{HandshakeBuilder, ServerAuthOk, ServerChallenge, ServerChallengeV2};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
@@ -50,6 +49,23 @@ fn make_user_record(password: &[u8], salt: [u8; 16], params: KdfParams) -> UserR
     }
 }
 
+fn v2_client_challenge(
+    server: &ServerHandshake<'_>,
+    snapshot: &IdentitySnapshot,
+) -> ServerChallengeV2 {
+    let challenge = server.challenge_signed(snapshot).unwrap();
+    ServerChallengeV2 {
+        challenge: ServerChallenge {
+            salt: challenge.salt,
+            kdf_params: challenge.kdf_params,
+            server_nonce: challenge.server_nonce,
+        },
+        server_pub_key: challenge.server_pub_key,
+        challenge_sig: challenge.challenge_sig,
+        challenge_rotation: challenge.challenge_rotation,
+    }
+}
+
 #[test]
 fn happy_path_full_round_trip() {
     let username = "alice";
@@ -80,8 +96,8 @@ fn happy_path_full_round_trip() {
     .unwrap();
 
     // Step 1: client → server: auth_init
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
 
     // Server: parse + look up user
     let server_view = AuthInitView {
@@ -102,26 +118,25 @@ fn happy_path_full_round_trip() {
     .unwrap();
 
     // Step 2: server → client: challenge
-    let server_challenge = server.challenge();
-    let client_challenge = ServerChallenge {
-        salt: server_challenge.salt,
-        kdf_params: server_challenge.kdf_params,
-        server_nonce: server_challenge.server_nonce,
-    };
+    let snapshot = IdentitySnapshot::single(identity_kp.clone());
+    let client_challenge = v2_client_challenge(&server, &snapshot);
+    client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     // Step 3: client computes proof
     let mut password_buf = password.to_vec();
     let (proof, derived, am_client) = client
-        .process_challenge(&client_challenge, &mut password_buf)
+        .process_challenge_version(
+            &client_challenge.challenge,
+            &mut password_buf,
+            ProtocolVersion(2),
+        )
         .unwrap();
 
     // Step 4: server verifies proof
     let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(identity_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap();
     let auth_ok_server = match outcome {
         ProofOutcome::Accepted(ok) => *ok,
@@ -173,8 +188,8 @@ fn rejects_wrong_password() {
         .build()
         .unwrap();
 
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -192,24 +207,19 @@ fn rejects_wrong_password() {
     )
     .unwrap();
 
-    let cc = server.challenge();
-    let client_challenge = ServerChallenge {
-        salt: cc.salt,
-        kdf_params: cc.kdf_params,
-        server_nonce: cc.server_nonce,
-    };
+    let snapshot = IdentitySnapshot::single(identity_kp.clone());
+    let client_challenge = v2_client_challenge(&server, &snapshot);
+    client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     let mut buf = wrong_password.to_vec();
     let (proof, _derived, _am) = client
-        .process_challenge(&client_challenge, &mut buf)
+        .process_challenge_version(&client_challenge.challenge, &mut buf, ProtocolVersion(2))
         .unwrap();
 
     let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(identity_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap();
     assert!(matches!(outcome, ProofOutcome::Rejected));
 }
@@ -233,8 +243,8 @@ fn unknown_user_path_constant_time_returns_rejected() {
         .build()
         .unwrap();
 
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -252,28 +262,19 @@ fn unknown_user_path_constant_time_returns_rejected() {
     )
     .unwrap();
 
-    // Client gets a (fake) challenge that looks structurally identical.
-    let cc = server.challenge();
-    assert_eq!(cc.salt.len(), 16);
-    assert_eq!(cc.kdf_params, params);
-
-    let client_challenge = ServerChallenge {
-        salt: cc.salt,
-        kdf_params: cc.kdf_params,
-        server_nonce: cc.server_nonce,
-    };
+    let snapshot = IdentitySnapshot::single(identity_kp.clone());
+    let client_challenge = v2_client_challenge(&server, &snapshot);
+    client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     let mut buf = password.to_vec();
     let (proof, _derived, _am) = client
-        .process_challenge(&client_challenge, &mut buf)
+        .process_challenge_version(&client_challenge.challenge, &mut buf, ProtocolVersion(2))
         .unwrap();
 
     let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(identity_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap();
     // Server STILL goes through full crypto pipeline for unknown users
     // (HKDF fake_blob → HMAC → SHA256) and emits Rejected — same outcome
@@ -294,7 +295,7 @@ fn rejects_binding_mode_policy_mismatch_pre_argon2id() {
         user: user_norm,
         client_nonce: [0xabu8; 32],
         binding_mode: BindingMode::None, // mismatch with policy
-        version: 1,
+        version: 2,
     };
 
     let result = ServerHandshake::new(
@@ -345,7 +346,7 @@ fn rejects_all_zero_client_nonce() {
         user: NormalizedUsername::from_raw("alice").unwrap(),
         client_nonce: [0u8; 32],
         binding_mode: BindingMode::TlsExporter,
-        version: 1,
+        version: 2,
     };
 
     let result = ServerHandshake::new(
@@ -396,7 +397,6 @@ fn rv_client_f20c09bf_rotation_hint_never_auto_repins() {
     let params = fast_kdf();
     let exporter = [0x77u8; 32];
     let server_user_db = make_user_record(password, [0x55u8; 16], params);
-    let current_key = Ed25519Keypair::from_seed(&[0x31; 32]);
     let client = HandshakeBuilder::new(
         NormalizedUsername::from_raw(username).unwrap(),
         TransportKind::Tcp,
@@ -406,8 +406,8 @@ fn rv_client_f20c09bf_rotation_hint_never_auto_repins() {
     .pinned_hash(wrong_pin)
     .build()
     .unwrap();
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server = ServerHandshake::new(
         policy,
         TransportKind::Tcp,
@@ -423,23 +423,20 @@ fn rv_client_f20c09bf_rotation_hint_never_auto_repins() {
         |_| Some(server_user_db.clone()),
     )
     .unwrap();
-    let challenge = server.challenge();
+    let snapshot = identity.snapshot();
+    let client_challenge = v2_client_challenge(&server, &snapshot);
+    assert!(client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .is_ok());
     let (proof, derived, auth_message) = client
-        .process_challenge(
-            &ServerChallenge {
-                salt: challenge.salt,
-                kdf_params: challenge.kdf_params,
-                server_nonce: challenge.server_nonce,
-            },
+        .process_challenge_version(
+            &client_challenge.challenge,
             &mut password.to_vec(),
+            ProtocolVersion(2),
         )
         .unwrap();
     let accepted = match server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(current_key.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap()
     {
         ProofOutcome::Accepted(ok) => ok,
@@ -475,7 +472,7 @@ fn rv_client_f20c09bf_rotation_hint_never_auto_repins() {
 }
 
 #[test]
-fn client_pin_mismatch_after_auth_ok_aborts() {
+fn client_pin_mismatch_rejects_signed_challenge_before_argon2id() {
     // Server signs with one Ed25519 key; client has a different pin.
     let username = "alice";
     let password = b"secret password";
@@ -500,8 +497,8 @@ fn client_pin_mismatch_after_auth_ok_aborts() {
         .build()
         .unwrap();
 
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -519,48 +516,10 @@ fn client_pin_mismatch_after_auth_ok_aborts() {
     )
     .unwrap();
 
-    let cc = server.challenge();
-    let client_challenge = ServerChallenge {
-        salt: cc.salt,
-        kdf_params: cc.kdf_params,
-        server_nonce: cc.server_nonce,
-    };
-
-    let mut buf = password.to_vec();
-    let (proof, derived, am_client) = client
-        .process_challenge(&client_challenge, &mut buf)
-        .unwrap();
-
-    let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(real_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
-        .unwrap();
-    let ok = match outcome {
-        ProofOutcome::Accepted(ok) => ok,
-        ProofOutcome::Rejected => panic!("expected accept (pw is right; pin is just different)"),
-    };
-
-    let server_auth_ok = ServerAuthOk {
-        server_signature: ok.server_signature,
-        server_pub_key: ok.server_pub_key,
-        identity_sig: ok.identity_sig,
-        session_id: ok.session_id,
-        expires_at_ns: ok.expires_at_ns,
-        resumption_ticket: None,
-        resumption_expires_at_ns: None,
-        rotation_in_progress: None,
-        kdf_upgrade_required: None,
-    };
-
-    // Client should reject with ServerIdentityChanged (pin mismatch).
-    let result = client.process_auth_ok(&server_auth_ok, &derived, &am_client, |_| {
-        panic!("TOFU should not fire when pin is set");
-    });
+    let snapshot = IdentitySnapshot::single(real_kp.clone());
+    let client_challenge = v2_client_challenge(&server, &snapshot);
     assert!(matches!(
-        result,
+        client.verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64()),
         Err(shamir_connect::Error::ServerIdentityChanged)
     ));
 }
@@ -587,8 +546,8 @@ fn tofu_first_connect_invokes_pin_callback() {
         .build()
         .unwrap();
 
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -606,21 +565,18 @@ fn tofu_first_connect_invokes_pin_callback() {
     )
     .unwrap();
 
-    let cc = server.challenge();
-    let cc_view = ServerChallenge {
-        salt: cc.salt,
-        kdf_params: cc.kdf_params,
-        server_nonce: cc.server_nonce,
-    };
+    let snapshot = IdentitySnapshot::single(real_kp.clone());
+    let client_challenge = v2_client_challenge(&server, &snapshot);
+    client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     let mut buf = password.to_vec();
-    let (proof, derived, am_client) = client.process_challenge(&cc_view, &mut buf).unwrap();
+    let (proof, derived, am_client) = client
+        .process_challenge_version(&client_challenge.challenge, &mut buf, ProtocolVersion(2))
+        .unwrap();
     let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(real_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => ok,
@@ -671,8 +627,8 @@ fn tampered_identity_sig_aborts_client() {
         .build()
         .unwrap();
 
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -690,21 +646,18 @@ fn tampered_identity_sig_aborts_client() {
     )
     .unwrap();
 
-    let cc = server.challenge();
-    let cc_view = ServerChallenge {
-        salt: cc.salt,
-        kdf_params: cc.kdf_params,
-        server_nonce: cc.server_nonce,
-    };
+    let snapshot = IdentitySnapshot::single(real_kp.clone());
+    let client_challenge = v2_client_challenge(&server, &snapshot);
+    client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     let mut buf = password.to_vec();
-    let (proof, derived, am_client) = client.process_challenge(&cc_view, &mut buf).unwrap();
+    let (proof, derived, am_client) = client
+        .process_challenge_version(&client_challenge.challenge, &mut buf, ProtocolVersion(2))
+        .unwrap();
     let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(real_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => ok,

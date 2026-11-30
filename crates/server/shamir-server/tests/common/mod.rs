@@ -19,15 +19,102 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+use shamir_connect::client::handshake::{ClientHandshake, ServerChallenge, ServerChallengeV2};
+use shamir_connect::common::kdf_params::KdfParams;
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig,
     ProfileKind, TlsConfig,
 };
 use shamir_server::server::{BootstrapMode, ServerHandle, ServerLauncher};
+
+#[derive(Deserialize)]
+struct WireChallengeV2 {
+    #[serde(with = "serde_bytes")]
+    salt: Vec<u8>,
+    memory_kb: u32,
+    time: u32,
+    parallelism: u32,
+    argon2_version: u8,
+    #[serde(with = "serde_bytes")]
+    server_nonce: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    server_pub_key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    challenge_sig: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    challenge_rotation: Vec<u8>,
+}
+
+/// Decode a v2 challenge and verify its signed identity before callers derive
+/// any password material.
+pub fn decode_signed_challenge(bytes: &[u8], handshake: &ClientHandshake) -> ServerChallenge {
+    assert_eq!(
+        bytes.first(),
+        Some(&0x99),
+        "v2 challenge must have nine fields"
+    );
+    let wire: WireChallengeV2 = rmp_serde::from_slice(bytes).expect("decode v2 challenge");
+    let challenge = ServerChallenge {
+        salt: wire
+            .salt
+            .as_slice()
+            .try_into()
+            .expect("16-byte challenge salt"),
+        kdf_params: KdfParams {
+            memory_kb: wire.memory_kb,
+            time: wire.time,
+            parallelism: wire.parallelism,
+            argon2_version: wire.argon2_version,
+        },
+        server_nonce: wire
+            .server_nonce
+            .as_slice()
+            .try_into()
+            .expect("32-byte server nonce"),
+    };
+    let signed = ServerChallengeV2 {
+        challenge,
+        server_pub_key: Some(
+            wire.server_pub_key
+                .as_slice()
+                .try_into()
+                .expect("32-byte server public key"),
+        ),
+        challenge_sig: Some(
+            wire.challenge_sig
+                .as_slice()
+                .try_into()
+                .expect("64-byte challenge signature"),
+        ),
+        challenge_rotation: if wire.challenge_rotation.is_empty() {
+            None
+        } else {
+            Some(
+                shamir_connect::common::wire::ChallengeRotationWire::decode(
+                    &wire.challenge_rotation,
+                )
+                .and_then(|rotation| rotation.into_payload())
+                .expect("valid challenge identity rotation"),
+            )
+        },
+    };
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after Unix epoch")
+        .as_nanos()
+        .try_into()
+        .expect("Unix nanoseconds fit u64");
+    handshake
+        .verify_challenge_identity(&signed, now_ns)
+        .expect("verify signed challenge identity");
+    signed.challenge
+}
 
 /// Spec-floor Argon2id parameters — fast enough for tests, real enough
 /// that the full KDF code path runs.

@@ -8,10 +8,9 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use super::super::http_rest::common::Harness;
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_query_types::wire::DbRequest;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -123,18 +122,6 @@ pub(super) fn content_length(head: &str) -> Option<usize> {
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
 #[derive(Serialize)]
 struct AuthInit {
     user: String,
@@ -223,7 +210,7 @@ impl RawScram {
         .build()
         .expect("SCRAM handshake");
         let (mut read, mut write) = tokio::io::split(tls);
-        let init = handshake.auth_init();
+        let init = handshake.auth_init_version(ProtocolVersion(2));
         let init = AuthInit {
             user: init.user,
             client_nonce: init.client_nonce.to_vec(),
@@ -240,24 +227,10 @@ impl RawScram {
                 .await
                 .expect("challenge timeout")
                 .expect("read challenge");
-        let challenge: AuthChallenge = rmp_serde::from_slice(&bytes).expect("decode challenge");
-        let mut salt = [0; 16];
-        salt.copy_from_slice(&challenge.salt);
-        let mut server_nonce = [0; 32];
-        server_nonce.copy_from_slice(&challenge.server_nonce);
-        let challenge = ServerChallenge {
-            salt,
-            kdf_params: KdfParams {
-                memory_kb: challenge.memory_kb,
-                time: challenge.time,
-                parallelism: challenge.parallelism,
-                argon2_version: challenge.argon2_version,
-            },
-            server_nonce,
-        };
+        let challenge = crate::common::decode_signed_challenge(&bytes, &handshake);
         let mut password = Zeroizing::new(password.to_vec());
         let (proof, derived, am) = handshake
-            .process_challenge(&challenge, &mut password)
+            .process_challenge_version(&challenge, &mut password, ProtocolVersion(2))
             .expect("process challenge");
         let bytes = rmp_serde::to_vec(&ClientProof {
             client_proof: proof.to_vec(),

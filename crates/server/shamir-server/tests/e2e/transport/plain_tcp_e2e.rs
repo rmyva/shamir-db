@@ -6,7 +6,7 @@
 //! combination" branch), so `ServerHandle::bound_addrs` held `None` for
 //! them and no client could ever connect. This test boots a server with a
 //! SINGLE `profile: plain` listener, connects with a bare `TcpStream` (no
-//! TLS handshake at all), runs the full SCRAM-Argon2id handshake with
+//! TLS handshake at all), runs a full v2 SCRAM-Argon2id handshake with
 //! `binding_mode = 0x00` / zeroed channel binding, and executes one batch
 //! against the database — proving the whole plain-transport path works,
 //! not just that the socket accepts.
@@ -21,11 +21,10 @@ use tempfile::TempDir;
 use tokio::io::split;
 use tokio::net::TcpStream;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::crypto::sha256;
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -42,18 +41,6 @@ struct WireAuthInit {
     client_nonce: Vec<u8>,
     binding_mode: u8,
     version: u8,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,7 +128,7 @@ async fn plain_tcp_accept_loop_scram_batch() {
         .build()
         .expect("handshake builder");
 
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -155,25 +142,11 @@ async fn plain_tcp_accept_loop_scram_batch() {
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = common::decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.clone();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
 
     let proof_wire = WireClientProof {

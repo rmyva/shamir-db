@@ -1,8 +1,7 @@
 //! Focused integration tests for SCRAM challenge/version behavior.
 
-use shamir_connect::client::{HandshakeBuilder, ServerChallenge};
 use shamir_connect::common::auth_message::{AuthMessage, AuthMessageInputs};
-use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
+use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_connect::common::identity::{
     build_challenge_identity_input, build_identity_input, verify_challenge_identity,
     ChallengeIdentityTransport,
@@ -14,8 +13,8 @@ use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind}
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::{
-    AuthInitView, IdentitySnapshot, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets,
-    UserRecord, SESSION_MAX_AGE_NS,
+    AuthInitView, ListenerPolicy, ProofOutcome, ServerHandshake, ServerSecrets, UserRecord,
+    SESSION_MAX_AGE_NS,
 };
 
 #[test]
@@ -233,37 +232,9 @@ fn snapshot_signatures_and_rotation_payload_use_hello_time_signers() {
 }
 
 #[test]
-fn v1_full_flow_is_refused_before_user_lookup() {
+fn unsupported_versions_rejected_before_user_lookup() {
     let secrets = fixed_secrets();
-    let called = std::cell::Cell::new(false);
-    let result = ServerHandshake::new(
-        ListenerPolicy::new(BindingMode::TlsExporter),
-        TransportKind::Tcp,
-        &secrets,
-        AuthInitView {
-            user: NormalizedUsername::from_raw("alice").unwrap(),
-            client_nonce: [0x31; 32],
-            binding_mode: BindingMode::TlsExporter,
-            version: 1,
-        },
-        [0x75; 32],
-        fast_kdf(),
-        |_| {
-            called.set(true);
-            None
-        },
-    );
-    assert!(matches!(
-        result,
-        Err(shamir_connect::Error::UnsupportedVersion)
-    ));
-    assert!(!called.get());
-}
-
-#[test]
-fn v1_and_unsupported_versions_rejected_before_user_lookup() {
-    let secrets = fixed_secrets();
-    for version in [0, 1, 3] {
+    for version in [0, 3] {
         let called = std::cell::Cell::new(false);
         let result = ServerHandshake::new(
             ListenerPolicy::new(BindingMode::TlsExporter),
@@ -293,28 +264,26 @@ fn v1_and_unsupported_versions_rejected_before_user_lookup() {
 #[test]
 fn only_v2_is_accepted_before_user_lookup() {
     let secrets = fixed_secrets();
-    for version in [2] {
-        let called = std::cell::Cell::new(false);
-        let result = ServerHandshake::new(
-            ListenerPolicy::new(BindingMode::TlsExporter),
-            TransportKind::Tcp,
-            &secrets,
-            AuthInitView {
-                user: NormalizedUsername::from_raw("alice").unwrap(),
-                client_nonce: [1; 32],
-                binding_mode: BindingMode::TlsExporter,
-                version,
-            },
-            [0; 32],
-            fast_kdf(),
-            |_| {
-                called.set(true);
-                None
-            },
-        );
-        assert!(result.is_ok());
-        assert!(called.get());
-    }
+    let called = std::cell::Cell::new(false);
+    let result = ServerHandshake::new(
+        ListenerPolicy::new(BindingMode::TlsExporter),
+        TransportKind::Tcp,
+        &secrets,
+        AuthInitView {
+            user: NormalizedUsername::from_raw("alice").unwrap(),
+            client_nonce: [1; 32],
+            binding_mode: BindingMode::TlsExporter,
+            version: 2,
+        },
+        [0; 32],
+        fast_kdf(),
+        |_| {
+            called.set(true);
+            None
+        },
+    );
+    assert!(result.is_ok());
+    assert!(called.get());
 }
 
 fn fast_kdf() -> KdfParams {

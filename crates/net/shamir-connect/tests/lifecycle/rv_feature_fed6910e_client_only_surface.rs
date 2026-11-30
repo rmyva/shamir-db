@@ -13,7 +13,7 @@
 use shamir_connect::client::{
     HandshakeBuilder, RotationInProgressPayload, ServerAuthOk, ServerChallenge,
 };
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::common::wire::{
     ChangePwRequest, IdentityRotationEvent, RotationInProgressPayload as WireRotationPayload,
@@ -34,7 +34,8 @@ fn rv_feature_fed6910e_client_surface_independent_of_server() {
     .accept_new_host(true)
     .build()
     .unwrap();
-    let init = client.auth_init();
+    let init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, ProtocolVersion(2).as_u8());
     assert_eq!(init.user, "alice");
 
     // Shared wire views exist at the common path.

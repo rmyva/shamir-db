@@ -47,7 +47,7 @@ fn client_and_message() -> (
         transport_kind: TransportKind::Tcp,
         binding_mode: BindingMode::TlsExporter,
         tls_exporter_or_zeros: &[4; 32],
-        supported_version: ProtocolVersion::V1,
+        supported_version: ProtocolVersion(2),
     })
     .expect("auth message");
     let keys = DerivedKeys::derive(b"password", &[8; 16], &params()).expect("keys");
@@ -268,8 +268,7 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
         user: username.clone(),
         client_nonce: [12; 32],
         binding_mode: BindingMode::TlsExporter,
-        // This server-side SCRAM helper intentionally remains v1.
-        version: 1,
+        version: 2,
     };
     let keys = DerivedKeys::derive(b"password", &[8; 16], &params()).expect("keys");
     let user_record = UserRecord {
@@ -289,20 +288,6 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
         |_| Some(user_record),
     )
     .expect("handshake");
-    let challenge = handshake.challenge();
-    let message = AuthMessage::build(AuthMessageInputs {
-        username: &username,
-        client_nonce: &[12; 32],
-        server_nonce: &challenge.server_nonce,
-        salt: &challenge.salt,
-        kdf_params: challenge.kdf_params,
-        transport_kind: TransportKind::Tcp,
-        binding_mode: BindingMode::TlsExporter,
-        tls_exporter_or_zeros: &[4; 32],
-        supported_version: ProtocolVersion::V1,
-    })
-    .expect("message");
-    let proof = build_client_proof(&keys.client_key, &keys.stored_key, &message);
     let old = Ed25519Keypair::from_seed(&[1; 32]);
     let now = UnixNanos::now().as_u64();
     let outside = ServerIdentityState::from_material(&[2; 32], Some(&[1; 32]), Some(now), 1);
@@ -312,8 +297,25 @@ fn server_helper_returns_none_outside_window_and_on_key_mismatch_and_signed_payl
         Some(now.saturating_add(ns::DAY)),
         1,
     );
+    let snapshot = identity_state.snapshot();
+    let challenge = handshake
+        .challenge_signed(&snapshot)
+        .expect("signed challenge");
+    let message = AuthMessage::build(AuthMessageInputs {
+        username: &username,
+        client_nonce: &[12; 32],
+        server_nonce: &challenge.server_nonce,
+        salt: &challenge.salt,
+        kdf_params: challenge.kdf_params,
+        transport_kind: TransportKind::Tcp,
+        binding_mode: BindingMode::TlsExporter,
+        tls_exporter_or_zeros: &[4; 32],
+        supported_version: ProtocolVersion(2),
+    })
+    .expect("message");
+    let proof = build_client_proof(&keys.client_key, &keys.stored_key, &message);
     let view = match handshake
-        .verify_proof(&proof, &identity_state.snapshot(), ns::DAY)
+        .verify_proof(&proof, &snapshot, ns::DAY)
         .expect("proof")
     {
         ProofOutcome::Accepted(view) => *view,

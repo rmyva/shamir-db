@@ -13,15 +13,14 @@
 use std::sync::Arc;
 
 use rustls::crypto::aws_lc_rs::default_provider;
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
 use shamir_connect::common::envelope::{
     ErrorEnvelope, RequestEnvelope, RequestEnvelopeView, ResponseEnvelope,
 };
-use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::latency::{target_constant_time_ms, LatencyPadGuard};
 use shamir_connect::common::time::UnixNanos;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::config::{ListenerPolicy, ServerSecrets};
 use shamir_connect::server::conn_services::ConnectionServices;
@@ -45,7 +44,7 @@ use shamir_transport_tcp::tls::{
 #[path = "fixtures/handshake.rs"]
 mod handshake_fixture;
 use handshake_fixture::{
-    fast_kdf, make_user, WireAuthInit, WireAuthOk, WireChallenge, WireClientProof,
+    fast_kdf, make_user, ChallengeV2, WireAuthInit, WireAuthOk, WireClientProof,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
@@ -147,6 +146,7 @@ async fn echo_full_pipeline_with_session_and_invalidation() {
 
         let init_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
         let init: WireAuthInit = rmp_serde::from_slice(&init_bytes).unwrap();
+        assert_eq!(init.version, 2, "echo fixture client sends v2");
         let mut client_nonce = [0u8; 32];
         client_nonce.copy_from_slice(&init.client_nonce);
         let init_view = AuthInitView {
@@ -174,16 +174,10 @@ async fn echo_full_pipeline_with_session_and_invalidation() {
         )
         .unwrap();
 
-        let ch = hs.challenge();
-        let bytes = rmp_serde::to_vec(&WireChallenge {
-            salt: ch.salt.to_vec(),
-            memory_kb: ch.kdf_params.memory_kb,
-            time: ch.kdf_params.time,
-            parallelism: ch.kdf_params.parallelism,
-            argon2_version: ch.kdf_params.argon2_version,
-            server_nonce: ch.server_nonce.to_vec(),
-        })
-        .unwrap();
+        let challenge = hs
+            .challenge_signed(&IdentitySnapshot::single((*server_identity).clone()))
+            .unwrap();
+        let bytes = rmp_serde::to_vec(&ChallengeV2::from_view(challenge)).unwrap();
         write_frame(&mut w, &bytes).await.unwrap();
 
         let proof_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
@@ -286,7 +280,8 @@ async fn echo_full_pipeline_with_session_and_invalidation() {
     .unwrap();
 
     // auth_init
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, 2, "echo fixture sends v2 auth_init");
     let bytes = rmp_serde::to_vec(&WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -298,24 +293,21 @@ async fn echo_full_pipeline_with_session_and_invalidation() {
 
     // challenge
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    assert_eq!(
+        ch_bytes.first(),
+        Some(&0x99),
+        "v2 challenge has nine fields"
+    );
+    let ch_wire: ChallengeV2 = rmp_serde::from_slice(&ch_bytes).unwrap();
+    let challenge = ch_wire.into_client_challenge();
+    assert!(challenge.challenge_rotation.is_none());
+    hs.verify_challenge_identity(&challenge, UnixNanos::now().as_u64())
+        .unwrap();
     let mut password_buf = password.to_vec();
     let (hs, proof, derived, am) = tokio::task::spawn_blocking(move || {
-        let (proof, derived, am) = hs.process_challenge(&challenge, &mut password_buf).unwrap();
+        let (proof, derived, am) = hs
+            .process_challenge_version(&challenge.challenge, &mut password_buf, ProtocolVersion(2))
+            .unwrap();
         (hs, proof, derived, am)
     })
     .await

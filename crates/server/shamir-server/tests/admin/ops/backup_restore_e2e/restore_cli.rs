@@ -11,10 +11,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+
+use crate::common::decode_signed_challenge;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
@@ -27,7 +28,7 @@ use shamir_server::restore;
 
 use super::common::{
     create_table_req, launch, login, read_req, roundtrip, write_req, WireAuthInit, WireAuthOk,
-    WireChallenge, WireClientProof,
+    WireClientProof,
 };
 
 /// Client → server first frame for session resume (mirrors
@@ -81,7 +82,8 @@ async fn login_capture_ticket(
         .accept_new_host(true)
         .build()
         .unwrap();
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, ProtocolVersion(2).as_u8());
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -93,24 +95,12 @@ async fn login_capture_ticket(
         .unwrap();
 
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.to_vec();
-    let (proof, derived, am) = hs.process_challenge(&challenge, &mut password_buf).unwrap();
+    let (proof, derived, am) = hs
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
+        .unwrap();
     write_frame(
         &mut w,
         &rmp_serde::to_vec(&WireClientProof {

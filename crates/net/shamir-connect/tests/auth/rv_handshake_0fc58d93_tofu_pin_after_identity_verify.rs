@@ -1,12 +1,13 @@
 //! Regression tests for RV-CONNECT-0FC58D93: the TOFU pin callback must
 //! fire only AFTER Ed25519 identity verification succeeds — a handshake
 //! with a valid SCRAM proof but invalid identity signature must capture
-//! zero pins. This full exchange intentionally exercises handshake v1.
+//! zero pins. This full exchange exercises v2, including the signed challenge.
 
-use shamir_connect::client::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::{HandshakeBuilder, ServerAuthOk, ServerChallenge, ServerChallengeV2};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
+use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::{
@@ -67,8 +68,8 @@ fn round_trip_tofu(
         .build()
         .unwrap();
 
-    let auth_init = client.auth_init();
-    assert_eq!(auth_init.version, ProtocolVersion::V1.as_u8());
+    let auth_init = client.auth_init_version(ProtocolVersion(2));
+    assert_eq!(auth_init.version, ProtocolVersion(2).as_u8());
     let server_view = AuthInitView {
         user: NormalizedUsername::from_raw(&auth_init.user).unwrap(),
         client_nonce: auth_init.client_nonce,
@@ -86,24 +87,29 @@ fn round_trip_tofu(
     )
     .unwrap();
 
-    let cc = server.challenge();
-    let client_challenge = ServerChallenge {
-        salt: cc.salt,
-        kdf_params: cc.kdf_params,
-        server_nonce: cc.server_nonce,
+    let snapshot = IdentitySnapshot::single(identity_kp.clone());
+    let challenge = server.challenge_signed(&snapshot).unwrap();
+    let client_challenge = ServerChallengeV2 {
+        challenge: ServerChallenge {
+            salt: challenge.salt,
+            kdf_params: challenge.kdf_params,
+            server_nonce: challenge.server_nonce,
+        },
+        server_pub_key: challenge.server_pub_key,
+        challenge_sig: challenge.challenge_sig,
+        challenge_rotation: challenge.challenge_rotation,
     };
+    client
+        .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     let mut buf = password.to_vec();
     let (proof, derived, am) = client
-        .process_challenge(&client_challenge, &mut buf)
+        .process_challenge_version(&client_challenge.challenge, &mut buf, ProtocolVersion(2))
         .unwrap();
 
     let outcome = server
-        .verify_proof(
-            &proof,
-            &IdentitySnapshot::single(identity_kp.clone()),
-            SESSION_MAX_AGE_NS,
-        )
+        .verify_proof(&proof, &snapshot, SESSION_MAX_AGE_NS)
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => *ok,

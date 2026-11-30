@@ -184,7 +184,7 @@ fn login_would_succeed(
         transport_kind: TransportKind::Tcp,
         binding_mode: BindingMode::None,
         tls_exporter_or_zeros: &zeros,
-        supported_version: ProtocolVersion::V1,
+        supported_version: ProtocolVersion(2),
     })
     .expect("auth_message");
     let proof = build_client_proof(&derived.client_key, &derived.stored_key, &auth_message);
