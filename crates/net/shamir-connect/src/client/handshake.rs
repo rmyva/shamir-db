@@ -213,11 +213,6 @@ impl ClientHandshake {
         }
     }
 
-    /// Produce the legacy v1 `auth_init` message for compatibility callers.
-    pub fn auth_init(&self) -> AuthInit {
-        self.auth_init_version(ProtocolVersion::V1)
-    }
-
     /// Verify signed challenge identity before any password derivation.
     pub fn verify_challenge_identity(
         &self,
@@ -269,21 +264,6 @@ impl ClientHandshake {
             verify_rotation_window(chain.transition_until_ns, now_ns)?;
         }
         Ok(key)
-    }
-
-    /// Process the server's `challenge`, derive Argon2id material, build proof.
-    ///
-    /// Returns `(client_proof, derived)`. The caller must store `derived` to
-    /// verify the server's `auth_ok` (it carries `server_key` for mutual auth)
-    /// and forward `client_proof` on the wire.
-    ///
-    /// `password` is consumed and zeroized on return.
-    pub fn process_challenge(
-        &self,
-        challenge: &ServerChallenge,
-        password: &mut [u8],
-    ) -> Result<(ClientProof, DerivedKeys, AuthMessage)> {
-        self.process_challenge_version(challenge, password, ProtocolVersion::V1)
     }
 
     /// Process challenge with the protocol version used to create `auth_init`.

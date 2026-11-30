@@ -12,9 +12,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use futures_util::{SinkExt, StreamExt};
-use shamir_connect::client::handshake::{
-    ClientHandshake, HandshakeBuilder, ServerChallenge, ServerChallengeV2,
-};
+use shamir_connect::client::handshake::{ClientHandshake, HandshakeBuilder, ServerChallengeV2};
 use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
@@ -37,6 +35,7 @@ use shamir_connect::server::user_record::UserRecord;
 use shamir_transport_tcp::framing::{read_frame_into, write_frame_into, MAX_FRAME_SIZE_DEFAULT};
 use tokio::sync::{mpsc, oneshot};
 
+use super::handshake_wire_support::{decode_signed_challenge, WireChallengeV2};
 use crate::connection::wire::{
     AuthInit as WireAuthInit, AuthOk as WireAuthOk, ClientProof as WireClientProof,
 };
@@ -44,24 +43,6 @@ use crate::connection::{request_loop, ConnTasks};
 use crate::framer::{FrameReader, FrameWriter, Framer, FramerError, TcpFramer};
 use crate::server::drain_connections;
 use crate::server_meta::{ServerMetaStore, CLOCK_OVERRIDE_NS};
-
-#[derive(serde::Deserialize)]
-struct WireChallengeV2 {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    challenge_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    challenge_rotation: Vec<u8>,
-}
 
 /// Minimal no-op request handler — the handshake tests never reach the
 /// request loop.
@@ -409,6 +390,7 @@ fn auth_init_frame() -> Vec<u8> {
     };
     rmp_serde::to_vec(&init).expect("encode auth_init")
 }
+
 fn client_for(user: &str) -> ClientHandshake {
     HandshakeBuilder::new(
         NormalizedUsername::from_raw(user).expect("normalized username"),
@@ -420,6 +402,7 @@ fn client_for(user: &str) -> ClientHandshake {
     .build()
     .expect("client handshake")
 }
+
 async fn send_client_auth_init(reads_tx: &mpsc::Sender<Vec<u8>>, hs: &ClientHandshake) {
     let init = hs.auth_init_version(ProtocolVersion(2));
     assert_eq!(init.version, 2, "scripted client uses handshake v2");
@@ -434,55 +417,7 @@ async fn send_client_auth_init(reads_tx: &mpsc::Sender<Vec<u8>>, hs: &ClientHand
         .await
         .expect("server stopped reading before auth_init");
 }
-fn decode_signed_challenge(
-    bytes: &[u8],
-    hs: &ClientHandshake,
-) -> (WireChallengeV2, ServerChallengeV2) {
-    let wire: WireChallengeV2 = rmp_serde::from_slice(bytes).expect("decode v2 challenge");
-    let challenge = ServerChallenge {
-        salt: wire.salt.as_slice().try_into().expect("salt is 16 bytes"),
-        kdf_params: KdfParams {
-            memory_kb: wire.memory_kb,
-            time: wire.time,
-            parallelism: wire.parallelism,
-            argon2_version: wire.argon2_version,
-        },
-        server_nonce: wire
-            .server_nonce
-            .as_slice()
-            .try_into()
-            .expect("nonce is 32 bytes"),
-    };
-    let challenge_rotation = if wire.challenge_rotation.is_empty() {
-        None
-    } else {
-        Some(
-            shamir_connect::common::wire::ChallengeRotationWire::decode(&wire.challenge_rotation)
-                .expect("decode challenge rotation")
-                .into_payload()
-                .expect("validate challenge rotation"),
-        )
-    };
-    let signed_challenge = ServerChallengeV2 {
-        challenge,
-        server_pub_key: Some(
-            wire.server_pub_key
-                .as_slice()
-                .try_into()
-                .expect("public key is 32 bytes"),
-        ),
-        challenge_sig: Some(
-            wire.challenge_sig
-                .as_slice()
-                .try_into()
-                .expect("signature is 64 bytes"),
-        ),
-        challenge_rotation,
-    };
-    hs.verify_challenge_identity(&signed_challenge, UnixNanos::now().as_u64())
-        .expect("verify signed challenge identity");
-    (wire, signed_challenge)
-}
+
 async fn recv_challenge(
     writes_rx: &mut mpsc::Receiver<Vec<u8>>,
     hs: &ClientHandshake,
@@ -493,6 +428,7 @@ async fn recv_challenge(
         .expect("challenge frame never arrived");
     decode_signed_challenge(&bytes, hs)
 }
+
 fn proof_frame(proof: [u8; 32]) -> Vec<u8> {
     rmp_serde::to_vec(&WireClientProof {
         client_proof: proof.to_vec(),
@@ -505,6 +441,9 @@ fn proof_frame(proof: [u8; 32]) -> Vec<u8> {
 // machinery drives a real server handshake; virtual time advances the
 // spec budget deterministically (no real sleeps).
 // ---------------------------------------------------------------------------
+// RV-TRANSPORT-TCP-B5244FA2 harness: paused-clock tests with a SCRIPTED framer (no real
+// transport, no sleeps — tokio's paused clock advances the spec budget deterministically), plus
+// one real-duplex smoke test.
 
 #[test]
 fn rv_transport_tcp_d1882068_resume_proof_is_exporter_bound() {

@@ -3502,17 +3502,7 @@ schema: журнал application-schema миграций R1c и durable-иден
 
 Профили создаются оператором вручную как строгие `.ktav` файлы в каталоге профилей оболочки. Разрешены только адрес, транспорт, имя пользователя, pin, SNI/CA и база маршрутизации; секреты в профиль не помещаются. В первом выпуске оболочка не создаёт профиль и не захватывает pin: профиль provisioning — отдельная локальная операция, а pin `SHA256(server_pub_key)` нужно получить и сверить через доверенный внеполосный канал. Отсутствующий или несовпадающий pin — отказ; режима принятия нового хоста нет. `profile list` и `profile show` локальны и не показывают сам pin (только наличие).
 
-TLS-TCP/WSS SCRAM and IPC use handshake version 2. The server rejects a v1 hello
-before user lookup or Argon2id, then closes after `auth_init` without a challenge
-or other application bytes. The client verifies the signed challenge and KDF
-bounds before Argon2id and `client_proof`. With a configured pin, the signer
-must match the pin or an anchored rotation chain before proof; a signature or
-identity mismatch closes authentication before password-derived application
-bytes are sent. On TOFU, the challenge signature is verified before Argon2id and
-the pin is captured only after final identity verification. Stop and verify any
-replacement pin through a trusted channel; do not accept a replacement
-automatically.
-
+Для TLS-TCP/WSS SCRAM и IPC используется версия 2 протокола рукопожатия. Сервер отклоняет приветствие версии 1 до поиска пользователя или запуска Argon2id, а затем закрывает соединение после `auth_init`, не отправляя challenge или другие байты приложения. До запуска Argon2id и отправки `client_proof` клиент проверяет подпись challenge и ограничения KDF. Если pin настроен, ключ подписанта должен совпадать с pin либо подтверждаться закреплённой цепочкой ротации; проверка выполняется до отправки proof. Несовпадение подписи или идентичности прекращает аутентификацию до отправки прикладных данных, производных от пароля. При TOFU подпись challenge проверяется до Argon2id, а pin сохраняется только после окончательной проверки идентичности. При замене pin остановитесь и проверьте его через доверенный канал; автоматически принимать новое значение нельзя. При несовпадении pin оболочка показывает точное сообщение `server identity pin does not match the verified pin in the profile` (код ошибки `pin_mismatch`). В пакетном режиме команда завершается с кодом 6; в интерактивном режиме оболочка выводит ошибку и остаётся в цикле ввода.
 
 ```sh
 shamir-server shell -- profile list

@@ -2,7 +2,7 @@ use crate::client::handshake::{HandshakeBuilder, ServerChallenge};
 use crate::common::crypto::argon2_call_count;
 use crate::common::error::Error;
 use crate::common::kdf_params::KdfParams;
-use crate::common::types::{BindingMode, TransportKind};
+use crate::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use crate::common::username::NormalizedUsername;
 
 #[test]
@@ -58,7 +58,7 @@ fn rejects_invalid_kdf_params_before_argon2_and_wipes_password() {
         let calls_before = argon2_call_count();
 
         assert!(matches!(
-            handshake.process_challenge(&challenge, &mut password),
+            handshake.process_challenge_version(&challenge, &mut password, ProtocolVersion(2)),
             Err(Error::KdfParamsRejected)
         ));
         assert_eq!(argon2_call_count(), calls_before);

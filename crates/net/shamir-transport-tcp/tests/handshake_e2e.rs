@@ -83,37 +83,6 @@ async fn full_handshake_over_tcp_tls() {
     let server_user = user_record.clone();
     let server_username = username.clone();
     let server_task = tokio::spawn(async move {
-        // A raw legacy hello is refused with a TLS close and no application
-        // response before the listener accepts a v2 login.
-        let (tcp, _) = listener.accept().await.unwrap();
-        let tls = acceptor.accept(tcp).await.unwrap();
-        let exporter = extract_tls_exporter(&tls).expect("exporter");
-        let (mut r, mut w) = split(tls);
-        let init_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-        let init: WireAuthInit = rmp_serde::from_slice(&init_bytes).unwrap();
-        assert_eq!(init.version, 1, "raw v1 oracle sends legacy hello");
-        let mut client_nonce = [0u8; 32];
-        client_nonce.copy_from_slice(&init.client_nonce);
-        let result = ServerHandshake::new(
-            listener_policy,
-            TransportKind::Tcp,
-            &server_secrets,
-            AuthInitView {
-                user: NormalizedUsername::from_raw(&init.user).unwrap(),
-                client_nonce,
-                binding_mode: BindingMode::from_u8(init.binding_mode).unwrap(),
-                version: init.version,
-            },
-            exporter,
-            fast_kdf(),
-            |_| Some(server_user.clone()),
-        );
-        assert!(matches!(
-            result,
-            Err(shamir_connect::common::Error::UnsupportedVersion)
-        ));
-        w.shutdown().await.unwrap();
-
         // ---- v2 handshake ----
         let (tcp, _) = listener.accept().await.unwrap();
         let tls = acceptor.accept(tcp).await.unwrap();
@@ -195,33 +164,6 @@ async fn full_handshake_over_tcp_tls() {
         let mut tmp = [0u8; 1];
         let _ = r.read(&mut tmp).await;
     });
-
-    // ---- Raw v1 refusal oracle ----
-    let connector = TlsConnector::from(client_cfg.clone());
-    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
-    let legacy_init = WireAuthInit {
-        user: username.as_str().to_owned(),
-        client_nonce: vec![0x21; 32],
-        binding_mode: BindingMode::TlsExporter.as_u8(),
-        version: 1,
-    };
-    write_frame(&mut tls, &rmp_serde::to_vec(&legacy_init).unwrap())
-        .await
-        .unwrap();
-    let mut application_bytes = Vec::new();
-    let close = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tls.read_to_end(&mut application_bytes),
-    )
-    .await
-    .expect("v1 connection must close");
-    close.unwrap();
-    assert!(
-        application_bytes.is_empty(),
-        "v1 refusal must close without a challenge or typed application error"
-    );
 
     // ---- Client side v2 login ----
     let connector = TlsConnector::from(client_cfg);

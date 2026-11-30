@@ -185,7 +185,7 @@ fn snapshot_signatures_and_rotation_payload_use_hello_time_signers() {
         .unwrap();
     let ok = match outcome {
         ProofOutcome::Accepted(ok) => *ok,
-        ProofOutcome::Rejected => return,
+        ProofOutcome::Rejected => panic!("valid test proof rejected"),
     };
     assert_eq!(ok.server_pub_key, key);
     let identity_input = build_identity_input(

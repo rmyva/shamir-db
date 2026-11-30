@@ -268,6 +268,8 @@ fn unknown_user_path_constant_time_returns_rejected() {
         .verify_challenge_identity(&client_challenge, UnixNanos::now().as_u64())
         .unwrap();
 
+    assert_eq!(client_challenge.challenge.kdf_params, params);
+
     let mut buf = password.to_vec();
     let (proof, _derived, _am) = client
         .process_challenge_version(&client_challenge.challenge, &mut buf, ProtocolVersion(2))

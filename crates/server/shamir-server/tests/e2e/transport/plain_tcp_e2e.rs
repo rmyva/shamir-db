@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tokio::io::split;
+use tokio::io::{split, AsyncReadExt};
 use tokio::net::TcpStream;
 
 use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
@@ -110,6 +110,34 @@ async fn plain_tcp_accept_loop_scram_batch() {
     let server_addr = handle
         .first_tls_exporter_addr()
         .expect("the single plain listener must be bound (regression: was skipped pre-fix)");
+
+    // -----------------------------------------------------------------
+    // Raw v1 refusal oracle against the real ServerLauncher listener.
+    // -----------------------------------------------------------------
+    let mut raw_v1 = TcpStream::connect(server_addr)
+        .await
+        .expect("connect raw v1");
+    let raw_init = WireAuthInit {
+        user: "admin".to_owned(),
+        client_nonce: vec![0x21; 32],
+        binding_mode: BindingMode::None.as_u8(),
+        version: 1,
+    };
+    write_frame(&mut raw_v1, &rmp_serde::to_vec(&raw_init).unwrap())
+        .await
+        .expect("send raw v1 auth_init");
+    let mut raw_response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        raw_v1.read_to_end(&mut raw_response),
+    )
+    .await
+    .expect("v1 connection must close")
+    .expect("read to v1 EOF");
+    assert!(
+        raw_response.is_empty(),
+        "v1 refusal must close without an application payload"
+    );
 
     // -----------------------------------------------------------------
     // Client side: bare TCP, no TLS handshake at all.
