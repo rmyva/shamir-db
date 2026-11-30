@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use scc::HashMap as SccMap;
+use shamir_test_diag::FlakeGuard;
 
 use crate::changefeed::{ChangelogError, ChangelogStore, RepoChangefeed};
 
@@ -46,7 +47,9 @@ async fn accessor_returns_same_shared_notify() {
 }
 
 #[tokio::test]
-async fn notify_waiters_wakes_all_armed_handles() {
+async fn notify_waiters_wakes_all_armed_waiters() {
+    let guard =
+        FlakeGuard::with_watchdog("repl_one_event_wakes_all_waiters", Duration::from_secs(5));
     let feed = RepoChangefeed::new(Arc::new(MemStore::default()));
     let waiters: Vec<_> = (0..16)
         .map(|_| {
@@ -55,10 +58,13 @@ async fn notify_waiters_wakes_all_armed_handles() {
             wake
         })
         .collect();
+    guard.mark("sixteen-waiters-armed");
     feed.notify_tail_waiters();
+    guard.mark("single-notify-waiters");
     for wake in waiters {
         tokio::time::timeout(Duration::from_secs(1), wake)
             .await
             .unwrap();
     }
+    guard.mark("all-waiters-woke");
 }

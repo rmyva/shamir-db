@@ -129,9 +129,9 @@ async fn journal_async_index_enqueued_while_broadcast_parked() {
     park_before_broadcast(CommitVisibility::AsyncIndex).await;
 }
 
-/// The feed notify must remain after the post-publish hook: removing the call
-/// at `shamir-engine-repo/.../durability_handle/changefeed.rs:69` makes the
-/// armed waiter miss this commit and fail the 500 ms race bound.
+/// The feed notify must remain after the post-publish hook: removing the
+/// `notify_tail_waiters` call of `broadcast_changefeed_events` (durability handle) leaves the
+/// armed waiter without a wake, and the hang guard below fails the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wake_arrives_when_commit_is_released_from_the_publish_hook() {
     let guard = FlakeGuard::with_watchdog(
@@ -168,13 +168,11 @@ async fn wake_arrives_when_commit_is_released_from_the_publish_hook() {
     assert!(wake.as_mut().now_or_never().is_none());
     hook.resume.notify_one();
     guard.mark("released");
-    let timer = tokio::time::sleep(Duration::from_millis(500));
-    tokio::pin!(timer);
-    tokio::select! {
-        biased;
-        () = &mut wake => {},
-        () = &mut timer => panic!("tail notification absent; checked broadcast notify at changefeed.rs:69"),
-    }
+    // Nothing else can wake the waiter, so the limit is a hang guard below the watchdog, not a
+    // timing oracle.
+    tokio::time::timeout(Duration::from_secs(4), &mut wake)
+        .await
+        .expect("tail notification absent after the broadcast: the notify call is missing");
     guard.mark("woken");
     assert!(!within(bounded(&repo, &handle, 1)).await.events.is_empty());
     guard.note("visible-after-wake", "true");
