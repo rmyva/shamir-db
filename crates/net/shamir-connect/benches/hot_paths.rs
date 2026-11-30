@@ -642,7 +642,7 @@ fn main() {
             user: username.clone(),
             client_nonce: [0xaau8; 32],
             binding_mode: BindingMode::TlsExporter,
-            version: 1,
+            version: 2,
         };
         {
             let secrets = secrets.clone();
@@ -678,7 +678,7 @@ fn main() {
             user: bob.clone(),
             client_nonce: [0xaau8; 32],
             binding_mode: BindingMode::TlsExporter,
-            version: 1,
+            version: 2,
         };
         {
             let secrets = secrets.clone();

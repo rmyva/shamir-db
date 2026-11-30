@@ -101,7 +101,7 @@ pub struct ChallengeView {
     pub kdf_params: KdfParams,
     /// Per-handshake CSPRNG.
     pub server_nonce: [u8; limits::SERVER_NONCE_BYTES],
-    /// Public key signing the challenge (v2); absent on v1 view.
+    /// Public key signing the challenge (v2); absent on a view built without identity.
     pub server_pub_key: Option<[u8; 32]>,
     /// Signature over the challenge-identity transcript (v2).
     pub challenge_sig: Option<[u8; 64]>,
