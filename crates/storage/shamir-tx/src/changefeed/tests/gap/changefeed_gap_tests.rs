@@ -11,7 +11,7 @@ use futures::poll;
 use shamir_types::access::Actor;
 use tokio::sync::{broadcast, mpsc, Notify};
 
-use super::super::{
+use super::super::super::{
     decode_gap_marker, gap_marker_key, journal_writer_loop, version_key, ChangelogError,
     ChangelogEvent, ChangelogStore, GapMarker, RepairPending, RepoChangefeed, BROADCAST_CAPACITY,
     JOURNAL_CHANNEL_CAPACITY,

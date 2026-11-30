@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use shamir_storage::error::DbError;
 use tokio::sync::Notify;
 
-use super::super::{
+use super::super::super::{
     decode_gap_marker, encode_gap_marker, gap_marker_key, ChangelogError, ChangelogStore,
     RepoChangefeed,
 };

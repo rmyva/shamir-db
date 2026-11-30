@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,38 @@ const BURST: [Duration; 3] = [
     Duration::from_millis(20),
 ];
 
+/// Drives `wait_page_step` until a page arrives. The read sees `visible` and nothing else, so
+/// only a notify or a burst re-read can end the wait before the 1 s fallback.
+async fn wait_until_visible(
+    config: &mut PullWaitConfig<'_>,
+    visible: &Arc<AtomicBool>,
+    reads: &AtomicUsize,
+) -> u8 {
+    loop {
+        let flag = Arc::clone(visible);
+        let step = wait_page_step(
+            config,
+            || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                let seen = flag.load(Ordering::SeqCst);
+                async move { Ok::<_, ()>(seen.then_some(7_u8)) }
+            },
+            Option::is_none,
+        )
+        .await
+        .unwrap();
+        match step {
+            PullWaitStep::Page(Some(page)) => return page,
+            PullWaitStep::Retry => {}
+            PullWaitStep::Page(None) => unreachable!("an empty page is never returned as a page"),
+            PullWaitStep::Deadline(_) => panic!("deadline reached: the wake never arrived"),
+        }
+    }
+}
+
+/// A publish while the pull is parked ends the park at once: the page becomes visible only
+/// after the publisher flips the flag, so only the notify can wake the step inside the 1 s
+/// fallback.
 #[tokio::test]
 async fn parked_pull_wakes_bounded_by_dwell() {
     let guard = FlakeGuard::with_watchdog(
@@ -21,74 +53,115 @@ async fn parked_pull_wakes_bounded_by_dwell() {
         Duration::from_secs(5),
     );
     let notify = Arc::new(tokio::sync::Notify::new());
-    let signal = Arc::clone(&notify);
+    let visible = Arc::new(AtomicBool::new(false));
+    let reads = AtomicUsize::new(0);
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(2);
-    let mut wait_config = PullWaitConfig::new(notify, deadline, DWELL, FALLBACK, &BURST);
-    let mut reads = 0;
-    let mut observed = None;
-    let mut published = false;
-    loop {
-        match wait_page_step(
-            &mut wait_config,
-            || {
-                reads += 1;
-                let page = observed.take().or_else(|| published.then_some(7));
-                async move { Ok::<_, ()>(page) }
-            },
-            Option::is_none,
-        )
-        .await
-        .unwrap()
-        {
-            PullWaitStep::Page(Some(7)) => break,
-            PullWaitStep::Deadline(_) => panic!("timed out waiting for visibility wake"),
-            PullWaitStep::Retry => {
-                if !published {
-                    guard.mark("initial-read-empty");
-                    guard.mark("subscribed");
-                    published = true;
-                    let signal = Arc::clone(&signal);
-                    tokio::spawn(async move {
-                        tokio::task::yield_now().await;
-                        signal.notify_waiters();
-                    });
-                    guard.mark("commit-published");
-                }
-            }
-            PullWaitStep::Page(None) => {
-                observed = None;
-            }
-            PullWaitStep::Page(Some(_)) => unreachable!(),
-        }
-    }
-    guard.mark("woke");
-    guard.mark("returned");
-    guard.note("journal-rereads", reads.to_string());
-    guard.note("wait-budget-ms", start.elapsed().as_millis().to_string());
-    assert!(start.elapsed() < DWELL);
-}
-
-#[tokio::test]
-async fn sparse_event_not_delayed() {
-    let guard = FlakeGuard::with_watchdog("repl_sparse_event_not_delayed", Duration::from_secs(5));
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let mut wait_config = PullWaitConfig::new(
-        notify,
-        Instant::now() + Duration::from_secs(1),
+    let mut config = PullWaitConfig::new(
+        Arc::clone(&notify),
+        start + Duration::from_secs(3),
         DWELL,
         FALLBACK,
         &BURST,
     );
-    let page = wait_page_step(
-        &mut wait_config,
-        || async { Ok::<_, ()>(Some(1)) },
-        Option::is_none,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(page, PullWaitStep::Page(Some(1))));
+    let published = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let publisher = {
+        let (visible, notify, published) = (
+            Arc::clone(&visible),
+            Arc::clone(&notify),
+            Arc::clone(&published),
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            visible.store(true, Ordering::SeqCst);
+            *published.lock().unwrap() = Some(Instant::now());
+            notify.notify_waiters();
+        })
+    };
+    guard.mark("initial-read-empty-and-parked");
+    let page = wait_until_visible(&mut config, &visible, &reads).await;
+    let returned = Instant::now();
+    publisher.await.unwrap();
+    guard.mark("woke-and-returned");
+    let published_at = published.lock().unwrap().expect("publisher ran");
+    let delay = returned.duration_since(published_at);
+    guard.note("publish-to-return-ms", delay.as_millis().to_string());
+    guard.note("journal-rereads", reads.load(Ordering::SeqCst).to_string());
+    assert_eq!(page, 7);
+    assert!(delay < DWELL * 3, "wake delivered after {delay:?}");
+    assert!(
+        start.elapsed() < FALLBACK,
+        "the 1 s fallback ended the wait"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// A lone event after a long idle stretch (no burst running) is not held back by the dwell.
+#[tokio::test]
+async fn sparse_event_not_delayed() {
+    let guard = FlakeGuard::with_watchdog("repl_sparse_event_not_delayed", Duration::from_secs(5));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let visible = Arc::new(AtomicBool::new(false));
+    let reads = AtomicUsize::new(0);
+    let mut config = PullWaitConfig::new(
+        Arc::clone(&notify),
+        Instant::now() + Duration::from_secs(3),
+        DWELL,
+        FALLBACK,
+        &BURST,
+    );
+    let started = Instant::now();
+    let publisher = {
+        let (visible, notify) = (Arc::clone(&visible), Arc::clone(&notify));
+        tokio::spawn(async move {
+            tokio::time::sleep(DWELL * 3).await;
+            visible.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+        })
+    };
+    wait_until_visible(&mut config, &visible, &reads).await;
+    publisher.await.unwrap();
     guard.mark("sparse-event-returned");
+    let total = started.elapsed();
+    guard.note("wait-ms", total.as_millis().to_string());
+    assert!(total < FALLBACK / 2, "sparse event waited {total:?}");
+}
+
+/// A wake that finds nothing visible (completion lag) is followed by the bounded lag burst:
+/// an event that becomes readable 15 ms later, with no second wake, is still seen inside the
+/// dwell and not after the 1 s fallback.
+#[tokio::test]
+async fn lag_burst_catches_completion_lag_without_a_second_wake() {
+    let guard = FlakeGuard::with_watchdog("repl_lag_burst_catches_lag", Duration::from_secs(5));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let visible = Arc::new(AtomicBool::new(false));
+    let reads = AtomicUsize::new(0);
+    let start = Instant::now();
+    let mut config = PullWaitConfig::new(
+        Arc::clone(&notify),
+        start + Duration::from_secs(3),
+        DWELL,
+        FALLBACK,
+        &BURST,
+    );
+    let publisher = {
+        let (visible, notify) = (Arc::clone(&visible), Arc::clone(&notify));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            visible.store(true, Ordering::SeqCst);
+        })
+    };
+    wait_until_visible(&mut config, &visible, &reads).await;
+    publisher.await.unwrap();
+    guard.mark("lag-event-returned");
+    let total = start.elapsed();
+    guard.note("wait-ms", total.as_millis().to_string());
+    guard.note("journal-rereads", reads.load(Ordering::SeqCst).to_string());
+    assert!(
+        total < FALLBACK / 2,
+        "burst missed the lag event: {total:?}"
+    );
 }
 
 #[tokio::test]

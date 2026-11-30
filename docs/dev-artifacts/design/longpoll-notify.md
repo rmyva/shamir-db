@@ -375,6 +375,14 @@ The one `shamir-tx` change is the explicitly authorized runtime-only notify
 state/method required by section 7; storage persistence, append ordering,
 serialization, and journal writer logic remain unchanged.
 
+Accepted bounds of the wake (review of the implementation, 2026-11-30): a wake that finds the
+page still empty is followed by the lag burst at +5, +10, +20 ms and the dwell end at +50 ms from
+the wake. A completion watermark that catches up later than that, along a path with no broadcast
+(orphan repair, repair-pending delivery), is seen by the coarse fallback, up to
+`PULL_FALLBACK_STEP`, not by the burst. A repository that disappears is reported at the first read
+(`Page(None)` is returned at once), not at the deadline. A commit without a journal event wakes
+nobody.
+
 Constants (in `shamir-sync` `replication::in_process`, shared with the server handler):
 `PULL_MIN_PARK_DWELL` = 50 ms, `PULL_FALLBACK_STEP` = 1 s, `PULL_LAG_BURST` = [5, 10, 20] ms.
 

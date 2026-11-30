@@ -49,7 +49,8 @@ impl DurabilityHandle {
         self.broadcast_changefeed_events(event);
     }
 
-    /// Broadcast a published event batch, then wake armed pull waiters once.
+    /// Broadcast a published event batch, then wake armed pull waiters once. An empty batch
+    /// (a commit without a journal event) publishes nothing and wakes nobody.
     pub fn broadcast_changefeed_events(
         &self,
         events: impl IntoIterator<Item = Arc<shamir_tx::ChangelogEvent>>,
@@ -57,12 +58,16 @@ impl DurabilityHandle {
         let Some(handle) = self.changefeed.get() else {
             return;
         };
+        let mut published = false;
         for event in events {
+            published = true;
             if handle.feed.subscriber_count() > 0 {
                 handle.feed.broadcast(event);
             }
         }
-        handle.feed.notify_tail_waiters();
+        if published {
+            handle.feed.notify_tail_waiters();
+        }
     }
 
     pub(crate) fn journal_dropped_total(&self) -> u64 {

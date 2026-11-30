@@ -446,7 +446,7 @@ impl ShamirDbHandler {
                                         .await
                                 }
                             },
-                            |page| page.as_ref().is_none_or(|page| page.0.is_empty()),
+                            |page| page.as_ref().is_some_and(|page| page.0.is_empty()),
                         )
                         .await
                         {
