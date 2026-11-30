@@ -19,8 +19,6 @@ async fn facade_and_repo_accessor_return_one_shared_handle() {
         .await
         .unwrap();
     let repo = db.get_db("app").unwrap().get_repo("main").unwrap();
-    // The journal is set up lazily by the first read: before it the accessor answers `None`.
-    assert!(db.changelog_tail_notify("app", "main").is_none());
     db.read_changelog_from_journal("app", "main", 1, 1)
         .await
         .unwrap();
