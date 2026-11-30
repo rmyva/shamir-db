@@ -1,46 +1,33 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::engine::repo::{BoxRepoFactory, RepoConfig};
+use crate::ShamirDb;
 use shamir_test_diag::FlakeGuard;
 
 #[tokio::test]
-async fn no_per_follower_state() {
-    let guard = FlakeGuard::with_watchdog("repl_no_per_follower_state", Duration::from_secs(5));
-    let feed = shamir_tx::RepoChangefeed::new(Arc::new(TestChangelogStore));
-    let mut pulls = Vec::new();
-    for _ in 0..16 {
-        let notify = feed.tail_notify();
-        pulls.push(tokio::spawn(async move {
-            let mut notified = Box::pin(notify.notified_owned());
-            notified.as_mut().enable();
-            notified.await;
-        }));
-    }
-    tokio::task::yield_now().await;
-    feed.notify_tail_waiters();
-    for pull in pulls {
-        pull.await.unwrap();
-    }
-    guard.mark("sixteen-pulls-woke");
-}
-
-struct TestChangelogStore;
-
-#[async_trait::async_trait]
-impl shamir_tx::ChangelogStore for TestChangelogStore {
-    async fn put(
-        &self,
-        _key: bytes::Bytes,
-        _value: bytes::Bytes,
-    ) -> Result<(), shamir_tx::ChangelogError> {
-        Ok(())
-    }
-
-    async fn range_from(
-        &self,
-        _from_key: bytes::Bytes,
-        _limit: usize,
-    ) -> Result<Vec<bytes::Bytes>, shamir_tx::ChangelogError> {
-        Ok(Vec::new())
-    }
+async fn facade_and_repo_accessor_return_one_shared_handle() {
+    let guard = FlakeGuard::with_watchdog(
+        "repl_accessor_returns_shared_repo_handle",
+        Duration::from_secs(5),
+    );
+    let db = ShamirDb::init_memory().await.unwrap();
+    assert!(db.changelog_tail_notify("absent", "main").is_none());
+    db.create_db("app").await.unwrap();
+    assert!(db.changelog_tail_notify("app", "missing").is_none());
+    db.add_repo("app", RepoConfig::new("main", BoxRepoFactory::in_memory()))
+        .await
+        .unwrap();
+    let repo = db.get_db("app").unwrap().get_repo("main").unwrap();
+    db.read_changelog_from_journal("app", "main", 1, 1)
+        .await
+        .unwrap();
+    let facade_first = db.changelog_tail_notify("app", "main").unwrap();
+    let facade_second = db.changelog_tail_notify("app", "main").unwrap();
+    let engine = repo.changelog_tail_notify().unwrap();
+    assert!(Arc::ptr_eq(&facade_first, &facade_second));
+    assert!(Arc::ptr_eq(&facade_first, &engine));
+    guard.mark("facade-engine-pointer-equal");
+    guard.note("absent-database", "None");
+    guard.note("absent-repository", "None");
 }

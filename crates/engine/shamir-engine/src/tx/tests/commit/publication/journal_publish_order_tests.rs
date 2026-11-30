@@ -3,8 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::Repo;
+use shamir_test_diag::FlakeGuard;
 use shamir_tx::{ChangelogEvent, CommitVisibility, IsolationLevel, JournalRead};
 use shamir_types::access::Actor;
 use shamir_types::types::value::InnerValue;
@@ -127,6 +129,107 @@ async fn journal_async_index_enqueued_while_broadcast_parked() {
     park_before_broadcast(CommitVisibility::AsyncIndex).await;
 }
 
+/// The feed notify must remain after the post-publish hook: removing the call
+/// at `shamir-engine-repo/.../durability_handle/changefeed.rs:69` makes the
+/// armed waiter miss this commit and fail the 500 ms race bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_arrives_when_commit_is_released_from_the_publish_hook() {
+    let guard = FlakeGuard::with_watchdog(
+        "repl_wake_arrives_after_publish_hook_release",
+        Duration::from_secs(5),
+    );
+    let repo = fixture();
+    repo.add_table_for_test(TableConfig::new("a"));
+    let table = repo.get_table("a").await.unwrap();
+    let handle = repo.changefeed().await.unwrap();
+    let notify = repo.changelog_tail_notify().unwrap();
+    let hook = Arc::new(JournalPublishHook::default());
+    hook.broadcast_armed.store(true, Ordering::Release);
+    repo.core
+        .journal_publish_hook
+        .store(Some(Arc::clone(&hook)));
+
+    let mut wake = Box::pin(Arc::clone(&notify).notified_owned());
+    wake.as_mut().enable();
+    guard.mark("armed");
+    assert!(within(bounded(&repo, &handle, 1)).await.events.is_empty());
+    guard.mark("empty-read");
+
+    let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    table
+        .insert_tx(&InnerValue::Str("visible".into()), Some(&mut tx))
+        .await
+        .unwrap();
+    let owned = repo.clone();
+    let commit = tokio::spawn(async move { owned.commit_tx(tx).await });
+    within(hook.reached.notified()).await;
+    guard.mark("published");
+    // Nothing may wake the waiter before the release: the wake below comes from the broadcast.
+    assert!(wake.as_mut().now_or_never().is_none());
+    hook.resume.notify_one();
+    guard.mark("released");
+    let timer = tokio::time::sleep(Duration::from_millis(500));
+    tokio::pin!(timer);
+    tokio::select! {
+        biased;
+        () = &mut wake => {},
+        () = &mut timer => panic!("tail notification absent; checked broadcast notify at changefeed.rs:69"),
+    }
+    guard.mark("woken");
+    assert!(!within(bounded(&repo, &handle, 1)).await.events.is_empty());
+    guard.note("visible-after-wake", "true");
+    let mut outcome = commit.await.unwrap().unwrap();
+    if let Some(tail) = outcome.take_background() {
+        within(tail.join()).await;
+    }
+    drop(pin);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_reread_after_publish_sees_event_without_a_wake() {
+    let guard = FlakeGuard::with_watchdog(
+        "repl_final_reread_observes_published_event",
+        Duration::from_secs(5),
+    );
+    let repo = fixture();
+    repo.add_table_for_test(TableConfig::new("a"));
+    let table = repo.get_table("a").await.unwrap();
+    let handle = repo.changefeed().await.unwrap();
+    guard.mark("initialized");
+    let hook = Arc::new(JournalPublishHook::default());
+    hook.broadcast_armed.store(true, Ordering::Release);
+    repo.core
+        .journal_publish_hook
+        .store(Some(Arc::clone(&hook)));
+
+    let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    table
+        .insert_tx(&InnerValue::Str("visible".into()), Some(&mut tx))
+        .await
+        .unwrap();
+    let owned = repo.clone();
+    let commit = tokio::spawn(async move { owned.commit_tx(tx).await });
+    within(hook.reached.notified()).await;
+    guard.mark("published-hook-parked");
+
+    let notify = repo.changelog_tail_notify().unwrap();
+    let mut wake = Box::pin(Arc::clone(&notify).notified_owned());
+    wake.as_mut().enable();
+    guard.mark("armed");
+    let page = bounded(&repo, &handle, 1).await;
+    guard.mark("published-read");
+    assert!(!page.events.is_empty());
+    assert!(wake.as_mut().now_or_never().is_none());
+    guard.note("page-visible", "true");
+    hook.resume.notify_one();
+    guard.mark("released");
+    let mut outcome = commit.await.unwrap().unwrap();
+    if let Some(tail) = outcome.take_background() {
+        within(tail.join()).await;
+    }
+    drop(pin);
+}
+
 fn event(version: u64) -> ChangelogEvent {
     ChangelogEvent {
         repo: "journal_publish".into(),
@@ -136,6 +239,34 @@ fn event(version: u64) -> ChangelogEvent {
         timestamp_ns: 0,
         changes: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn repository_broadcast_wakes_without_subscriber_and_empty_batch_stays_quiet() {
+    let guard = FlakeGuard::with_watchdog(
+        "repo_broadcast_notify_without_subscriber",
+        Duration::from_secs(5),
+    );
+    let repo = fixture();
+    let handle = repo.changefeed().await.unwrap();
+    let notify = repo.changelog_tail_notify().unwrap();
+    assert_eq!(handle.feed.subscriber_count(), 0);
+
+    let mut wake = Box::pin(Arc::clone(&notify).notified_owned());
+    wake.as_mut().enable();
+    guard.mark("waiter-armed-with-zero-subscribers");
+    repo.broadcast_changefeed_event(Some(Arc::new(event(1))));
+    tokio::time::timeout(Duration::from_secs(1), &mut wake)
+        .await
+        .expect("repository event broadcast did not wake its pull waiter");
+    guard.mark("event-broadcast-woke-waiter");
+
+    let mut no_event = Box::pin(Arc::clone(&notify).notified_owned());
+    no_event.as_mut().enable();
+    repo.broadcast_changefeed_event(None);
+    assert!(no_event.as_mut().now_or_never().is_none());
+    guard.mark("empty-batch-left-waiter-pending");
+    handle.feed.shutdown_and_wait().await.unwrap();
 }
 
 #[tokio::test]
