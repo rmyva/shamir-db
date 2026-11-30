@@ -1473,6 +1473,12 @@ jobs:
       - name: napi build (debug)
         if: needs.affected.outputs.run_node == 'true'
         working-directory: crates/client/shamir-client-node
+        # `prebuild:debug` runs the wrapper test on the compiled TypeScript
+        # client sources: their `@noble/*` imports resolve at run time from the
+        # client package's node_modules (test-only; the shipped package files
+        # are the wrapper and the native module).
+        env:
+          NODE_PATH: ${{ github.workspace }}/crates/client/shamir-client-ts/node_modules
         run: npm run build:debug
       - name: generated-file drift check
         if: needs.affected.outputs.run_node == 'true'
