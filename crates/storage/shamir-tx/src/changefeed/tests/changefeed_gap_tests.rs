@@ -243,6 +243,7 @@ async fn failed_marker_put_retains_gap_and_retries_on_next_hint() {
     let feed = RepoChangefeed {
         live,
         journal_tx,
+        tail_notify: Arc::new(Notify::new()),
         notify: notify.clone(),
         shutdown: shutdown.clone(),
         journal_dropped: AtomicU64::new(0),

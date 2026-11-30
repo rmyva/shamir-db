@@ -693,9 +693,11 @@ async fn durable_tail(
     )
     .await?;
     let floor = publication.floor;
-    for event in &publication.events {
-        repo.broadcast_changefeed_event(Some(Arc::clone(&event.downstream)));
-    }
+    let events = publication
+        .events
+        .iter()
+        .map(|event| Arc::clone(&event.downstream));
+    repo.broadcast_changefeed_events(events);
     log::info!(
         "follower receipt: applied batch through local version {floor} \
          (upstream {}..={})",

@@ -87,6 +87,7 @@ pub(super) async fn reconcile_with_hook(
     let feed = repo.changefeed().await?.feed;
     if let Some((first, through)) = previous_gap {
         feed.record_recovery_gap(first, through).await?;
+        feed.notify_tail_waiters();
     }
     // PR6b-2: complete an outstanding replication receipt BEFORE the `h <= j`
     // early return and the PR6c classification, so the receipt's versions are
@@ -172,14 +173,17 @@ pub(super) async fn reconcile_with_hook(
         if let Some(range) = in_flight_range(Some(certified_through), h) {
             feed.record_recovery_gap(*range.start(), *range.end())
                 .await?;
+            feed.notify_tail_waiters();
         }
     } else {
         for (first, through) in missing_intervals(&wal_versions, j, h) {
             feed.record_recovery_gap(first, through).await?;
+            feed.notify_tail_waiters();
         }
     }
     for version in legacy_versions {
         feed.record_recovery_gap(version, version).await?;
+        feed.notify_tail_waiters();
     }
 
     hook("pre_flush")?;

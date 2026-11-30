@@ -57,6 +57,7 @@ tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 ktav = "0.8"
 shamir-db = { path = "../../engine/shamir-db", features = ["test-util"] }
+shamir-test-diag = { path = "../../devtools/shamir-test-diag" }
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

@@ -16,17 +16,16 @@
 //!
 //! # Long-poll (§5.1 / §5.6)
 //!
-//! `Pull.wait_ms` requests a polite long-poll: if no events are immediately
-//! available the handler re-reads the journal in a short-step loop
-//! (`POLL_STEP`) until the deadline expires or events appear. This is **not**
-//! a subscription — the leader holds no per-follower state, takes no locks,
-//! and never blocks writers (§5.6). The loop is deadline-bounded so an empty
-//! tail always returns within `~wait_ms`.
+//! `Pull.wait_ms` requests a polite long-poll. An empty initial journal read
+//! arms a shared per-repository visibility wake before the final re-read, then
+//! waits for that wake, a coarse fallback, or the unchanged deadline. A bounded
+//! completion-lag burst and minimum dwell limit wake-driven retries. This is
+//! **not** a subscription — the leader holds no per-follower state, takes no
+//! locks, and never blocks writers. The wait is bounded by `~wait_ms`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::Notify;
 
@@ -41,14 +40,6 @@ tokio::task_local! {
     pub(crate) static PULL_RETRY_HOOK: Arc<PullRetryHook>;
 }
 
-#[cfg(test)]
-async fn pause_before_retry_page() {
-    if let Ok(hook) = PULL_RETRY_HOOK.try_with(Arc::clone) {
-        hook.entered.notify_one();
-        hook.release.notified().await;
-    }
-}
-
 use shamir_connect::server::session::Session;
 use shamir_db::access::{Action, ResourcePath};
 use shamir_query_types::wire::repl::{
@@ -57,15 +48,12 @@ use shamir_query_types::wire::repl::{
 use shamir_query_types::ReplicationServe;
 use shamir_sync::replication::LeaderStreamMetrics;
 
-use crate::replication::in_process::MAX_PULL_EVENTS;
+use crate::replication::in_process::{
+    MAX_PULL_EVENTS, PULL_FALLBACK_STEP, PULL_LAG_BURST, PULL_MIN_PARK_DWELL,
+};
 use crate::replication::source::{authorized_publications, live_schema};
 
 use crate::db_handler::handler::{session_actor, ShamirDbHandler};
-
-/// Long-poll re-read step. Short enough that the handler stays responsive
-/// (new events appear within ~this interval), long enough to avoid a busy
-/// loop when the tail is empty. See §5.1.
-const POLL_STEP: Duration = Duration::from_millis(50);
 
 /// Pure decision: is the identity-capability fence REQUIRED for the repos
 /// with these serve modes? Required iff ANY repo runs
@@ -415,31 +403,68 @@ impl ShamirDbHandler {
             if let Some(ms) = wait_ms.map(|ms| ms.min(30_000)) {
                 if ms > 0 {
                     let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
-                    while jr.0.is_empty() {
-                        // Sleep first, then re-read: the initial read was
-                        // already empty, and this avoids a redundant
-                        // immediate re-read of the same empty tail.
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        // Never sleep past the deadline.
-                        let remaining = deadline - now;
-                        tokio::time::sleep(remaining.min(POLL_STEP)).await;
-
-                        #[cfg(test)]
-                        pause_before_retry_page().await;
-                        match self
-                            .db
-                            .read_changelog_for_replication(db, repo, from_version, effective_limit)
-                            .await
+                    let Some(notify) = self.db.changelog_tail_notify(db, repo) else {
+                        return ReplResponse::Error {
+                            leader_epoch: self.leader_epoch,
+                            code: "unknown_repo".into(),
+                            message: format!("repository '{db}/{repo}' not found"),
+                        };
+                    };
+                    #[cfg(test)]
+                    let guard = shamir_test_diag::FlakeGuard::with_watchdog(
+                        "repl_idle_reads_bounded",
+                        Duration::from_secs(5),
+                    );
+                    let mut wait_config = shamir_db::replication_wait::PullWaitConfig::new(
+                        Arc::clone(&notify),
+                        deadline,
+                        PULL_MIN_PARK_DWELL,
+                        PULL_FALLBACK_STEP,
+                        &PULL_LAG_BURST,
+                    );
+                    #[cfg(test)]
+                    let retry_hook = PULL_RETRY_HOOK.try_with(Arc::clone).ok();
+                    loop {
+                        match shamir_db::replication_wait::wait_page_step(
+                            &mut wait_config,
+                            || {
+                                #[cfg(test)]
+                                let retry_hook = retry_hook.clone();
+                                async move {
+                                    #[cfg(test)]
+                                    if let Some(hook) = retry_hook {
+                                        hook.entered.notify_one();
+                                        hook.release.notified().await;
+                                    }
+                                    self.db
+                                        .read_changelog_for_replication(
+                                            db,
+                                            repo,
+                                            from_version,
+                                            effective_limit,
+                                        )
+                                        .await
+                                }
+                            },
+                            |page| page.as_ref().is_none_or(|page| page.0.is_empty()),
+                        )
+                        .await
                         {
-                            Ok(Some(fresh)) => jr = fresh,
-                            Ok(None) => {
+                            Ok(shamir_db::replication_wait::PullWaitStep::Page(Some(page)))
+                            | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(Some(page))) =>
+                            {
+                                jr = page;
+                                break;
+                            }
+                            Ok(shamir_db::replication_wait::PullWaitStep::Retry) => continue,
+                            Ok(shamir_db::replication_wait::PullWaitStep::Page(None))
+                            | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(None)) => {
                                 return ReplResponse::Error {
                                     leader_epoch: self.leader_epoch,
                                     code: "unknown_repo".into(),
-                                    message: format!("repository '{db}/{repo}' not found"),
+                                    message: format!(
+                                        "repository '{db}/{repo}' disappeared during pull"
+                                    ),
                                 };
                             }
                             Err(error) => {
@@ -459,6 +484,8 @@ impl ShamirDbHandler {
                             }
                         }
                     }
+                    #[cfg(test)]
+                    drop(guard);
                 }
             }
         }

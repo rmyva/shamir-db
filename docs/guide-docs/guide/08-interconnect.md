@@ -224,7 +224,9 @@ RESPONSE ← ReplResponse::Pull { leader_epoch, events: <msgpack Vec<ChangelogEv
 
 `from_version` is a `commit_version`. The follower records the last
 applied version and requests subsequent events after reconnecting;
-`wait_ms` enables long-poll. This is not a guarantee of complete replay:
+`wait_ms` enables a deadline-bounded long-poll: the leader arms a shared
+per-repository visibility wake before its final journal read, with a coarse
+fallback for completion-watermark lag. This is not a guarantee of complete replay:
 late or missing journal events can be skipped without `gap_at`. A reported
 gap stops replication; recovery is manual, not a snapshot/reseed API
 (see Step 3).

@@ -110,6 +110,7 @@ pub(crate) async fn complete_outstanding_receipt(
             .install_durable_events(records)
             .await
             .map_err(|error| DbError::Storage(format!("cold receipt journal repair: {error}")))?;
+        handle.feed.notify_tail_waiters();
         checkpoint::verify_journal(repo, &receipt).await?;
     }
     let local_end = local_end(&receipt);

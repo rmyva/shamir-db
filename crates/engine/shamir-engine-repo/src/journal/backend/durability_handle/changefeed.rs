@@ -40,16 +40,29 @@ impl DurabilityHandle {
         );
         if let Some(handle) = self.changefeed.get() {
             handle.feed.mark_gap(version);
+            handle.feed.notify_tail_waiters();
         }
     }
 
     /// Live only: never re-enqueue an event already handled before publish.
     pub fn broadcast_changefeed_event(&self, event: Option<Arc<shamir_tx::ChangelogEvent>>) {
-        if let (Some(event), Some(handle)) = (event, self.changefeed.get()) {
+        self.broadcast_changefeed_events(event);
+    }
+
+    /// Broadcast a published event batch, then wake armed pull waiters once.
+    pub fn broadcast_changefeed_events(
+        &self,
+        events: impl IntoIterator<Item = Arc<shamir_tx::ChangelogEvent>>,
+    ) {
+        let Some(handle) = self.changefeed.get() else {
+            return;
+        };
+        for event in events {
             if handle.feed.subscriber_count() > 0 {
                 handle.feed.broadcast(event);
             }
         }
+        handle.feed.notify_tail_waiters();
     }
 
     pub(crate) fn journal_dropped_total(&self) -> u64 {

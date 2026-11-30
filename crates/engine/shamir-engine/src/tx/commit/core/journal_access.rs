@@ -130,7 +130,9 @@ impl RepoCore {
     }
 
     pub(crate) async fn mark_changefeed_gap(&self, version: u64) -> DbResult<()> {
-        self.changefeed().await?.feed.mark_gap(version);
+        let handle = self.changefeed().await?;
+        handle.feed.mark_gap(version);
+        handle.feed.notify_tail_waiters();
         Ok(())
     }
 
@@ -143,6 +145,13 @@ impl RepoCore {
     /// Live only: never re-enqueue an event already handled before publish.
     pub(crate) fn broadcast_changefeed_event(&self, event: Option<Arc<shamir_tx::ChangelogEvent>>) {
         self.durability_handle.broadcast_changefeed_event(event);
+    }
+
+    pub(crate) fn broadcast_changefeed_events(
+        &self,
+        events: impl IntoIterator<Item = Arc<shamir_tx::ChangelogEvent>>,
+    ) {
+        self.durability_handle.broadcast_changefeed_events(events);
     }
 
     pub(crate) async fn follower_journal_store(&self) -> DbResult<Arc<dyn Store>> {

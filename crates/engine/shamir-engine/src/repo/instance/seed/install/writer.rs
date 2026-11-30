@@ -326,6 +326,7 @@ impl SeedImageWriter {
         guard.commit();
         let feed = self.repo.changefeed().await?.feed;
         feed.record_recovery_gap(1, 1).await?;
+        feed.notify_tail_waiters();
         feed.record_clean_horizon(1).await?;
         self.boundary(4)?;
         // This helper does BOTH set and explicit metadata flush (not just set).

@@ -95,6 +95,15 @@ impl RepoInstance {
         self.core.broadcast_changefeed_event(event);
     }
 
+    /// Shared pull wake for an already initialized repository journal.
+    pub fn changelog_tail_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.core
+            .durability_handle
+            .changefeed
+            .get()
+            .map(|handle| handle.feed.tail_notify())
+    }
+
     /// Subscribe to this repo's live changefeed.
     ///
     /// Returns a `broadcast::Receiver` that yields every `ChangelogEvent`

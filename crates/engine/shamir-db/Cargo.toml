@@ -105,6 +105,7 @@ shamir-funclib = { path = "../../query/shamir-funclib" }
 wat = "1.226"
 
 # Failure-only flake diagnostics (design: docs/dev-artifacts/design/flake-failure-logs.md)
+# Failure-only flake diagnostics (design: docs/dev-artifacts/design/flake-failure-logs.md)
 # — dev-only crate; adopted by the rename-restart, FK on-delete and native-parity
 # flaky tests. No `tracing` feature: the facade emits `log` records only.
 shamir-test-diag = { path = "../../devtools/shamir-test-diag" }

@@ -13,15 +13,18 @@
 //! `hello` advertises durable identity and certified intervals for every repo.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use shamir_db::ShamirDb;
 use shamir_query_types::wire::repl::{ReplRepoInfo, ReplResponse};
 use tokio::sync::Mutex;
+
 #[cfg(test)]
 use tokio::sync::Notify;
+
+#[cfg(test)]
+use shamir_test_diag::FlakeGuard;
 
 #[cfg(test)]
 pub(crate) struct PullRetryHook {
@@ -45,6 +48,13 @@ async fn pause_before_retry_page() {
 use super::source::ReplSource;
 use crate::replication::{error::ReplError, LeaderStreamMetrics};
 pub const MAX_PULL_EVENTS: u32 = 1024;
+pub const PULL_MIN_PARK_DWELL: std::time::Duration = std::time::Duration::from_millis(50);
+pub const PULL_FALLBACK_STEP: std::time::Duration = std::time::Duration::from_secs(1);
+pub const PULL_LAG_BURST: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(5),
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(20),
+];
 
 /// In-process [`ReplSource`] backed directly by a leader `Arc<ShamirDb>`.
 ///
@@ -227,27 +237,68 @@ impl ReplSource for InProcessReplSource {
                 if ms > 0 {
                     let deadline =
                         std::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms));
-                    while jr.0.is_empty() {
-                        let now = std::time::Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let remaining = deadline - now;
-                        let step = remaining.min(std::time::Duration::from_millis(50));
-                        tokio::time::sleep(step).await;
-                        #[cfg(test)]
-                        pause_before_retry_page().await;
-                        match self
-                            .leader
-                            .read_changelog_for_replication(db, repo, from_version, effective_limit)
-                            .await
+                    let Some(notify) = self.leader.changelog_tail_notify(db, repo) else {
+                        return Ok(ReplResponse::Error {
+                            leader_epoch: self.epoch(),
+                            code: "unknown_repo".into(),
+                            message: format!("repository '{db}/{repo}' not found"),
+                        });
+                    };
+                    #[cfg(test)]
+                    let guard = FlakeGuard::with_watchdog(
+                        "repl_in_process_parked_pull",
+                        std::time::Duration::from_secs(5),
+                    );
+                    let mut wait_config = shamir_db::replication_wait::PullWaitConfig::new(
+                        Arc::clone(&notify),
+                        deadline,
+                        PULL_MIN_PARK_DWELL,
+                        PULL_FALLBACK_STEP,
+                        &PULL_LAG_BURST,
+                    );
+                    #[cfg(test)]
+                    let mut retry = false;
+                    loop {
+                        match shamir_db::replication_wait::wait_page_step(
+                            &mut wait_config,
+                            || {
+                                // Copied out before the async block so the future owns it.
+                                #[cfg(test)]
+                                let pause = std::mem::replace(&mut retry, true);
+                                async move {
+                                    #[cfg(test)]
+                                    if pause {
+                                        pause_before_retry_page().await;
+                                    }
+                                    self.leader
+                                        .read_changelog_for_replication(
+                                            db,
+                                            repo,
+                                            from_version,
+                                            effective_limit,
+                                        )
+                                        .await
+                                }
+                            },
+                            |page| page.as_ref().is_none_or(|page| page.0.is_empty()),
+                        )
+                        .await
                         {
-                            Ok(Some(fresh)) => jr = fresh,
-                            Ok(None) => {
+                            Ok(shamir_db::replication_wait::PullWaitStep::Page(Some(page)))
+                            | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(Some(page))) =>
+                            {
+                                jr = page;
+                                break;
+                            }
+                            Ok(shamir_db::replication_wait::PullWaitStep::Retry) => continue,
+                            Ok(shamir_db::replication_wait::PullWaitStep::Page(None))
+                            | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(None)) => {
                                 return Ok(ReplResponse::Error {
                                     leader_epoch: self.epoch(),
                                     code: "unknown_repo".into(),
-                                    message: format!("repository '{db}/{repo}' not found"),
+                                    message: format!(
+                                        "repository '{db}/{repo}' disappeared during pull"
+                                    ),
                                 });
                             }
                             Err(error) => {
@@ -263,18 +314,18 @@ impl ReplSource for InProcessReplSource {
                                     }
                                     .into(),
                                     message: error.to_string(),
-                                });
+                                })
                             }
                         }
-                        if let Some(reason) = self.leader.read_quarantine_reason(db, repo) {
-                            return Ok(ReplResponse::Error {
-                                leader_epoch: self.epoch(),
-                                code: "downstream_resync_required".into(),
-                                message: format!(
-                                    "repository '{db}/{repo}' is quarantined (resync_required): {reason}"
-                                ),
-                            });
-                        }
+                    }
+                    #[cfg(test)]
+                    drop(guard);
+                    if let Some(reason) = self.leader.read_quarantine_reason(db, repo) {
+                        return Ok(ReplResponse::Error {
+                            leader_epoch: self.epoch(),
+                            code: "downstream_resync_required".into(),
+                            message: format!("repository '{db}/{repo}' is quarantined (resync_required): {reason}"),
+                        });
                     }
                 }
             }

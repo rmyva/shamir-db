@@ -197,6 +197,12 @@ impl ShamirDb {
         Ok(Some(jr.events))
     }
 
+    /// Shared repo-scoped pull wake. Returns `None` for an absent repo or
+    /// before the journal changefeed has been initialized; lookup is lock-free.
+    pub fn changelog_tail_notify(&self, db: &str, repo: &str) -> Option<Arc<tokio::sync::Notify>> {
+        self.get_db(db)?.get_repo(repo)?.changelog_tail_notify()
+    }
+
     /// Returns the eager latest-state publication floor for a repo.
     ///
     /// Lower versions may still be unsettled. Use

@@ -176,6 +176,7 @@ tokio = { version = "1", features = ["test-util"] }
 # `*_for_test` handles, which only exist with the opt-in `test-util` feature.
 # Dev-only; production builds of shamir-server never enable it.
 shamir-db = { path = "../../engine/shamir-db", features = ["test-util"] }
+shamir-test-diag = { path = "../../devtools/shamir-test-diag", features = ["tracing"] }
 serial_test = "3"
 # W-2/W-3 (#789): construct QueryValue::Dec/Big test fixtures for keyset
 # cursor bookmark-typing regression tests (cursor_handler_tests.rs). Same
@@ -195,7 +196,6 @@ bench-scale-tool = { workspace = true, features = ["async"] }
 bytes = "1.11.0"
 # Failure-only flake diagnostics (design: docs/dev-artifacts/design/flake-failure-logs.md)
 # — dev-only crate; the `tracing` feature enables the tracing ring layer.
-shamir-test-diag = { path = "../../devtools/shamir-test-diag", features = ["tracing"] }
 
 [[bench]]
 name = "db_handler_rps"
