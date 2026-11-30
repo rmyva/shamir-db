@@ -22,12 +22,25 @@ pub(super) const OWNER: Actor = Actor::User(7);
 pub(super) const DB: &str = "testdb";
 pub(super) const REPO: &str = "main";
 
+/// Hang guard of one fixture step. It is not a performance oracle: on a loaded Windows runner a
+/// persistent reopen takes tens of seconds and a whole crash-window test runs for about a minute
+/// and passes, so the guard sits well above that and below the runner's 180 s kill.
+const STEP_BOUND: Duration = Duration::from_secs(120);
+
 /// Bound each step on the test's current-thread runtime. Boxing keeps the
-/// engine futures out of the enclosing test future's stack storage.
-pub(super) async fn bounded<T>(step: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), Box::pin(step))
-        .await
-        .expect("function-family fixture step timed out")
+/// engine futures out of the enclosing test future's stack storage. A timeout names the call
+/// site of the stuck step.
+#[track_caller]
+pub(super) fn bounded<T>(step: impl Future<Output = T>) -> impl Future<Output = T> {
+    let at = std::panic::Location::caller();
+    let step = Box::pin(step);
+    async move {
+        tokio::time::timeout(STEP_BOUND, step)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("function-family fixture step timed out after {STEP_BOUND:?} at {at}")
+            })
+    }
 }
 
 /// Reopen the persistent system store. A just-dropped engine can keep its
