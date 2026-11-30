@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use syn::ext::IdentExt;
+use syn::visit::Visit;
 
 use super::wire_dictionary_scan_source::{collect_items, ScanEntry};
 pub(super) use super::wire_dictionary_scan_tests::{Corpus, SnapshotType, PRIMITIVES};
@@ -25,7 +26,237 @@ const MAPSET_HEADS: &[&str] = &[
     "TMap", "TSet", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "IndexMap", "IndexSet",
 ];
 
-/// syn::Type-based completeness walk; paths resolve by their final segment.
+pub(in crate::wire::tests::wire_dictionary) fn source_impl_kind_from_source(
+    source: &str,
+    type_name: &str,
+) -> Result<SourceImplKind, String> {
+    let ast = syn::parse_file(source)
+        .map_err(|error| format!("cannot parse implementation source: {error}"))?;
+    let mut finder = SourceImplFinder {
+        type_name,
+        ..SourceImplFinder::default()
+    };
+    finder.visit_file(&ast);
+    if finder.definition_count == 0 {
+        return Err(format!("source does not define type `{type_name}`"));
+    }
+    if finder.definition_count != 1 {
+        return Err(format!(
+            "source defines type `{type_name}` {} times; implementation classification requires one exact definition",
+            finder.definition_count
+        ));
+    }
+    Ok(finder.classify())
+}
+
+pub(in crate::wire::tests::wire_dictionary) fn source_impl_kind_at(
+    path: &Path,
+    type_name: &str,
+) -> Result<SourceImplKind, String> {
+    let source = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "cannot read implementation source {}: {error}",
+            path.display()
+        )
+    })?;
+    source_impl_kind_from_source(&source, type_name)
+        .map_err(|error| format!("cannot classify source implementation for {type_name}: {error}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::wire::tests::wire_dictionary) enum SourceImplKind {
+    PlainDerived,
+    WireCodecDerived,
+    /// The numeric half is derived and the named half is a hand-written module: the named keys
+    /// of the snapshot are not the variant names, so the generic name comparison does not apply
+    /// and the type keeps its explicit oracle (for `BatchOp`, the pinned `ops` array).
+    WireCodecNamedWith,
+    HandWritten,
+    Mixed,
+}
+
+impl SourceImplKind {
+    pub(in crate::wire::tests::wire_dictionary) fn label(self) -> &'static str {
+        match self {
+            Self::PlainDerived => "plain-derived",
+            Self::WireCodecDerived => "WireCodec-derived",
+            Self::WireCodecNamedWith => "WireCodec named_with",
+            Self::HandWritten => "hand-written",
+            Self::Mixed => "mixed/incomplete",
+        }
+    }
+
+    pub(in crate::wire::tests::wire_dictionary) fn pins_declaration_order(self) -> bool {
+        matches!(self, Self::PlainDerived | Self::WireCodecDerived)
+    }
+}
+
+#[derive(Default)]
+struct SourceImplFinder<'a> {
+    type_name: &'a str,
+    definition_count: usize,
+    derive_serialize: bool,
+    derive_deserialize: bool,
+    derive_wire_codec: bool,
+    wire_codec_named_with: bool,
+    remote_value: Option<String>,
+    impl_serialize: bool,
+    impl_deserialize: bool,
+}
+
+impl SourceImplFinder<'_> {
+    fn classify(&self) -> SourceImplKind {
+        let has_derive = self.derive_serialize || self.derive_deserialize || self.derive_wire_codec;
+        let has_impl = self.impl_serialize || self.impl_deserialize;
+        if has_derive && has_impl {
+            return SourceImplKind::Mixed;
+        }
+        if self.derive_wire_codec {
+            return match self.remote_value.as_deref() {
+                Some("Self") if !self.wire_codec_named_with => SourceImplKind::WireCodecDerived,
+                None if self.wire_codec_named_with => SourceImplKind::WireCodecNamedWith,
+                _ => SourceImplKind::Mixed,
+            };
+        }
+        if self.derive_serialize && self.derive_deserialize {
+            return if self.remote_value.is_none() {
+                SourceImplKind::PlainDerived
+            } else {
+                SourceImplKind::Mixed
+            };
+        }
+        if self.impl_serialize && self.impl_deserialize {
+            return if self
+                .remote_value
+                .as_deref()
+                .is_none_or(|remote| remote == "Self")
+            {
+                SourceImplKind::HandWritten
+            } else {
+                SourceImplKind::Mixed
+            };
+        }
+        SourceImplKind::Mixed
+    }
+
+    fn inspect_definition(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute]) {
+        if ident.unraw() != self.type_name {
+            return;
+        }
+        self.definition_count += 1;
+        for attr in attrs {
+            self.inspect_attribute_meta(&attr.meta);
+        }
+    }
+
+    fn inspect_attribute_meta(&mut self, meta: &syn::Meta) {
+        let syn::Meta::List(list) = meta else {
+            return;
+        };
+        if list.path.is_ident("derive") {
+            let parsed = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            );
+            if let Ok(paths) = parsed {
+                self.inspect_derive_paths(&paths);
+            }
+        } else if list.path.is_ident("wire_codec") {
+            let parsed = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            );
+            if let Ok(metas) = parsed {
+                self.wire_codec_named_with |= metas.iter().any(|meta| {
+                    matches!(meta, syn::Meta::NameValue(value)
+                        if value.path.is_ident("named_with")
+                            && matches!(&value.value, syn::Expr::Lit(expr)
+                                if matches!(&expr.lit, syn::Lit::Str(_))))
+                });
+            }
+        } else if list.path.is_ident("serde") {
+            let parsed = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            );
+            if let Ok(metas) = parsed {
+                for meta in metas {
+                    if let syn::Meta::NameValue(value) = meta {
+                        if value.path.is_ident("remote") {
+                            if let syn::Expr::Lit(expr) = value.value {
+                                if let syn::Lit::Str(remote) = expr.lit {
+                                    self.remote_value = Some(remote.value());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if list.path.is_ident("cfg_attr") {
+            let parsed = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            );
+            if let Ok(metas) = parsed {
+                for nested in metas.iter().skip(1) {
+                    self.inspect_attribute_meta(nested);
+                }
+            }
+        }
+    }
+
+    fn inspect_derive_paths(
+        &mut self,
+        paths: &syn::punctuated::Punctuated<syn::Path, syn::Token![,]>,
+    ) {
+        for path in paths {
+            if let Some(last) = path.segments.last() {
+                match last.ident.to_string().as_str() {
+                    "Serialize" => self.derive_serialize = true,
+                    "Deserialize" => self.derive_deserialize = true,
+                    "WireCodec" => self.derive_wire_codec = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for SourceImplFinder<'_> {
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        self.inspect_definition(&item.ident, &item.attrs);
+        syn::visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        self.inspect_definition(&item.ident, &item.attrs);
+        syn::visit::visit_item_enum(self, item);
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let matching_type = match item.self_ty.as_ref() {
+            syn::Type::Path(path) => path
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident.unraw() == self.type_name),
+            _ => false,
+        };
+        if matching_type {
+            if let Some((_, trait_path, _)) = &item.trait_ {
+                if let Some(trait_name) = trait_path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident.to_string())
+                {
+                    match trait_name.as_str() {
+                        "Serialize" => self.impl_serialize = true,
+                        "Deserialize" => self.impl_deserialize = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        syn::visit::visit_item_impl(self, item);
+    }
+}
+
 pub(super) fn syn_type_edges(
     ty: &syn::Type,
     allowed_heads: &BTreeSet<String>,

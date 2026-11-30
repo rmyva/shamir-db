@@ -1,14 +1,3 @@
-ReplRequest
-ReplResponse
 SecretString
-ActivityRow
-ListActivityReq
-ListShapeStatsReq
-ResetShapeStatsReq
 FieldRuleDto
-SchemaMigrationAdminOp
-SchemaMigrationOp
 FieldRuleWire
-CancelRequestWire
-CancelTxWire
-CancelCursorAdminWire

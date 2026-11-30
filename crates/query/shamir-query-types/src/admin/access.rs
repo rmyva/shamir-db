@@ -1,5 +1,6 @@
 //! Access-control DDL operation DTOs (chmod / chown / chgrp, group CRUD).
 
+use crate::wire::codec::WireCodec;
 use serde::{Deserialize, Serialize};
 
 use super::types::db_ops::is_false;
@@ -25,8 +26,9 @@ use shamir_types::access::ResourcePath;
 /// ```
 ///
 /// Each variant is a single-key object so the discriminator is unambiguous.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(remote = "Self", untagged, deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 pub enum ResourceRef {
     /// A database by name.
     Database { database: String },
@@ -69,8 +71,9 @@ impl ResourceRef {
 /// { "name": "devs" }
 /// { "id": 3 }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(remote = "Self", untagged, deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 pub enum GroupRef {
     Name { name: String },
     Id { id: u64 },

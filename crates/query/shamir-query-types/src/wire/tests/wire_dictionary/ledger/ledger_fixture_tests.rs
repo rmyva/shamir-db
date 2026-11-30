@@ -1,8 +1,8 @@
 use crate::wire::tests::wire_dictionary::ledger::wire_dictionary_ledger::{
     adapter_lint_test_records, adapter_lint_workspace, computed_hooks, converted_types,
-    converted_types_from_source, expected_hooks, is_covered, parse_hook_inventory, report,
-    statuses, statuses_from_shards, validate_hook_sets, validate_named_set, validate_stale_pending,
-    Status,
+    converted_types_from_source, converted_types_from_sources, expected_hooks, is_covered,
+    parse_hook_inventory, report, statuses, statuses_from_shards, validate_hook_sets,
+    validate_named_set, validate_stale_pending, Status,
 };
 use crate::wire::tests::wire_dictionary::scan::wire_dictionary_scan_source::validate_source_fixture;
 use crate::wire::tests::wire_dictionary::scan::wire_dictionary_scan_tests::corpus;
@@ -92,10 +92,13 @@ fn scanner_detects_converted_types_from_source_ast_forms() {
         );
     }
     for source in [
-        "#[derive(prefix::WireCodec)] struct Synthetic;",
-        "#[cfg_attr(feature=\"x\", derive(prefix::WireCodec))] struct Synthetic;",
-        "impl Serialize for Synthetic { fn serialize(&self){ module::is_wire_mode(); } }",
-        "const _: () = { impl Deserialize for Synthetic { fn deserialize(&self){ module::is_wire_mode(); } } };",
+        "#[derive(prefix::WireCodec)] #[serde(remote = \"Self\")] struct Synthetic;",
+        "#[cfg_attr(feature=\"x\", derive(prefix::WireCodec))] \
+         #[serde(remote = \"Self\")] struct Synthetic;",
+        "impl Serialize for Synthetic { fn serialize(&self){ module::is_wire_mode(); } } \
+         impl Deserialize for Synthetic { fn deserialize(&self){ module::is_wire_mode(); } }",
+        "const _: () = { impl Deserialize for Synthetic { fn deserialize(&self){ module::is_wire_mode(); } } }; \
+         const _: () = { impl Serialize for Synthetic { fn serialize(&self){ module::is_wire_mode(); } } };",
         "external_enum!(Synthetic => SyntheticWire { Variant = 4 });",
     ] {
         assert!(converted_types_from_source(source, "Synthetic").expect("parse"), "{source}");
@@ -105,13 +108,115 @@ fn scanner_detects_converted_types_from_source_ast_forms() {
             .is_ok_and(|converted| !converted)
     );
     assert!(converted_types_from_source(
-        "#[cfg_attr(x, derive(WireCodec))] struct Synthetic;",
+        "#[cfg_attr(x, derive(Debug))] struct Synthetic;",
         "Synthetic"
     )
-    .is_ok());
+    .is_ok_and(|converted| !converted));
     assert!(
         converted_types_from_source("#[derive(WireCodec)] struct Synthetic {", "Synthetic")
             .is_err()
+    );
+}
+
+#[test]
+fn incomplete_conversion_halves_fail_closed_with_named_errors() {
+    let fixtures = [
+        (
+            "#[derive(Debug, WireCodec)] struct Synthetic;",
+            "remote Self",
+        ),
+        (
+            "#[derive(Debug)] #[serde(remote = \"Self\")] struct Synthetic;",
+            "WireCodec",
+        ),
+        (
+            "impl Serialize for Synthetic { fn serialize(&self) { is_wire_mode(); } }",
+            "manual Deserialize",
+        ),
+        (
+            "impl Deserialize for Synthetic { fn deserialize(&self) { is_wire_mode(); } }",
+            "manual Serialize",
+        ),
+    ];
+    for (source, missing_half) in fixtures {
+        let error = converted_types_from_source(source, "Synthetic")
+            .expect_err("an incomplete conversion must fail closed");
+        assert!(error.contains("Synthetic"), "{error}");
+        assert!(error.contains(missing_half), "{error}");
+    }
+}
+
+#[test]
+fn unrelated_same_name_source_does_not_change_selected_conversion() {
+    let selected = "struct Synthetic;";
+    let unrelated_derive = r##"#[derive(WireCodec)]
+        #[serde(remote = "Self")] struct Synthetic;"##;
+    assert!(converted_types_from_source(unrelated_derive, "Synthetic")
+        .expect("the unrelated source independently matches the derive"));
+    let unrelated_macro = "external_enum!(Synthetic => SyntheticWire { Variant = 4 });";
+    assert!(converted_types_from_source(unrelated_macro, "Synthetic")
+        .expect("the unrelated source independently matches the macro"));
+
+    // Neither same-name derive nor macro in another src/wire file can match this pin.
+    let sources = [
+        ("src/wire/selected.rs", selected),
+        ("src/wire/other_derive.rs", unrelated_derive),
+        ("src/wire/other_macro.rs", unrelated_macro),
+    ];
+    let former_workspace_scan_matches = sources.iter().any(|(path, _)| {
+        converted_types_from_sources(&sources, path, "Synthetic")
+            .expect("the former scan would inspect each src/wire file")
+    });
+    assert!(
+        former_workspace_scan_matches,
+        "the prior cross-file scan must be shown to overmatch"
+    );
+
+    let detected = converted_types_from_sources(&sources, "src/wire/selected.rs", "Synthetic")
+        .expect("only selected source is considered");
+    assert!(
+        !detected,
+        "same-name derive or macro in unrelated file must not match"
+    );
+}
+
+#[test]
+fn conversion_proofs_are_scoped_to_the_selected_non_test_definition_file() {
+    let selected_path = "src/ops/example.rs";
+    let complete_pair = "impl Serialize for Synthetic { fn serialize(&self) { is_wire_mode(); } } \
+         impl Deserialize for Synthetic { fn deserialize(&self) { is_wire_mode(); } }";
+    assert!(converted_types_from_sources(
+        &[(selected_path, complete_pair)],
+        selected_path,
+        "Synthetic"
+    )
+    .expect("complete selected-file manual pair"));
+
+    let half_pair = "impl Serialize for Synthetic { fn serialize(&self) { is_wire_mode(); } }";
+    let error =
+        converted_types_from_sources(&[(selected_path, half_pair)], selected_path, "Synthetic")
+            .expect_err("incomplete selected-file manual pair");
+    assert!(
+        error.contains("Synthetic") && error.contains("manual Deserialize"),
+        "{error}"
+    );
+
+    let cfg_test_pair = format!("#[cfg(test)] mod tests {{ {complete_pair} }}");
+    assert!(!converted_types_from_sources(
+        &[(selected_path, &cfg_test_pair)],
+        selected_path,
+        "Synthetic"
+    )
+    .expect("test-only pair is excluded"));
+
+    let selected_without_proof = "struct Synthetic;";
+    let sources = [
+        (selected_path, selected_without_proof),
+        ("src/ops/other.rs", complete_pair),
+    ];
+    assert!(
+        !converted_types_from_sources(&sources, selected_path, "Synthetic")
+            .expect("proof in another same-name file is ignored")
     );
 }
 

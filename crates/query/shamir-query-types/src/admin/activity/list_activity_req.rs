@@ -15,6 +15,8 @@ use serde::de::{self, MapAccess};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::wire::codec::is_wire_mode;
+
 /// Scope of an activity listing.
 ///
 /// Scope widens what the server renders; it never widens who may call:
@@ -43,7 +45,7 @@ pub enum ActivityKind {
 
 /// `ListActivity` request — one bounded page of the activity view.
 ///
-/// Wire shape (flat tag per the admin-op convention): the
+/// Named serde shape (flat tag per the admin-op convention): the
 /// `list_activity` presence-only discriminator sits flat in the op map
 /// next to the fields below. The discriminator is routing data only; it
 /// is written by [`Serialize`] and consumed by [`Deserialize`] without
@@ -62,6 +64,25 @@ pub struct ListActivityReq {
 
 impl Serialize for ListActivityReq {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if is_wire_mode() {
+            #[derive(Serialize)]
+            struct Wire<'a> {
+                scope: &'a ActivityScope,
+                kind: &'a ActivityKind,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                limit: Option<&'a u32>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                continuation: Option<&'a str>,
+            }
+            return Wire {
+                scope: &self.scope,
+                kind: &self.kind,
+                limit: self.limit.as_ref(),
+                continuation: self.continuation.as_deref(),
+            }
+            .serialize(serializer);
+        }
+
         let field_count =
             2 + usize::from(self.limit.is_some()) + usize::from(self.continuation.is_some());
         let mut map = serializer.serialize_map(Some(field_count + 1))?;
@@ -80,6 +101,25 @@ impl Serialize for ListActivityReq {
 
 impl<'de> Deserialize<'de> for ListActivityReq {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if is_wire_mode() {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                scope: ActivityScope,
+                kind: ActivityKind,
+                #[serde(default)]
+                limit: Option<u32>,
+                #[serde(default)]
+                continuation: Option<String>,
+            }
+            return Wire::deserialize(deserializer).map(|wire| Self {
+                scope: wire.scope,
+                kind: wire.kind,
+                limit: wire.limit,
+                continuation: wire.continuation,
+            });
+        }
+
         struct ReqVisitor;
 
         impl<'de> de::Visitor<'de> for ReqVisitor {

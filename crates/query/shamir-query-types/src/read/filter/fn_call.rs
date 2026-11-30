@@ -1,6 +1,6 @@
 //! System function call ($fn).
 
-use serde::{Deserialize, Serialize};
+use crate::wire::codec::WireCodec;
 
 use super::FilterValue;
 
@@ -19,8 +19,9 @@ use super::FilterValue;
 /// { "$fn": { "name": "COALESCE", "args": [null, "default"] } }
 /// { "$fn": { "name": "SUBSTRING", "args": [{ "$ref": "name" }, 0, 10] } }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(remote = "Self", untagged)]
+#[wire_codec(crate = "crate")]
 pub enum FnCall {
     /// Simple form: just function name (no arguments)
     Simple(String),

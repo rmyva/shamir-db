@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use shamir_types::types::value::QueryValue;
 
 use crate::filter::FilterValue;
+use crate::wire::codec::WireCodec;
 
 use super::fk_action::FkAction;
 
@@ -18,8 +19,9 @@ fn default_repo() -> String {
 /// Mirrors [`shamir_engine::validator::schema::constraints::Num`] but
 /// lives in the DTO layer so `shamir-query-types` does not depend on
 /// `shamir-engine`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(remote = "Self", untagged)]
+#[wire_codec(crate = "crate")]
 pub enum NumDto {
     /// Integer bound.
     Int(i64),

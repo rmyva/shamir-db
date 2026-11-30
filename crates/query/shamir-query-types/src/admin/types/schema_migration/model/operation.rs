@@ -1,11 +1,17 @@
 use crate::batch::BatchOp;
-use serde::{Deserialize, Serialize};
+use crate::wire::codec::WireCodec;
 
 use super::SchemaMigrationError;
 
 /// Closed admitted schema-migration operation subset; it intentionally does not store `BatchOp`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", content = "payload", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(
+    remote = "Self",
+    tag = "operation",
+    content = "payload",
+    rename_all = "snake_case"
+)]
+#[wire_codec(crate = "crate")]
 pub enum SchemaMigrationOp {
     CreateTable(Box<crate::admin::types::table_ops::CreateTableOp>),
     DropTable(Box<crate::admin::types::table_ops::DropTableOp>),

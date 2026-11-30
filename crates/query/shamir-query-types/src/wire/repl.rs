@@ -5,6 +5,7 @@
 //! R0 implements only `Hello` + `Pull` (§5.3); `Stream`, `InternerSync`
 //! and `Status` are later phases and are intentionally absent here.
 
+use crate::wire::codec::WireCodec;
 use serde::{Deserialize, Serialize};
 
 /// Highest replication-protocol version this build speaks/accepts.
@@ -28,8 +29,9 @@ pub const REPL_CAP_IDENTITY_FENCE: &str = "identity_fence";
 /// independently of the client query protocol (REPLICATION §5, PR5).
 /// R0 implements only Hello + Pull (§5.3); Stream/InternerSync/Status
 /// are later phases and are intentionally absent here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "repl_op", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, WireCodec)]
+#[serde(remote = "Self", tag = "repl_op", rename_all = "snake_case")]
+#[wire_codec(crate = "crate")]
 pub enum ReplRequest {
     /// Handshake: advertise protocol version + node identity, learn the
     /// leader's epoch and replicable repos.
@@ -100,8 +102,9 @@ pub struct ReplRepoInfo {
 /// Privileged replication reply. Every variant carries `leader_epoch`
 /// (VR-style fencing, §5.2): the follower tracks the max epoch seen and
 /// drops a connection whose epoch regresses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "repl_kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, WireCodec)]
+#[serde(remote = "Self", tag = "repl_kind", rename_all = "snake_case")]
+#[wire_codec(crate = "crate")]
 pub enum ReplResponse {
     /// Reply to [`ReplRequest::Hello`]: the leader's epoch + the set of
     /// repos it can replicate.

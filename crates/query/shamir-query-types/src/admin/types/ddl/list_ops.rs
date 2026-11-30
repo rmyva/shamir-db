@@ -1,14 +1,15 @@
 //! List operation — enumerate databases, repos, tables, indexes, functions, validators, etc.
 
-use serde::{Deserialize, Serialize};
+use crate::wire::codec::WireCodec;
 
 fn default_repo() -> String {
     "main".to_string()
 }
 
 /// List databases / repos / tables / indexes / functions / validators / function_folders.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "list", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(remote = "Self", tag = "list", deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 pub enum ListOp {
     #[serde(rename = "databases")]
     Databases,

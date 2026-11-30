@@ -10,6 +10,8 @@ use serde::de::{self, MapAccess};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::wire::codec::is_wire_mode;
+
 /// `ListShapeStats` request — one bounded page of per-shape statistics for
 /// ONE repository.
 ///
@@ -17,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// (256). The page is ordered by `total_nanos` desc, then `executions` desc,
 /// then `shape_hex` asc.
 ///
-/// Wire shape (flat tag per the admin-op convention): the
+/// Named serde shape (flat tag per the admin-op convention): the
 /// `list_shape_stats` presence-only discriminator sits flat in the op map
 /// next to the fields below. The discriminator is routing data only; it is
 /// written by [`Serialize`] and consumed by [`Deserialize`] without being
@@ -33,6 +35,20 @@ pub struct ListShapeStatsReq {
 
 impl Serialize for ListShapeStatsReq {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if is_wire_mode() {
+            #[derive(Serialize)]
+            struct Wire<'a> {
+                repo: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                limit: Option<&'a u32>,
+            }
+            return Wire {
+                repo: &self.repo,
+                limit: self.limit.as_ref(),
+            }
+            .serialize(serializer);
+        }
+
         let field_count = 1 + usize::from(self.limit.is_some());
         let mut map = serializer.serialize_map(Some(field_count + 1))?;
         map.serialize_entry("list_shape_stats", &true)?;
@@ -46,6 +62,20 @@ impl Serialize for ListShapeStatsReq {
 
 impl<'de> Deserialize<'de> for ListShapeStatsReq {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if is_wire_mode() {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                repo: String,
+                #[serde(default)]
+                limit: Option<u32>,
+            }
+            return Wire::deserialize(deserializer).map(|wire| Self {
+                repo: wire.repo,
+                limit: wire.limit,
+            });
+        }
+
         struct ReqVisitor;
 
         impl<'de> de::Visitor<'de> for ReqVisitor {

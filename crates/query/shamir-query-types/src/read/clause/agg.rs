@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::filter::FieldPath;
+use crate::wire::codec::WireCodec;
 
 /// Aggregation functions
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,8 +17,9 @@ pub enum AggFunc {
 }
 
 /// Field for aggregation
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(remote = "Self", untagged)]
+#[wire_codec(crate = "crate")]
 pub enum AggregateField {
     /// Regular field
     Field(FieldPath),

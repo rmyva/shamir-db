@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(in crate::wire::tests::wire_dictionary) const TERMINALS: &[&str] =
-    &["QueryValue", "RecordId", "QueryRecord"];
+    &["QueryValue", "RecordId", "QueryRecord", "InsertedRecord"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::wire::tests::wire_dictionary) enum Status {

@@ -1,9 +1,15 @@
-use serde::{Deserialize, Serialize};
+use crate::wire::codec::WireCodec;
 
 /// Commit acknowledgement policy. Zero milliseconds means an immediate predicate
 /// check, never an infinite wait. VIS-1 carries this policy without enabling it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireCodec)]
+#[serde(
+    remote = "Self",
+    tag = "mode",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[wire_codec(crate = "crate")]
 pub enum VisibilityWait {
     #[default]
     Strict,

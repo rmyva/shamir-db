@@ -1,0 +1,28 @@
+// Source-only text read by the implementation-kind fixtures of the scanner tests
+// (`scan/fixtures/wire_dictionary_scan_fixture_tests.rs`): it is parsed, never compiled.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum FixtureUnreachableDerived {
+    First,
+    Second,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum FixturePlainDerived {
+    First,
+    Second,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, WireCodec)]
+#[serde(remote = "Self")]
+pub enum FixtureWireCodecDerived {
+    First,
+    Second,
+}
+
+pub enum FixtureHandWritten {
+    First,
+    Second,
+}
+
+impl serde::Serialize for FixtureHandWritten {}
+impl<'de> serde::Deserialize<'de> for FixtureHandWritten {}

@@ -21,8 +21,8 @@ use super::super::wire_dictionary_scan_authorization::check_inline_qualified_typ
 use super::super::wire_dictionary_scan_source::{collect_items, ScanEntry};
 use super::super::wire_dictionary_scan_tests::verify_decode_helpers;
 use super::super::wire_dictionary_scan_tests::{
-    check_completeness, check_one_type, check_snapshot_sanity, reachable, Corpus, SnapField,
-    SnapHelper, SnapVariant, Snapshot, SnapshotType, FIXED_ROOTS, PRIMITIVES,
+    check_all_types, check_completeness, check_one_type, check_snapshot_sanity, reachable, Corpus,
+    SnapAttr, SnapField, SnapHelper, SnapVariant, Snapshot, SnapshotType, FIXED_ROOTS, PRIMITIVES,
 };
 use super::super::wire_dictionary_scan_typegraph::{snapshot_pinned_path, syn_type_edges};
 
@@ -433,10 +433,146 @@ fn fixture_root_without_definition_fails_sanity() {
 }
 
 // ---------------------------------------------------------------------------
-// CHECK 1 length-rule fixtures: pure APPEND tolerated; removal / truncation
-// / reorder all fail. All through the REAL `collect_items` scan + REAL
-// `check_one_type` mismatch collector.
+// CHECK 1 implementation-kind fixtures: run through the aggregate driver
+// with a pinned source file and a hand-built Corpus.
 // ---------------------------------------------------------------------------
+
+fn check_fixture_enum_impl_kind(
+    type_name: &str,
+    source: &str,
+    snapshot_impl: &str,
+    snapshot_serde: Vec<SnapAttr>,
+    snapshot_variants: Vec<SnapVariant>,
+) -> Vec<String> {
+    let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "src/wire/tests/wire_dictionary/scan/fixtures/implementation_classification_sources.txt",
+    );
+    let ((scan, aliases, defining), errs) = scan_sources_with_errors(&[(source_path, source)]);
+    assert!(errs.is_empty(), "fixture scan errors: {errs:?}");
+    let mut snap = fixture_snap_type("enum", vec![]);
+    snap.path = Some(
+        "src/wire/tests/wire_dictionary/scan/fixtures/implementation_classification_sources.txt"
+            .to_string(),
+    );
+    snap.impl_kind = snapshot_impl.to_string();
+    snap.serde = snapshot_serde;
+    snap.variants = snapshot_variants;
+    let corpus = Corpus {
+        scan,
+        aliases,
+        defining,
+        snapshot: Snapshot {
+            schema_version: 1,
+            roots: fixture_roots(),
+            types: BTreeMap::from([(type_name.to_string(), snap)]),
+        },
+    };
+    check_all_types(&corpus)
+}
+
+fn swapped_fixture_enum_variants() -> Vec<SnapVariant> {
+    vec![
+        fixture_snap_variant("Second", "unit", vec![]),
+        fixture_snap_variant("First", "unit", vec![]),
+    ]
+}
+
+#[test]
+fn fixture_unreachable_source_enum_order_mismatch_is_reported_by_aggregate_check() {
+    // Before CHECK 2 was extended, check_all_types unconditionally skipped
+    // every entry carrying unreachable_reason, so this swapped order passed.
+    let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "src/wire/tests/wire_dictionary/scan/fixtures/implementation_classification_sources.txt",
+    );
+    let source = "#[derive(serde::Serialize, serde::Deserialize)] \
+        pub enum FixtureUnreachableDerived { First, Second }";
+    let ((scan, aliases, defining), errs) = scan_sources_with_errors(&[(source_path, source)]);
+    assert!(errs.is_empty(), "fixture scan errors: {errs:?}");
+    let mut snap = fixture_snap_type("enum", vec![]);
+    snap.path = Some(
+        "src/wire/tests/wire_dictionary/scan/fixtures/implementation_classification_sources.txt"
+            .to_string(),
+    );
+    snap.unreachable_reason = "not reachable from the wire roots (fixture)".to_string();
+    snap.variants = swapped_fixture_enum_variants();
+    let corpus = Corpus {
+        scan,
+        aliases,
+        defining,
+        snapshot: Snapshot {
+            schema_version: 1,
+            roots: fixture_roots(),
+            types: BTreeMap::from([("FixtureUnreachableDerived".to_string(), snap)]),
+        },
+    };
+
+    let mismatches = check_all_types(&corpus);
+    assert!(
+        mismatches.iter().any(|m| m.contains("variant #0")),
+        "aggregate check must catch swapped source variants despite unreachable_reason: {mismatches:?}"
+    );
+}
+
+#[test]
+fn fixture_plain_derived_enum_order_mismatch_is_reported() {
+    let mismatches = check_fixture_enum_impl_kind(
+        "FixturePlainDerived",
+        "#[derive(serde::Serialize, serde::Deserialize)] \
+        pub enum FixturePlainDerived { First, Second }",
+        "hand_written",
+        vec![],
+        swapped_fixture_enum_variants(),
+    );
+    assert!(
+        mismatches.iter().any(|m| m.contains("variant #0"))
+            && mismatches.iter().any(|m| {
+                m.contains("snapshot impl=hand_written") && m.contains("source impl=plain-derived")
+            }),
+        "plain-derived order and both implementation kinds must be reported: {mismatches:?}"
+    );
+}
+
+#[test]
+fn fixture_wire_codec_derived_enum_order_is_pinned_from_source() {
+    let mismatches = check_fixture_enum_impl_kind(
+        "FixtureWireCodecDerived",
+        "#[derive(serde::Serialize, serde::Deserialize, WireCodec)] \
+        #[serde(remote = \"Self\")] pub enum FixtureWireCodecDerived { First, Second }",
+        "hand_written",
+        vec![SnapAttr {
+            name: "remote".to_string(),
+            value: Some("Self".to_string()),
+        }],
+        swapped_fixture_enum_variants(),
+    );
+    assert!(
+        mismatches.iter().any(|m| m.contains("variant #0")),
+        "WireCodec-derived order mismatch must fail: {mismatches:?}"
+    );
+    assert!(
+        mismatches
+            .iter()
+            .all(|m| !m.contains("implementation classification mismatch")),
+        "impl=derived is correct for WireCodec + remote Self: {mismatches:?}"
+    );
+}
+
+#[test]
+fn fixture_hand_written_serde_pair_swapped_order_passes() {
+    let mismatches = check_fixture_enum_impl_kind(
+        "FixtureHandWritten",
+        "pub enum FixtureHandWritten { First, Second } \
+        impl serde::Serialize for FixtureHandWritten {} \
+        impl<'de> serde::Deserialize<'de> for FixtureHandWritten {}",
+        "hand_written",
+        vec![],
+        swapped_fixture_enum_variants(),
+    );
+    assert!(
+        mismatches.is_empty(),
+        "hand-written Serialize + Deserialize does not receive a positional check: {mismatches:?}"
+    );
+}
 
 /// APPEND: the source (b, pair) may carry MORE trailing members than the
 /// snapshot pins — the ONLY tolerated length difference, BY DESIGN.

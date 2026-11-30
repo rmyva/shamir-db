@@ -1566,6 +1566,10 @@
    "reason": "internally tagged enum (tag = \"repl_op\")",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "tag",
      "value": "repl_op"
     },
@@ -1809,6 +1813,10 @@
    "reason": "internally tagged enum (tag = \"repl_kind\")",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "tag",
      "value": "repl_kind"
     },
@@ -2020,6 +2028,10 @@
    "verdict": "named",
    "reason": "internally tagged enum (tag = \"kind\")",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "tag",
      "value": "kind"
@@ -2658,6 +2670,10 @@
    "reason": "untagged enum",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "untagged"
     },
     {
@@ -2759,6 +2775,10 @@
    "verdict": "named",
    "reason": "untagged enum",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "untagged"
     },
@@ -6107,6 +6127,10 @@
    "reason": "internally tagged enum (tag = \"state\")",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "tag",
      "value": "state"
     },
@@ -6162,6 +6186,10 @@
    "verdict": "named",
    "reason": "internally tagged enum (tag = \"mode\")",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "tag",
      "value": "mode"
@@ -7081,6 +7109,10 @@
    "reason": "internally tagged enum (tag = \"type\")",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "tag",
      "value": "type"
     },
@@ -7365,6 +7397,10 @@
    "reason": "internally tagged enum (tag = \"op\")",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "tag",
      "value": "op"
     },
@@ -7496,6 +7532,10 @@
    "reason": "untagged enum",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "untagged"
     }
    ],
@@ -7619,6 +7659,10 @@
    "reason": "untagged enum",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "untagged"
     }
    ],
@@ -7688,6 +7732,10 @@
    "verdict": "named",
    "reason": "internally tagged enum (tag = \"mode\")",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "tag",
      "value": "mode"
@@ -8056,6 +8104,10 @@
    "verdict": "named",
    "reason": "internally tagged enum (tag = \"kind\")",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "tag",
      "value": "kind"
@@ -9888,6 +9940,10 @@
    "reason": "untagged enum",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "untagged"
     }
    ],
@@ -11059,6 +11115,10 @@
    "verdict": "named",
    "reason": "untagged enum",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "untagged"
     }
@@ -12767,6 +12827,10 @@
    "verdict": "named",
    "reason": "internally tagged enum (tag = \"list\")",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "tag",
      "value": "list"
@@ -14655,6 +14719,10 @@
    "reason": "adjacently tagged enum (tag = \"operation\", content = \"payload\")",
    "serde": [
     {
+     "name": "remote",
+     "value": "Self"
+    },
+    {
      "name": "tag",
      "value": "operation"
     },
@@ -15664,6 +15732,10 @@
    "verdict": "named",
    "reason": "adjacently tagged enum (tag = \"operation\", content = \"payload\")",
    "serde": [
+    {
+     "name": "remote",
+     "value": "Self"
+    },
     {
      "name": "tag",
      "value": "operation"

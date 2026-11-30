@@ -38,3 +38,15 @@ pub(crate) fn matches<E>(
             | (StrictIdsError::Decode(_), Expected::Decode)
     )
 }
+
+/// Runs every shared case against `T`. Valid only for an enum whose id 0 is a unit variant and
+/// whose id 1 is a payload variant; any other shape lists its own cases.
+pub(crate) fn assert_cases<T: serde::de::DeserializeOwned + std::fmt::Debug>(name: &str) {
+    for &(bytes, expected) in CASES {
+        let error = crate::wire::codec::wire_decode::<T>(bytes).unwrap_err();
+        assert!(
+            matches(&error, expected),
+            "{name}: {bytes:02x?} gave {error:?}, expected {expected:?}"
+        );
+    }
+}

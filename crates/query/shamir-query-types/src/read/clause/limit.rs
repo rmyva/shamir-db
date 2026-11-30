@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write};
 
+use crate::wire::codec::WireCodec;
 use num_bigint::{BigInt, Sign};
 use serde::{Deserialize, Serialize};
 use shamir_types::types::record_id::RecordId;
@@ -14,8 +15,9 @@ use shamir_types::types::value::Value::{Big, Bin, Bool, Dec, Int, List, Map, Nul
 /// owns a `Vec<QueryValue>` seek key. Call sites already pass `Pagination` by
 /// reference or by move, so dropping `Copy` has no ripple beyond the derive
 /// list itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "mode", deny_unknown_fields)]
+#[derive(Debug, Clone, WireCodec)]
+#[serde(remote = "Self", tag = "mode", deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 #[derive(Default)]
 pub enum Pagination {
     /// Classic limit + offset

@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use super::super::wire_dictionary_scan_source::{Member, ScanEntry};
 use super::super::wire_dictionary_scan_tests::{Corpus, SnapAttr, SnapField, SnapshotType};
-use super::super::wire_dictionary_scan_typegraph::scan_definition_at;
+use super::super::wire_dictionary_scan_typegraph::{
+    scan_definition_at, snapshot_pinned_path_result, source_impl_kind_at, SourceImplKind,
+};
 use super::serde_flags::SerdeFlags;
 
 /// The canonical attribute PAIR set shape shared by the scanner's
@@ -39,47 +41,50 @@ fn name_matches(source: &str, snapshot: &str, flags: &SerdeFlags) -> bool {
     source == snapshot || flags.has_rename(snapshot)
 }
 
-/// CHECK 1 driver — order pin for every in-crate snapshot type: derived
-/// shape comparisons plus missing-scan mismatches for hand-written types,
-/// reporting ALL mismatches in ONE failure. Function-local helpers carrying
-/// `unreachable_reason` are not expected in the scan. The driver collects
-/// all snapshot entries and asserts empty with the full list.
+/// CHECK 1 driver — order pin for every in-crate snapshot type, including
+/// unreachable entries that resolve to exact top-level source definitions.
+/// Snapshot-only function-local/decode helpers remain outside this scan.
+/// The driver collects all mismatches and asserts empty with the full list.
 pub(in super::super) fn check_all_types(c: &Corpus) -> Vec<String> {
     let mut mism = Vec::new();
     for (name, snap) in &c.snapshot.types {
         if snap.crate_name != "shamir-query-types" {
-            continue; // deliberately skipped: external type shape is not machine-verified by this crate scan
+            continue; // external type shape is not machine-verified by this crate scan
         }
-        if snap.impl_kind == "hand_written" {
-            if snap.unreachable_reason.is_empty() && !c.scan.contains_key(name) {
-                mism.push(format!("hand-written wire type {name} is in the snapshot but has no scan entry — protocol version change required"));
+        let unreachable = !snap.unreachable_reason.is_empty();
+        let paths = c.defining.get(name).map(Vec::as_slice).unwrap_or_default();
+        let path = match snapshot_pinned_path_result(name, snap, paths) {
+            Ok(path) => path,
+            // Unreachable snapshot-only helpers and stale/external metadata are
+            // not source-defined top-level types; leave them to their own checks.
+            Err(_) if unreachable => continue,
+            Err(error) => {
+                mism.push(error);
+                continue;
             }
-            continue; // handwritten wire shape has no positional derived-shape comparison
-        }
-        if !snap.unreachable_reason.is_empty() {
-            continue; // function-local/decode-only definitions are verified separately
-        }
-        if let Err(error) =
-            super::super::wire_dictionary_scan_typegraph::snapshot_pinned_path_result(
-                name,
-                snap,
-                c.defining.get(name).map(Vec::as_slice).unwrap_or_default(),
-            )
-        {
-            mism.push(error);
+        };
+        let source_kind = match source_impl_kind_at(path, name) {
+            Ok(kind) => kind,
+            // A pinned path that cannot be classified is unavailable for this
+            // order check; do not make unrelated unreachable metadata regress.
+            Err(_) if unreachable => continue,
+            Err(error) => {
+                mism.push(error);
+                continue;
+            }
+        };
+        if snap.impl_kind == "hand_written" && !c.scan.contains_key(name) {
+            mism.push(format!(
+                "hand-written wire type {name} is in the snapshot but has no scan entry — protocol version change required"
+            ));
             continue;
         }
-        let mut selected_entry = None;
-        if snap.unreachable_reason.is_empty()
-            && c.defining.get(name).is_some_and(|paths| paths.len() > 1)
-        {
-            let paths = c.defining.get(name).expect("ambiguity was checked");
-            let path = super::super::wire_dictionary_scan_typegraph::snapshot_pinned_path_result(
-                name, snap, paths,
-            )
-            .expect("path was validated immediately above");
+        if source_kind == SourceImplKind::HandWritten && snap.impl_kind == "hand_written" {
+            continue; // hand-written wire shape retains its explicit oracle
+        }
+        let rec = if paths.len() > 1 {
             match scan_definition_at(path, name) {
-                Ok((Some(rec), _)) => selected_entry = Some(rec),
+                Ok((Some(rec), _)) => rec,
                 Ok((None, _)) => {
                     mism.push(format!(
                         "snapshot path pin for ambiguous wire type {name} selects {}, but no scan entry was found there — \
@@ -88,25 +93,61 @@ pub(in super::super) fn check_all_types(c: &Corpus) -> Vec<String> {
                     ));
                     continue;
                 }
-                Err(e) => {
-                    mism.push(format!("cannot rescan pinned wire type {name}: {e}"));
+                Err(error) => {
+                    mism.push(format!("cannot rescan pinned wire type {name}: {error}"));
                     continue;
                 }
             }
-        }
-        let rec = match selected_entry.as_ref().or_else(|| c.scan.get(name)) {
-            Some(rec) => rec,
-            None => {
-                mism.push(format!(
-                    "wire type {name} is in the snapshot but no longer defined in the crate — \
-                     protocol version change required"
-                ));
-                continue;
+        } else {
+            match c.scan.get(name) {
+                Some(rec) => rec.clone(),
+                None => {
+                    mism.push(format!(
+                        "wire type {name} is in the snapshot but no longer defined in the crate — \
+                         protocol version change required"
+                    ));
+                    continue;
+                }
             }
         };
-        check_one_type(name, snap, rec, &mut mism);
+        check_classified_type(name, snap, &rec, source_kind, &mut mism);
     }
     mism
+}
+
+/// Report only the two explicit cross-kind disagreements. Source classification
+/// controls declaration-order comparison; handwritten Serialize + Deserialize
+/// retains its external shape oracle. A snapshot entry that lists `decode_helpers`
+/// marks a plain derive whose `Deserialize` delegates a field to a hand-written helper
+/// (`Filter`, `DurabilityOverride`): its source is plain-derived by design, so that
+/// pair is no disagreement and its declaration order is still pinned below.
+fn check_classified_type(
+    name: &str,
+    snap: &SnapshotType,
+    rec: &ScanEntry,
+    source_kind: SourceImplKind,
+    mism: &mut Vec<String>,
+) {
+    let derived_with_helpers = source_kind == SourceImplKind::PlainDerived
+        && snap.impl_kind == "hand_written"
+        && !snap.decode_helpers.is_empty();
+    let classification_mismatch = !derived_with_helpers
+        && matches!(
+            (source_kind, snap.impl_kind.as_str()),
+            (SourceImplKind::PlainDerived, "hand_written")
+                | (SourceImplKind::HandWritten, "derived")
+        );
+    if classification_mismatch {
+        mism.push(format!(
+            "wire type {name}: snapshot impl={} but source impl={} — \
+             implementation classification mismatch",
+            snap.impl_kind,
+            source_kind.label()
+        ));
+    }
+    if source_kind.pins_declaration_order() {
+        check_one_type(name, snap, rec, mism);
+    }
 }
 
 fn fail(mism: &mut Vec<String>, type_name: &str, position: &str, expected: &str, actual: &str) {

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::filter::{FieldPath, FilterValue};
 use crate::read::{AggFunc, AggregateField, SelectExpr};
+use crate::wire::codec::WireCodec;
 
 /// Called only for a present field; `serde(default)` handles absence as None.
 /// Deserialize FilterValue directly so JSON null / MessagePack nil become
@@ -57,8 +58,14 @@ impl Select {
 }
 
 /// Single select item
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(
+    remote = "Self",
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[wire_codec(crate = "crate")]
 pub enum SelectItem {
     /// Select all fields (*)
     All,

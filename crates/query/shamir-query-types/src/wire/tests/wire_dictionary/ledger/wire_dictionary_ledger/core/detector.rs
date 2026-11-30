@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use syn::parse::{Parse, ParseStream};
 use syn::visit::Visit;
@@ -16,6 +16,8 @@ struct Detector {
     type_name: String,
     allow_derive: bool,
     allow_proofs: bool,
+    manual_serialize: bool,
+    manual_deserialize: bool,
     errors: Vec<String>,
 }
 
@@ -90,7 +92,13 @@ impl<'ast> Visit<'ast> for Detector {
             {
                 let mut calls = WireModeCall(false);
                 calls.visit_item_impl(item);
-                self.converted |= calls.0;
+                if calls.0 {
+                    match trait_name.as_deref() {
+                        Some("Serialize") => self.manual_serialize = true,
+                        Some("Deserialize") => self.manual_deserialize = true,
+                        _ => unreachable!(),
+                    }
+                }
             }
         }
         syn::visit::visit_item_impl(self, item);
@@ -119,12 +127,68 @@ impl Detector {
         if !self.allow_derive || ident != self.type_name.as_str() || attrs.iter().any(is_cfg_test) {
             return;
         }
-        for attr in attrs {
-            match has_wire_codec_derive(attr) {
-                Ok(true) => self.converted = true,
-                Ok(false) => {}
-                Err(error) => self.errors.push(error.to_string()),
+        let wire_codec = match has_derive(attrs, "WireCodec") {
+            Ok(found) => found,
+            Err(error) => {
+                self.errors.push(error.to_string());
+                return;
             }
+        };
+        let remote_self = match has_serde_remote_self(attrs) {
+            Ok(found) => found,
+            Err(error) => {
+                self.errors.push(error.to_string());
+                return;
+            }
+        };
+        let named_with = match has_wire_codec_named_with(attrs) {
+            Ok(found) => found,
+            Err(error) => {
+                self.errors.push(error.to_string());
+                return;
+            }
+        };
+        if named_with && remote_self {
+            self.errors.push(format!(
+                "conversion source for {} has incompatible WireCodec derive options: wire_codec(named_with) and serde remote Self",
+                self.type_name
+            ));
+        } else if wire_codec && (remote_self || named_with) {
+            self.converted = true;
+        } else if wire_codec {
+            self.errors.push(format!(
+                "conversion source for {} is missing serde remote Self or wire_codec(named_with) half required by WireCodec",
+                self.type_name
+            ));
+        } else if named_with {
+            self.errors.push(format!(
+                "conversion source for {} is missing WireCodec derive half required by wire_codec(named_with)",
+                self.type_name
+            ));
+        } else if remote_self {
+            self.errors.push(format!(
+                "conversion source for {} is missing WireCodec derive half required by serde remote Self",
+                self.type_name
+            ));
+        }
+    }
+
+    fn finish(&mut self) {
+        let complete_manual_pair = self.manual_serialize && self.manual_deserialize;
+        self.converted |= complete_manual_pair;
+        if self.converted {
+            return;
+        }
+        if self.manual_serialize && !self.manual_deserialize {
+            self.errors.push(format!(
+                "conversion source for {} is missing manual Deserialize half",
+                self.type_name
+            ));
+        } else if self.manual_deserialize && !self.manual_serialize {
+            self.errors.push(format!(
+                "conversion source for {} is missing manual Serialize half",
+                self.type_name
+            ));
         }
     }
 }
@@ -182,36 +246,152 @@ fn meta_mentions_test(meta: &syn::Meta) -> bool {
     }
 }
 
-fn has_wire_codec_derive(attr: &syn::Attribute) -> syn::Result<bool> {
-    if attr.path().is_ident("derive") {
-        let paths = attr.parse_args_with(
-            syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-        )?;
-        return Ok(paths.iter().any(|path| {
-            path.segments
-                .last()
-                .is_some_and(|segment| segment.ident == "WireCodec")
-        }));
-    }
-    if attr.path().is_ident("cfg_attr") {
-        let metas = attr.parse_args_with(
-            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-        )?;
-        for meta in metas {
-            if let syn::Meta::List(list) = meta {
-                if list.path.is_ident("derive") {
-                    let paths = list.parse_args_with(
-                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-                    )?;
-                    if paths.iter().any(|path| {
-                        path.segments
-                            .last()
-                            .is_some_and(|segment| segment.ident == "WireCodec")
-                    }) {
+fn has_derive(attrs: &[syn::Attribute], wanted: &str) -> syn::Result<bool> {
+    fn in_meta(meta: &syn::Meta, wanted: &str) -> syn::Result<bool> {
+        match meta {
+            syn::Meta::List(list) if list.path.is_ident("derive") => {
+                let paths = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )?;
+                Ok(paths.iter().any(|path| {
+                    path.segments
+                        .last()
+                        .is_some_and(|segment| segment.ident == wanted)
+                }))
+            }
+            syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+                let metas = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                for nested in metas.iter().skip(1) {
+                    if in_meta(nested, wanted)? {
                         return Ok(true);
                     }
                 }
+                Ok(false)
             }
+            _ => Ok(false),
+        }
+    }
+
+    for attr in attrs {
+        if attr.path().is_ident("derive") {
+            let paths = attr.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            )?;
+            if paths.iter().any(|path| {
+                path.segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == wanted)
+            }) {
+                return Ok(true);
+            }
+        } else if attr.path().is_ident("cfg_attr") {
+            let metas = attr.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )?;
+            for nested in metas.iter().skip(1) {
+                if in_meta(nested, wanted)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn has_wire_codec_named_with(attrs: &[syn::Attribute]) -> syn::Result<bool> {
+    fn in_meta(meta: &syn::Meta) -> syn::Result<bool> {
+        match meta {
+            syn::Meta::List(list) if list.path.is_ident("wire_codec") => {
+                let metas = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                let mut found = false;
+                for nested in &metas {
+                    if nested.path().is_ident("named_with") {
+                        match nested {
+                            syn::Meta::NameValue(value) => match &value.value {
+                                syn::Expr::Lit(expr) if matches!(&expr.lit, syn::Lit::Str(_)) => {
+                                    found = true;
+                                }
+                                _ => {
+                                    return Err(syn::Error::new_spanned(
+                                        nested,
+                                        "wire_codec named_with value must be a string",
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    nested,
+                                    "wire_codec named_with value must be a string",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(found)
+            }
+            syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+                let metas = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                for nested in metas.iter().skip(1) {
+                    if in_meta(nested)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    for attr in attrs {
+        if (attr.path().is_ident("wire_codec") || attr.path().is_ident("cfg_attr"))
+            && in_meta(&attr.meta)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_serde_remote_self(attrs: &[syn::Attribute]) -> syn::Result<bool> {
+    fn in_meta(meta: &syn::Meta) -> syn::Result<bool> {
+        match meta {
+            syn::Meta::List(list) if list.path.is_ident("serde") => {
+                let metas = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                Ok(metas.iter().any(|nested| {
+                    matches!(nested, syn::Meta::NameValue(value)
+                        if value.path.is_ident("remote")
+                            && matches!(&value.value, syn::Expr::Lit(expr)
+                                if matches!(&expr.lit, syn::Lit::Str(lit) if lit.value() == "Self")))
+                }))
+            }
+            syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+                let metas = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                for nested in metas.iter().skip(1) {
+                    if in_meta(nested)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    for attr in attrs {
+        if (attr.path().is_ident("serde") || attr.path().is_ident("cfg_attr"))
+            && in_meta(&attr.meta)?
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -235,23 +415,57 @@ impl<'ast> Visit<'ast> for WireModeCall {
     }
 }
 
+fn detect_converted_from_parsed(
+    parsed: &[(PathBuf, syn::File)],
+    selected: &Path,
+    type_name: &str,
+    allow_proofs: bool,
+) -> Result<bool, String> {
+    let mut detector = Detector {
+        type_name: type_name.to_owned(),
+        allow_derive: true,
+        allow_proofs,
+        ..Detector::default()
+    };
+    let ast = parsed
+        .iter()
+        .find(|(file, _)| file == selected)
+        .map(|(_, ast)| ast)
+        .ok_or_else(|| {
+            format!(
+                "selected conversion source {} was not parsed",
+                selected.display()
+            )
+        })?;
+    detector.visit_file(ast);
+    detector.finish();
+    if let Some(error) = detector.errors.first() {
+        return Err(format!("conversion source error for {type_name}: {error}"));
+    }
+    Ok(detector.converted)
+}
+
+pub(in crate::wire::tests::wire_dictionary) fn converted_types_from_sources(
+    sources: &[(&str, &str)],
+    selected_path: &str,
+    type_name: &str,
+) -> Result<bool, String> {
+    let mut parsed = Vec::new();
+    for (path, source) in sources {
+        let ast = syn::parse_file(source)
+            .map_err(|error| format!("cannot parse conversion source {path}: {error}"))?;
+        parsed.push((PathBuf::from(path), ast));
+    }
+    let selected = Path::new(selected_path);
+    let allow_proofs = !selected.starts_with(Path::new("src/wire/tests"));
+    detect_converted_from_parsed(&parsed, selected, type_name, allow_proofs)
+}
+
 pub(in crate::wire::tests::wire_dictionary) fn converted_types_from_source(
     source: &str,
     type_name: &str,
 ) -> Result<bool, String> {
-    let ast = syn::parse_file(source)
-        .map_err(|error| format!("cannot parse conversion source: {error}"))?;
-    let mut detector = Detector {
-        type_name: type_name.to_owned(),
-        allow_derive: true,
-        allow_proofs: true,
-        ..Detector::default()
-    };
-    detector.visit_file(&ast);
-    if let Some(error) = detector.errors.first() {
-        return Err(format!("conversion source error: {error}"));
-    }
-    Ok(detector.converted)
+    converted_types_from_sources(&[("fixture.rs", source)], "fixture.rs", type_name)
 }
 
 pub(in crate::wire::tests::wire_dictionary) fn converted_types(
@@ -294,24 +508,9 @@ pub(in crate::wire::tests::wire_dictionary) fn converted_types(
                 selected.display()
             ));
         }
-        let mut detected = false;
-        for (file, ast) in &parsed {
-            let mut detector = Detector {
-                type_name: name.clone(),
-                allow_derive: *file == selected,
-                allow_proofs: file.starts_with(source_root.join("wire"))
-                    && !file.starts_with(source_root.join("wire/tests")),
-                ..Detector::default()
-            };
-            detector.visit_file(ast);
-            if let Some(error) = detector.errors.first() {
-                return Err(format!(
-                    "cannot inspect conversion source {} for {name}: {error}",
-                    file.display()
-                ));
-            }
-            detected |= detector.converted;
-        }
+        let allow_proofs = !selected.starts_with(source_root.join("wire/tests"));
+        let detected = detect_converted_from_parsed(&parsed, &selected, name, allow_proofs)
+            .map_err(|error| format!("cannot inspect conversion source for {name}: {error}"))?;
         if detected {
             converted.insert(name.clone());
         }

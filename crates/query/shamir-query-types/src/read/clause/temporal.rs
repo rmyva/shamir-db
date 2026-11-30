@@ -3,9 +3,9 @@
 //! Pure DTOs: the engine resolves `Timestamp` → version and serves the
 //! read (T4). Here we only define the wire shapes.
 
-use serde::{Deserialize, Serialize};
-
 use crate::read::OrderDirection;
+use crate::wire::codec::WireCodec;
+use serde::{Deserialize, Serialize};
 
 /// A point in time for temporal reads. `Version` is exact and cheap;
 /// `Timestamp` is resolved to a version by the engine (T4).
@@ -18,8 +18,14 @@ pub enum At {
 }
 
 /// Temporal selector on a [`super::ReadQuery`]. `Latest` = today's read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, WireCodec, Default)]
+#[serde(
+    remote = "Self",
+    tag = "kind",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[wire_codec(crate = "crate")]
 pub enum Temporal {
     /// Today's read — the default path, byte-identical to pre-temporal
     /// behaviour when skip-serialized.
