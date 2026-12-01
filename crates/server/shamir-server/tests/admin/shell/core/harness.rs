@@ -169,19 +169,32 @@ impl ShellFixture {
     /// slack so that panic is the one reported. Callers on Drop paths must catch
     /// the resulting caller panic.
     pub fn shutdown_with_deadline(&mut self, deadline: Instant) {
+        let _ = self.shutdown_with_deadline_report(deadline);
+    }
+
+    /// Same absolute-deadline shutdown as [`Self::shutdown_with_deadline`], but
+    /// returns the server shutdown's report: `None` means no server existed, proving nothing.
+    /// `pub(super)`: `harness` and the topic modules are sibling children of `shell`.
+    pub(super) fn shutdown_with_deadline_report(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<shamir_db::ShutdownReport> {
         if let Some(server) = self.server.take() {
             let cap = deadline.saturating_duration_since(Instant::now());
-            self.rt
-                .run_timeout(cap + super::runtime::DEADLINE_SLACK, async move {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if tokio::time::timeout(remaining, server.shutdown())
-                        .await
-                        .is_err()
-                    {
-                        panic!("fixture server shutdown exceeded the common deadline");
-                    }
-                });
+            return Some(
+                self.rt
+                    .run_timeout(cap + super::runtime::DEADLINE_SLACK, async move {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(remaining, server.shutdown()).await {
+                            Ok(report) => report,
+                            Err(_) => {
+                                panic!("fixture server shutdown exceeded the common deadline")
+                            }
+                        }
+                    }),
+            );
         }
+        None
     }
 }
 
@@ -982,5 +995,5 @@ pub fn seed_shell_user_named_timeout(
 
 // ── Shutdown bound ───────────────────────────────────────────────────
 
-/// Graceful-shutdown hang bound (≥ [`BOOT_BOUND`]).
+/// Graceful-shutdown hang bound (≥ [`BOOT_BOUND`]). Private: only the fixture's own Drop path uses it; tests needing an explicit deadline duplicate it locally (no visibility widening).
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(150);
