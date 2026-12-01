@@ -3,10 +3,30 @@ use super::*;
 /// The LATE teardown stages must spend the ACTUAL remaining shutdown budget and
 /// report what they could not settle.
 ///
-/// The runtime has ONE blocking thread and this test parks it; the 3 s outer
-/// budget is too short to rely on earlier teardown. The meta-snapshot wait
-/// reserves time for release and reporting, the release wait reserves final
-/// report slack, so each stage verdict is appended before outer expiry.
+/// The runtime has ONE blocking thread. BEFORE anything occupies the pool the
+/// test quiesces the token-GC pass: it awaits `shutdown_gc()` directly
+/// (sibling-style, no restart) through `handle.token_service` — no clone of
+/// `TokenService` is kept, so nothing retains the token store past the core's
+/// explicit drop — asserts `gc_task_finished`, and marks `gc quiesced`. The
+/// core's own later `shutdown_gc` is then a no-op: the first call took the
+/// task slot and awaited the collector, so the second call takes `None`.
+///
+/// With the pool STILL free, the test then cancels the launcher's root
+/// shutdown token and fully joins the cancellation-triggered final
+/// meta-snapshot write (bounded by the existing `BOUND`), marking its
+/// completion before the park. The root cancellation deliberately runs before
+/// the drain; root-token workers stop early, but `drain_server` handles
+/// already-cancelled tasks, and this test is about the forced zero-budget
+/// store-release, not snapshot semantics.
+///
+/// Only then is the thread parked and the shutdown started; its
+/// shutdown-progress rendezvous (`mint_rx`, the `MutationTasks` join-entry
+/// probe) is received BEFORE the explicit `advance`, which then drives the
+/// remaining zero-budget path.
+///
+/// The meta-snapshot wait reserves time for release and reporting, while the
+/// release wait reserves final report slack, so each stage verdict is appended
+/// before outer expiry.
 ///
 /// * the meta-snapshot verdict (step 6): the snapshot did not settle, so the
 ///   `server_meta` store may still be locked;
@@ -66,7 +86,7 @@ fn zero_budget_store_release_reports_unknown_without_claiming_a_probe_ran() {
                 let temp = tempfile::tempdir().expect("test root");
                 let data_dir = temp.path().join("data");
                 create_private_dir(&data_dir).expect("private data directory");
-                let handle = ServerLauncher {
+                let mut handle = ServerLauncher {
                     config: bind_config(
                         data_dir,
                         "127.0.0.1:0".to_owned(),
@@ -114,6 +134,45 @@ fn zero_budget_store_release_reports_unknown_without_claiming_a_probe_ran() {
                         },
                     );
 
+                // Quiesce the token-GC pass BEFORE anything occupies the
+                // blocking pool: `shutdown_gc` cancels the collector and
+                // takes its task slot, then awaits the first collect's
+                // `spawn_blocking` job; a later second call — the shutdown
+                // core's own `shutdown_gc` — takes `None` and is idempotent.
+                // Called through `handle.token_service` directly (sibling
+                // style, no restart): no clone of `TokenService` is kept, so
+                // nothing retains the token store past the core's explicit
+                // drop.
+                handle.token_service.shutdown_gc().await;
+                let gc_finished = handle.token_service.gc_task_finished().await;
+                guard.note(
+                    "gc_task_finished",
+                    format!("{gc_finished} (observed after shutdown_gc, pool still free)"),
+                );
+                assert!(
+                    gc_finished,
+                    "the token-GC task must be quiesced before the pool is parked"
+                );
+                guard.mark("gc quiesced");
+
+                // Quiesce the meta-snapshot pass while the pool is STILL
+                // free: cancelling the launcher's root shutdown token starts
+                // its final blocking write (`MetaSnapshotTask::handle`), so
+                // join it here — bounded by the existing `BOUND` — instead of
+                // leaving it as an outstanding pool submission under the
+                // parked worker. `drain_server` later sees the already-fired
+                // cancellation and the already-taken task.
+                handle.shutdown_token.cancel();
+                let snapshot = handle
+                    .meta_snapshot_task
+                    .take()
+                    .expect("the launcher's meta-snapshot task is still present");
+                timeout(BOUND, snapshot.handle)
+                    .await
+                    .expect("the cancellation-triggered final meta snapshot must settle (bounded)")
+                    .expect("final meta snapshot job");
+                guard.mark("final meta snapshot completed while the pool was free");
+
                 // Park the ONLY blocking thread: whatever the release stage
                 // decides, its probe can never run — the UNKNOWN verdict must
                 // come from the zero-budget branch, not from a starved probe.
@@ -123,11 +182,15 @@ fn zero_budget_store_release_reports_unknown_without_claiming_a_probe_ran() {
 
                 let mut shutdown =
                     tokio::spawn(crate::runtime::drain_server(handle, Duration::from_secs(120)));
+                guard.mark("shutdown task spawned");
                 timeout(BOUND, mint_rx)
                     .await
                     .expect("the shutdown must acknowledge its deadlines are minted")
                     .expect("join-entry probe channel");
-                guard.mark("shutdown deadlines minted (join stage entered)");
+                guard.mark(
+                    "mutation_worker_join stage entered (join-entry ack; the audit stage ran after the park)",
+                );
+
                 // Exhaust every stage deadline at once. The stage that runs
                 // when the shutdown future next polls observes `now` far past
                 // the absolute outer deadline.
