@@ -13,13 +13,13 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::rename_table;
 use shamir_query_builder::doc;
 use shamir_query_builder::write;
-use shamir_server::logical_dump;
 use shamir_server::logical_import;
 use shamir_server::logical_import::LogicalImportError;
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::LogicalValue;
 use shamir_sync::replication_seed::PortableItem;
 use shamir_sync::replication_seed::RecordItem;
+use shamir_test_diag::FlakeGuard;
 use tokio_util::sync::CancellationToken;
 
 use crate::logical_import::common::artifact_items;
@@ -169,6 +169,11 @@ fn retry_with_a_different_artifact_is_refused() {
     // opened, flushed and dropped on it, and only then is the export run on
     // the same runtime — no competing runtime may still hold (or be lazily
     // closing) the source's Fjall locks when the export opens the directory.
+    let guard = FlakeGuard::new("retry_with_a_different_artifact_is_refused");
+    guard.note(
+        "runtime discipline",
+        "one current-thread runtime drives reopen, flush, drop and export",
+    );
     let rt = runtime();
     let reopened = rt
         .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
@@ -185,13 +190,17 @@ fn retry_with_a_different_artifact_is_refused() {
         reopened.flush_all_waiting().await.unwrap();
     });
     drop(reopened);
+    guard.mark("reopened engine flushed and dropped");
     let other = root.join("dump2.mpack");
-    rt.block_on(logical_dump::export(
+    // The just-dropped engine may still hold the source's Fjall locks for a
+    // short while (the CI flake this test is registered for); the export goes
+    // through the bounded `Locked`-only retry, whose guard marks each retry.
+    rt.block_on(export_waiting_for_locks(
         &root,
         &export_args("app", &other, false),
-        CancellationToken::new(),
-    ))
-    .unwrap();
+        &guard,
+    ));
+    guard.mark("second artifact exported");
     let error = import_now(&import_args(&other, &target), CancellationToken::new()).unwrap_err();
     assert!(matches!(error, LogicalImportError::Receipt(_)));
     // The published target is untouched and still idempotent for the original.
@@ -240,6 +249,7 @@ fn renamed_plain_table_exports_current_name_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let rt = runtime();
+    let guard = FlakeGuard::new("renamed_plain_table_exports_current_name_and_round_trips");
     // Plain isolated persistent fixture: no user directory, System-owned
     // catalogue rows — nothing but the rename differs between the two
     // exports. ONE runtime drives the whole test; each stage is bounded by
@@ -334,7 +344,7 @@ fn renamed_plain_table_exports_current_name_and_round_trips() {
     stage_timeout(
         &rt,
         "source export stage timed out",
-        export_waiting_for_locks(&root, &export_args("app", &artifact, false)),
+        export_waiting_for_locks(&root, &export_args("app", &artifact, false), &guard),
     );
 
     // Oracle 1 — the portable table item carries the current name only:
@@ -444,7 +454,7 @@ fn renamed_plain_table_exports_current_name_and_round_trips() {
     stage_timeout(
         &rt,
         "re-export stage timed out",
-        export_waiting_for_locks(&target, &export_args("app", &reexport, false)),
+        export_waiting_for_locks(&target, &export_args("app", &reexport, false), &guard),
     );
     let target_items = artifact_items(&reexport);
     assert_eq!(

@@ -29,6 +29,7 @@ use shamir_sync::replication_seed::{
     RepositoryEngine, RepositoryItem, RepositoryVersion, SectionInventory, SectionKind, SeedError,
     TableItem,
 };
+use shamir_test_diag::FlakeGuard;
 use shamir_types::types::value::QueryValue;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
@@ -76,13 +77,17 @@ pub fn stage_timeout<T>(rt: &Runtime, label: &'static str, fut: impl Future<Outp
 /// other error fails at once. The pause runs on the caller's runtime, which
 /// also lets the dropped engine's tasks finish.
 ///
-/// The export error can be downcast to `SeedError::Database`, but the Fjall
-/// backend stores only `DbError::Storage(e.to_string())`. Match the exact
-/// `fjall::Error::Locked` display text from Fjall 3.1.13, not the error chain's
-/// formatted text.
+/// The export/import error can be downcast to `SeedError::Database` /
+/// `LogicalImportError::Engine`, but the Fjall backend stores only
+/// `DbError::Storage(e.to_string())`, and Fjall's `Display` renders
+/// `"FjallError: {self:?}"` — so the stored payload for a locked database is
+/// the exact string below, never a bare `"Locked"`.
+const FJALL_LOCKED: &str = "FjallError: Locked";
+
 pub async fn export_waiting_for_locks(
     root: &Path,
     args: &LogicalExportArgs,
+    guard: &FlakeGuard,
 ) -> shamir_sync::replication_seed::DumpReport {
     let deadline = tokio::time::Instant::now() + STAGE_TIMEOUT;
     loop {
@@ -91,17 +96,43 @@ pub async fn export_waiting_for_locks(
             Err(error) => {
                 let locked = matches!(
                     error.downcast_ref::<SeedError>(),
-                    Some(SeedError::Database(DbError::Storage(message))) if message == "Locked"
+                    Some(SeedError::Database(DbError::Storage(message))) if message == FJALL_LOCKED
                 );
                 let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
                 if !locked || retry_at >= deadline {
                     panic!("logical export failed: {error:#}");
                 }
+                guard.mark("export retry: fjall lock");
                 tokio::time::sleep_until(retry_at).await;
                 if tokio::time::Instant::now() >= deadline {
                     panic!("logical export failed: {error:#}");
                 }
             }
+        }
+    }
+}
+
+/// Import; the same one-error retry class as `export_waiting_for_locks`, for
+/// the target engine a previous import (or the fixture) has just dropped.
+/// ONLY the exact `Locked` payload is retried, within the same budget as the
+/// export helper; every other error — including the typed receipt refusals
+/// the tests assert on — is returned at once, so no assertion changes.
+pub async fn import_waiting_for_locks(
+    args: &LogicalImportArgs,
+    cancel: CancellationToken,
+    guard: &FlakeGuard,
+) -> Result<ImportReport, LogicalImportError> {
+    let deadline = tokio::time::Instant::now() + STAGE_TIMEOUT;
+    loop {
+        match logical_import::import(args.clone(), cancel.clone()).await {
+            Ok(report) => return Ok(report),
+            Err(LogicalImportError::Engine(DbError::Storage(message)))
+                if message == FJALL_LOCKED && tokio::time::Instant::now() < deadline =>
+            {
+                guard.mark("import retry: fjall lock");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -127,22 +158,26 @@ pub fn import_args(input: &Path, target: &Path) -> LogicalImportArgs {
 }
 
 /// Drive the offline export driver synchronously; the fixture database must
-/// already be closed.
+/// already be closed. The dropped engine may still hold the Fjall directory
+/// locks for a short while (seen on Windows), so the driver goes through the
+/// bounded `Locked`-only retry; the guard prints the timeline only on failure.
 pub fn export_now(
     root: &Path,
     args: &LogicalExportArgs,
 ) -> shamir_sync::replication_seed::DumpReport {
-    runtime()
-        .block_on(logical_dump::export(root, args, CancellationToken::new()))
-        .unwrap()
+    let guard = FlakeGuard::new("logical export_now");
+    runtime().block_on(export_waiting_for_locks(root, args, &guard))
 }
 
 /// Drive the offline import driver synchronously and keep the typed result.
+/// The previously closed target engine's Fjall locks may still be releasing,
+/// so the driver goes through the bounded `Locked`-only retry.
 pub fn import_now(
     args: &LogicalImportArgs,
     cancel: CancellationToken,
 ) -> Result<ImportReport, LogicalImportError> {
-    runtime().block_on(logical_import::import(args.clone(), cancel))
+    let guard = FlakeGuard::new("logical import_now");
+    runtime().block_on(import_waiting_for_locks(args, cancel, &guard))
 }
 
 fn user_record() -> UserRecord {
