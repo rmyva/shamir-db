@@ -30,6 +30,18 @@ fn live_alert_failure_streak_tracks_and_resets_on_the_real_metrics_route() {
     });
 }
 
+/// Mark-only diagnostic, NON-BLOCKING: records what the production metrics
+/// say about scheduler admissions (`scheduled_runs_total`, indexed by result)
+/// at the moment of a mark, so the next failure shows whether run 1 had been
+/// admitted by then. It never waits: the existing outer `timeout(OUTER, ..)`,
+/// the watchdog and the original outcome waits govern the test unchanged.
+fn note_scheduler_counters(guard: &FlakeGuard, at: &str) {
+    guard.note(
+        format!("scheduled_runs_total at {at}"),
+        format!("{:?}", backup_metrics_snapshot().scheduled_runs_total),
+    );
+}
+
 async fn run_alert_failure() {
     let guard = FlakeGuard::with_watchdog(ALERT_FAILURE_TEST, WATCHDOG);
     try_install_global_tracing_ring();
@@ -73,6 +85,7 @@ async fn run_alert_failure() {
         .await
         .expect("launch a real server with the scheduled worker");
     guard.mark("server launched with a millisecond tick, manifest blocker installed");
+    note_scheduler_counters(&guard, "launch");
     let addr = handle
         .observability
         .as_ref()
@@ -99,6 +112,8 @@ async fn run_alert_failure() {
         optional_sample(&failed_route, "shamir_backup_duration_seconds").is_none(),
         "a failed copy must not export a duration series: {failed_route}"
     );
+    guard.mark("failure streak scrape and its assertions passed");
+    note_scheduler_counters(&guard, "failure scrape");
 
     // The repair, then the streak must fall back to zero.
     fs::remove_dir_all(&blocker).expect("manifest blocker removed");
@@ -124,6 +139,8 @@ async fn run_alert_failure() {
          `note_success` never publishing the last-success cell — the stamp cell alone is \
          boot-seeded): {recovered_route}"
     );
+    guard.mark("recovery scrape and its assertions passed");
+    note_scheduler_counters(&guard, "recovery scrape");
 
     let report = timeout(BOUND, handle.shutdown())
         .await
