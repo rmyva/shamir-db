@@ -269,9 +269,19 @@ fn classify_batch(
             | BatchOp::BackupStatus(_)
             | BatchOp::CancelBackup(_)
             // Activity control is a SCRAM-session surface only. Scoped
-            // tokens must not list activity or cancel an execution by ID.
+            // tokens must not list activity or cancel an execution,
+            // transaction or cursor by ID.
             | BatchOp::ListActivity(_)
+            // Export admin ops — same superuser surface as backup.
+            | BatchOp::StartExport(_)
+            | BatchOp::ExportStatus(_)
+            | BatchOp::CancelExport(_)
+            // Shape statistics are a SCRAM-session surface: tokens may neither list nor wipe them.
+            | BatchOp::ListShapeStats(_)
+            | BatchOp::ResetShapeStats(_)
             | BatchOp::CancelRequest(_)
+            | BatchOp::CancelTx(_)
+            | BatchOp::CancelCursorAdmin(_)
             | BatchOp::ReplicationStatus(_) => return Decision::Denied("token_request_denied"),
         }
     }

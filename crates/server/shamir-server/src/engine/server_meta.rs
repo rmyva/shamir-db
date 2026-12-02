@@ -12,6 +12,9 @@
 //!   read on startup to rehydrate, written every 60s by a background task —
 //!   see `server::launch`)
 //! - Install / boot timestamps
+//! - Backup staleness evidence, restart-independent: the last successful
+//!   online-backup copy stamp and the schedule's FIRST arming stamp (one row
+//!   each, epoch seconds; feeds `shamir_backup_last_success_timestamp_seconds`)
 //!
 //! Layout: ONE fjall keyspace `server_meta_v1` mapping `&str` (key name) →
 //! `&[u8]` (msgpack-encoded value). Each setter performs an atomic write
@@ -72,6 +75,16 @@ const KEY_TOKEN_KEY: &str = "token_key";
 /// Periodic dump of `InMemoryRateLimiter` token buckets.
 const KEY_RATELIMIT_SNAPSHOT: &str = "ratelimit_snapshot";
 const KEY_BACKUP_OWNER_ID: &str = "backup_owner_id_v1";
+/// Durable evidence of the last successful online-backup copy, stored as
+/// epoch SECONDS to match the exported `last_success_timestamp_seconds`
+/// series. Written at copy success — before retention — so a real success
+/// survives a restart. With no success at all the armed-at row below is the
+/// restart-independent evidence instead.
+const KEY_BACKUP_LAST_SUCCESS_UNIX_SECS: &str = "backup_last_success_unix_secs_v1";
+/// Durable FIRST arming of the backup schedule (epoch SECONDS): written once
+/// when a schedule is configured, removed when none is, so restarts before the
+/// first interval tick keep the original staleness age. A scrape never writes it.
+const KEY_BACKUP_ARMED_AT_UNIX_SECS: &str = "backup_armed_at_unix_secs_v1";
 const LOGIN_LISTENER_ID_PREFIX: &str = "http_login_listener_id:";
 
 // ---------------------------------------------------------------------------
@@ -225,7 +238,11 @@ impl core::fmt::Debug for ServerMetaStore {
             .finish()
     }
 }
-
+#[path = "../boot/config/diagnostics/backup_online/adapter/open_existing.rs"]
+mod existing_open;
+pub(crate) use existing_open::open_existing;
+#[cfg(test)]
+pub(crate) use existing_open::rotate_meta_memtable_for_test;
 impl ServerMetaStore {
     /// Open existing store at `path`, or create-and-init with FRESH random
     /// material when the keyspace does not yet exist (or has no data yet).
@@ -382,8 +399,9 @@ impl ServerMetaStore {
     // -----------------------------------------------------------------
     // Getters (lock-free reads)
     // -----------------------------------------------------------------
-
-    /// Return one metadata value for migration regression tests.
+    // Raw metadata-row fixtures for the migration and strict-length regression tests:
+    // `blob_for_test` returns one value; set/remove the token-key row (removal recreates
+    // a legacy store); set the listener-ID row for `addr`; set any `key` row (undecodable).
     #[cfg(test)]
     pub(crate) fn blob_for_test(&self, key: &str) -> Option<Vec<u8>> {
         self.meta
@@ -392,30 +410,31 @@ impl ServerMetaStore {
             .flatten()
             .map(|value| value.to_vec())
     }
-
-    /// Set the token-key row for strict-length regression tests.
     #[cfg(test)]
     pub(crate) fn set_token_key_for_test(&self, bytes: &[u8]) {
         self.meta
             .insert(KEY_TOKEN_KEY.as_bytes(), bytes)
             .expect("set token_key test fixture");
     }
-
-    /// Remove the token key to recreate a legacy metadata store in tests.
     #[cfg(test)]
     pub(crate) fn remove_token_key_for_test(&self) {
         self.meta
             .remove(KEY_TOKEN_KEY.as_bytes())
             .expect("remove token_key test fixture");
     }
-
-    /// Set a listener-ID row for strict-length regression tests.
     #[cfg(test)]
     pub(crate) fn set_http_login_listener_id_for_test(&self, addr: &str, bytes: &[u8]) {
         let key = format!("{LOGIN_LISTENER_ID_PREFIX}{addr}");
         self.meta
             .insert(key.as_bytes(), bytes)
             .expect("set listener ID test fixture");
+    }
+    /// Set an arbitrary metadata row so a test can seed an undecodable value.
+    #[cfg(test)]
+    pub(crate) fn set_raw_row_for_test(&self, key: &str, bytes: &[u8]) {
+        self.meta
+            .insert(key.as_bytes(), bytes)
+            .expect("set raw meta row test fixture");
     }
 
     /// Read or durably create the nonsecret retention identity on schedule enablement.
@@ -432,6 +451,20 @@ impl ServerMetaStore {
             .insert(KEY_BACKUP_OWNER_ID.as_bytes(), id.as_slice())?;
         self.persist()?;
         Ok(id)
+    }
+
+    /// Last successful online-backup copy stamp, if the row was ever written.
+    ///
+    /// `None` means "no durable evidence yet" — never zero. Epoch SECONDS; the
+    /// `_unix_ns` spelling is the shared accessor name, not the unit.
+    pub(crate) fn backup_last_success_unix_ns(&self) -> Result<Option<u64>, MetaError> {
+        self.get(KEY_BACKUP_LAST_SUCCESS_UNIX_SECS)
+    }
+
+    /// First arming of the backup schedule, if a schedule ever armed here
+    /// (`None` = never armed, never zero). Epoch SECONDS.
+    pub(crate) fn backup_armed_at_unix_secs(&self) -> Result<Option<u64>, MetaError> {
+        self.get(KEY_BACKUP_ARMED_AT_UNIX_SECS)
     }
 
     /// Get or durably create the random identity for one configured HTTP login listener.
@@ -915,14 +948,35 @@ impl ServerMetaStore {
         self.persist()
     }
 
-    /// TEST-ONLY: overwrite the raw bytes stored under `KEY_BOOTSTRAP` with
-    /// garbage, bypassing the serde encode path (`put`) entirely, so the
-    /// next `read_blob::<PersistedBootstrap>` (and therefore
-    /// [`read_bootstrap_token_state`]) hits a REAL `rmp_serde::from_slice`
-    /// decode error — a genuine, reproducible metadata read failure, not a
-    /// mock. Used by the F-38 fault-injection test in
-    /// `src/tests/connection_tests.rs` to prove the fail-closed TTL gate
-    /// rejects a login when the underlying blob read errors.
+    /// Durably record the last successful online-backup copy stamp (epoch
+    /// SECONDS; [`Self::backup_last_success_unix_ns`] reads it at boot). Takes
+    /// `write_lock` like every other setter, keeping the one-`persist()` window.
+    pub(crate) fn store_backup_last_success_unix_ns(&self, unix_ns: u64) -> Result<(), MetaError> {
+        let _guard = self.write_lock.lock();
+        self.put(KEY_BACKUP_LAST_SUCCESS_UNIX_SECS, &unix_ns)?;
+        self.persist()
+    }
+
+    /// Durably record the schedule's FIRST arming stamp (epoch SECONDS); the
+    /// boot wiring writes it only while [`Self::backup_armed_at_unix_secs`] is absent.
+    pub(crate) fn store_backup_armed_at_unix_secs(&self, unix_secs: u64) -> Result<(), MetaError> {
+        let _guard = self.write_lock.lock();
+        self.put(KEY_BACKUP_ARMED_AT_UNIX_SECS, &unix_secs)?;
+        self.persist()
+    }
+
+    /// Drop the armed-at row (no schedule configured) so re-enabling starts a
+    /// fresh clock. An absent row is not an error.
+    pub(crate) fn remove_backup_armed_at_unix_secs(&self) -> Result<(), MetaError> {
+        let _guard = self.write_lock.lock();
+        self.meta.remove(KEY_BACKUP_ARMED_AT_UNIX_SECS.as_bytes())?;
+        self.persist()
+    }
+
+    /// TEST-ONLY: overwrite the raw bytes under `KEY_BOOTSTRAP` with garbage,
+    /// bypassing the `put` encode path, so the next
+    /// `read_blob::<PersistedBootstrap>` hits a REAL `rmp_serde` decode error.
+    /// Used by the F-38 fail-closed TTL-gate test.
     #[cfg(test)]
     pub(crate) fn corrupt_bootstrap_blob_for_test(&self) {
         self.meta
@@ -933,11 +987,7 @@ impl ServerMetaStore {
             .expect("corrupt_bootstrap_blob_for_test: keyspace insert must succeed");
     }
 }
-
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
-
 fn missing(key: &str) -> MetaError {
     MetaError::Encoding(format!("server_meta key missing: {key}"))
 }

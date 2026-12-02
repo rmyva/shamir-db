@@ -266,6 +266,14 @@ pub struct SecurityConfig {
     /// a production deployment.
     #[serde(default)]
     pub enable_experimental_migration_api: bool,
+    /// Owner-private root directory for online logical-export artifacts.
+    /// MUST be an absolute path OUTSIDE `data_dir`; actual validation
+    /// (existence, permissions, placement) happens at boot in a separate
+    /// root module — this config layer only parses and carries it.
+    /// `None` (the default) means the online export operations refuse
+    /// with a typed "not configured" error.
+    #[serde(default)]
+    pub export_root: Option<PathBuf>,
 }
 
 impl Default for SecurityConfig {
@@ -278,6 +286,7 @@ impl Default for SecurityConfig {
             auth_init_rate_per_second: default_auth_init_rate_per_second(),
             enable_experimental_migration_api: false,
             login_enumeration_hardening: default_login_enumeration_hardening(),
+            export_root: None,
         }
     }
 }
@@ -450,12 +459,30 @@ impl Config {
         ktav::from_file::<Self, _>(path).map_err(|e| ConfigError::Parse(e.to_string()))
     }
 
+    /// [`Self::validate`] plus the launch-time filesystem preflight of the
+    /// backup destination (privacy and lexical disjointness from `data_dir`,
+    /// [`BackupScheduleConfig::check_launch`]). Only the server launch calls
+    /// it, before it creates any directory, so an invalid schedule refuses the
+    /// launch with the same error as before the preflight moved out of
+    /// [`Self::validate`].
+    pub fn validate_for_launch(&self) -> Result<(), ConfigError> {
+        if let Some(backup) = &self.backup {
+            backup.check_launch(&self.data_dir)?;
+        }
+        self.validate()
+    }
+
     /// Sanity-check a parsed [`Config`]. Returns
     /// [`ConfigError::Validation`] with a human-readable message at the
     /// first violation; callers can surface that as a startup error.
+    /// `backup.destination` is checked for syntax only here; its existence,
+    /// privacy and disjointness from `data_dir` are checked when the server
+    /// launches ([`Self::validate_for_launch`], then
+    /// [`BackupScheduleConfig::resolve`]), so offline subcommands such as
+    /// `restore --from` do not depend on the backup mount.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(backup) = &self.backup {
-            backup.validate(&self.data_dir)?;
+            backup.validate()?;
         }
         self.durability.resolve_policy()?;
         self.transactions.validate()?;
@@ -490,7 +517,7 @@ impl Config {
             ));
         }
 
-        // `logging::init` parses this via `LevelFilter::from_str`, which silently falls back to
+        // `logging::init_for` parses this via `LevelFilter::from_str`, which silently falls back to
         // INFO on garbage — reject typos here instead of silently changing verbosity.
         let lvl = self.logging.level.to_ascii_lowercase();
         if !matches!(

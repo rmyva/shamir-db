@@ -7,9 +7,27 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::super::metrics::{enable_schedule, note_scheduled, ScheduledResult};
+use super::super::metrics::{enable_schedule, note_scheduled, ScheduleInfo, ScheduledResult};
+use super::super::progress_attribution::unix_nanos;
+use super::super::registry::ScheduledRunSignals;
 use super::super::{OnlineBackupRegistry, StartBackupError};
 use crate::config::{DailyWindow, ResolvedSchedule};
+
+/// Clears this scheduler's schedule cells on ANY exit of the task's future:
+/// normal end, unwind, or future drop (task abort). Checked against the
+/// scheduler's generation, so an older exit never clears a newer schedule.
+/// The handle is the OWNING REGISTRY's `ScheduleState` (item 3): an exit
+/// clears only its own registry's cell, never another registry's section.
+struct ScheduleCellsGuard {
+    state: Arc<super::super::metrics::ScheduleState>,
+    generation: u64,
+}
+
+impl Drop for ScheduleCellsGuard {
+    fn drop(&mut self) {
+        self.state.clear_schedule_state_if(self.generation);
+    }
+}
 
 pub(crate) fn spawn(
     schedule: ResolvedSchedule,
@@ -41,53 +59,128 @@ fn spawn_with_observer(
     mut on_terminal: impl FnMut(bool) + Send + 'static,
 ) -> JoinHandle<()> {
     let boot = Instant::now();
+    let boot_unix_nanos = unix_nanos();
+    let schedule_state = registry.schedule_cell();
+    let generation = schedule_state.install_schedule_info(ScheduleInfo {
+        interval_secs: schedule.interval.as_secs(),
+        window: schedule.window.as_ref().map(DailyWindow::label),
+        keep_last: schedule.retention.keep_last,
+        run_on_start: schedule.run_on_start,
+    });
     enable_schedule();
-    tokio::spawn(run(
-        (boot, schedule.interval, schedule.run_on_start),
-        schedule.window,
-        shutdown,
-        local_minute_of_day,
-        move || {
-            registry.start_scheduled(
-                schedule.destination.clone(),
-                owner.clone(),
-                schedule.retention,
-            )
-        },
-        move |result| {
-            note_scheduled(result);
-            match result {
-                ScheduledResult::Completed => on_terminal(true),
-                ScheduledResult::Failed => on_terminal(false),
-                _ => {}
-            }
-        },
-    ))
+    let cells_guard = ScheduleCellsGuard {
+        state: Arc::clone(&schedule_state),
+        generation,
+    };
+    let boot_for_publish = boot;
+    tokio::spawn(async move {
+        let _cells_guard = cells_guard;
+        run_with_anchor(
+            (boot, schedule.interval, schedule.run_on_start),
+            schedule.window,
+            shutdown,
+            local_minute_of_day,
+            move || {
+                registry.start_scheduled(
+                    schedule.destination.clone(),
+                    owner.clone(),
+                    schedule.retention,
+                )
+            },
+            move |result| {
+                note_scheduled(result);
+                match result {
+                    ScheduledResult::Completed => on_terminal(true),
+                    ScheduledResult::Failed => on_terminal(false),
+                    _ => {}
+                }
+            },
+            move |next| {
+                // The adapter boundary is HERE: the wall-clock stamp stays
+                // u128 into the cell, so an interval beyond u64::MAX nanos
+                // keeps its real value (0 still means "no next run").
+                let nanos = next
+                    .map(|deadline| {
+                        boot_unix_nanos.saturating_add(
+                            deadline
+                                .saturating_duration_since(boot_for_publish)
+                                .as_nanos(),
+                        )
+                    })
+                    .unwrap_or(0);
+                schedule_state.note_next_run_unix_ns(generation, nanos);
+            },
+        )
+        .await;
+    })
 }
 
-/// cancel-safe: NO — cancel the shared registry root and join this task so it can drain an admitted run through cleanup.
+/// One admitted run the scheduler is still tracking. The slot clears only on
+/// the LATE `finished` signal, so a tick during retention is still busy.
+struct InFlight {
+    outcome: oneshot::Receiver<bool>,
+    finished: oneshot::Receiver<()>,
+    /// The COPY outcome was already noted; only `finished` is still awaited.
+    outcome_received: bool,
+}
+
+/// Which of a run's two signals arrived first.
+enum Signal {
+    Outcome(Result<bool, oneshot::error::RecvError>),
+    Finished,
+}
+
+/// Test-only entry: the runner tests call this wrapper. Unit tests own no global schedule cells, so publication is a no-op.
+#[cfg(test)]
 pub(super) async fn run(
     (boot, interval, run_on_start): (Instant, Duration, bool),
     window: Option<DailyWindow>,
     shutdown: CancellationToken,
+    local_minute: impl FnMut() -> u32,
+    start: impl FnMut() -> Result<ScheduledRunSignals, StartBackupError>,
+    note: impl FnMut(ScheduledResult),
+) {
+    run_with_anchor(
+        (boot, interval, run_on_start),
+        window,
+        shutdown,
+        local_minute,
+        start,
+        note,
+        |_: Option<Instant>| {},
+    )
+    .await;
+}
+
+async fn run_with_anchor(
+    (boot, interval, run_on_start): (Instant, Duration, bool),
+    window: Option<DailyWindow>,
+    shutdown: CancellationToken,
     mut local_minute: impl FnMut() -> u32,
-    mut start: impl FnMut() -> Result<oneshot::Receiver<bool>, StartBackupError>,
+    mut start: impl FnMut() -> Result<ScheduledRunSignals, StartBackupError>,
     mut note: impl FnMut(ScheduledResult),
+    mut publish_next: impl FnMut(Option<Instant>),
 ) {
     let mut next = if run_on_start {
         Some(boot)
     } else {
         boot.checked_add(interval)
     };
-    let mut in_flight: Option<oneshot::Receiver<bool>> = None;
+    publish_next(next);
+    let mut in_flight: Option<InFlight> = None;
     while let Some(deadline) = next {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
-            result = receive(&mut in_flight) => {
-                in_flight = None;
-                note(terminal(result));
-            }
+            signal = advance(&mut in_flight) => match signal {
+                Signal::Outcome(result) => {
+                    if let Some(run) = in_flight.as_mut() {
+                        run.outcome_received = true;
+                    }
+                    note(outcome_result(result));
+                }
+                Signal::Finished => in_flight = None,
+            },
             () = async {
                 // Already-due ticks must not wait for Tokio's timer granularity.
                 if deadline > Instant::now() {
@@ -103,8 +196,12 @@ pub(super) async fn run(
                     note(ScheduledResult::SkippedBusy);
                 } else {
                     match start() {
-                        Ok(receiver) => {
-                            in_flight = Some(receiver);
+                        Ok(signals) => {
+                            in_flight = Some(InFlight {
+                                outcome: signals.outcome,
+                                finished: signals.finished,
+                                outcome_received: false,
+                            });
                             note(ScheduledResult::Started);
                         }
                         Err(StartBackupError::AlreadyRunning) => note(ScheduledResult::SkippedBusy),
@@ -112,24 +209,52 @@ pub(super) async fn run(
                     }
                 }
                 next = next_deadline(deadline, interval, Instant::now());
+                publish_next(next);
             }
         }
     }
     if next.is_none() {
         tracing::warn!("scheduled backup stopped: next deadline is not representable");
     }
-    if let Some(receiver) = in_flight {
-        note(terminal(receiver.await));
+    if let Some(run) = in_flight {
+        // Drain the admitted run: exactly one outcome note, then the late
+        // signal once retention and the final publication are over.
+        if !run.outcome_received {
+            note(outcome_result(run.outcome.await));
+        }
+        let _ = run.finished.await;
     }
 }
 
-/// cancel-safe: yes — polling borrows the receiver; a losing branch leaves it available to drain.
-async fn receive(
-    in_flight: &mut Option<oneshot::Receiver<bool>>,
-) -> Result<bool, oneshot::error::RecvError> {
-    match in_flight {
-        Some(receiver) => receiver.await,
-        None => std::future::pending().await,
+/// cancel-safe: yes — polling borrows the run's receivers; a losing branch
+/// leaves them available to drain.
+async fn advance(in_flight: &mut Option<InFlight>) -> Signal {
+    let Some(run) = in_flight.as_mut() else {
+        return std::future::pending().await;
+    };
+    let outcome_received = run.outcome_received;
+    let outcome = &mut run.outcome;
+    let finished = &mut run.finished;
+    // Precedence keeps one note per run: a FINISHED that races ahead of the
+    // outcome (the unwind path) waits until the outcome has been noted.
+    tokio::select! {
+        result = async {
+            if outcome_received {
+                std::future::pending::<Result<bool, oneshot::error::RecvError>>().await
+            } else {
+                outcome.await
+            }
+        } => Signal::Outcome(result),
+        result = async {
+            if outcome_received {
+                finished.await
+            } else {
+                std::future::pending::<Result<(), oneshot::error::RecvError>>().await
+            }
+        } => {
+            let _ = result;
+            Signal::Finished
+        },
     }
 }
 
@@ -139,6 +264,12 @@ fn terminal(result: Result<bool, oneshot::error::RecvError>) -> ScheduledResult 
     } else {
         ScheduledResult::Failed
     }
+}
+
+fn outcome_result(result: Result<bool, oneshot::error::RecvError>) -> ScheduledResult {
+    // `false` means the protocol outcome was Err: registry.rs:693-700 derives
+    // it from `outcome.is_err()` before publishing `!failed`; it is not a cancel signal.
+    terminal(result)
 }
 
 pub(super) fn next_deadline(

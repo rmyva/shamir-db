@@ -219,18 +219,52 @@ impl TableCatalog {
         self.configs.get(name).map(|entry| entry.value().clone())
     }
 
-    /// Live registration identity of a configured table: the catalogue cell
-    /// the registration reserved for `name`. Never instantiates the table. An
-    /// unconfigured name has no registration (`None`), so a caller fails closed
-    /// instead of inventing one; for a configured name the cell is reserved on
-    /// demand (the same get-or-insert `insert_table_cell` performs), which is
-    /// what makes an identity exist for every registration path, including
-    /// boot-loaded legacy tables.
+    /// Registration identity of a configured table, read as ONE atomic map
+    /// operation: the `tables` entry for `name` is taken FIRST and the
+    /// `configs` check runs while it is held. That is the same order
+    /// `register_table_with` / `remove_table_with` take (entry, then config),
+    /// so this read is serialized against both mutations instead of racing
+    /// them across two separate map operations.
+    ///
+    /// Contract (LIMITED — one observation, not a lease):
+    /// - `None` ⇔ `name` is NOT configured at this single observation. Nothing
+    ///   is inserted — the entry is dropped without `or_insert_with`, so an
+    ///   unconfigured name can never have a cell reserved (or an empty one
+    ///   resurrected between a caller's earlier `table_config` read and this
+    ///   call). Every caller MUST report this as "unknown table", never as a
+    ///   changed registration.
+    /// - `Some` ⇔ the catalogue CELL identity of a configured table: the cell
+    ///   the registration reserved, created on demand exactly as
+    ///   `insert_table_cell` does when the registration path did not reserve
+    ///   one (boot-loaded legacy tables). It pins that cell only — NOT the
+    ///   table's lifetime, its ACL, or its parent (database/repository) route.
+    ///   Never instantiates the table.
+    ///
+    /// What this does NOT close: a `DROP` after the caller's final comparison
+    /// and the caller's name-based reacquisition remain pre-existing windows;
+    /// the token only tells a caller whether two observations name the same
+    /// cell. The exact mid-accessor `DROP` interleaving of the old
+    /// implementation is still not scheduled directly. The test
+    /// `src/tests/table_core/manager/catalog_registration_order_tests.rs
+    /// ::registration_of_an_absent_name_waits_for_the_tables_shard`
+    /// (via the test-only `tables_entry_guard_for_test` seam: another thread
+    /// holds the `tables` entry guard) checks that the accessor of an ABSENT
+    /// name waits for that shard; it does not observe the config/entry
+    /// boundary itself.
+    ///
+    /// Callers: the repo facade
+    /// `crates/engine/shamir-engine/src/repo/instance/repo_instance/catalog.rs`
+    /// (`RepoInstance::table_registration`) and the point-read handler
+    /// `crates/server/shamir-server/src/engine/db_handler/repo_admin/operator_state.rs`
+    /// (`get_record`, steps 5 and 7); contract tests live in
+    /// `crates/engine/shamir-engine-table/src/tests/table_core/manager/catalog_registration_tests.rs`.
     pub fn table_registration(&self, name: &str) -> Option<TableRegistration> {
+        let entry = self.tables.entry(name.to_string());
         if !self.configs.contains_key(name) {
             return None;
         }
-        Some(TableRegistration::of(self.insert_table_cell(name)))
+        let cell = entry.or_insert_with(|| Arc::new(OnceCell::new()));
+        Some(TableRegistration::of(Arc::clone(cell.value())))
     }
 
     pub fn config_pair_matches(
@@ -261,9 +295,24 @@ impl TableCatalog {
     }
 
     /// Test-only: direct cell-map size (cold-resolver retention probe).
-    #[cfg(feature = "test-util")]
+    /// Reachable from this crate's own unit tests (`cfg(test)`) as well as
+    /// from downstream test builds that opt into `test-util`.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn table_cell_count(&self) -> usize {
         self.tables.len()
+    }
+
+    /// Test-only seam: hold the raw `tables` entry guard for `name` (the
+    /// shard write lock) so an in-crate test can observe that a concurrent
+    /// `table_registration(name)` blocks on it — the deterministic rendezvous
+    /// for the entry-first ordering the accessor doc describes. Unit tests of
+    /// this crate only: nothing outside it can name the raw entry guard.
+    #[cfg(test)]
+    pub(crate) fn tables_entry_guard_for_test(
+        &self,
+        name: &str,
+    ) -> dashmap::Entry<'_, String, Arc<OnceCell<TableManager>>> {
+        self.tables.entry(name.to_string())
     }
 
     /// Non-instantiating peek: like

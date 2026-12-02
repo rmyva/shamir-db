@@ -14,12 +14,14 @@ use crate::cursor_registry::{CursorRegistryError, PaginationMode};
 
 use super::budget::{
     enforce_page_budget, error_response, reserve_page_budget_upfront, wrap_engine_err,
+    wrap_table_lookup_err,
 };
 use super::keyset::{
     build_filter_context, fetch_keyset_page, order_by_field_value, row_record_id, KeysetOutcome,
 };
 use crate::db_handler::cursor_support::{authorize_cursor_read, resolve_repo};
-use crate::db_handler::handler::{session_actor, DbResponse, ShamirDbHandler};
+use crate::db_handler::handler::{error_code, session_actor, DbResponse, ShamirDbHandler};
+use crate::db_handler::operator_state::table_unavailable_response;
 use crate::db_handler::visibility_handlers::quarantine_cursor_error;
 
 /// Outcome of [`fetch_offset_page`]: the up-to-`effective_page_size` rows
@@ -87,6 +89,16 @@ pub(super) async fn fetch_offset_page(
 }
 
 impl ShamirDbHandler {
+    pub(in crate::engine::db_handler) async fn remove_cursor_identity(
+        &self,
+        id: u64,
+        cursor: &std::sync::Arc<crate::cursor_registry::Cursor>,
+    ) {
+        #[cfg(test)]
+        self.cursor_registry.pause_before_remove(id).await;
+        self.cursor_registry.remove_identity(id, cursor);
+    }
+
     /// FG-5b FETCH_NEXT — look up the cursor, re-run the pinned read at the
     /// current bookmark, advance the bookmark, reply with the page.
     ///
@@ -111,8 +123,9 @@ impl ShamirDbHandler {
     /// happens INSIDE the per-table `OnceCell` init closure, serialized
     /// against a concurrent `remove_table`) — so a `DropTable` that commits
     /// WHILE a cursor is open mid-scroll is observed on the very next
-    /// `FetchNext` as a clean engine error (routed through
-    /// `wrap_engine_err`/`error_code` like any other read failure), instead
+    /// `FetchNext` as a clean typed `unknown_table`
+    /// (`wrap_table_lookup_err` — the SAME code an absent table answers, so
+    /// the refusal is not an existence oracle), instead
     /// of silently continuing to serve reads against a conceptually-dropped
     /// table. A CACHED `TableManager` handle would paper over exactly that:
     /// the handle itself has no lifecycle hook that revalidates the table
@@ -184,7 +197,6 @@ impl ShamirDbHandler {
 
         let mut state = cursor.state().lock().await;
         if state.exhausted {
-            self.cursor_registry.remove(cursor_id.0);
             drop(state);
             return DbResponse::Error {
                 code: "cursor_not_found".into(),
@@ -207,10 +219,13 @@ impl ShamirDbHandler {
         // change from making the ORDER matter, so keeping the two handlers
         // consistent is worth the pure reshuffle.
         //
-        // W-6 (#790, Wave D review): NOT quite a pure reshuffle after all —
-        // a db dropped between `CreateCursor` and this `FetchNext` now
-        // surfaces as `access_denied`, not `unknown_db`, for a non-admin
-        // actor. Verified mechanism (NOT resource_meta's fail-closed path —
+        // W-6 (#790, Wave D review) + read-refusal parity: a db dropped
+        // between `CreateCursor` and this `FetchNext` still surfaces through
+        // the TABLE check (not `unknown_db`) for a non-admin actor, but that
+        // table-level refusal is now the SAME typed `unknown_table` every
+        // read path answers for an absent/forbidden table — NOT
+        // `access_denied`, which would tell the caller the table exists.
+        // Verified mechanism (NOT resource_meta's fail-closed path —
         // `ShamirDb::remove_db` only deletes the db's own catalogue row,
         // which `resource_meta` treats as a plain not-found default-open,
         // not a storage error): the TARGET TABLE's own real, still-
@@ -220,7 +235,7 @@ impl ShamirDbHandler {
         // Either way this is a deliberate, accepted consequence of
         // authorizing before resolving, documented here since it was not
         // explicitly called out when the reorder landed (CR-D5/N-9) — see
-        // `fetch_next_after_db_dropped_mid_scroll_surfaces_access_denied_not_unknown_db`.
+        // `fetch_next_after_db_dropped_mid_scroll_surfaces_unknown_table_not_unknown_db`.
         //
         // Re-authorize on every FetchNext, not just at CreateCursor time: a
         // pinned snapshot only bounds WHAT DATA a cursor can see, not
@@ -234,9 +249,38 @@ impl ShamirDbHandler {
         if let Err(e) =
             authorize_cursor_read(&self.db, &actor, cursor.db(), cursor.repo(), &table_name).await
         {
-            self.cursor_registry.remove(cursor_id.0);
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
             drop(state);
+            if error_code(&e) == "unknown_table" {
+                return table_unavailable_response();
+            }
             return error_response(&e);
+        }
+
+        // Availability BEFORE any gate that can differ: resolve the parents
+        // (typed `unknown_db`/`unknown_repo`) and require the table to still
+        // be configured. An ABSENT table therefore answers the SAME fixed
+        // refusal a CLOSED table answered at the ACL above, in the same
+        // availability phase and before the quarantine probe can distinguish
+        // them.
+        let repo = match resolve_repo(&self.db, cursor.db(), cursor.repo()) {
+            Ok(repo) => repo,
+            Err(parent) => return error_response(&parent),
+        };
+        let Some(authorized_config) = repo.table_config(&table_name) else {
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            drop(state);
+            return table_unavailable_response();
+        };
+        let Some(authorized_registration) = repo.table_registration(&table_name) else {
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            drop(state);
+            return table_unavailable_response();
+        };
+        if !repo.has_table(&table_name) {
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            drop(state);
+            return table_unavailable_response();
         }
 
         // S5c-X PR8b: a cursor created BEFORE its repo was quarantined must
@@ -245,16 +289,8 @@ impl ShamirDbHandler {
         // convention is the access-denied path above: the cursor is removed
         // (closed) before returning the error.
         if let Some(e) = quarantine_cursor_error(&self.db, cursor.db(), cursor.repo()) {
-            self.cursor_registry.remove(cursor_id.0);
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
             drop(state);
-            return error_response(&e);
-        }
-
-        // `resolve_repo` is still called here (its `RepoInstance` result is
-        // now unused) purely for its distinct `unknown_db`/`unknown_repo`
-        // error classification (CR-C1) ahead of `ShamirDb::get_table`'s own,
-        // less-specific not-found error below.
-        if let Err(e) = resolve_repo(&self.db, cursor.db(), cursor.repo()) {
             return error_response(&e);
         }
 
@@ -271,8 +307,54 @@ impl ShamirDbHandler {
             .await
         {
             Ok(t) => t,
-            Err(e) => return error_response(&wrap_engine_err(e)),
+            // A table that vanished between the configured-table check and
+            // this lookup is a terminal table miss: answer the SAME fixed
+            // refusal and retire the cursor (like the revoked-Read path
+            // above). A vanished PARENT keeps its typed `unknown_db`/
+            // `unknown_repo` and is not a table miss.
+            Err(e) => {
+                let wrapped = wrap_table_lookup_err(&self.db, cursor.db(), cursor.repo(), e);
+                if error_code(&wrapped) == "unknown_table" {
+                    self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+                    drop(state);
+                    return table_unavailable_response();
+                }
+                return error_response(&wrapped);
+            }
         };
+
+        // Test-only pause after acquisition, before the identity re-check.
+        #[cfg(test)]
+        self.fetch_identity_pause().await;
+        let repo = match resolve_repo(&self.db, cursor.db(), cursor.repo()) {
+            Ok(repo) => repo,
+            Err(_) => {
+                self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+                drop(state);
+                return table_unavailable_response();
+            }
+        };
+        let Some(current_config) = repo.table_config(&table_name) else {
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            drop(state);
+            return table_unavailable_response();
+        };
+        let Some(current_registration) = repo.table_registration(&table_name) else {
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            drop(state);
+            return table_unavailable_response();
+        };
+        if current_config.store_id != authorized_config.store_id
+            || !authorized_registration.same_registration(&current_registration)
+        {
+            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            drop(state);
+            return error_response(&BatchError::query_coded(
+                "",
+                "access_denied",
+                "the authorized table registration changed during the request",
+            ));
+        }
 
         let empty_refs: TMap<String, shamir_db::query::read::QueryResult> = new_map();
         let ctx = match build_filter_context(&table, &empty_refs).await {
@@ -540,10 +622,10 @@ impl ShamirDbHandler {
 
         // CR-D4 (#785, N-4): build the FULL `DbResponse` now — `cursor_id`
         // (function parameter) and `has_more` are both already known at this
-        // point, and there is NO further branch between here and the actual
-        // return (unlike `create_cursor`'s `register()` branch), so this
-        // value is unconditionally the final response once it clears the
-        // budget gate below.
+        // point. The only later branch that replaces it is the lost
+        // terminal-removal race below (it answers `cursor_not_found` and
+        // discards any stashed page), so this value is the final response
+        // once it clears the budget gate below and wins that removal.
         let response = DbResponse::CursorPage {
             cursor_id,
             page,
@@ -571,9 +653,10 @@ impl ShamirDbHandler {
                 return error_response(&e);
             }
         };
-        // Safe to stash now: `response` is unconditionally the value this
-        // call returns from here on (no further failure branch can produce
-        // a different `DbResponse`).
+        // The ONLY early return after the stash below is the lost
+        // terminal-removal race, which discards the stash; this budget
+        // rejection runs BEFORE the stash. Safe to stash now: that lost
+        // race is the only way `response` is replaced from here on.
         if let Some(bytes) = bytes {
             stash_serialized_response(bytes);
         }
@@ -596,11 +679,33 @@ impl ShamirDbHandler {
         cursor.bump_activity();
 
         if !has_more {
-            self.cursor_registry.remove(cursor_id.0);
+            #[cfg(test)]
+            self.cursor_registry.pause_before_remove(cursor_id.0).await;
+            // The terminal response is safe to expose only if this fetch
+            // wins removal of the exact cursor it just exhausted. A concurrent
+            // close/session cleanup may remove it after `exhausted` is
+            // published; in that case do not return the already-built page
+            // after the cursor has been closed.
+            if self
+                .cursor_registry
+                .remove_identity(cursor_id.0, &cursor)
+                .is_none()
+            {
+                // The page bytes were stashed for the wire path above; a lost removal
+                // race must not send them — `RequestHandler::handle` prefers stashed
+                // bytes over the returned error response.
+                drop(crate::byte_budget::take_stashed_serialized_response());
+                return error_response(&BatchError::CursorNotFound { cursor_id });
+            }
         }
 
         // The SAME value already serialized above — not rebuilt, so it can
         // never accidentally diverge from what was stashed.
+        // NON-final pages have no removal gate by design (accepted linearization):
+        // a fetch that already holds its registry lease linearizes BEFORE a
+        // concurrent close/cleanup, and its page is data consistent with the
+        // pinned pre-close snapshot; the identity predicates protect id REUSE,
+        // not in-flight reads, and CancelCursor is idempotent `CursorClosed`.
         response
     }
 
@@ -618,8 +723,7 @@ impl ShamirDbHandler {
             .cursor_registry
             .get_owned(cursor_id.0, &session.session_id)
         {
-            drop(cursor);
-            self.cursor_registry.remove(cursor_id.0);
+            self.remove_cursor_identity(cursor_id.0, &cursor).await;
         }
         DbResponse::CursorClosed { cursor_id }
     }

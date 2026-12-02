@@ -53,7 +53,6 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use metrics_process::Collector;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::byte_budget::ByteBudget;
@@ -62,6 +61,8 @@ pub mod logging;
 
 mod durability_export;
 mod export;
+#[path = "logging/lifecycle/mod.rs"]
+mod lifecycle;
 mod login_histogram;
 mod visibility_export;
 
@@ -82,7 +83,12 @@ pub use crate::security::backup_metrics::{install_backup_metrics_source, BackupM
 pub use export::activity::ActivityMetricsSnapshot;
 pub use export::activity::LoadMetricsSnapshot;
 
-use crate::security::backup_metrics::{record_backup_metrics, register_backup_metrics};
+pub use lifecycle::{ObservabilityHandle, ObservabilityShutdownOutcome, OBS_TASK_JOIN_TIMEOUT};
+
+use crate::security::backup_metrics::{
+    backup_scrape_snapshot, record_backup_metrics, register_backup_metrics,
+    render_backup_scrape_gauges,
+};
 use durability_export::{record_durability_metrics, register_durability_metrics};
 use export::activity::{render_activity_series, render_load_series, ActivitySource, LoadSource};
 use export::functions::{record_functions_metrics, register_functions_metrics};
@@ -92,7 +98,16 @@ use export::{
     register_engine_metrics, register_index_interner_metrics, register_storage_metrics,
     register_transactions_metrics, sample_index_interner_metrics,
 };
+use lifecycle::CancelOnDrop;
 use visibility_export::{record_visibility_metrics, register_visibility_metrics};
+
+/// Test seam slot for one poller tick: (entered, release, finished) one-shots.
+#[cfg(test)]
+type PollerParkSlot = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+);
 
 /// Live state shared between the HTTP handlers and the boot path.
 ///
@@ -113,6 +128,19 @@ pub struct ObservabilityState {
     /// past shutdown and never reports a dropped server's mirrors.
     activity_source: ArcSwapOption<ActivitySource>,
     load_source: ArcSwapOption<LoadSource>,
+    /// Test seam (item #2008/6): one-shot park for ONE `/metrics` scrape
+    /// inside the raced database sample.
+    #[cfg(test)]
+    metrics_park: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    /// Test seam (item #2008/6): one-shot park for ONE poller tick inside the
+    /// raced tick body, same contract as `metrics_park`.
+    #[cfg(test)]
+    poller_park: std::sync::Mutex<Option<PollerParkSlot>>,
 }
 
 impl ObservabilityState {
@@ -123,7 +151,74 @@ impl ObservabilityState {
             bound_addrs: ArcSwap::from_pointee(Vec::new()),
             activity_source: ArcSwapOption::empty(),
             load_source: ArcSwapOption::empty(),
+            #[cfg(test)]
+            metrics_park: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            poller_park: std::sync::Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_metrics_park(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let release = tokio::sync::oneshot::channel();
+        *self
+            .metrics_park
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entered, release.1));
+        release.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_metrics_park(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.metrics_park
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(|(entered, release)| {
+                let _ = entered.send(());
+                release
+            })
+    }
+
+    /// One-shot park for ONE poller tick inside the raced tick body. The
+    /// test seam fires `finished` as the LAST statement after the gauge write;
+    /// the test awaits `finished` before cancelling.
+    #[cfg(test)]
+    pub(crate) fn arm_poller_park(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (release_send, release_recv) = tokio::sync::oneshot::channel();
+        let (finished_send, finished_recv) = tokio::sync::oneshot::channel();
+        *self
+            .poller_park
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((entered, release_recv, finished_send));
+        (release_send, finished_recv)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_poller_park(
+        &self,
+    ) -> Option<(
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    )> {
+        self.poller_park
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(|(entered, release, finished)| {
+                let _ = entered.send(());
+                (release, finished)
+            })
     }
 
     /// Install the per-server activity gauge source. Called once at
@@ -164,93 +259,6 @@ impl ObservabilityState {
 
     pub fn set_bound_addrs(&self, addrs: Vec<SocketAddr>) {
         self.bound_addrs.store(Arc::new(addrs));
-    }
-}
-
-/// Handle to a running observability server. `shutdown` MUST be called
-/// explicitly to stop it — dropping this handle does NOT cancel
-/// `listener_task`/`poller_task` (a bare `CancellationToken` has no
-/// Drop-triggered cancel; that's `tokio_util::sync::DropGuard`'s job,
-/// which this type doesn't use) nor abort the `JoinHandle`s, so an
-/// un-shut-down drop leaks both background tasks running detached.
-pub struct ObservabilityHandle {
-    pub bound_addr: SocketAddr,
-    pub state: Arc<ObservabilityState>,
-    shutdown: CancellationToken,
-    listener_task: JoinHandle<()>,
-    poller_task: JoinHandle<()>,
-}
-
-impl ObservabilityHandle {
-    /// Stop the HTTP listener and the process-metrics poller.
-    ///
-    /// F-68 (#895) cluster D / task #124 added timestamped `tracing` events
-    /// around each of the two `JoinHandle` awaits individually, suspecting
-    /// `axum::serve`'s graceful shutdown waiting on a lingering keep-alive
-    /// connection (`listener_task`). Task #922 / F-68b used that
-    /// instrumentation on a real ubuntu-latest CI hang
-    /// (`metrics_exposes_unbounded_sentinel_when_no_byte_budget` /
-    /// `metrics_exposes_finite_byte_budget_gauges`, run `30757334929`) and it
-    /// disproved that hypothesis: the log showed `listener_task.await`
-    /// returning in ~100µs, then hanging forever on `poller_task.await` with
-    /// no further output. Root cause: `poller_task` (below, in
-    /// `spawn_with_byte_budget`) used to wait on `shutdown_for_poller
-    /// .notified()` inside a `tokio::select!` — `Notify::notify_waiters()`
-    /// only wakes tasks that are actively polling `.notified()` AT THE
-    /// MOMENT it is called; it stores no permit. Same class of race
-    /// `Scheduler`'s own doc comment (`scheduler.rs`, near its
-    /// `shutdown_tx` field) already names precisely: if `notify_waiters()`
-    /// fires before the spawned task has been polled for the first time
-    /// (not yet inside its `select!` at all) — plausible here since
-    /// `tokio::spawn` only schedules the task, it doesn't run it
-    /// synchronously — the notify is silently dropped and the task waits
-    /// out its next `interval.tick()` (5s here) instead. The same is also
-    /// true of the narrower "between loop iterations" window (each
-    /// `select!` re-evaluation creates a *new* `Notified` future with its
-    /// own dead zone) — either window reproduces the observed hang;
-    /// `CancellationToken`'s fix below closes both by construction, so
-    /// distinguishing which one fired in the specific CI repro isn't load
-    /// bearing for the fix. This is the exact same lossy-`Notify` class
-    /// already documented and fixed once in this crate for the root
-    /// shutdown signal (see `ServerHandle::shutdown_token`'s doc comment in
-    /// `server/server_handle.rs`, and `Scheduler`'s broadcast-based fix) —
-    /// this call site was missed during that remediation. Fixed here by
-    /// switching to `tokio_util::sync::
-    /// CancellationToken`, whose `cancel()` is a persistent flag: any
-    /// `.cancelled()` future (existing or newly created) resolves
-    /// immediately once cancelled, closing the race by construction. The
-    /// `tracing` instrumentation is kept (still useful if some other stall
-    /// appears here later).
-    pub async fn shutdown(self) {
-        let shutdown_started = std::time::Instant::now();
-        tracing::debug!("ObservabilityHandle::shutdown: enter, calling cancel()");
-        self.shutdown.cancel();
-        tracing::debug!(
-            elapsed = ?shutdown_started.elapsed(),
-            "ObservabilityHandle::shutdown: cancel() returned"
-        );
-
-        let listener_wait_started = std::time::Instant::now();
-        tracing::debug!("ObservabilityHandle::shutdown: awaiting listener_task");
-        let _ = self.listener_task.await;
-        tracing::debug!(
-            elapsed = ?listener_wait_started.elapsed(),
-            "ObservabilityHandle::shutdown: listener_task.await returned \
-             (axum::serve's with_graceful_shutdown resolved)"
-        );
-
-        let poller_wait_started = std::time::Instant::now();
-        tracing::debug!("ObservabilityHandle::shutdown: awaiting poller_task");
-        let _ = self.poller_task.await;
-        tracing::debug!(
-            elapsed = ?poller_wait_started.elapsed(),
-            "ObservabilityHandle::shutdown: poller_task.await returned"
-        );
-
-        tracing::debug!(
-            total_elapsed = ?shutdown_started.elapsed(),
-            "ObservabilityHandle::shutdown: exit"
-        );
     }
 }
 
@@ -384,6 +392,17 @@ pub async fn spawn_with_byte_budget(
         None
     };
 
+    spawn_serving(addr, state, prom_handle, tx_metrics, byte_budget, shamir_db).await
+}
+
+async fn spawn_serving(
+    addr: SocketAddr,
+    state: Arc<ObservabilityState>,
+    prom_handle: Option<PrometheusHandle>,
+    tx_metrics: Option<Arc<shamir_tx::TxMetrics>>,
+    byte_budget: Option<ByteBudget>,
+    shamir_db: Option<Arc<shamir_db::ShamirDb>>,
+) -> Result<ObservabilityHandle, ObservabilityError> {
     // 2. Process metrics collector — describes + collects standard
     // `process_*` series.
     let collector = Collector::default();
@@ -500,12 +519,24 @@ pub async fn spawn_with_byte_budget(
     register_backup_metrics();
     register_transactions_metrics();
 
-    // 4. Background poller: refresh process metrics every 5 s. Cheap
+    // Background poller: refresh process metrics every 5 s. Cheap
     // (~30-50 µs of work). The first collect() is invoked synchronously
     // so /metrics returns useful data immediately.
     collector.collect();
+
+    // 4. Bind the socket BEFORE any task is spawned: a bind failure must not
+    //    leave a live poller behind. The launch rollback can only cancel what
+    //    it was handed, and a task spawned before the fallible bind is not
+    //    among the handle's fields yet (finding: a rolled-back observability
+    //    binding used to leave its 5 s poller running on a surviving runtime).
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(ObservabilityError::Bind)?;
+    let bound_addr = listener.local_addr().map_err(ObservabilityError::Bind)?;
+    tracing::info!(bound_addr = %bound_addr, "observability HTTP server bound");
+
     // F-68b (#922): `CancellationToken`, not `Notify::notify_waiters()` — see
-    // `ObservabilityHandle::shutdown`'s doc comment (this file) for the
+    // `ObservabilityHandle::shutdown`'s doc comment (`lifecycle/handle.rs`) for the
     // lossy-`Notify` missed-wakeup bug this replaced (confirmed root cause of
     // a real 600s ubuntu-latest CI hang) and the precedent in
     // `server/server_handle.rs`'s `shutdown_token` doc comment.
@@ -513,6 +544,8 @@ pub async fn spawn_with_byte_budget(
     let shutdown_for_poller = shutdown.clone();
     let tx_metrics_clone = tx_metrics;
     let shamir_db_clone = shamir_db.clone();
+    #[cfg(test)]
+    let poller_park_state = state.clone();
     let poller_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         // Burn the immediate first tick — we already collected once.
@@ -522,36 +555,65 @@ pub async fn spawn_with_byte_budget(
                 biased;
                 _ = shutdown_for_poller.cancelled() => break,
                 _ = interval.tick() => {
-                    collector.collect();
-                    if let Some(ref tx_m) = tx_metrics_clone {
-                        let snap = tx_m.snapshot();
-                        metrics::gauge!("shamir_tx_started_total").set(snap.txs_started as f64);
-                        metrics::gauge!("shamir_tx_committed_total").set(snap.txs_committed as f64);
-                        metrics::gauge!("shamir_tx_aborted_ssi_total").set(snap.txs_aborted_ssi as f64);
-                        metrics::gauge!("shamir_tx_aborted_expired_total").set(snap.txs_aborted_expired as f64);
-                        metrics::gauge!("shamir_tx_aborted_storage_total").set(snap.txs_aborted_storage as f64);
-                        record_transactions_metrics(&snap);
-                        metrics::gauge!("shamir_gc_runs_total").set(snap.gc_runs as f64);
-                        metrics::gauge!("shamir_gc_entries_deleted_total").set(snap.gc_entries_deleted as f64);
-                    }
-                    // #984: degraded-index count — O(indexes) in-memory walk,
-                    // zero store reads.
-                    if let Some(ref db) = shamir_db_clone {
-                        let degraded = db.degraded_index_count().await;
-                        metrics::gauge!("shamir_degraded_indexes_total")
-                            .set(degraded as f64);
+                    // The tick BODY awaits the database
+                    // (`degraded_index_count`), so the outer `select!` alone
+                    // only observes cancellation before or after a tick: a
+                    // poller already inside that await would keep the task
+                    // alive until the await returns and hold the `Arc<ShamirDb>`
+                    // with it. Race the whole body against the same token, so
+                    // the cancel lands on the NEXT POLL, not after the await.
+                    let collect_tick = async {
+                        #[cfg(test)]
+                        let (park_release, tick_finished) =
+                            match poller_park_state.take_poller_park() {
+                                Some((release, finished)) => (Some(release), Some(finished)),
+                                None => (None, None),
+                            };
+                        #[cfg(test)]
+                        if let Some(release) = park_release {
+                            let _ = release.await;
+                        }
+                        collector.collect();
+                        if let Some(ref tx_m) = tx_metrics_clone {
+                            let snap = tx_m.snapshot();
+                            metrics::gauge!("shamir_tx_started_total").set(snap.txs_started as f64);
+                            metrics::gauge!("shamir_tx_committed_total").set(snap.txs_committed as f64);
+                            metrics::gauge!("shamir_tx_aborted_ssi_total").set(snap.txs_aborted_ssi as f64);
+                            metrics::gauge!("shamir_tx_aborted_expired_total").set(snap.txs_aborted_expired as f64);
+                            metrics::gauge!("shamir_tx_aborted_storage_total").set(snap.txs_aborted_storage as f64);
+                            record_transactions_metrics(&snap);
+                            metrics::gauge!("shamir_gc_runs_total").set(snap.gc_runs as f64);
+                            metrics::gauge!("shamir_gc_entries_deleted_total").set(snap.gc_entries_deleted as f64);
+                        }
+                        // #984: degraded-index count — O(indexes) in-memory walk,
+                        // zero store reads.
+                        if let Some(ref db) = shamir_db_clone {
+                            let degraded = db.degraded_index_count().await;
+                            metrics::gauge!("shamir_degraded_indexes_total")
+                                .set(degraded as f64);
+                        }
+                        #[cfg(test)]
+                        if let Some(finished) = tick_finished {
+                            let _ = finished.send(());
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_for_poller.cancelled() => break,
+                        _ = collect_tick => {}
                     }
                 }
             }
         }
     });
 
-    // 4. Build the router.
+    // 5. Build the router.
     let app_state = AppState {
         state: state.clone(),
         prom: prom_handle,
         db: shamir_db,
         byte_budget,
+        shutdown: shutdown.clone(),
     };
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -560,13 +622,7 @@ pub async fn spawn_with_byte_budget(
         .route("/info", get(info_handler))
         .with_state(app_state);
 
-    // 5. Bind + spawn the listener.
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(ObservabilityError::Bind)?;
-    let bound_addr = listener.local_addr().map_err(ObservabilityError::Bind)?;
-    tracing::info!(bound_addr = %bound_addr, "observability HTTP server bound");
-
+    // 6. Spawn the listener over the socket bound in step 4.
     let shutdown_for_serve = shutdown.clone();
     let listener_task = tokio::spawn(async move {
         let serve = axum::serve(listener, app);
@@ -597,10 +653,24 @@ pub async fn spawn_with_byte_budget(
     Ok(ObservabilityHandle {
         bound_addr,
         state,
-        shutdown,
-        listener_task,
-        poller_task,
+        shutdown_on_drop: CancelOnDrop(shutdown),
+        listener_task: Some(listener_task),
+        poller_task: Some(poller_task),
     })
+}
+
+/// Test-only spawn with a PRE-BUILT, never globally installed recorder
+/// handle, so a test can exercise the live `/metrics` route with a rendered
+/// body without winning the process-global `install_recorder` race.
+#[cfg(test)]
+pub(crate) async fn spawn_with_prom_handle_for_tests(
+    addr: SocketAddr,
+    state: Arc<ObservabilityState>,
+    prom: Option<PrometheusHandle>,
+    byte_budget: Option<ByteBudget>,
+    shamir_db: Option<Arc<shamir_db::ShamirDb>>,
+) -> Result<ObservabilityHandle, ObservabilityError> {
+    spawn_serving(addr, state, prom, None, byte_budget, shamir_db).await
 }
 
 #[derive(Clone)]
@@ -611,6 +681,11 @@ struct AppState {
     prom: Option<PrometheusHandle>,
     byte_budget: Option<ByteBudget>,
     db: Option<Arc<shamir_db::ShamirDb>>,
+    /// The server's own cancellation token (the one the listener and the
+    /// poller wait on). `/metrics` races its database sample against it, so a
+    /// scrape in flight during shutdown answers promptly instead of holding an
+    /// `Arc<ShamirDb>` for the whole length of the await.
+    shutdown: CancellationToken,
 }
 
 // --------------------------------------------------------------------------
@@ -633,13 +708,42 @@ async fn readyz(State(s): State<AppState>) -> Response {
 async fn metrics_handler(State(s): State<AppState>) -> Response {
     match &s.prom {
         Some(h) => {
-            if let Some(db) = &s.db {
-                sample_gate_metrics(db);
-                sample_index_interner_metrics(db).await;
+            // The database sample below is the only part of a scrape that can
+            // take real time, and `axum::serve`'s graceful shutdown WAITS for
+            // this handler: a cancelled server must not stay reachable (and
+            // must not keep an `Arc<ShamirDb>` alive) for the length of the
+            // await. Race the whole sample against the server's own token, so
+            // the answer is a prompt 503 — same body and status as the
+            // not-ready path — instead of a held database.
+            let sample_db = async {
+                #[cfg(test)]
+                if let Some(release) = s.state.take_metrics_park() {
+                    let _ = release.await;
+                }
+                if let Some(db) = &s.db {
+                    sample_gate_metrics(db);
+                    sample_index_interner_metrics(db).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = s.shutdown.cancelled() => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response();
+                }
+                () = sample_db => {}
             }
             record_functions_metrics();
             record_replication_metrics();
-            record_backup_metrics();
+            // ONE snapshot per scrape for the whole backup family: the
+            // counters/active/bytes go through the shared recorder, while the
+            // four LAST-VALUE gauges are rendered from this same snapshot
+            // straight into the body below (`render_backup_scrape_gauges`).
+            // They are never stored in the shared recorder, so an older
+            // overlapping scrape cannot republish an older value.
+            let backup_snapshot = backup_scrape_snapshot();
+            if let Some(snapshot) = backup_snapshot.as_ref() {
+                record_backup_metrics(snapshot);
+            }
             // R4b-1: the four `shamir_active_*` gauges are rendered from
             // THIS server's per-state source and appended after the
             // process-global recorder's text. They never go through the
@@ -653,6 +757,14 @@ async fn metrics_handler(State(s): State<AppState>) -> Response {
                 s.state.load_snapshot(),
                 s.byte_budget.as_ref(),
             );
+            if let Some(snapshot) = backup_snapshot.as_ref() {
+                // A leading newline if the previous body did not end with one,
+                // so the first appended `# TYPE` line starts on its own line.
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                rendered.push_str(&render_backup_scrape_gauges(snapshot));
+            }
             (StatusCode::OK, rendered).into_response()
         }
         None => (

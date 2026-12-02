@@ -1,13 +1,16 @@
 use shamir_connect::server::session::Session;
 use shamir_db::query::batch::{BatchError, BatchOp, BatchRequest};
 use shamir_query_types::batch::{BatchTreeVisitor, IsolationLevel, VisibilityWait};
+use shamir_types::access::{Action, ResourcePath};
 use std::sync::Arc;
 
-use crate::tx_registry::{InteractiveTx, TxRegistryError};
+use crate::tx_registry::{InteractiveTx, TxAbortRelease, TxRegistryError};
 
 use super::activity::server_busy_response;
 use super::admin::{check_destructive_hmacs, is_coarse_admin_gate_exempt};
-use super::handler::{DbResponse, ShamirDbHandler, INTERACTIVE_TX_MAX_LIFETIME};
+use super::handler::{
+    DbResponse, ParkedCommitCleanup, ShamirDbHandler, INTERACTIVE_TX_MAX_LIFETIME,
+};
 
 use crate::db_handler::config::NodeMode;
 
@@ -40,6 +43,20 @@ fn read_only_tx_write_gate(node_mode: NodeMode, batch: &BatchRequest) -> Option<
 }
 
 impl ShamirDbHandler {
+    /// The releaser a newly parked [`InteractiveTx`] must carry: it is bound to
+    /// the repository RESOLVED for this handle, so a `RenameDb`/`RenameRepo`
+    /// (or a `DropDb`) between `TxBegin` and the end of the transaction cannot
+    /// make the release resolve nothing. `None` (the repository vanished
+    /// between `tx_begin_as` and this insert) logs instead of dropping the
+    /// locks silently.
+    pub fn tx_abort_release(&self, db_name: &str, repo_name: &str) -> TxAbortRelease {
+        let repo = self
+            .db
+            .get_db(db_name)
+            .and_then(|db| db.get_repo(repo_name));
+        super::activity::tx_abort_release(repo)
+    }
+
     /// Phase B BEGIN — open an interactive tx, park it in the registry bound
     /// to this session, reply with the minted handle + snapshot version.
     ///
@@ -85,6 +102,14 @@ impl ShamirDbHandler {
             Err(()) => return server_busy_response(),
         };
 
+        // R3-2b — maintenance-gate enrollment for TxBegin. BEGIN can trigger
+        // lazy recovery / fresh snapshot registration on the engine side, so
+        // it enrolls unconditionally: admission is taken AFTER the version
+        // check and the in-flight registration (a server-busy reject never
+        // queues behind the gate) and BEFORE `db.tx_begin_as` touches any
+        // transaction state; the guard is retained to the end of the call.
+        let _maintenance = self.maintenance_admission().await;
+
         // RV-SERVER-C73466A7: TxBegin is NOT mode-gated — opening a
         // snapshot transaction is read-capable and a read-only replica must
         // keep serving reads inside interactive transactions. Writes are
@@ -92,6 +117,33 @@ impl ShamirDbHandler {
         let iso = isolation.unwrap_or(IsolationLevel::Snapshot);
 
         let actor = super::handler::session_actor(session);
+        if let Err(e) = self
+            .db
+            .authorize_access(
+                &actor,
+                &ResourcePath::Database {
+                    db: db_name.to_string(),
+                },
+                Action::Read,
+            )
+            .await
+        {
+            let err = BatchError::query_coded("", "access_denied", e.to_string());
+            return DbResponse::Error {
+                code: super::handler::error_code(&err).to_string(),
+                message: err.to_string(),
+            };
+        }
+        let pre = self
+            .db
+            .get_db(db_name)
+            .and_then(|db| db.get_repo(repo_name));
+        let pre_gate = match &pre {
+            Some(repo) => repo.tx_gate().await.ok(),
+            None => None,
+        };
+        #[cfg(test)]
+        self.begin_pause.pause().await;
         // `ShamirDb::tx_begin_as` still speaks the wire-string vocabulary;
         // `IsolationLevel::as_str` is exactly that vocabulary (v4 enum).
         let begin = self
@@ -108,6 +160,23 @@ impl ShamirDbHandler {
             }
         };
 
+        let post_repo = self
+            .db
+            .get_db(db_name)
+            .and_then(|db| db.get_repo(repo_name));
+        let post_gate = match &post_repo {
+            Some(repo) => repo.tx_gate().await.ok(),
+            None => None,
+        };
+        let bound = match (&pre_gate, &post_gate) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => post_repo,
+            _ => None,
+        };
+        if bound.is_none() {
+            drop(tx);
+            drop(guard);
+            return server_busy_response();
+        }
         let handle = tx.tx_id.0;
         let snapshot_version = tx.snapshot_version;
         let it = InteractiveTx::new(
@@ -118,7 +187,15 @@ impl ShamirDbHandler {
             db_name.to_string(),
             repo_name.to_string(),
             INTERACTIVE_TX_MAX_LIFETIME,
+            super::activity::tx_abort_release(bound.clone()),
         );
+        let it = if let Some(inst) = bound {
+            it.with_bound_repo(inst)
+        } else {
+            it
+        };
+        // The release-tail owner is bound by the registry at registration
+        // (`TxRegistry::register_activity`), never by the caller.
         match self.tx_registry.register_activity(
             handle,
             it,
@@ -171,6 +248,9 @@ impl ShamirDbHandler {
     /// (version, limits cap, admin, destructive-HMAC), then threads the
     /// parked `TxContext` through the engine glue.
     ///
+    /// After a maintenance-admitted batch is handed off, dropping the request
+    /// stops waiting for the reply, not execution or registry cleanup.
+    ///
     /// R4b-1 — the batch is registered in the in-flight activity table
     /// (RAII guard) after every cheap fast-reject gate and BEFORE the
     /// registry acquire and the ctx-lock wait, so an execute stuck waiting
@@ -178,7 +258,9 @@ impl ShamirDbHandler {
     /// the static discriminant summary of the batch (homogeneous batches
     /// keep their `activity_name`; heterogeneous ones are conservatively
     /// `write`), derived in the same pre-flight visitor pass that rejects
-    /// `ListActivity` and `CancelRequest` — never from arguments (privacy, D3).
+    /// `ListActivity`, `CancelRequest`, `CancelTx`, `CancelCursorAdmin`,
+    /// `ListShapeStats` and `ResetShapeStats` —
+    /// never from arguments (privacy, D3).
     pub(super) async fn tx_execute_with_rid(
         &self,
         session: &Session,
@@ -192,6 +274,31 @@ impl ShamirDbHandler {
             return DbResponse::Error {
                 code: "unsupported_query_version".into(),
                 message: e.to_string(),
+            };
+        }
+
+        // R3-2b — an online-export operation is NEVER valid inside an
+        // interactive transaction. Reject EVERY form (standalone, mixed
+        // with other ops, or nested inside a Batch/ForEach body at any
+        // depth) HERE, before the read-only gate, before the in-flight
+        // registration and before any admission lock or partial mutation —
+        // and reject unauthorized callers before reporting the invalid form.
+        if BatchTreeVisitor::new(&batch.queries).any(|visit| {
+            matches!(
+                visit.entry.op,
+                shamir_query_types::batch::BatchOp::StartExport(_)
+                    | shamir_query_types::batch::BatchOp::ExportStatus(_)
+                    | shamir_query_types::batch::BatchOp::CancelExport(_)
+            )
+        }) {
+            if let Some(refusal) = super::export_gate::scram_superuser_refusal(session) {
+                return refusal;
+            }
+            return DbResponse::Error {
+                code: "online_export_invalid_form".into(),
+                message: "online export operations require a standalone, \
+                          nontransactional, top-level single-operation batch"
+                    .into(),
             };
         }
 
@@ -217,6 +324,14 @@ impl ShamirDbHandler {
             let control_op = match &visit.entry.op {
                 BatchOp::ListActivity(_) => Some("ListActivity"),
                 BatchOp::CancelRequest(_) => Some("CancelRequest"),
+                BatchOp::CancelTx(_) => Some("CancelTx"),
+                BatchOp::CancelCursorAdmin(_) => Some("CancelCursorAdmin"),
+                // R4b step 4: a shape listing or wipe is never transactional
+                // (node-local telemetry outside the snapshot), and a reset
+                // must never be applied under an open transaction's view of
+                // the repository.
+                BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
+                BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
                 _ => None,
             };
             if let Some(op) = control_op {
@@ -279,6 +394,18 @@ impl ShamirDbHandler {
                 message: format!("query '{}': {}", alias, message),
             };
         }
+
+        // Take admission after preflight and before acquiring the tx context.
+        // Share the leaf classification with stateless Execute, not its
+        // backup-control exemption: TxExecute previously enrolled CancelBackup.
+        // Commit takes its own admission when staged writes land.
+        let maintenance = if BatchTreeVisitor::new(&batch.queries)
+            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op))
+        {
+            self.maintenance_admission().await
+        } else {
+            None
+        };
 
         // R4b-1 — in-flight registration, one insert + one RAII removal
         // (the guard owns the entry AND the per-session request slot),
@@ -354,64 +481,98 @@ impl ShamirDbHandler {
             }
         }
 
+        let slot = if maintenance.is_some() {
+            match self.try_owned_mutation_slot() {
+                Ok(slot) => Some(slot),
+                Err(()) => return server_busy_response(),
+            }
+        } else {
+            None
+        };
+        let spawn_owned = slot.is_some();
         let actor = super::handler::session_actor(session);
-        let exec = {
-            let mut guard = it.ctx().lock().await;
-            match guard.as_mut() {
-                Some(tx) => {
-                    let repo_observer = self.audit.as_ref().map(|audit| {
-                        super::repo_audit::repo_audit_observer(audit.clone(), session)
-                    });
-                    let r = self
-                        .db
-                        .tx_execute_with_policy_and_budget_and_repo_observer(
-                            actor,
-                            db_name,
-                            &batch,
-                            tx,
-                            self.execution_policy(),
-                            Some(it.remaining_lifetime()),
-                            repo_observer,
-                        )
-                        .await;
-                    // Measure staged size INSIDE the same lock as the engine call.
-                    r.map(|resp| (resp, guard.as_ref().map_or(0, |tx| tx.staged_bytes())))
+        let repo_observer = self
+            .audit
+            .as_ref()
+            .map(|audit| super::repo_audit::repo_audit_observer(audit.clone(), session));
+        let db = Arc::clone(&self.db);
+        let tx_registry = Arc::clone(&self.tx_registry);
+        let policy = self.execution_policy();
+        let max_tx_bytes = self.tx_limits.max_tx_bytes;
+        let execute = async move {
+            let (_slot, _maintenance, _in_flight, _lease) = (slot, maintenance, _in_flight, _lease);
+            let exec = {
+                let mut guard = it.ctx().lock().await;
+                match guard.as_mut() {
+                    Some(tx) => {
+                        let r = db
+                            .tx_execute_with_policy_and_budget_and_repo_observer(
+                                actor,
+                                it.db(),
+                                &batch,
+                                tx,
+                                policy,
+                                Some(it.remaining_lifetime()),
+                                repo_observer,
+                            )
+                            .await;
+                        // Measure staged size INSIDE the same lock as the engine call.
+                        r.map(|resp| (resp, guard.as_ref().map_or(0, |tx| tx.staged_bytes())))
+                    }
+                    None => {
+                        return DbResponse::Error {
+                            code: "tx_not_found".into(),
+                            message: format!("no open transaction for handle {}", tx_handle),
+                        }
+                    }
                 }
-                None => Err(BatchError::QueryError {
-                    alias: String::new(),
-                    message: "transaction is already committed or rolled back".into(),
-                    code: None,
-                }),
+            };
+            match exec {
+                Ok((response, staged_bytes)) => {
+                    if staged_bytes > max_tx_bytes {
+                        // Abort: drop the handle (RAII rollback of TxContext +
+                        // SnapshotGuard via the Arc) and surface the cap to the
+                        // client.
+                        tx_registry.remove_owned(tx_handle, &it);
+                        drop(it);
+                        return DbResponse::Error {
+                            code: "tx_too_large".into(),
+                            message: format!(
+                                "interactive transaction exceeded max_tx_bytes ({} > {})",
+                                staged_bytes, max_tx_bytes
+                            ),
+                        };
+                    }
+                    DbResponse::TxBatch { response }
+                }
+                Err(e) => {
+                    if matches!(
+                        &e,
+                        BatchError::ExecutionTimedOut { .. } | BatchError::LimitExceeded { .. }
+                    ) {
+                        tx_registry.remove_owned(tx_handle, &it);
+                        drop(it);
+                    }
+                    super::cursor_handlers::error_response(&e)
+                }
             }
         };
-        match exec {
-            Ok((response, staged_bytes)) => {
-                if staged_bytes > self.tx_limits.max_tx_bytes {
-                    // Abort: drop the handle (RAII rollback of TxContext +
-                    // SnapshotGuard via the Arc) and surface the cap to the
-                    // client.
-                    self.tx_registry.remove_owned(tx_handle, &it);
-                    drop(it);
-                    return DbResponse::Error {
-                        code: "tx_too_large".into(),
-                        message: format!(
-                            "interactive transaction exceeded max_tx_bytes ({} > {})",
-                            staged_bytes, self.tx_limits.max_tx_bytes
-                        ),
-                    };
-                }
-                DbResponse::TxBatch { response }
+
+        if spawn_owned {
+            // Admin can write directly, not just stage changes. The task owns
+            // admission and the bounded slot through execution and cleanup.
+            // fire-and-forget: detached by design if the reply waiter is dropped.
+            match self.owned_mutation_tasks().spawn(execute) {
+                Some(worker) => worker.await.unwrap_or_else(|_| DbResponse::Error {
+                    code: "internal_error".into(),
+                    message: "cannot complete database request".into(),
+                }),
+                // Shutdown closed worker admission; refuse instead of starting
+                // work the flush cannot wait for.
+                None => server_busy_response(),
             }
-            Err(e) => {
-                if matches!(
-                    &e,
-                    BatchError::ExecutionTimedOut { .. } | BatchError::LimitExceeded { .. }
-                ) {
-                    self.tx_registry.remove_owned(tx_handle, &it);
-                    drop(it);
-                }
-                super::cursor_handlers::error_response(&e)
-            }
+        } else {
+            execute.await
         }
     }
 
@@ -436,6 +597,18 @@ impl ShamirDbHandler {
         tx_handle: u64,
         wait: Option<VisibilityWait>,
     ) -> DbResponse {
+        // R3-2b — maintenance-gate enrollment for TxCommit. A commit can
+        // land staged writes, and whether it did cannot be known without
+        // taking the ctx lock, so the admission is taken UNCONDITIONALLY at
+        // the top — before `get_owned`, `begin_commit` or any ctx lock —
+        // and retained through the commit pipeline (the guard drops at the
+        // end of this fn, after `tx_commit_as_with_options` returned). A
+        // snapshot-only commit therefore also queues behind a freeze; the
+        // wait is bounded by the export job's ceiling and the tx's own
+        // absolute lifetime (INTERACTIVE_TX_MAX_LIFETIME) still bounds the
+        // parked handle on the registry side.
+        let _maintenance = self.maintenance_admission().await;
+
         let it = match self.tx_registry.get_owned(tx_handle, &session.session_id) {
             Ok(it) => it,
             Err(TxRegistryError::TxNotFound) => {
@@ -504,13 +677,42 @@ impl ShamirDbHandler {
                 };
             }
         };
-        let repo = it.repo().to_string();
         let actor = super::handler::session_actor(session);
         let tx = it.ctx().lock().await.take();
-        let commit = match tx {
+        let mut cleanup = ParkedCommitCleanup::new(tx, Arc::clone(it.abort_release()));
+        #[cfg(test)]
+        self.pause_commit_after_take(tx_handle).await;
+        if let Err(e) = self
+            .db
+            .authorize_access(
+                &actor,
+                &ResourcePath::Database {
+                    db: db_name.to_string(),
+                },
+                Action::Write,
+            )
+            .await
+        {
+            let err = BatchError::query_coded("", "access_denied", e.to_string());
+            cleanup.release_now().await;
+            return DbResponse::Error {
+                code: super::handler::error_code(&err).to_string(),
+                message: err.to_string(),
+            };
+        }
+        let release = Arc::clone(&cleanup.release);
+        let commit = match cleanup.disarm() {
             Some(tx) => {
+                drop(cleanup);
                 self.db
-                    .tx_commit_as_with_options(actor, db_name, &repo, tx, wait)
+                    .tx_commit_parked_as(
+                        db_name,
+                        it.repo(),
+                        it.bound_repo(),
+                        tx,
+                        release,
+                        Some(wait),
+                    )
                     .await
             }
             None => Err(BatchError::QueryError {
