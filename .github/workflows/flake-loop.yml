@@ -17,6 +17,10 @@ on:
         description: How many times to run the filtered tests
         type: string
         default: '30'
+      full:
+        description: Include integration test targets (scripts/test.sh --full)
+        type: string
+        default: 'false'
   # A workflow that exists only on a branch cannot be dispatched through the
   # API, so the FLAKE-2 branch also runs it when this file changes.
   push:
@@ -44,6 +48,7 @@ jobs:
           FLAKE_PACKAGE: ${{ inputs.package || 'shamir-db' }}
           FLAKE_FILTERS: ${{ inputs.filters || 'durability_levels_tests durability_policy_tests' }}
           FLAKE_ITERATIONS: ${{ inputs.iterations || '30' }}
+          FLAKE_FULL: ${{ inputs.full || 'false' }}
         run: |
           failed=0
           logdir="$PWD/flake-logs"
@@ -54,8 +59,10 @@ jobs:
             # `shell: bash` runs with -e: capture the exit code explicitly so a
             # failing iteration does not end the loop.
             rc=0
+            full_flag=""
+            if [ "${FLAKE_FULL}" = "true" ]; then full_flag="--full"; fi
             # shellcheck disable=SC2086 # the filters are a space-separated list on purpose
-            ./scripts/test.sh -p "${FLAKE_PACKAGE}" -- ${FLAKE_FILTERS} >"$log" 2>&1 || rc=$?
+            ./scripts/test.sh -p "${FLAKE_PACKAGE}" ${full_flag} -- ${FLAKE_FILTERS} >"$log" 2>&1 || rc=$?
             echo "=== iteration $i exit code: $rc ==="
             grep -E "SLOW|FAIL|TIMEOUT|shutdown stage slow" "$log" || true
             if [ "$rc" -ne 0 ]; then
