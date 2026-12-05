@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use shamir_db::engine::meta::repl::bookmark_v3::{self, FollowerBookmarkState};
 use shamir_db::{SeedRefusal, SubscriptionBinding};
 use shamir_query_types::admin::ReplDirection;
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::handle::SubHandle;
 use super::machine::SubscriptionSupervisor;
@@ -299,12 +299,21 @@ impl SubscriptionSupervisor {
         if !lease.valid.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let cancel = CancellationToken::new();
+        // A child of the supervisor's stop token: `begin_stop` reaches it, and one
+        // created after the stop is born cancelled.
+        let cancel = self.stop.child_token();
+        let loops_cancel = cancel.child_token();
         let mut joins = Vec::with_capacity(pull_targets.len());
         let mut dones: Vec<Arc<AtomicBool>> = Vec::with_capacity(pull_targets.len());
         // One live-count reference per target; only the final exit may
         // invalidate the shared lease after every apply guard is gone.
         let live_targets = Arc::new(AtomicUsize::new(pull_targets.len()));
+        // Set by the LAST exiting wrapper once the lease is invalidated: every
+        // loop returned and no further database work is admitted (a done flag
+        // alone is set before the wrapper waits for the control lock). It does
+        // not say that every wrapper task has ended: the other wrappers drop
+        // their database handles when their tasks end.
+        let torn_down = Arc::new(AtomicBool::new(false));
         // Last exit tears down the shared lease.
         lease_guard.defuse();
 
@@ -318,6 +327,10 @@ impl SubscriptionSupervisor {
                 // so the supervisor can never observe them via the loop's
                 // return value).
                 .with_subscription(sub.name.clone());
+            // Online logical-export enrolment: clone the boot-installed
+            // server-wide maintenance gate into the loop's config; the loop
+            // awaits it before every apply (see `run_follower_loop`).
+            cfg.maintenance_gate = self.maintenance_gate.clone();
             if let Some(n) = self.max_iterations {
                 cfg = cfg.with_max_iterations(n);
             }
@@ -332,7 +345,11 @@ impl SubscriptionSupervisor {
 
             let local = self.local.clone();
             let src = source.clone();
-            let tok = cancel.clone();
+            let tok = loops_cancel.clone();
+            let tok_loops_for_cancel = loops_cancel.clone();
+            let tok_exit_for_wrapper = cancel.clone();
+            #[cfg(test)]
+            let tok_gate = tok.clone();
             let sub_name = sub.name.clone();
             // Generation fences stale terminal callbacks from replacements.
             let generation = sub.binding_generation;
@@ -341,10 +358,19 @@ impl SubscriptionSupervisor {
             let done = Arc::clone(&done_flag);
             let lease_for_exit = Arc::clone(&lease);
             let live = Arc::clone(&live_targets);
+            let torn_down_exit = Arc::clone(&torn_down);
             #[cfg(test)]
             let teardown_count = Arc::clone(&self.teardown_count);
             #[cfg(test)]
             let teardown_done = Arc::clone(&self.teardown_done);
+            #[cfg(test)]
+            let teardown_entered = Arc::clone(&self.teardown_entered);
+            #[cfg(test)]
+            let accounted = Arc::clone(&self.accounted);
+            #[cfg(test)]
+            let housekeeping_gate = self.housekeeping_gate.clone();
+            #[cfg(test)]
+            let cfg_repo = cfg.repo.clone();
             #[cfg(test)]
             let exit_signal = cfg.exit_hook.clone();
             #[cfg(test)]
@@ -353,104 +379,270 @@ impl SubscriptionSupervisor {
                 .is_some_and(|hook| hook.repo.as_deref() != Some(cfg.repo.as_str()));
 
             let registry = self.registry.clone();
-            // §5.6 — each loop is its own task; never blocks the server.
+            // §5.6 — each loop is its own task; never blocks the server. A wrapper dropped before finishing (for example, a detached handle at runtime shutdown) still leaves lease/registry teardown undone; that pre-existing gap is not fixed here.
             let join = tokio::spawn(async move {
                 // Retry terminal marking after the loop returns.
-                let tok_exit = tok.clone();
-                let loop_result = run_follower_loop(local.clone(), src, cfg, tok).await;
+                let tok_exit = tok_exit_for_wrapper;
+                let exit_gate = cfg.maintenance_gate.clone();
+                let target = format!("{}/{}", cfg.db, cfg.repo);
+                let loop_result = match std::panic::AssertUnwindSafe(run_follower_loop(
+                    local.clone(),
+                    src,
+                    cfg,
+                    tok,
+                ))
+                .catch_unwind()
+                .await
+                {
+                    Ok(result) => Some(result),
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .map(|message| (*message).to_owned())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+                        let disposal =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                drop(payload)
+                            }));
+                        if let Err(second_payload) = disposal {
+                            // The opaque second payload may itself panic on drop; dropping it here
+                            // could unwind past done.store and the live decrement. There is
+                            // nothing recoverable inside a Box<dyn Any>.
+                            std::mem::forget(second_payload);
+                            error!(
+                                subscription = %sub_name,
+                                target = %target,
+                                "follower loop panic payload disposal panicked"
+                            );
+                        }
+                        error!(
+                            subscription = %sub_name,
+                            target = %target,
+                            panic_msg = %msg,
+                            "follower loop panicked"
+                        );
+                        tok_loops_for_cancel.cancel();
+                        None
+                    }
+                };
                 #[cfg(test)]
                 if signal_other_exit {
                     if let Some(hook) = &exit_signal {
                         hook.exited.notify_one();
                     }
                 }
-                match loop_result {
-                    Ok(()) => {}
-                    Err(e @ ReplError::JournalGap { gap_at, .. })
-                    | Err(
-                        e @ ReplError::ApplyRejected {
-                            leader_version: gap_at,
-                            ..
-                        },
-                    ) => {
-                        let from_version = if let ReplError::JournalGap { from_version, .. } = &e {
-                            *from_version
-                        } else {
-                            gap_at
-                        };
-                        let (local_m, name_m) = (Arc::clone(&local), sub_name.clone());
-                        terminal::mark_with_retry(
-                            &local,
-                            &sub_name,
-                            "resync_required",
-                            &tok_exit,
-                            generation,
-                            || {
-                                let l = Arc::clone(&local_m);
-                                let n = name_m.clone();
-                                async move {
-                                    l.mark_subscription_resync_required_generation(
-                                        &n,
-                                        gap_at,
-                                        from_version,
-                                        generation,
-                                    )
-                                    .await
-                                }
-                            },
-                        )
-                        .await;
-                        warn!(
-                            subscription = %sub_name,
-                            error = %e,
-                            "follower loop terminated; subscription marked resync_required"
-                        );
+                // Online-export enrolment for the exit path: the terminal
+                // callbacks below persist durable `resync_required` /
+                // `reopen_required` quarantine states, which alter
+                // exported-scope eligibility (`read_quarantine_reason`), so
+                // they must hold the server-wide maintenance gate's counted
+                // writer when configured. Only errors need admission. Bias
+                // the wait toward cancellation so reconcile can still join.
+                let admission = match (matches!(loop_result, Some(Err(_))), &exit_gate) {
+                    (true, Some(gate)) => {
+                        tokio::select! {
+                            biased;
+                            _ = tok_exit.cancelled() => {
+                                debug!(
+                                    subscription = %sub_name,
+                                    "terminal persistence skipped: cancelled before maintenance admission"
+                                );
+                                Err(())
+                            }
+                            guard = gate.wait_for_mutation() => Ok(Some(guard)),
+                        }
                     }
-                    Err(
-                        e @ (ReplError::IdentityMismatch { .. }
-                        | ReplError::Seed(
-                            SeedRefusal::WrongIdentity
-                            | SeedRefusal::WrongHistoryEpoch
-                            | SeedRefusal::MissingIdentity
-                            | SeedRefusal::WrongSchema,
-                        )),
-                    ) => {
-                        // S5c-X PR8 chunk 4 — SERVER FENCES: an identity/epoch
-                        // fence trip means the leader is not the incarnation
-                        // this subscription recorded. QUARANTINE the follower
-                        // (state = "resync_required") so the split is visible
-                        // and the loop stays stopped, exactly like the
-                        // journal-gap path. The fence fires BEFORE decode/
-                        // apply, so nothing was applied and the gap metadata
-                        // is 0/0 (no version was reached).
-                        let skip_quarantine = cfg!(test)
-                            && identity_fence::checks::SKIP_FENCE_QUARANTINE_FOR_TEST
-                                .load(Ordering::Relaxed);
-                        if skip_quarantine {
+                    (true, None) | (false, _) => Ok(None),
+                };
+                if let Some(loop_result) = loop_result {
+                    match loop_result {
+                        Ok(()) => {}
+                        Err(_) if admission.is_err() => {}
+                        Err(e @ ReplError::JournalGap { gap_at, .. })
+                        | Err(
+                            e @ ReplError::ApplyRejected {
+                                leader_version: gap_at,
+                                ..
+                            },
+                        ) => {
+                            let from_version =
+                                if let ReplError::JournalGap { from_version, .. } = &e {
+                                    *from_version
+                                } else {
+                                    gap_at
+                                };
+                            let (local_m, name_m) = (Arc::clone(&local), sub_name.clone());
+                            #[cfg(test)]
+                            terminal::mark_gate_wait(tok_gate.clone()).await;
+                            terminal::mark_with_retry(
+                                &local,
+                                &sub_name,
+                                "resync_required",
+                                &tok_exit,
+                                generation,
+                                || {
+                                    let l = Arc::clone(&local_m);
+                                    let n = name_m.clone();
+                                    async move {
+                                        l.mark_subscription_resync_required_generation(
+                                            &n,
+                                            gap_at,
+                                            from_version,
+                                            generation,
+                                        )
+                                        .await
+                                    }
+                                },
+                            )
+                            .await;
+                            #[cfg(test)]
+                            terminal::mark_gate_complete();
                             warn!(
                                 subscription = %sub_name,
                                 error = %e,
-                                "identity fence tripped; quarantine disabled by test seam"
+                                "follower loop terminated; subscription marked resync_required"
                             );
-                            // Negative control: the UNPROTECTED pre-quarantine
-                            // path (generic terminal mapping), still retried.
-                            terminal::persist_terminal_with_retry(
-                                &local, &sub_name, &e, generation, &tok_exit,
-                            )
-                            .await;
-                        } else {
-                            // Same catalogue state the gap path persists via
-                            // `mark_subscription_resync_required_generation`
-                            // (state = "resync_required"), but the message
-                            // keeps the TYPED fence reason plus the recorded
-                            // and observed identities instead of gap text —
-                            // there is no gap; nothing was applied.
+                        }
+                        Err(
+                            e @ (ReplError::IdentityMismatch { .. }
+                            | ReplError::Seed(
+                                SeedRefusal::WrongIdentity
+                                | SeedRefusal::WrongHistoryEpoch
+                                | SeedRefusal::MissingIdentity
+                                | SeedRefusal::WrongSchema,
+                            )),
+                        ) => {
+                            // S5c-X PR8 chunk 4 — SERVER FENCES: an identity/epoch
+                            // fence trip means the leader is not the incarnation
+                            // this subscription recorded. QUARANTINE the follower
+                            // (state = "resync_required") so the split is visible
+                            // and the loop stays stopped, exactly like the
+                            // journal-gap path. The fence fires BEFORE decode/
+                            // apply, so nothing was applied and the gap metadata
+                            // is 0/0 (no version was reached).
+                            let skip_quarantine = cfg!(test)
+                                && identity_fence::checks::SKIP_FENCE_QUARANTINE_FOR_TEST
+                                    .load(Ordering::Relaxed);
+                            if skip_quarantine {
+                                warn!(
+                                    subscription = %sub_name,
+                                    error = %e,
+                                    "identity fence tripped; quarantine disabled by test seam"
+                                );
+                                // Negative control: the UNPROTECTED pre-quarantine
+                                // path (generic terminal mapping), still retried.
+                                terminal::persist_terminal_with_retry(
+                                    &local, &sub_name, &e, generation, &tok_exit,
+                                )
+                                .await;
+                            } else {
+                                // Same catalogue state the gap path persists via
+                                // `mark_subscription_resync_required_generation`
+                                // (state = "resync_required"), but the message
+                                // keeps the TYPED fence reason plus the recorded
+                                // and observed identities instead of gap text —
+                                // there is no gap; nothing was applied.
+                                let (local_m, name_m, msg_m) =
+                                    (Arc::clone(&local), sub_name.clone(), e.to_string());
+                                terminal::mark_with_retry(
+                                    &local,
+                                    &sub_name,
+                                    "resync_required (identity fence)",
+                                    &tok_exit,
+                                    generation,
+                                    || {
+                                        let l = Arc::clone(&local_m);
+                                        let n = name_m.clone();
+                                        let msg = msg_m.clone();
+                                        async move {
+                                            l.mark_subscription_terminal_generation(
+                                                &n,
+                                                "resync_required",
+                                                &msg,
+                                                Some(generation),
+                                            )
+                                            .await
+                                        }
+                                    },
+                                )
+                                .await;
+                                metrics::counter!("shamir_repl_resync_required_total").increment(1);
+                                warn!(
+                                    subscription = %sub_name,
+                                    error = %e,
+                                    "identity fence tripped; subscription marked resync_required"
+                                );
+                            }
+                        }
+                        Err(e @ ReplError::FollowerStateRefused { .. }) => {
+                            // S5c-X PR6b-3 — TERMINAL: the follower repo's durable
+                            // state is unsupported (no migration exists). Same
+                            // quarantine family as the identity fence, WITHOUT
+                            // the identity-fence test seam: always quarantined.
+                            // Round 12 F3: loop-originated -> generation-fenced.
+                            if let Err(mark_err) = local
+                                .mark_subscription_terminal_generation(
+                                    &sub_name,
+                                    "resync_required",
+                                    &e.to_string(),
+                                    Some(generation),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    subscription = %sub_name,
+                                    error = %mark_err,
+                                    "supervisor: failed to persist resync_required after follower-state refusal"
+                                );
+                            }
+                            metrics::counter!("shamir_repl_resync_required_total").increment(1);
+                            warn!(
+                                subscription = %sub_name,
+                                error = %e,
+                                "follower state refused; subscription marked resync_required (reseed required)"
+                            );
+                        }
+                        Err(e @ ReplError::AtomicBatchUnsupported { .. }) => {
+                            // S5c-X PR6b-3 R7-2(ii) — TERMINAL: the destination
+                            // backend cannot host the receipt pipeline (no atomic
+                            // batches). Same quarantine family as the
+                            // follower-state refusal: persist the typed terminal
+                            // status ONCE with the remedy in the message; the loop
+                            // never retries it.
+                            // Round 12 F3: loop-originated -> generation-fenced.
+                            if let Err(mark_err) = local
+                                .mark_subscription_terminal_generation(
+                                    &sub_name,
+                                    "resync_required",
+                                    &e.to_string(),
+                                    Some(generation),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    subscription = %sub_name,
+                                    error = %mark_err,
+                                    "supervisor: failed to persist resync_required after atomic-batch refusal"
+                                );
+                            }
+                            metrics::counter!("shamir_repl_resync_required_total").increment(1);
+                            warn!(
+                                subscription = %sub_name,
+                                error = %e,
+                                "atomic batches unsupported on destination; subscription marked resync_required (re-create the repo raw)"
+                            );
+                        }
+                        Err(e @ ReplError::ReopenRequired { .. }) => {
+                            // Generation-aware: a replaced binding outlives the
+                            // stale task's reopen mark. Round-5 B3: bounded,
+                            // cancellation-aware retry.
                             let (local_m, name_m, msg_m) =
                                 (Arc::clone(&local), sub_name.clone(), e.to_string());
                             terminal::mark_with_retry(
                                 &local,
                                 &sub_name,
-                                "resync_required (identity fence)",
+                                "reopen_required",
                                 &tok_exit,
                                 generation,
                                 || {
@@ -460,7 +652,7 @@ impl SubscriptionSupervisor {
                                     async move {
                                         l.mark_subscription_terminal_generation(
                                             &n,
-                                            "resync_required",
+                                            "reopen_required",
                                             &msg,
                                             Some(generation),
                                         )
@@ -469,117 +661,45 @@ impl SubscriptionSupervisor {
                                 },
                             )
                             .await;
-                            metrics::counter!("shamir_repl_resync_required_total").increment(1);
-                            warn!(
-                                subscription = %sub_name,
-                                error = %e,
-                                "identity fence tripped; subscription marked resync_required"
-                            );
                         }
-                    }
-                    Err(e @ ReplError::FollowerStateRefused { .. }) => {
-                        // S5c-X PR6b-3 — TERMINAL: the follower repo's durable
-                        // state is unsupported (no migration exists). Same
-                        // quarantine family as the identity fence, WITHOUT
-                        // the identity-fence test seam: always quarantined.
-                        // Round 12 F3: loop-originated -> generation-fenced.
-                        if let Err(mark_err) = local
-                            .mark_subscription_terminal_generation(
-                                &sub_name,
-                                "resync_required",
-                                &e.to_string(),
-                                Some(generation),
+                        Err(e) => {
+                            terminal::persist_terminal_with_retry(
+                                &local, &sub_name, &e, generation, &tok_exit,
                             )
-                            .await
-                        {
-                            warn!(
-                                subscription = %sub_name,
-                                error = %mark_err,
-                                "supervisor: failed to persist resync_required after follower-state refusal"
-                            );
+                            .await;
+                            warn!(subscription = %sub_name, error = %e, "follower loop terminated");
                         }
-                        metrics::counter!("shamir_repl_resync_required_total").increment(1);
-                        warn!(
-                            subscription = %sub_name,
-                            error = %e,
-                            "follower state refused; subscription marked resync_required (reseed required)"
-                        );
-                    }
-                    Err(e @ ReplError::AtomicBatchUnsupported { .. }) => {
-                        // S5c-X PR6b-3 R7-2(ii) — TERMINAL: the destination
-                        // backend cannot host the receipt pipeline (no atomic
-                        // batches). Same quarantine family as the
-                        // follower-state refusal: persist the typed terminal
-                        // status ONCE with the remedy in the message; the loop
-                        // never retries it.
-                        // Round 12 F3: loop-originated -> generation-fenced.
-                        if let Err(mark_err) = local
-                            .mark_subscription_terminal_generation(
-                                &sub_name,
-                                "resync_required",
-                                &e.to_string(),
-                                Some(generation),
-                            )
-                            .await
-                        {
-                            warn!(
-                                subscription = %sub_name,
-                                error = %mark_err,
-                                "supervisor: failed to persist resync_required after atomic-batch refusal"
-                            );
-                        }
-                        metrics::counter!("shamir_repl_resync_required_total").increment(1);
-                        warn!(
-                            subscription = %sub_name,
-                            error = %e,
-                            "atomic batches unsupported on destination; subscription marked resync_required (re-create the repo raw)"
-                        );
-                    }
-                    Err(e @ ReplError::ReopenRequired { .. }) => {
-                        // Generation-aware: a replaced binding outlives the
-                        // stale task's reopen mark. Round-5 B3: bounded,
-                        // cancellation-aware retry.
-                        let (local_m, name_m, msg_m) =
-                            (Arc::clone(&local), sub_name.clone(), e.to_string());
-                        terminal::mark_with_retry(
-                            &local,
-                            &sub_name,
-                            "reopen_required",
-                            &tok_exit,
-                            generation,
-                            || {
-                                let l = Arc::clone(&local_m);
-                                let n = name_m.clone();
-                                let msg = msg_m.clone();
-                                async move {
-                                    l.mark_subscription_terminal_generation(
-                                        &n,
-                                        "reopen_required",
-                                        &msg,
-                                        Some(generation),
-                                    )
-                                    .await
-                                }
-                            },
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        terminal::persist_terminal_with_retry(
-                            &local, &sub_name, &e, generation, &tok_exit,
-                        )
-                        .await;
-                        warn!(subscription = %sub_name, error = %e, "follower loop terminated");
                     }
                 }
+                drop(admission);
                 // ---- exit housekeeping: shared by every loop return path.
-                // The apply guard is dropped before this point; decrement the
+                // The maintenance guard is dropped before this point; decrement the
                 // shared count, and let only the last loop invalidate/remove.
+                #[cfg(test)]
+                if let Some(gate) = &housekeeping_gate {
+                    if gate.repo.as_deref().is_some_and(|r| r == cfg_repo) {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                }
                 done.store(true, Ordering::Release);
                 if live.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    #[cfg(test)]
+                    teardown_entered.notify_one();
                     let control = local.lock_replication_control().await;
                     local.invalidate_subscription_lease(&sub_name, &lease_for_exit, &control);
                     drop(control);
+                    // This wrapper's own database handle goes before the flag: the
+                    // other wrappers' handles are dropped when their tasks end.
+                    drop(local);
+                    // Before the removal attempt: a registration that lands after
+                    // that attempt finds nothing to remove and sweeps on this flag.
+                    torn_down_exit.store(true, Ordering::Release);
+                    // Pairs with the fence after the registry insert: the removal
+                    // below may find the map without any bucket array and then
+                    // takes no bucket lock, so the ordering is made here, not by
+                    // the map.
+                    fence(Ordering::SeqCst);
                     let lease_check = Arc::clone(&lease_for_exit);
                     let _ =
                         registry.remove_if_sync(&sub_name, |h| Arc::ptr_eq(&h.lease, &lease_check));
@@ -589,15 +709,24 @@ impl SubscriptionSupervisor {
                         teardown_done.notify_one();
                     }
                 }
+                #[cfg(test)]
+                accounted.notify_one();
             });
             joins.push(join);
             dones.push(done_flag);
         }
 
+        // T5 seam: the spawned followers may exit before the handle is registered.
+        #[cfg(test)]
+        if let Some(hook) = &self.registration_hook {
+            hook().await;
+        }
+        let registered_lease = Arc::clone(&lease);
         let handle = SubHandle {
             cancel,
             joins,
             dones,
+            torn_down,
             lease,
             profile: sub.profile.clone(),
             generation: sub.binding_generation,
@@ -607,7 +736,33 @@ impl SubscriptionSupervisor {
         // we just spawned rather than leak them.
         if let Err((_, handle)) = self.registry.insert_sync(sub.name.clone(), handle) {
             handle.stop();
+            for join in handle.joins {
+                if let Err(join_error) = join.await {
+                    error!(
+                        subscription = %sub.name,
+                        error = %join_error,
+                        "supervisor: follower wrapper join failed after registration conflict"
+                    );
+                }
+            }
         } else {
+            // The last exit may have run before this insert (a follower born
+            // cancelled exits at its first cancellation checkpoint): it
+            // invalidates the lease, publishes `torn_down` and only then tries
+            // to deregister, so its removal found nothing and the dead handle is
+            // swept here. Either that removal sees the handle or this check sees
+            // the flag: the two SeqCst fences (flag store, fence, map read there;
+            // map insert, fence, flag read here) rule out both missing each other,
+            // also on an empty map where the removal takes no bucket lock. Neither an
+            // invalid lease (DROP, PAUSE and terminal marking clear it while
+            // followers still run) nor the done flags (set before the last wrapper
+            // waits for the control lock) prove the teardown finished, so only the
+            // flag does: a handle whose lease teardown is not complete stays registered and
+            // `stop_all` still joins it.
+            fence(Ordering::SeqCst);
+            let _ = self.registry.remove_if_sync(&sub.name, |h| {
+                Arc::ptr_eq(&h.lease, &registered_lease) && h.torn_down.load(Ordering::Acquire)
+            });
             info!(subscription = %sub.name, profile = %sub.profile, "supervisor: started follower loop");
         }
         Ok(true)

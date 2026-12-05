@@ -72,7 +72,10 @@ pub mod write;
 mod read;
 pub use batch::visibility;
 pub use read::{cursor, filter, query, select, val};
-pub use wire::admin::{cancel_request, list_activity};
+pub use wire::admin::{
+    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, list_shape_stats,
+    reset_shape_stats,
+};
 pub use wire::response;
 pub use wire::schema_migration::{
     application_schema_plan, application_schema_status, apply_application_schema_migration,

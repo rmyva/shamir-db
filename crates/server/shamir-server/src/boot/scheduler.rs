@@ -20,6 +20,7 @@ use shamir_connect::server::rate_limit::RateLimiter;
 use shamir_connect::server::resume::ConsumedCounterStore;
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
+use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -141,8 +142,31 @@ fn tick_now_or_skip(task: &'static str) -> Option<u64> {
 }
 
 impl Scheduler {
-    /// Spawn all six periodic tasks. Returns immediately; tasks are now live.
+    /// Spawn all six periodic tasks with no maintenance gate enrolled.
+    ///
+    /// Equivalent to [`Self::spawn_with_maintenance`] with `maintenance:
+    /// None`. Boot should prefer [`Self::spawn_with_maintenance`] so the
+    /// identity-finalize tick participates in online-export admission.
     pub fn spawn(inputs: SchedulerInputs, config: SchedulerConfig) -> Self {
+        Self::spawn_with_maintenance(inputs, config, None)
+    }
+
+    /// Spawn all six periodic tasks, enrolling the shared online-export
+    /// [`MaintenanceGate`] when one is supplied.
+    ///
+    /// Only the periodic server-identity overlap finalization (task 6) is a
+    /// state-mutating background job from the gate's perspective; the GC,
+    /// token and audit tasks are admitted unconditionally. The finalize tick
+    /// takes a **nonblocking** `enter_mutation()`: if the gate is frozen
+    /// (logical export / maintenance in progress) the tick is skipped and the
+    /// next periodic tick retries. The returned drain guard is retained
+    /// across `try_finalize` and released only after the RCU state mutation
+    /// completes — no async lock, no waiting, no parking.
+    pub(crate) fn spawn_with_maintenance(
+        inputs: SchedulerInputs,
+        config: SchedulerConfig,
+        maintenance: Option<MaintenanceGate>,
+    ) -> Self {
         // Capacity 1 is enough — we only ever send a single shutdown message.
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
         let mut handles = Vec::with_capacity(6);
@@ -158,7 +182,12 @@ impl Scheduler {
             let rx = shutdown_tx.subscribe();
             let period = config.counter_gc_period;
             handles.push(tokio::spawn(async move {
-                run_periodic("counter_gc", period, rx, move || {
+                // OFF the runtime worker: counter GC takes the store's own
+                // synchronous lock and can `SyncAll`, and on a current-thread
+                // runtime that would starve the shutdown deadline timer (finding:
+                // synchronous GC of the counters is not preemptible by the
+                // deadline). `join()` still waits for an in-flight tick.
+                run_periodic_off_thread("counter_gc", period, rx, move || {
                     let now_ns = match tick_now_or_skip("counter_gc") {
                         Some(now_ns) => now_ns,
                         None => return,
@@ -244,7 +273,7 @@ impl Scheduler {
             let rx = shutdown_tx.subscribe();
             let period = config.audit_checkpoint_period;
             handles.push(tokio::spawn(async move {
-                run_periodic("audit_checkpoint", period, rx, move || {
+                run_periodic_off_thread("audit_checkpoint", period, rx, move || {
                     let chain = chain.clone();
                     let appender = appender.clone();
                     safe_run("audit_checkpoint", move || {
@@ -260,6 +289,7 @@ impl Scheduler {
         // 6. Identity rotation finalize.
         {
             let identity = inputs.identity.clone();
+            let gate = maintenance;
             let rx = shutdown_tx.subscribe();
             let period = config.identity_finalize_period;
             handles.push(tokio::spawn(async move {
@@ -269,10 +299,32 @@ impl Scheduler {
                         None => return,
                     };
                     let identity = identity.clone();
+                    let gate = gate.clone();
                     safe_run("identity_finalize", move || {
+                        // Nonblocking admission (spec 56-r3-2b): if the gate
+                        // is frozen for an in-progress online export, skip
+                        // this finalize tick entirely — the next hourly tick
+                        // retries. Never wait or park here.
+                        let guard = match gate.as_ref() {
+                            Some(gate) => match gate.enter_mutation() {
+                                Ok(guard) => Some(guard),
+                                Err(error) => {
+                                    tracing::debug!(
+                                        %error,
+                                        "identity_finalize skipped: maintenance gate frozen"
+                                    );
+                                    return;
+                                }
+                            },
+                            None => None,
+                        };
+                        // Retain the drain guard across `try_finalize` so
+                        // the whole RCU state mutation is covered by the
+                        // admission; released at the end of this closure.
                         if identity.try_finalize(now_ns) {
                             tracing::info!("identity_finalize cleared previous keypair");
                         }
+                        drop(guard);
                     });
                 })
                 .await;
@@ -296,7 +348,23 @@ impl Scheduler {
     /// `recv()` calls also return `Err(Closed)` which the loop treats as
     /// shutdown.
     pub async fn shutdown(self) {
+        self.signal_shutdown();
+        self.join().await;
+    }
+
+    /// Tell every task to stop without waiting for any of them.
+    ///
+    /// Teardown must signal BEFORE it joins: a task parked on a tick (an
+    /// hour for `identity_finalize`) or blocked on the audit persistence
+    /// gate only observes the stop request once it is sent, so sending it
+    /// first turns a join deadline into "the task is slow", while sending it
+    /// from inside the join turns it into "the task was never told".
+    pub fn signal_shutdown(&self) {
         let _ = self.shutdown_tx.send(());
+    }
+
+    /// Await every task after [`Self::signal_shutdown`].
+    pub async fn join(self) {
         for h in self.handles {
             let _ = h.await;
         }
@@ -337,6 +405,51 @@ async fn run_periodic<F>(
             }
             _ = interval.tick() => {
                 tick_fn();
+            }
+        }
+    }
+}
+
+/// Drive an interval + shutdown select loop, running each tick off-thread.
+///
+/// A tick here can block on the audit appender's synchronous persistence
+/// gate and then fsync. Running it inside this poll would park a runtime
+/// worker; on a current-thread runtime that is the only thread, so the
+/// shutdown deadline timer could never fire while the gate was held. Each
+/// tick therefore runs on a blocking thread instead.
+async fn run_periodic_off_thread<F>(
+    name: &'static str,
+    period: Duration,
+    mut shutdown_rx: broadcast::Receiver<()>,
+    tick_fn: F,
+) where
+    F: Fn() + Send + Sync + 'static,
+{
+    let tick_fn = Arc::new(tick_fn);
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Burn the immediate first tick — `interval.tick()` always fires once
+    // synchronously on first poll.
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown_rx.recv() => {
+                tracing::debug!(task = name, ?res, "scheduler task shutting down");
+                break;
+            }
+            _ = interval.tick() => {
+                let tick = Arc::clone(&tick_fn);
+                // Awaiting the blocking job keeps `join()` waiting for an
+                // in-flight tick exactly as the synchronous call did, while the
+                // persistence-gate wait stays off this runtime worker.
+                if let Err(error) = tokio::task::spawn_blocking(move || tick()).await {
+                    tracing::warn!(
+                        task = name,
+                        %error,
+                        "scheduler blocking tick did not complete"
+                    );
+                }
             }
         }
     }

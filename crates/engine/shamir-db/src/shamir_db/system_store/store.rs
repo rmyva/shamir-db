@@ -278,9 +278,11 @@ impl SystemStore {
                         .into(),
                 ))
             }
-            DbError::Codec(detail) => Some(DbError::SchemaMigrationJournalUnreadable(format!(
-                "the schema migration journal could not be decoded on open: {detail}"
-            ))),
+            // Fixed text: the codec detail can carry a backend string or a
+            // record id and this text reaches the operator-visible refusal.
+            DbError::Codec(_) => Some(DbError::SchemaMigrationJournalUnreadable(
+                "the schema migration journal could not be decoded on open".into(),
+            )),
             _ => None,
         };
         match &error {
@@ -652,6 +654,28 @@ impl SystemStore {
     ) -> DbResult<crate::engine::db_instance::logical_export::LogicalExport<'a>> {
         crate::engine::db_instance::logical_export::LogicalExport::capture(
             db,
+            &self.system_repo()?,
+            guard,
+        )
+        .await
+    }
+
+    /// Capture online after the server freeze has drained and the service has
+    /// reauthorized the warmed scope. `live` must contain all durable live
+    /// databases, including `db`. Keep the facade alive through publication.
+    /// The system repository remains private to this bridge.
+    ///
+    /// cancel-safe: yes — delegates to the engine's RAII capture.
+    #[doc(hidden)]
+    pub async fn capture_online_logical_export<'a>(
+        &self,
+        db: &DbInstance,
+        live: &[DbInstance],
+        guard: &'a crate::engine::db_instance::logical_export::MaintenanceGuard,
+    ) -> DbResult<crate::engine::db_instance::logical_export::LogicalExport<'a>> {
+        crate::engine::db_instance::logical_export::LogicalExport::capture_online(
+            db,
+            live,
             &self.system_repo()?,
             guard,
         )

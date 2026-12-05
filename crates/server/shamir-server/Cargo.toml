@@ -194,8 +194,9 @@ bench-scale-tool = { workspace = true, features = ["async"] }
 # Used by subscription_hot_paths bench to construct `shamir_tx::RecordChange`
 # instances (its `key`/`value` fields are `bytes::Bytes`).
 bytes = "1.11.0"
-# Failure-only flake diagnostics (design: docs/dev-artifacts/design/flake-failure-logs.md)
-# — dev-only crate; the `tracing` feature enables the tracing ring layer.
+# Ordered-shutdown tests hold the REAL audit-appender persistence gate and
+# arm the flush fault through the security crate's test-only hooks.
+shamir-server-security = { path = "../shamir-server-security", features = ["test-hooks"] }
 
 [[bench]]
 name = "db_handler_rps"

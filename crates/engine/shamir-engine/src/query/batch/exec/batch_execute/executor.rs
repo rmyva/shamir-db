@@ -206,6 +206,13 @@ async fn plan_and_validate_with_metadata(
     Ok(plan)
 }
 
+/// Test seam: the synced flush of requests run under this database name
+/// reports an injected failure. An in-memory repo has no file WAL to fault, so
+/// the post-commit flush boundary cannot be failed through the WAL seams.
+#[cfg(test)]
+pub(in crate::query::batch) static TEST_FAIL_SYNCED_FLUSH_DB: std::sync::OnceLock<String> =
+    std::sync::OnceLock::new();
+
 /// Durability step shared by [`execute_batch_impl`] and
 /// [`execute_planned_batch_impl`]: if `request.durability == Some(RequestDurability::Synced)`,
 /// flush every distinct repo the batch touched so the write survives an
@@ -219,6 +226,17 @@ async fn flush_if_synced_durability(
 ) -> Result<(), BatchError> {
     if !matches!(request.durability, Some(RequestDurability::Synced)) {
         return Ok(());
+    }
+    #[cfg(test)]
+    if TEST_FAIL_SYNCED_FLUSH_DB
+        .get()
+        .is_some_and(|name| name == db_name)
+    {
+        return Err(BatchError::QueryError {
+            alias: String::new(),
+            message: format!("synced flush {db_name}: injected failure"),
+            code: None,
+        });
     }
     let repos = if depth == 0 {
         scope.root_metadata().map(|m| m.repos.clone())
@@ -310,7 +328,7 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
         let mut plan = plan_and_validate_with_metadata(request, resolver, scope, metadata).await?;
 
         // 3. Execute — branch on transactional.
-        let (all_results, tx_info) = if request.transactional {
+        let (mut all_results, mut tx_info) = if request.transactional {
             execute_transactional_impl(
                 request,
                 &mut plan,
@@ -344,12 +362,29 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
             (r, None)
         };
 
-        // 3.5. Durability: if `synced`, flush every distinct repo the batch
-        // touched before building the response so the write survives an
-        // immediate hard crash.
-        flush_if_synced_durability(request, resolver, db_name, scope, depth).await?;
+        // Non-transactional writes have no outcome receipt. Once a transactional
+        // commit is known, retain its disposition and expose a durability error
+        // in transaction metadata rather than replacing the receipt.
+        if let Err(flush_error) =
+            flush_if_synced_durability(request, resolver, db_name, scope, depth).await
+        {
+            if request.transactional {
+                if let Some(info) = tx_info.as_mut() {
+                    if info.error.is_none() {
+                        info.error = Some(flush_error.to_string());
+                    }
+                } else {
+                    return Err(flush_error);
+                }
+            } else {
+                return Err(flush_error);
+            }
+        }
 
-        // 4. Filter results for response
+        if let Some(info) = tx_info.as_ref() {
+            all_results =
+                crate::query::batch::receipts::stamp(all_results, &request.queries, info, depth);
+        }
         let results = crate::query::batch::receipts::filter(all_results, request);
 
         let elapsed = start.elapsed();
@@ -373,7 +408,16 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
 /// return type doesn't trip clippy's `type_complexity` lint.
 type PlannedBatchResultFuture<'a> = std::pin::Pin<
     Box<
-        dyn std::future::Future<Output = Result<TMap<String, QueryResult>, BatchError>> + Send + 'a,
+        dyn std::future::Future<
+                Output = Result<
+                    (
+                        TMap<String, QueryResult>,
+                        Option<shamir_query_types::batch::TransactionInfo>,
+                    ),
+                    BatchError,
+                >,
+            > + Send
+            + 'a,
     >,
 >;
 
@@ -387,9 +431,12 @@ type PlannedBatchResultFuture<'a> = std::pin::Pin<
 /// `query_runner.rs`, which now plans/validates the loop body ONCE before
 /// the loop instead of once per iteration.
 ///
-/// Returns just the filtered results map, not a full [`BatchResponse`] —
-/// the plan/timing/id metadata `BatchResponse` otherwise carries is never
-/// consumed by a `ForEach` iteration's caller (only `.results` is).
+/// Returns the filtered results map plus the transaction outcome (`None` for
+/// non-transactional bodies), not a full [`BatchResponse`] — the plan/timing/id
+/// metadata `BatchResponse` otherwise carries is never consumed by a
+/// `ForEach` iteration's caller (only `.results` is), but the outcome must be
+/// returned so an ABORTED transactional body can fail its iteration instead
+/// of looking like an empty success.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
     request: &'a BatchRequest,
@@ -411,7 +458,7 @@ pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
         scope.check()?;
 
         // 3. Execute — branch on transactional.
-        let (all_results, _tx_info) = if request.transactional {
+        let (mut all_results, mut tx_info) = if request.transactional {
             execute_transactional_impl(
                 request,
                 plan,
@@ -445,11 +492,35 @@ pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
             (r, None)
         };
 
-        // 3.5. Durability: same as `execute_batch_impl`.
-        flush_if_synced_durability(request, resolver, db_name, scope, depth).await?;
+        // 3.5. Durability: same as `execute_batch_impl`. Once transactional
+        // execution has produced a TransactionInfo, the commit disposition is
+        // authoritative; a later sync failure must not replace it with Err and
+        // make ForEach lose the attempted outcome. Preserve an existing outcome
+        // error (notably wal_outcome_unknown / wal_durability); otherwise retain
+        // the sync diagnostic in the optional error field. Non-transactional
+        // batches have no transaction metadata, so their sync failure propagates.
+        if let Err(flush_error) =
+            flush_if_synced_durability(request, resolver, db_name, scope, depth).await
+        {
+            if request.transactional {
+                if let Some(info) = tx_info.as_mut() {
+                    if info.error.is_none() {
+                        info.error = Some(flush_error.to_string());
+                    }
+                } else {
+                    return Err(flush_error);
+                }
+            } else {
+                return Err(flush_error);
+            }
+        }
 
-        // 4. Filter results for response
-        Ok(crate::query::batch::receipts::filter(all_results, request))
+        if let Some(info) = tx_info.as_ref() {
+            all_results =
+                crate::query::batch::receipts::stamp(all_results, &request.queries, info, depth);
+        }
+        let results = crate::query::batch::receipts::filter(all_results, request);
+        Ok((results, tx_info))
     }) // end Box::pin
 }
 

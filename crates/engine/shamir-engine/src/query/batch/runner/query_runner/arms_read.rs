@@ -5,7 +5,9 @@ use super::runner::{DataArm, QueryRunner};
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
-use super::helpers::effective_max_iterations;
+use super::helpers::{
+    effective_max_iterations, is_typed_refusal, transactional_body_outcome_error,
+};
 use super::nested::run_nested_body_in_outer_tx;
 use crate::query::batch::batch_execute::{
     execute_batch_impl, execute_planned_batch_impl, plan_and_validate_batch,
@@ -105,6 +107,7 @@ impl<'a> QueryRunner<'a> {
         // top-level outcome, identical to a timeout detected at any
         // outer checkpoint.
         let wrap_sub_batch_err = |e: BatchError| match e {
+            e if is_typed_refusal(&e) => e,
             limit_error @ (BatchError::ExecutionTimedOut { .. }
             | BatchError::TooManyQueries { .. }
             | BatchError::TooManyIterations { .. }
@@ -140,7 +143,7 @@ impl<'a> QueryRunner<'a> {
                 .map_err(wrap_sub_batch_err)?
             }
             None => {
-                execute_batch_impl(
+                let response = execute_batch_impl(
                     &sub.batch,
                     self.resolver,
                     self.admin,
@@ -153,6 +156,7 @@ impl<'a> QueryRunner<'a> {
                 )
                 .await
                 .map_err(|e| match e {
+                    e if is_typed_refusal(&e) => e,
                     limit_error @ (BatchError::ExecutionTimedOut { .. }
                     | BatchError::TooManyQueries { .. }
                     | BatchError::TooManyIterations { .. }
@@ -164,8 +168,22 @@ impl<'a> QueryRunner<'a> {
                         message: format!("sub-batch '{}' failed: {}", alias, e),
                         code: e.code().map(str::to_owned),
                     },
-                })?
-                .results
+                })?;
+                // An aborted/indeterminate transactional sub-batch must never
+                // look like an empty success. This caller has no committed-prefix
+                // knowledge, so an abort is always transaction_aborted with its
+                // cause. A committed receipt (also one carrying a sync warning)
+                // stays in the nested results, as before.
+                if let Some(info) = response
+                    .transaction
+                    .as_ref()
+                    .filter(|info| info.status != "committed")
+                {
+                    if let Some(e) = transactional_body_outcome_error(alias, info, None) {
+                        return Err(e);
+                    }
+                }
+                response.results
             }
         };
 
@@ -350,7 +368,12 @@ impl<'a> QueryRunner<'a> {
             // for why hoisting it out of the loop is sound. `plan` is then
             // reused (via a fresh `&mut` reborrow) by every iteration below.
             self.scope.check()?;
+            // KNOWN LIMIT (task #2007 5f): a typed empty-alias `server_busy` passes
+            // through nested wrappers unchanged; the fixed error envelope cannot tell
+            // "nothing published" from "partly published", so a mixed batch must not
+            // be retried on this code.
             let wrap_for_each_body_err = |e: BatchError| match e {
+                e if is_typed_refusal(&e) => e,
                 limit_error @ (BatchError::ExecutionTimedOut { .. }
                 | BatchError::TooManyQueries { .. }
                 | BatchError::TooManyIterations { .. }
@@ -370,6 +393,11 @@ impl<'a> QueryRunner<'a> {
                 .await
                 .map_err(wrap_for_each_body_err)?;
 
+            // KNOWN LIMIT (task #2007 5g): with the engine result meter ON, a cap
+            // below the ForEach container shell (`ResultSize::SHELL` + empty result)
+            // rejects the container HERE, before iteration 0, as
+            // `LimitExceeded(ResultBytes)` — not later as a whole-response
+            // `result_too_large`.
             if self.scope.enforce_result_size() {
                 self.scope.charge_bytes(
                     ResultSize::result(&QueryResult::default()).saturating_add(ResultSize::SHELL),
@@ -435,6 +463,7 @@ impl<'a> QueryRunner<'a> {
                     )
                     .await
                     .map_err(|e| match e {
+                        e if is_typed_refusal(&e) => e,
                         limit_error @ (BatchError::ExecutionTimedOut { .. }
                         | BatchError::TooManyQueries { .. }
                         | BatchError::TooManyIterations { .. }
@@ -447,32 +476,50 @@ impl<'a> QueryRunner<'a> {
                             code: e.code().map(str::to_owned),
                         },
                     })?,
-                    None => execute_planned_batch_impl(
-                        &fe.batch,
-                        &mut plan,
-                        self.resolver,
-                        self.admin,
-                        self.invoker,
-                        self.actor.clone(),
-                        self.db_name,
-                        self.depth + 1,
-                        &resolved_params,
-                        self.scope,
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        limit_error @ (BatchError::ExecutionTimedOut { .. }
-                        | BatchError::TooManyQueries { .. }
-                        | BatchError::TooManyIterations { .. }
-                        | BatchError::LimitExceeded { .. }
-                        | BatchError::AsOfVisibilityTimeout { .. }
-                        | BatchError::Cancelled) => limit_error,
-                        e => BatchError::QueryError {
-                            alias: alias.to_string(),
-                            message: format!("for_each '{}' iteration failed: {}", alias, e),
-                            code: e.code().map(str::to_owned),
-                        },
-                    })?,
+                    // A transactional body aborts by returning `Ok` with an
+                    // `aborted` TransactionInfo and an empty result map. That
+                    // abort committed nothing, so returning/appending the
+                    // empty value would be a lie about what the body computed;
+                    // fail the iteration with the abort's own stable code.
+                    None => {
+                        let (results, tx_info) = execute_planned_batch_impl(
+                            &fe.batch,
+                            &mut plan,
+                            self.resolver,
+                            self.admin,
+                            self.invoker,
+                            self.actor.clone(),
+                            self.db_name,
+                            self.depth + 1,
+                            &resolved_params,
+                            self.scope,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            e if is_typed_refusal(&e) => e,
+                            limit_error @ (BatchError::ExecutionTimedOut { .. }
+                            | BatchError::TooManyQueries { .. }
+                            | BatchError::TooManyIterations { .. }
+                            | BatchError::LimitExceeded { .. }
+                            | BatchError::AsOfVisibilityTimeout { .. }
+                            | BatchError::Cancelled) => limit_error,
+                            e => BatchError::QueryError {
+                                alias: alias.to_string(),
+                                message: format!("for_each '{}' iteration failed: {}", alias, e),
+                                code: e.code().map(str::to_owned),
+                            },
+                        })?;
+                        if let Some(info) = tx_info {
+                            if let Some(e) = transactional_body_outcome_error(
+                                alias,
+                                &info,
+                                Some(iterations.len()),
+                            ) {
+                                return Err(e);
+                            }
+                        }
+                        results
+                    }
                 };
 
                 // Same per-iteration value shape a single sub-batch already
