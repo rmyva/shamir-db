@@ -13,7 +13,7 @@ import { StrictReader } from '../../primitives/reader.js';
 import { WireStrictError } from '../../primitives/errors.js';
 import { WireWriter } from '../../primitives/writer.js';
 import { accepts, bytesOfHex } from './corpus.js';
-import { decodeGeneric, diagnostic, hexCapped, metaAt, runHostileCase } from './prng.js';
+import { CASE_TIME_BUDGET_MS, decodeGeneric, diagnostic, hexCapped, metaAt } from './prng.js';
 
 const U16_MAX = 0xffff;
 const U32_MAX = 0xffffffff;
@@ -141,6 +141,31 @@ function lengthCases(): LengthCase[] {
   return out;
 }
 
+/**
+ * Failure message when `bytes` is NOT refused with the typed `decode` error
+ * inside the per-case time bound; `undefined` when it is (the property).
+ */
+function decodeRefusalFailure(
+  bytes: Uint8Array,
+  name: string,
+  offset: number | undefined,
+  byte: number | undefined,
+): string | undefined {
+  const meta = metaAt(name, offset, byte);
+  const started = Date.now();
+  try {
+    decodeGeneric(bytes);
+  } catch (error) {
+    if (Date.now() - started > CASE_TIME_BUDGET_MS) {
+      return `${name}: case exceeded ${CASE_TIME_BUDGET_MS}ms; ${diagnostic(meta, bytes)}`;
+    }
+    if (error instanceof WireStrictError && error.kind === 'decode') return undefined;
+    const thrown = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return `${name}: expected kind decode, got ${thrown}; ${diagnostic(meta, bytes)}`;
+  }
+  return `${name}: hostile frame was ACCEPTED; ${diagnostic(meta, bytes)}`;
+}
+
 describe('hostile: inflated declared lengths and counts', () => {
   it('rejects every inflated frame with the typed decode error', () => {
     const failures: string[] = [];
@@ -151,15 +176,8 @@ describe('hostile: inflated declared lengths and counts', () => {
         ? 'case=n/a offset=n/a byte=n/a hex=[]'
         : diagnostic(metaAt(lastCase.name, lastCase.offset, lastCase.byte), lastCase.bytes);
     for (const lengthCase of cases) {
-      try {
-        const value = runHostileCase(lengthCase.bytes, metaAt(lengthCase.name, lengthCase.offset, lengthCase.byte));
-        failures.push(
-          `${lengthCase.name}: hostile frame was ACCEPTED (${String(value)}); ` +
-            diagnostic(metaAt(lengthCase.name, lengthCase.offset, lengthCase.byte), lengthCase.bytes),
-        );
-      } catch (error) {
-        failures.push(error instanceof Error ? error.message : String(error));
-      }
+      const failure = decodeRefusalFailure(lengthCase.bytes, lengthCase.name, lengthCase.offset, lengthCase.byte);
+      if (failure !== undefined) failures.push(failure);
     }
     expect(
       failures,
@@ -183,21 +201,8 @@ describe('hostile: inflated declared lengths and counts', () => {
       cases += 1;
       lastName = `${vector.name}#map32-u32max`;
       lastBytes = rewritten;
-      try {
-        const value = runHostileCase(rewritten, metaAt(`${vector.name}#map32-u32max`, 1, 0xff));
-        failures.push(
-          `${vector.name}#map32-u32max: hostile frame was ACCEPTED (${String(value)}); ` +
-            diagnostic(metaAt(`${vector.name}#map32-u32max`, 1, 0xff), rewritten),
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof WireStrictError) || error.kind !== 'decode') {
-          failures.push(
-            `${vector.name}#map32-u32max: expected kind decode, got ${message}; ` +
-              diagnostic(metaAt(`${vector.name}#map32-u32max`, 1, 0xff), rewritten),
-          );
-        }
-      }
+      const failure = decodeRefusalFailure(rewritten, `${vector.name}#map32-u32max`, 1, 0xff);
+      if (failure !== undefined) failures.push(failure);
     }
     const lastDiagnostic =
       `case=${lastName} offset=1 byte=0xff hex=[${lastBytes !== undefined ? hexCapped(lastBytes) : ''}]`;
