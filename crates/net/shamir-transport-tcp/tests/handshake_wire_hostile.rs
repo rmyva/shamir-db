@@ -26,7 +26,9 @@ use serde::de::DeserializeOwned;
 const HANG_LIMIT: Duration = Duration::from_secs(2);
 const DIAG_HEX_MAX: usize = 128;
 const RANDOM_CASES: usize = 256;
-const NESTING_DEPTHS: [usize; 5] = [2, 16, 64, 256, 1024];
+// rmp-serde 1.3.1 refuses nesting beyond 1024 with `DepthLimitExceeded`; the
+// last two depths prove the typed refusal just past and far past that bound.
+const NESTING_DEPTHS: [usize; 7] = [2, 16, 64, 256, 1024, 1025, 65_536];
 const STRIDE_BIG: usize = 32;
 const ALLOC_FACTOR: usize = 8;
 const ALLOC_BASE: usize = 65_536;
@@ -110,6 +112,9 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("hostile-decode-worker".into())
+            // The decoder recurses up to its 1024-level bound; a debug build
+            // needs more than the 2 MiB default thread stack for that.
+            .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let _ = WORKER_TID.set(std::thread::current().id());
                 for job in rx {
@@ -415,15 +420,9 @@ fn deep_nesting_is_typed_error() {
     let key = to_vec_named("zz_unknown_hostile_key").expect("encode unknown key name");
     let nil = [0xc0u8];
     for depth in NESTING_DEPTHS {
-        // One-element array containing nil, extended depth times by wrapping
-        // the current bytes in a fresh one-element array.
-        let mut value = vec![0x90u8 | 1u8];
+        // `depth` one-element array headers around one nil, built in one pass.
+        let mut value = vec![0x90u8 | 1u8; depth];
         value.extend_from_slice(&nil);
-        for _ in 1..depth {
-            let mut wrapped = vec![0x90u8 | 1u8];
-            wrapped.extend_from_slice(&value);
-            value = wrapped;
-        }
         let mut input = Vec::with_capacity(seed.len() + key.len() + value.len());
         input.extend_from_slice(&root_header);
         input.extend_from_slice(&seed[1..]);

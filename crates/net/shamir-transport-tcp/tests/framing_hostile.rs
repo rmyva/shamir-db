@@ -283,10 +283,13 @@ fn timed_read_frame(name: &str, offset: usize, byte: u8, input: &[u8], alloc_bou
         // An inner tokio timeout is a hang, not a normal parser outcome: fail
         // explicitly. A malformed frame's `Err(FrameError)` is a normal result
         // and must not be treated as panic or hang.
-        match runtime().block_on(tokio::time::timeout(
-            HANG_LIMIT,
-            read_frame(&mut &buf[..], MAX_FRAME_SIZE_DEFAULT),
-        )) {
+        match runtime().block_on(async {
+            tokio::time::timeout(
+                HANG_LIMIT,
+                read_frame(&mut &buf[..], MAX_FRAME_SIZE_DEFAULT),
+            )
+            .await
+        }) {
             Ok(_frame) => {}
             Err(_elapsed) => fail(
                 &case_name,
@@ -313,10 +316,13 @@ fn read_into_case(name: &str, offset: usize, byte: u8, input: &[u8], buf: &mut V
         Some(ALLOC_BOUNDED_PEAK + taken.capacity()),
         move |src| {
             let mut buf = taken;
-            match runtime().block_on(tokio::time::timeout(
-                HANG_LIMIT,
-                read_frame_into(&mut &src[..], MAX_FRAME_SIZE_DEFAULT, &mut buf),
-            )) {
+            match runtime().block_on(async {
+                tokio::time::timeout(
+                    HANG_LIMIT,
+                    read_frame_into(&mut &src[..], MAX_FRAME_SIZE_DEFAULT, &mut buf),
+                )
+                .await
+            }) {
                 Ok(Ok(())) => (buf, None),
                 Ok(Err(_frame_error)) => (buf, None),
                 Err(_elapsed) => (
@@ -499,10 +505,13 @@ fn writer_rejects_hostile_payloads_and_preframes() {
                     // For hostile bytes a `write_frame_prereserved` `Err` is a
                     // normal, accepted outcome; only an inner tokio timeout
                     // (hang) or a panic past the worker boundary fails.
-                    match runtime().block_on(tokio::time::timeout(
-                        HANG_LIMIT,
-                        write_frame_prereserved(&mut Vec::new(), buf),
-                    )) {
+                    match runtime().block_on(async {
+                        tokio::time::timeout(
+                            HANG_LIMIT,
+                            write_frame_prereserved(&mut Vec::new(), buf),
+                        )
+                        .await
+                    }) {
                         Ok(_result) => None,
                         Err(_elapsed) => Some(format!("hang: write exceeded {HANG_LIMIT:?}")),
                     }
