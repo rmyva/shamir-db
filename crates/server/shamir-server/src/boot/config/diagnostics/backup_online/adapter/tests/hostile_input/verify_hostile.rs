@@ -120,6 +120,11 @@ impl Snapshot {
     /// Seed a `manifest.json` into the snapshot for the disk-reader cases.
     fn seed_manifest(&mut self, contents: &str) {
         fs::write(self.dir.join("manifest.json"), contents).expect("seed manifest.json");
+        self.rebaseline();
+    }
+
+    /// Re-capture the baseline after the TEST itself changed the directory.
+    fn rebaseline(&mut self) {
         let mut baseline_inventory = Vec::new();
         collect_relative(&self.dir, &self.dir, &mut baseline_inventory);
         baseline_inventory.sort();
@@ -356,8 +361,9 @@ fn disk_manifest_path_cases() {
     missing.assert_matches_baseline();
 
     // manifest.json is a DIRECTORY: open refuses typed (Io), not Ok.
-    let dir_manifest = Snapshot::with_payload(b"payload");
+    let mut dir_manifest = Snapshot::with_payload(b"payload");
     fs::create_dir_all(dir_manifest.dir.join("manifest.json")).expect("manifest as dir");
+    dir_manifest.rebaseline();
     max_peak = max_peak.max(case_runner::run_case("disk:manifest-is-dir", VALID, {
         let dir = dir_manifest.dir.clone();
         move |_| match verify_manifest(&dir) {

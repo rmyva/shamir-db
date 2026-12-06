@@ -131,14 +131,6 @@ fn hostile_field_values() {
     );
 }
 
-fn nested_deep(depth: usize) -> serde_json::Value {
-    let mut deep = serde_json::Value::String("leaf".to_owned());
-    for _ in 0..depth {
-        deep = serde_json::Value::Array(vec![deep]);
-    }
-    deep
-}
-
 /// Format-aware structural hostility: deep nesting (serde_json's recursion
 /// limit must refuse typed), inflated member counts bounded by the input
 /// itself, and hostile JSON shape (trailing tokens, NUL, raw control
@@ -150,9 +142,17 @@ fn deep_nesting_and_counts() {
     let mut max_peak = 0usize;
 
     for depth in [500usize, 4096] {
-        let mut value: serde_json::Value = serde_json::from_str(&minimal).expect("seed parses");
-        value["zzz_deep"] = nested_deep(depth);
-        let input = serde_json::to_string(&value).expect("deep text");
+        // Built as text: a `serde_json::Value` this deep overflows the test
+        // thread on serialization and on drop.
+        let body = minimal
+            .trim_end()
+            .strip_suffix('}')
+            .expect("seed is a JSON object");
+        let input = format!(
+            "{body},\"zzz_deep\":{}\"leaf\"{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
         let label = format!("nesting:{depth}-deep-extra");
         max_peak = max_peak.max(run_decode_case(&label, &input));
         cases += 1;
