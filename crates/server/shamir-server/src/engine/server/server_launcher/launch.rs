@@ -55,7 +55,7 @@ use super::load_metrics::bind_load_source;
 #[path = "support/rollback_cleanup.rs"]
 mod rollback_cleanup;
 
-use rollback_cleanup::{join_meta_snapshot, log_rollback_cleanup};
+use rollback_cleanup::{join_meta_snapshot, log_rollback_cleanup, wait_rollback_stores_released};
 
 // `log_rollback_cleanup` is `pub(super)` inside the private `rollback_cleanup`
 // module, so only a child of THIS module can call it: the shutdown-folder test
@@ -372,6 +372,9 @@ impl ServerLauncher {
                 .map_err(|e| BootError::ShamirDbInit(format!("add_repo default.main: {e}")))?;
             tracing::info!(path = ?default_main_path, "created durable default.main repo");
         }
+        // Its owned repo map retains the default.main Fjall repo: it must not
+        // survive into a rollback's store-release barrier.
+        drop(default_db);
 
         // Replay the wire-tables registry: re-register every table that a
         // wire client created in a previous boot so its data file is
@@ -686,6 +689,31 @@ impl ServerLauncher {
                 if let Some(reaper) = cursor_reaper {
                     let _ = reaper.handle.await;
                 }
+                // Store-release barrier: drop every direct local that can
+                // retain a keyspace or durable store (Fjall meta/counters
+                // among them; `backup` is a tuple, not a store), then wait
+                // bounded (10 s) for the fjall locks: a held or unverifiable
+                // release is logged loudly, the boot error is still returned.
+                // data_dir_lock (admission lock) is deliberately kept.
+                drop(handler);
+                drop(handler_concrete);
+                drop(supervisor);
+                drop(online_export);
+                drop(tables_registry);
+                drop(online_backup_registry);
+                drop(shamir);
+                drop(user_dir);
+                drop(token_service);
+                drop(lockout);
+                drop(rate_limit);
+                drop(audit_writer);
+                drop(audit_appender);
+                drop(audit_chain);
+                drop(meta);
+                drop(backup);
+                drop(counters);
+                drop(cancel_refusal_audit);
+                wait_rollback_stores_released("listener bind", &config.data_dir).await;
                 return Err(error);
             }
         };
@@ -855,6 +883,27 @@ impl ServerLauncher {
                 if let Some(reaper) = cursor_reaper {
                     let _ = reaper.handle.await;
                 }
+                // Same drops (token_service holds user_dir owner floors, the
+                // sinks hold the server-meta Fjall store); data_dir_lock kept.
+                drop(handler);
+                drop(handler_concrete);
+                drop(supervisor);
+                drop(online_export);
+                drop(tables_registry);
+                drop(online_backup_registry);
+                drop(shamir);
+                drop(user_dir);
+                drop(token_service);
+                drop(lockout);
+                drop(rate_limit);
+                drop(audit_writer);
+                drop(audit_appender);
+                drop(audit_chain);
+                drop(meta);
+                drop(backup);
+                drop(counters);
+                drop(cancel_refusal_audit);
+                wait_rollback_stores_released("observability bind", &config.data_dir).await;
                 return Err(error);
             }
         };

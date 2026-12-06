@@ -26,7 +26,7 @@ use shamir_connect::server::lockout::{
 use shamir_connect::server::rate_limit::InMemoryRateLimiter;
 use shamir_db::ShutdownReport;
 use shamir_private_dir::create_private_dir;
-use shamir_test_diag::{ring::shared_ring, try_install_global_tracing_ring};
+use shamir_test_diag::{ring::shared_ring, try_install_global_tracing_ring, FlakeGuard};
 use tokio_util::sync::CancellationToken;
 
 use super::rollback_cleanup::{join_meta_snapshot, log_rollback_cleanup};
@@ -268,12 +268,20 @@ fn rollback_boot_config(data_dir: PathBuf, port: u16) -> Config {
 /// data_dir's fjall locks and fails).
 #[test]
 fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
+    // Failure-only timeline: the rollback and relaunch stages, the boot error
+    // and the bounded log ring print ONLY while the test is failing.
+    let guard = FlakeGuard::with_watchdog(
+        "a_real_failed_launch_after_the_stores_open_reports_real_cleanup",
+        std::time::Duration::from_secs(150),
+    );
     let _ = try_install_global_tracing_ring();
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the port blocker");
     let port = blocker.local_addr().expect("blocker address").port();
+    guard.note("held port", port.to_string());
     let _injection = inject_teardown_error(
         "injected rollback teardown failure after the stores opened".to_string(),
     );
+    guard.mark("port blocked, teardown error injected");
 
     let temp = tempfile::tempdir().expect("test root");
     let data_dir = temp.path().join("data");
@@ -301,10 +309,12 @@ fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
         .await
     });
     let launch = launch.expect("failed launch bounded");
+    guard.mark("failed launch returned");
     let error = match launch {
         Ok(_handle) => panic!("the held port must fail the launch after the stores opened"),
         Err(error) => error,
     };
+    guard.note("boot error", error.to_string());
     assert!(
         matches!(&error, crate::server::BootError::Bind(message)
             if message.contains(&port.to_string())),
@@ -322,6 +332,7 @@ fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
         "the REAL cleanup report's error must be logged at ERROR for stage \
          \"listener bind\": {records:?}"
     );
+    guard.mark("rollback cleanup report logged");
 
     // The stores opened before the failure and must be RELEASED by the
     // rollback: a relaunch on the same data_dir takes the fjall locks again.
@@ -343,6 +354,7 @@ fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
         })
         .expect("relaunch bounded")
         .expect("the relaunch must take the stores back: the rollback released them");
+    guard.mark("relaunch took the stores back");
     let clean = runtime
         .block_on(async {
             tokio::time::timeout_at(
@@ -352,6 +364,7 @@ fn a_real_failed_launch_after_the_stores_open_reports_real_cleanup() {
             .await
         })
         .expect("relaunch shutdown bounded");
+    guard.mark("relaunch shutdown returned");
     assert!(
         clean.is_clean(),
         "the relaunch shutdown must be clean: {clean:?}"
