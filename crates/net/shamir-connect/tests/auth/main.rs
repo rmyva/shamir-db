@@ -1,6 +1,8 @@
 //! Single integration binary for all shamir-connect topic folders, with one module per former test target.
 
 #[cfg(feature = "server")]
+mod fuzz_connect;
+#[cfg(feature = "server")]
 #[path = "../admin/integration_admin.rs"]
 mod integration_admin;
 #[cfg(all(feature = "client", feature = "server"))]
