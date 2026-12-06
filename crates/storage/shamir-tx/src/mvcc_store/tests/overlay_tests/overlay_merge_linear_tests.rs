@@ -261,8 +261,7 @@ async fn oracle_interleaved_all_batch_sizes_and_tombstone_variant() {
             3 => vec![
                 vec![(k("h1"), k("h1")), (k("h2"), k("ov2")), (k("h4"), k("h4"))],
                 vec![(k("h5"), k("h5"))],
-                vec![(k("o3"), k("x3")), (k("o2"), k("x2"))],
-                vec![(k("o1"), k("x1"))],
+                vec![(k("o3"), k("x3")), (k("o2"), k("x2")), (k("o1"), k("x1"))],
             ],
             _ => vec![
                 vec![
