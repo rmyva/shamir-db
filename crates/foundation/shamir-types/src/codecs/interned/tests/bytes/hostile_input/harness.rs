@@ -10,6 +10,12 @@ use std::time::{Duration, Instant};
 /// Slack added to the input length to form the per-case peak-live cap.
 /// Any hostile declared length must not allocate anywhere near this.
 const ALLOC_CAP_SLACK: usize = 64 * 1024;
+/// The serde visitor pre-allocates up to `SANE_PREALLOC_CAP` (4096, types/value.rs)
+/// entries for a declared container count, observed at 401,424 bytes (98 bytes
+/// per entry): a constant, independent of the declared count. A pre-allocation
+/// proportional to a declared `u32::MAX` count would exceed this by orders of
+/// magnitude.
+const PREALLOC_CEILING_BYTES: usize = 512 * 1024;
 
 /// Observed wall-clock budget for one case. This is a diagnostic recorded
 /// after the synchronous call returns — NOT a hang kill switch: a truly
@@ -69,7 +75,7 @@ pub fn run_case_at(name: &str, input: &[u8], mutation: Option<Mutation>, body: i
          diagnostic budget (not a hang kill switch){site}; input {}",
         hex_prefix(input)
     );
-    let cap = input.len() + ALLOC_CAP_SLACK;
+    let cap = input.len() + ALLOC_CAP_SLACK + PREALLOC_CEILING_BYTES;
     assert!(
         peak_live <= cap,
         "hostile case {name} peaked at {peak_live} live bytes > cap {cap}{site}; input {}",
