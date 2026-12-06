@@ -13,7 +13,7 @@ import { MAX_SKIP_DEPTH, StrictReader, type WireValue } from '../../primitives/r
 import { WireStrictError } from '../../primitives/errors.js';
 import { WireWriter } from '../../primitives/writer.js';
 import { accepts, bytesOfHex } from './corpus.js';
-import { CASE_TIME_BUDGET_MS, diagnostic, hexCapped, meta, metaAt, runHostileCase } from './prng.js';
+import { CASE_TIME_BUDGET_MS, decodeGeneric, diagnostic, hexCapped, meta, metaAt, runHostileCase } from './prng.js';
 
 /**
  * fixarray(1) header bytes exactly as `WireWriter.writeArrayHeader(1)` emits
