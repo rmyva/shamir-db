@@ -8,76 +8,8 @@
  */
 
 import { WireStrictError, type WireStrictErrorKind } from './errors.js';
-import { SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_STRUCTS } from '../ids/generated/nested.gen.js';
 
-interface DepthStructField {
-  readonly type: string;
-}
-
-interface DepthStructTable {
-  readonly fields: readonly DepthStructField[];
-}
-
-interface DepthExtEnumVariant {
-  readonly unit: boolean;
-  readonly fields: readonly DepthStructField[];
-}
-
-interface DepthExtEnumTable {
-  readonly variants: readonly DepthExtEnumVariant[];
-}
-
-const DEPTH_ENUMS: Readonly<Record<string, readonly string[]>> = SLICE_ENUMS;
-const DEPTH_STRUCTS = SLICE_STRUCTS as unknown as Readonly<Record<string, DepthStructTable>>;
-const DEPTH_EXT_ENUMS = SLICE_EXT_ENUMS as unknown as Readonly<Record<string, DepthExtEnumTable>>;
-
-function depthOfType(type: string, seen: Set<string>): number {
-  if (seen.has(type)) {
-    return 1;
-  }
-  seen.add(type);
-  const hasChildren = (candidate: string): boolean =>
-    DEPTH_STRUCTS[candidate] !== undefined || DEPTH_EXT_ENUMS[candidate] !== undefined || DEPTH_ENUMS[candidate] !== undefined;
-  let best = 1;
-  const table = DEPTH_STRUCTS[type];
-  if (table !== undefined) {
-    for (const field of table.fields) {
-      if (hasChildren(field.type)) {
-        best = Math.max(best, 1 + depthOfType(field.type, new Set(seen)));
-      }
-    }
-  }
-  const extTable = DEPTH_EXT_ENUMS[type];
-  if (extTable !== undefined) {
-    for (const variant of extTable.variants) {
-      if (variant.unit) continue;
-      for (const field of variant.fields) {
-        if (hasChildren(field.type)) {
-          best = Math.max(best, 1 + depthOfType(field.type, new Set(seen)));
-        }
-      }
-    }
-  }
-  return best;
-}
-
-function computeSliceDepthBudget(): number {
-  let best = 1;
-  for (const type of Object.keys(DEPTH_STRUCTS)) {
-    best = Math.max(best, depthOfType(type, new Set()));
-  }
-  for (const type of Object.keys(DEPTH_EXT_ENUMS)) {
-    best = Math.max(best, depthOfType(type, new Set()));
-  }
-  for (const type of Object.keys(DEPTH_ENUMS)) {
-    best = Math.max(best, depthOfType(type, new Set()));
-  }
-  // Root payload structs add one level above the generated slice-type graph.
-  return best + 1;
-}
-
-/** Table-derived bound for known typed slice reads; generic skips use MAX_SKIP_DEPTH. */
-export const SLICE_DEPTH_BUDGET = computeSliceDepthBudget();
+export { SLICE_DEPTH_BUDGET } from './slice-depth.js';
 
 // ── MessagePack marker constants ─────────────────────────────────────────────
 
@@ -711,7 +643,7 @@ export class StrictReader {
    * collapsed. Float32 and float64 are boxed as `WireF32`/`WireF64` so their marker
    * width survives a round trip.
    */
-  readValue(): WireValue {
+  readValue(depth = 1): WireValue {
     const marker = this.peekByte();
     if (marker === undefined) {
       decodeFail('MessagePack input ended early');
@@ -719,17 +651,20 @@ export class StrictReader {
     if (marker === NEVER_USED) {
       decodeFail('reserved MessagePack marker 0xc1');
     }
+    if (depth > MAX_SKIP_DEPTH && (isMapMarker(marker) || isArrayMarker(marker))) {
+      decodeFail('generic value: nested depth budget exceeded');
+    }
     if (marker <= 0x7f || isSignedMarker(marker)) {
       return this.readSignedOrUnsigned();
     }
     if (isMapMarker(marker)) {
-      return this.readMapEntries();
+      return this.readMapEntries(depth);
     }
     if (isArrayMarker(marker)) {
       const count = this.readArrayHeader();
       const items: WireValue[] = [];
       for (let i = 0; i < count; i += 1) {
-        items.push(this.readValue());
+        items.push(this.readValue(depth + 1));
       }
       return items;
     }
@@ -813,12 +748,12 @@ export class StrictReader {
     }
   }
 
-  private readMapEntries(): WireMap {
+  private readMapEntries(depth = 1): WireMap {
     const count = this.readMapHeader();
     const entries: WireMapEntry[] = [];
     for (let i = 0; i < count; i += 1) {
       const key = this.readKey();
-      const value = this.readValue();
+      const value = this.readValue(depth + 1);
       entries.push({ key, value });
     }
     return { entries };
