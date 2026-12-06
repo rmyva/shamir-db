@@ -144,17 +144,9 @@ impl Snapshot {
     }
 
     fn assert_unchanged(&self) {
-        let mut entries: Vec<String> = Vec::new();
-        collect_relative(&self.dir, &self.dir, &mut entries);
-        entries.sort();
-        assert_eq!(
-            entries,
-            vec![
-                "d.shamirwal".to_owned(),
-                "d.shamirwal/00000000.wal".to_owned()
-            ],
-            "the verify reader wrote into the snapshot directory"
-        );
+        // Compared with the captured inventory, whose separators are the
+        // platform's own (a hard-coded `/` path fails on Windows).
+        self.assert_matches_baseline();
     }
 }
 
