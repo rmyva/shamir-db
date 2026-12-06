@@ -256,6 +256,10 @@ async fn hostile_replay_first_frame_flips() {
     for offset in 0..first_end {
         for byte in FLIP_BYTES {
             let mut input = full.clone();
+            if input[offset] == byte {
+                // Not a mutation: the frame stays valid.
+                continue;
+            }
             input[offset] = byte;
             let len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as u64;
             let over_cap = len > MAX_FRAME_BYTES as u64;

@@ -45,7 +45,8 @@ const U64_W: usize = 8;
 /// Offset of the `ops` count: after txn_id, repo_id_interned, started_at_ns
 /// and commit_version (four u64 scalars).
 const OPS_COUNT_OFF: usize = BODY_START + 4 * U64_W;
-/// Offset of the `interner_delta` count, right behind the ops count.
+/// Offset of the `interner_delta` count when `ops` is empty (right behind the
+/// ops count); entries with ops use `ops_interner_count_off`.
 const INTERNER_COUNT_OFF: usize = OPS_COUNT_OFF + U64_W;
 /// Offset of the `event: Option<...>` tag byte.
 const EVENT_TAG_OFF: usize = INTERNER_COUNT_OFF + U64_W;
@@ -236,6 +237,17 @@ fn ops_interner_entry() -> WalEntryV2 {
     let mut e = safe_entry();
     e.interner_delta = vec![(1, "t".to_string(), 2)];
     e
+}
+
+/// Offset of `ops_interner_entry`'s `interner_delta` count: it follows the
+/// encoded elements of its non-empty `ops`.
+fn ops_interner_count_off() -> usize {
+    let ops: usize = ops_interner_entry()
+        .ops
+        .iter()
+        .map(|op| bincode::serialized_size(op).expect("op size") as usize)
+        .sum();
+    OPS_COUNT_OFF + U64_W + ops
 }
 
 /// Entry carrying the format-v3 journal-event header (Strings inside,
@@ -470,7 +482,7 @@ fn hostile_decode_count_length_mutations() {
         (
             "interner-count".into(),
             ops_seed,
-            INTERNER_COUNT_OFF,
+            ops_interner_count_off(),
             1, // one delta tuple
         ),
         (
@@ -542,7 +554,7 @@ fn hostile_decode_alloc_bounds() {
         (
             "alloc-interner-count-u64max".into(),
             &ops_seed,
-            INTERNER_COUNT_OFF,
+            ops_interner_count_off(),
         ),
         ("alloc-repo-len-u64max".into(), &event_seed, REPO_LEN_OFF),
         ("alloc-key-len-u64max".into(), &bytes_seed, key_len_off),
