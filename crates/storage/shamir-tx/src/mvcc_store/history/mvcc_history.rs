@@ -744,11 +744,11 @@ impl MvccStore {
         // `Bytes` `orig` recovered from each history version-key. Convert the
         // overlay side ONCE here at stream-open (byte-identical) — it is the
         // small, bounded side of the merge, not a per-row hot-path cost.
-        let overlay: shamir_collections::TMap<Bytes, (u64, Bytes)> = self
+        let overlay: shamir_collections::TMap<Bytes, Option<(u64, Bytes)>> = self
             .overlay
             .snapshot_le(floor)
             .into_iter()
-            .map(|(k, v, val)| (Bytes::from(k), (v, val)))
+            .map(|(k, v, val)| (Bytes::from(k), Some((v, val))))
             .collect();
         // Box::pin so the returned stream is `Unpin` — callers (e.g.
         // `TableManager::list_stream`) consume it via `.next()` without

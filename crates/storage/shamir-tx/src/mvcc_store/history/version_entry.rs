@@ -38,10 +38,11 @@ pub(crate) type LogBatch = DbResult<Vec<(Bytes, Bytes)>>;
 pub(crate) type BoxedLogStream = std::pin::Pin<Box<dyn futures::Stream<Item = LogBatch> + Send>>;
 
 /// P1b: per-key overlay winner `≤ floor`, materialised at stream-open.
-/// `key → (version, value)`; tombstone value is empty `Bytes`. The merge
-/// consumes entries from this map as history keys are flushed, and emits the
-/// leftover (overlay-only) keys at stream end.
-pub(crate) type OverlayWinners = TMap<Bytes, (u64, Bytes)>;
+/// `key → Some((version, value))`; tombstone value is empty `Bytes`. The merge
+/// consumes entries by setting their slot to `None` (O(1) hash lookup — no
+/// shift), so insertion order — and the leftover (overlay-only) emission
+/// order at stream end — is preserved; the leftover iteration skips `None`.
+pub(crate) type OverlayWinners = TMap<Bytes, Option<(u64, Bytes)>>;
 
 use shamir_storage::error::DbResult;
 
@@ -95,7 +96,7 @@ pub(crate) enum StreamingGroupByState {
     DrainOverlay {
         batch_size: usize,
         /// Leftover overlay winners as a stack (popped to emit).
-        leftover: Vec<(Bytes, (u64, Bytes))>,
+        leftover: Vec<(Bytes, Option<(u64, Bytes)>)>,
         /// CR-B1: see `Start::include_tombstones`.
         include_tombstones: bool,
     },
@@ -118,16 +119,19 @@ impl StreamingGroupByState {
         hist_val: Bytes,
         include_tombstones: bool,
     ) {
-        // shift_remove keeps remaining keys for the overlay-only drain phase
-        // (order-preserving but O(N) per removal — the overlay is the bounded
-        // small side, see TMap docs).
-        let winner = match overlay.shift_remove(&key) {
+        // Consumed keys keep their slot (set to `None` below) so the
+        // insertion order — and the leftover drain order — is unchanged;
+        // the `take` is an O(1) hash lookup, not an O(N) shift.
+        let winner = match overlay.get_mut(&key) {
             // Overlay version strictly newer than history → overlay wins.
             // Versions are globally unique so equality never occurs; if it did,
             // the values are identical (WAL determinism), so either is correct.
-            Some((ov_ver, ov_val)) if ov_ver > hist_ver => ov_val,
-            // History newer (or overlay absent for this key) → history wins.
-            _ => hist_val,
+            Some(slot) => match slot.take() {
+                Some((ov_ver, ov_val)) if ov_ver > hist_ver => ov_val,
+                // History newer (or overlay absent for this key) → history wins.
+                _ => hist_val,
+            },
+            None => hist_val,
         };
         if include_tombstones || !winner.is_empty() {
             out_batch.push((key, winner));
@@ -263,7 +267,7 @@ impl StreamingGroupByState {
                     // P1b: leftover overlay keys never matched a history key →
                     // overlay-only. Emit non-tombstone ones in the drain phase
                     // (unless `include_tombstones`).
-                    let leftover: Vec<(Bytes, (u64, Bytes))> = overlay.drain(..).collect();
+                    let leftover: Vec<(Bytes, Option<(u64, Bytes)>)> = overlay.drain(..).collect();
                     if out_batch.is_empty() {
                         // Nothing from history this round — go straight to the
                         // overlay drain (which may itself yield None when empty).
@@ -292,11 +296,13 @@ impl StreamingGroupByState {
     /// leftovers remain to emit.
     fn drain_overlay(
         batch_size: usize,
-        mut leftover: Vec<(Bytes, (u64, Bytes))>,
+        mut leftover: Vec<(Bytes, Option<(u64, Bytes)>)>,
         include_tombstones: bool,
     ) -> GroupByStep {
         let mut out: Vec<(Bytes, Bytes)> = Vec::new();
-        while let Some((key, (_ver, val))) = leftover.pop() {
+        while let Some((key, slot)) = leftover.pop() {
+            // Consumed slots (`None`) stay in place for order; skip them.
+            let Some((_ver, val)) = slot else { continue };
             if include_tombstones || !val.is_empty() {
                 out.push((key, val));
             }
