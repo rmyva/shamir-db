@@ -109,6 +109,12 @@ fn accepted_seed_roundtrip_canonical_and_trailing_bytes_finding() {
     });
 }
 
+/// RED ORACLE (suspected production defect, kept red on purpose): when the
+/// current shape fails, `decode_bytes` retries the pre-`state` legacy shape,
+/// and bincode carries no shape tag. CI shows the 88-byte prefix of the
+/// 96-byte two-definition seed accepted through that fallback ("prefix
+/// accepted (2 defs)") instead of refused as truncated. A truncated record
+/// must be refused, never reinterpreted.
 #[test]
 fn empty_and_proper_prefixes_refuse() {
     let (_, bytes) = seed();
@@ -126,6 +132,12 @@ fn empty_and_proper_prefixes_refuse() {
     }
 }
 
+/// RED ORACLE (suspected production defect, kept red on purpose): the record
+/// has no checksum and `trailing_bytes` above pins that trailing bytes are
+/// ignored. CI shows the replacement of the first count byte with 0x00
+/// accepted as an EMPTY definition list (`indexes: []`) with the remaining 88
+/// bytes ignored: one damaged byte silently drops every index definition.
+/// An accepted mutation must keep the definitions or be refused.
 #[test]
 fn deterministic_replacements_and_random_mutations() {
     let (seed_value, bytes) = seed();
