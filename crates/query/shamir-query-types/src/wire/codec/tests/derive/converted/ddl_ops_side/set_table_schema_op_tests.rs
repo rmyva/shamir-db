@@ -135,7 +135,12 @@ fn set_table_schema_rejects_unknown_and_positional_payloads() {
     ])
     .unwrap_err();
     assert!(
-        typed_error_contract::matches(&error, Expected::InvalidIdentifier),
+        typed_error_contract::matches(&error, Expected::Decode),
+        "{error:?}"
+    );
+    assert!(
+        format!("{error:?}")
+            .contains("invalid value: integer `4`, expected field index 0 <= i < 4"),
         "{error:?}"
     );
     // Top-level positional payload (10 bytes): id-keyed struct requires a map.

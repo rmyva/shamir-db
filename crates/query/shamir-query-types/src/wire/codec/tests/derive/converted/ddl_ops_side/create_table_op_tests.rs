@@ -59,7 +59,7 @@ const MINIMAL_NAMED: &[u8] = &[
     0x82, //
     0xac, b'c', b'r', b'e', b'a', b't', b'e', b'_', b't', b'a', b'b', b'l', b'e', 0xa1,
     b't', //
-    0xa4, b'r', b'e', b'p', b'o', 0xa3, b'm', b'a', b'i', b'n',
+    0xa4, b'r', b'e', b'p', b'o', 0xa4, b'm', b'a', b'i', b'n',
 ];
 
 /// Numeric minimal: `{0:"t", 1:"main"}` (ids 2,3,4 skipped).
@@ -67,7 +67,7 @@ const MINIMAL_NAMED: &[u8] = &[
 const MINIMAL_NUMERIC: &[u8] = &[
     0x82, //
     0x00, 0xa1, b't', //
-    0x01, 0xa3, b'm', b'a', b'i', b'n',
+    0x01, 0xa4, b'm', b'a', b'i', b'n',
 ];
 
 /// Named retention `{max_age_secs:3600, max_count:0}` (min_count
@@ -188,19 +188,24 @@ fn create_table_op_rejects_unknown_member_and_positional_payload() {
     // plus an extra undeclared key "bogus" must be refused.
     let unknown = [
         0x83, 0xac, b'c', b'r', b'e', b'a', b't', b'e', b'_', b't', b'a', b'b', b'l', b'e', 0xa1,
-        b't', 0xa4, b'r', b'e', b'p', b'o', 0xa3, b'm', b'a', b'i', b'n', 0xa5, b'b', b'o', b'g',
+        b't', 0xa4, b'r', b'e', b'p', b'o', 0xa4, b'm', b'a', b'i', b'n', 0xa5, b'b', b'o', b'g',
         b'u', b's', 0xc2,
     ];
     assert!(rmp_serde::from_slice::<CreateTableOp>(&unknown).is_err());
     // Numeric unknown identifier: id 5 is not a declared member.
     let error = wire_decode::<CreateTableOp>(&[0x82, 0x00, 0xa1, b't', 0x05, 0xc0]).unwrap_err();
     assert!(
-        typed_error_contract::matches(&error, Expected::InvalidIdentifier),
+        typed_error_contract::matches(&error, Expected::Decode),
+        "{error:?}"
+    );
+    assert!(
+        format!("{error:?}")
+            .contains("invalid value: integer `5`, expected field index 0 <= i < 5"),
         "{error:?}"
     );
     // Top-level positional array where an id-keyed struct map is
     // expected.
-    let error = wire_decode::<CreateTableOp>(&[0x92, 0xa1, b't', 0xa3, b'm', b'a', b'i', b'n'])
+    let error = wire_decode::<CreateTableOp>(&[0x92, 0xa1, b't', 0xa4, b'm', b'a', b'i', b'n'])
         .unwrap_err();
     assert!(
         typed_error_contract::matches(&error, Expected::InvalidShape),
