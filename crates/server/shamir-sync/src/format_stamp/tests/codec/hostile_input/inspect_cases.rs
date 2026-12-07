@@ -90,11 +90,14 @@ fn hostile_inspect_junk_file_refusal_writes_nothing() {
 /// never buffered whole (io/inspect.rs reads at most one frame plus one
 /// byte). The allocation probe (test-only helpers in hostile_input::watch)
 /// proves the bytes allocated around the synchronous `inspect` call stay
-/// below the file size, and the classification is only BadMagic.
+/// below the file size, and the classification is only BadMagic. The file is
+/// 16 caps long because the probe counts every growth reallocation of the
+/// read buffer (about 4 caps in total on Windows), so a smaller file would
+/// measure the allocator's growth policy instead of the bound.
 #[test]
 fn hostile_inspect_bounds_the_read_far_above_the_cap() {
     let dir = temp_dir();
-    let size = MAX_BODY_LEN * 4 + 100;
+    let size = MAX_BODY_LEN * 16 + 100;
     let junk = vec![0xffu8; size];
     fs::write(dir.path().join(STAMP_FILE_NAME), &junk).expect("write oversized stamp");
     let before = DirSnapshot::take(dir.path());
