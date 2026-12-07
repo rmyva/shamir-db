@@ -40,7 +40,8 @@ async fn build_db(owner_label: &str) -> ShamirDb {
 }
 
 async fn create_publication(db: &ShamirDb, name: &str) {
-    let owner = Actor::User(principal64_from_username("alice"));
+    // Publication DDL manages the system catalogue, so it runs through the
+    // trusted `execute` path (as the engine DDL tests do), not as a db owner.
     let mut batch = Batch::named(name);
     batch.id(name);
     batch.op(
@@ -48,7 +49,7 @@ async fn create_publication(db: &ShamirDb, name: &str) {
         publication(name).scope(repl_scope("app").repo("main").build()),
     );
     let resp = db
-        .execute_as(owner, "app", &batch.build())
+        .execute("app", &batch.build())
         .await
         .expect("publication DDL executes");
     assert!(

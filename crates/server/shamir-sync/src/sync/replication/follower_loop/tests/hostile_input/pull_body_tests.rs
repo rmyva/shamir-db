@@ -219,14 +219,6 @@ async fn run_case(
                 "case {name}: decodable body must let the loop finish cleanly, got \
                  {loop_result:?}; input={hex}"
             );
-            assert!(
-                bookmark
-                    <= leader
-                        .current_commit_version("app", "main")
-                        .await
-                        .expect("leader version"),
-                "case {name}: decodable body advanced beyond leader version; input={hex}"
-            );
             bookmark
         }
     }
@@ -360,6 +352,42 @@ async fn hostile_pull_bodies_never_advance_the_bookmark() {
         )
         .await;
     }
+}
+
+/// RED ORACLE (suspected production defect, kept red on purpose): the loop
+/// applies events whose `commit_version` is above the `current_version` the
+/// same Pull reply reports (`loop_body.rs` never compares them), so a hostile
+/// or buggy upstream can move the durable bookmark past its own head and make
+/// the follower skip the genuine later events. Production must refuse such a
+/// body and leave the bookmark at 0.
+#[tokio::test(start_paused = true)]
+async fn event_version_above_the_reported_head_is_refused() {
+    let leader = build_db("alice").await;
+    write_one_row(&leader).await;
+    let leader_version = leader
+        .current_commit_version("app", "main")
+        .await
+        .expect("leader version");
+    let seed_bytes = producer_pull_body(&leader).await;
+    let seed_events: Vec<ReplicatedEvent> =
+        rmp_serde::from_slice(&seed_bytes).expect("producer seed decodes");
+    let mut future_events = seed_events.clone();
+    future_events[0].event.commit_version = leader_version + 100;
+    let mutated =
+        rmp_serde::to_vec_named(&future_events).expect("re-encode the seed with a future version");
+    let bookmark = run_case(
+        "event_version_above_head",
+        mutated,
+        &seed_events,
+        &leader,
+        0,
+        false,
+    )
+    .await;
+    assert!(
+        bookmark <= leader_version,
+        "the bookmark moved to {bookmark}, above the leader head {leader_version}"
+    );
 }
 
 /// Nesting far beyond any sane bound, built by repeating the producer's

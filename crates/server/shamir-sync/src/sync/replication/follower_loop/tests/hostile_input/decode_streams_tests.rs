@@ -150,6 +150,38 @@ fn typed_mutations_have_exact_refusal_or_decode_expectations() {
                         };
                         Some(expected)
                     }
+                    // serde's String reads a MessagePack binary as its UTF-8 text
+                    // (the cross-type leniency also recorded for rmp-serde elsewhere).
+                    ("db", QueryValue::Bin(bytes)) => {
+                        String::from_utf8(bytes.clone()).ok().map(|value| {
+                            let mut expected = streams.clone();
+                            expected[position].scope = ReplScope {
+                                db: value,
+                                ..expected[position].scope.clone()
+                            };
+                            expected
+                        })
+                    }
+                    ("repo", QueryValue::Bin(bytes)) => {
+                        String::from_utf8(bytes.clone()).ok().map(|value| {
+                            let mut expected = streams.clone();
+                            expected[position].scope = ReplScope {
+                                repo: Some(value),
+                                ..expected[position].scope.clone()
+                            };
+                            expected
+                        })
+                    }
+                    ("table", QueryValue::Bin(bytes)) => {
+                        String::from_utf8(bytes.clone()).ok().map(|value| {
+                            let mut expected = streams.clone();
+                            expected[position].scope = ReplScope {
+                                table: Some(value),
+                                ..expected[position].scope.clone()
+                            };
+                            expected
+                        })
+                    }
                     _ => None,
                 };
                 cases.push((
