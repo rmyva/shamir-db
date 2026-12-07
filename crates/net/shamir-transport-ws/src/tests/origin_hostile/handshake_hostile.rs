@@ -388,16 +388,22 @@ async fn hostile_long_offer_with_duplicates_still_selects_shamir_v1() {
 #[tokio::test]
 async fn hostile_long_offer_without_shamir_v1_rejected_400() {
     let policy = BrowserOriginPolicy::empty();
-    let parts: Vec<String> = (0..2000).map(|i| format!("\tshamir-v{i} ")).collect();
+    // i == 1 would produce the exact token `shamir-v1`; skip it so every
+    // parsed token differs from `WS_SUBPROTOCOL`.
+    let parts: Vec<String> = (0..2000)
+        .filter(|&i| i != 1)
+        .map(|i| format!("\tshamir-v{i} "))
+        .collect();
     let offer = parts.join(",");
+    let tokens: Vec<&str> = offer.split(',').map(|t| t.trim()).collect();
     assert!(
-        offer.contains("shamir-v"),
+        tokens.iter().any(|t| t.starts_with("shamir-v")),
         "case long-offer-miss offset=n/a byte=n/a hex={}: fixture must contain the near-miss prefix",
         hex_head(offer.as_bytes())
     );
     assert!(
-        !offer.contains(WS_SUBPROTOCOL),
-        "case long-offer-miss offset=n/a byte=n/a hex={}: fixture must NOT contain shamir-v1",
+        tokens.iter().all(|t| *t != WS_SUBPROTOCOL),
+        "case long-offer-miss offset=n/a byte=n/a hex={}: fixture must NOT offer shamir-v1 as an exact token",
         hex_head(offer.as_bytes())
     );
     let req = ws_request_raw(NATIVE_WS_PATH, Some(&offer));
@@ -518,32 +524,31 @@ async fn hostile_obstext_origin_bytes_rejected_typed_on_both_endpoints() {
                         ) + ": HeaderValue accepts obs-text"
                     )
                 });
-            let mut req = ws_request_raw(NATIVE_WS_PATH, Some(WS_SUBPROTOCOL));
-            let (mut parts, body) = req.into_parts();
-            parts.headers.insert("Origin", value);
-            req = Request::from_parts(parts, body);
             let case = format!("obstext-0x{r:02x}-offset-{byte_at}");
             for browser in [false, true] {
+                // Per-endpoint request: native URI even when browser=true
+                // would self-inflict a WrongPath instead of the origin
+                // check under test.
+                let path = if browser {
+                    BROWSER_WS_PATH
+                } else {
+                    NATIVE_WS_PATH
+                };
+                let mut req = ws_request_raw(path, Some(WS_SUBPROTOCOL));
+                {
+                    let (mut parts, body) = req.into_parts();
+                    parts.headers.insert("Origin", value.clone());
+                    req = Request::from_parts(parts, body);
+                }
                 let (client, err) = accept_error(
                     &case,
                     browser,
-                    req.clone(),
+                    req,
                     &bytes,
                     BrowserOriginPolicy::allow([seed]),
                 )
                 .await;
-                let context = ctx(
-                    &case,
-                    browser,
-                    if browser {
-                        BROWSER_WS_PATH
-                    } else {
-                        NATIVE_WS_PATH
-                    },
-                    Some(byte_at),
-                    Some(r),
-                    &bytes,
-                );
+                let context = ctx(&case, browser, path, Some(byte_at), Some(r), &bytes);
                 match err {
                     WsAcceptError::OriginRejected(_) => {}
                     other => panic!("{context}: expected OriginRejected, got {other:?}"),

@@ -317,10 +317,132 @@ fn allow_constructor_drops_malformed_pattern() {
     );
 }
 
+/// Independent test oracle: re-implementation of the documented
+/// `browser.rs` policy grammar (exact entries + one-level `*.` wildcard
+/// rules plus hostname syntax: label nonempty, <=63, ascii
+/// alphanumeric/hyphen only, no leading/trailing hyphen, host <=253;
+/// IPv4 exact-only, IPv6 bracket form). It NEVER calls `policy.allows`.
+/// IPv4/IPv6 handling is included for completeness but is not exercised
+/// by the ASCII seed mutations below.
+fn model_origin_syntax(value: &str) -> bool {
+    let authority = match value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    {
+        Some(authority) => authority,
+        None => return false,
+    };
+    if !authority.is_ascii()
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b"/@?#,\\".contains(&b))
+    {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        ("", suffix)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, port),
+            None => (authority, ""),
+        }
+    };
+    if !port.is_empty() {
+        let Some(port) = port.strip_prefix(':') else {
+            return false;
+        };
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+    }
+    if authority.starts_with('[') {
+        return true;
+    }
+    let (host, wildcard) = match host.strip_prefix("*.") {
+        Some(host) => (host, true),
+        None => (host, false),
+    };
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let is_v4 = host.parse::<std::net::Ipv4Addr>().is_ok();
+    if wildcard && is_v4 {
+        return false;
+    }
+    if !wildcard && is_v4 {
+        return true;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Model matching: exact entries compare verbatim; a `<scheme>://*.<rest>`
+/// pattern matches when the origin has exactly one nonempty label before
+/// `.<rest>` and the rest of the syntax constraints above hold.
+fn model_pattern_matches(pattern: &str, origin: &str) -> bool {
+    if let Some(idx) = pattern.find("//*.") {
+        let scheme_prefix = &pattern[..idx + 2];
+        let suffix = &pattern[idx + 4..];
+        let Some(after_scheme) = origin.strip_prefix(scheme_prefix) else {
+            return false;
+        };
+        let Some(dot_idx) = after_scheme.find('.') else {
+            return false;
+        };
+        &after_scheme[dot_idx + 1..] == suffix && !after_scheme.starts_with('.')
+    } else {
+        pattern == origin
+    }
+}
+
+/// The allowlist under test, mirrored from [`allowlist`]; the model sees
+/// only this plain list, never a `BrowserOriginPolicy`.
+const MODEL_ALLOWLIST: [&str; 6] = [
+    "https://app.example.com",
+    "https://*.example.com",
+    "http://localhost:8080",
+    "https://198.51.100.7",
+    "https://[2001:db8::1]:443",
+    "https://xn--bcher-kva.com",
+];
+
+/// Model verdict for an origin under the fixed allowlist.
+fn model_verdict(origin: &str) -> Result<(), OriginRejected> {
+    if model_origin_syntax(origin)
+        && MODEL_ALLOWLIST
+            .iter()
+            .any(|pattern| model_pattern_matches(pattern, origin))
+    {
+        Ok(())
+    } else {
+        Err(OriginRejected::NotAllowed(origin.to_string()))
+    }
+}
+
 /// Every proper prefix of an accepted seed, and every single-byte
 /// replacement (valid-UTF-8 bytes only, since the surface is `&str`) of
-/// an accepted seed, is a typed `NotAllowed` carrying the mutated text;
-/// no mutation can decode to an accepted value.
+/// an accepted seed, must agree with the independent model verdict: for
+/// wildcard-accepted variants (e.g. `https://9pp.example.com`) the
+/// production `validate_origin` must return the model's `Ok(())`
+/// stably (asserted twice), everything else the exact
+/// `Err(OriginRejected::NotAllowed(input))`; per-case context keeps the
+/// offset, byte and first <=128 input bytes as hex.
 #[test]
 fn prefixes_and_single_byte_replacements_refused() {
     let policy = allowlist();
@@ -328,16 +450,41 @@ fn prefixes_and_single_byte_replacements_refused() {
     let replacements: [char; 5] = ['\0', '\u{7f}', ' ', '9', '~'];
     for end in 0..seed.len() {
         let prefix = &seed[..end];
+        let expected = model_verdict(prefix);
         let out = guarded("prefix", prefix, {
             let policy = policy.clone();
             move || validate_origin(&policy, Some(prefix))
         });
         assert_eq!(
             out,
-            Err(OriginRejected::NotAllowed(prefix.to_string())),
+            expected,
             "{}",
-            case_msg("prefix", Some(end), None, prefix, "expected NotAllowed")
+            case_msg(
+                "prefix",
+                Some(end),
+                None,
+                prefix,
+                &format!("production must match the model verdict {expected:?}")
+            )
         );
+        if expected.is_ok() {
+            // Stability for wildcard-accepted variants: same model and
+            // production result on a second pass.
+            let again = model_verdict(prefix);
+            let out2 = validate_origin(&policy, Some(prefix));
+            assert_eq!(
+                out2,
+                again,
+                "{}",
+                case_msg(
+                    "prefix-stability",
+                    Some(end),
+                    None,
+                    prefix,
+                    "second pass differs"
+                )
+            );
+        }
     }
     for byte_at in 0..seed.len() {
         for r in replacements {
@@ -347,6 +494,7 @@ fn prefixes_and_single_byte_replacements_refused() {
             }
             bytes[byte_at] = r as u8;
             let mutated = String::from_utf8(bytes).expect("replacement stays UTF-8");
+            let expected = model_verdict(&mutated);
             let out = guarded("single-byte", &mutated, {
                 let policy = policy.clone();
                 let mutated = mutated.clone();
@@ -354,16 +502,33 @@ fn prefixes_and_single_byte_replacements_refused() {
             });
             assert_eq!(
                 out,
-                Err(OriginRejected::NotAllowed(mutated.clone())),
+                expected,
                 "{}",
                 case_msg(
                     "single-byte",
                     Some(byte_at),
                     Some(r as u8),
                     &mutated,
-                    "expected NotAllowed"
+                    &format!("production must match the model verdict {expected:?}")
                 )
             );
+            if expected.is_ok() {
+                // Stability for wildcard-accepted variants: repeat the
+                // production call and re-apply the same model.
+                let again = validate_origin(&policy, Some(&mutated));
+                assert_eq!(
+                    again,
+                    model_verdict(&mutated),
+                    "{}",
+                    case_msg(
+                        "single-byte-stability",
+                        Some(byte_at),
+                        Some(r as u8),
+                        &mutated,
+                        "second pass differs"
+                    )
+                );
+            }
         }
     }
 }
