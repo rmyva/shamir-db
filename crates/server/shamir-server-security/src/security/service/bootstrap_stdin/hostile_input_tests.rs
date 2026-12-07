@@ -22,8 +22,8 @@
 
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -342,9 +342,9 @@ fn mid_read_io_failure() {
 #[test]
 fn size_limit_boundaries() {
     for size in [1usize, 2, 4094, 4095, 4096, 4097, 5000, 8192] {
-        for (suffix_name, suffix) in [("\n", 1usize), ("\r\n", 2usize), ("", 0usize)] {
+        for (suffix_name, suffix) in [("\n", &b"\n"[..]), ("\r\n", &b"\r\n"[..]), ("", &b""[..])] {
             let mut input = vec![b'x'; size];
-            input.extend_from_slice(suffix.as_bytes());
+            input.extend_from_slice(suffix);
             let name = format!("limit-{size}-term-{suffix_name}");
             assert_case(&name, input);
         }
@@ -469,7 +469,7 @@ fn oversized_refusal_then_next_line_is_tail() {
 fn refusal_error_redacts_marker() {
     const MARKER: &[u8] = b"MARKERxyz";
     let mut input = MARKER.to_vec();
-    input.extend(std::iter::repeat(b'a').take(MAX_PASSWORD_BYTES + 1));
+    input.extend(std::iter::repeat_n(b'a', MAX_PASSWORD_BYTES + 1));
     input.push(b'\n');
     let name = "refusal-redacts-marker";
     let error = with_watchdog(name, &input, {
@@ -535,7 +535,8 @@ fn assert_replacement(
     assert_case_meta(name, input.clone(), Some((offset, byte)));
     if let (Some(expected), Some(seed)) = (oracle(&input), seed_decoded) {
         assert_ne!(
-            expected, seed,
+            expected,
+            seed,
             "case {name}: offset={offset} byte={byte:02x} accepted but decoded value \
              equals the unmutated seed; input hex {}",
             hex(&input)
@@ -633,7 +634,11 @@ fn utf8_size_cap_boundaries() {
     // must be refused by size despite being valid UTF-8.
     let mut cross = vec![b'a'; cap - 1];
     cross.extend_from_slice("\u{00e9}".as_bytes());
-    assert_eq!(cross.len(), cap + 1, "case utf8-cap-cross: bad fixture length");
+    assert_eq!(
+        cross.len(),
+        cap + 1,
+        "case utf8-cap-cross: bad fixture length"
+    );
     cross.push(b'\n');
     assert_case("utf8-cap-crossing-multibyte", cross);
 }
