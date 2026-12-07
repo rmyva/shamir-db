@@ -65,7 +65,7 @@ impl IndexBackend for HostileSeedBackend {
     }
 }
 
-fn seed_persisted() -> PersistedIndexes {
+fn seed_persisted_with_state(state: crate::IndexState) -> PersistedIndexes {
     let mut descriptor = IndexDescriptor::new(
         71,
         "hostile_seed_idx",
@@ -84,11 +84,15 @@ fn seed_persisted() -> PersistedIndexes {
     // Options bytes come from the crate's own options writer through the
     // production registry save path (`persist_bytes` below) — left empty
     // here on purpose; the save path fills them.
-    descriptor.state = crate::IndexState::Ready;
+    descriptor.state = state;
     PersistedIndexes {
         next_id: 72,
         descriptors: vec![descriptor],
     }
+}
+
+fn seed_persisted() -> PersistedIndexes {
+    seed_persisted_with_state(crate::IndexState::Ready)
 }
 
 fn seed_persisted_v2() -> PersistedIndexes {
@@ -206,6 +210,45 @@ fn assert_layout(bytes: &[u8]) {
     let (next_id_offset, count_offset, name_offset) = parse_layout(bytes);
     assert!(next_id_offset < count_offset);
     assert!(count_offset < name_offset);
+}
+
+/// Fieldwise parse of ACTUAL writer-produced v1 bytes: walks the bincode
+/// envelope layout (magic, version, written_at_nanos, next_id, descriptor
+/// count) and then EVERY descriptor's full field sequence (id / name /
+/// name_interned / paths / kind / created_at_nanos / options / state).
+/// Returns the descriptor count read from the header and the start offset
+/// of the per-descriptor `state` field (the pre-state legacy shape ends
+/// exactly at each such offset). No hardcoded offsets or lengths.
+fn parse_state_field_offsets(bytes: &[u8]) -> (u64, Vec<usize>) {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let magic: [u8; 4] = bincode::deserialize_from(&mut cursor).unwrap();
+    assert_eq!(magic, ENVELOPE_MAGIC);
+    let version: u16 = bincode::deserialize_from(&mut cursor).unwrap();
+    assert_eq!(
+        version, 1,
+        "legacy state offsets only defined for v1 writer bytes"
+    );
+    let _: u64 = bincode::deserialize_from(&mut cursor).unwrap(); // written_at_nanos
+    let _: u32 = bincode::deserialize_from(&mut cursor).unwrap(); // next_id
+    let count: u64 = bincode::deserialize_from(&mut cursor).unwrap();
+    let mut state_offsets = Vec::new();
+    for _ in 0..count {
+        let _: u32 = bincode::deserialize_from(&mut cursor).unwrap(); // id
+        let _: String = bincode::deserialize_from(&mut cursor).unwrap(); // name
+        let _: u64 = bincode::deserialize_from(&mut cursor).unwrap(); // name_interned
+        let _: SmallVec<[Vec<u64>; 2]> = bincode::deserialize_from(&mut cursor).unwrap(); // paths
+        let _: IndexKind = bincode::deserialize_from(&mut cursor).unwrap(); // kind
+        let _: u64 = bincode::deserialize_from(&mut cursor).unwrap(); // created_at_nanos
+        let _: Vec<u8> = bincode::deserialize_from(&mut cursor).unwrap(); // options
+        state_offsets.push(cursor.position() as usize); // state field starts here
+        let _: crate::IndexState = bincode::deserialize_from(&mut cursor).unwrap();
+    }
+    assert_eq!(
+        state_offsets.len(),
+        count as usize,
+        "parsed state offsets must match header count"
+    );
+    (count, state_offsets)
 }
 
 fn run_decode(bytes: Vec<u8>) -> Result<(u16, PersistedIndexes), DbError> {
@@ -454,6 +497,86 @@ fn persisted_envelope_trailing_bytes_red_oracle() {
     );
 }
 
+/// RED ORACLE (suspected production defect, kept red on purpose)
+/// A v1 writer seed truncated at a parsed state-field start + 1 keeps the
+/// pre-`state` legacy payload PLUS the first stray state byte. The
+/// decoder's fallback (persistence.rs:195-220) must refuse this — the
+/// stray byte is not a legacy shape — but bincode's trailing-byte
+/// leniency (plain `deserialize`, meta_envelope.rs:94-95,113-115) lets
+/// the fallback accept it today, so this stays red until the decoder
+/// rejects trailing bytes.
+#[test]
+fn pre_state_stray_first_state_byte_red_oracle() {
+    let bytes = persist_bytes(seed_persisted());
+    let (_, state_offsets) = parse_state_field_offsets(&bytes);
+    let state_start = state_offsets[0];
+    let truncated = bytes[..state_start + 1].to_vec();
+    let outcome = assert_case(
+        "pre-state-stray-byte",
+        Some((state_start, None)),
+        &truncated,
+        || run_decode(truncated.clone()),
+    );
+    assert!(
+        outcome.refused_as(&[DbErrorKind::Internal]),
+        "pre-state-stray-byte: v1 seed truncated at parsed state start +1 (first stray state byte) must be a typed Internal refusal; prefix_len={} hex={} full_len={} details: {}",
+        truncated.len(),
+        crate::tests::hostile_input::case::hex_prefix(&truncated),
+        bytes.len(),
+        outcome.diagnostic(&format!("{outcome:?}"))
+    );
+}
+
+/// RED ORACLE (suspected production defect, kept red on purpose)
+/// Lifecycle-state loss: a v1 writer seed whose descriptor state is
+/// `Building` or `Failed` (model/runtime/state.rs:54-73) is truncated at
+/// its fieldwise-parsed `state` field start. The natural contract: the
+/// decode either refuses, or the accepted descriptor's state equals the
+/// original. Production's legacy fallback (persistence.rs:262-282) lifts
+/// every unfinished state to `Ready` today, silently converting a
+/// not-yet-served `Building`/`Failed` backend into a served `Ready` one,
+/// so the assertion stays red until that lift is fixed. The Ready seed
+/// (model/runtime/state.rs:49-53) is included as the control that must
+/// never mismatch. This is distinct from the green
+/// `pre_state_legacy_fallback_is_accepted_and_lifted` fixture proof,
+/// which covers only the pre-`state` shape, not truncation of a
+/// state-carrying writer blob.
+#[test]
+fn lifecycle_state_loss_on_state_truncation_red_oracle() {
+    let mut mismatches: Vec<String> = Vec::new();
+    for state in [
+        crate::IndexState::Ready,
+        crate::IndexState::Building,
+        crate::IndexState::Failed,
+    ] {
+        let seeded = seed_persisted_with_state(state);
+        let bytes = persist_bytes(seeded);
+        let (_, state_offsets) = parse_state_field_offsets(&bytes);
+        assert_eq!(state_offsets.len(), 1);
+        let state_start = state_offsets[0];
+        let truncated = bytes[..state_start].to_vec();
+        match run_decode(truncated.clone()) {
+            Err(_) => {}
+            Ok((_, decoded)) => {
+                assert_eq!(decoded.descriptors.len(), 1);
+                let decoded_state = decoded.descriptors[0].state;
+                if decoded_state != state {
+                    mismatches.push(format!(
+                        "state={state:?} decoded_state={decoded_state:?} truncated_len={} truncated_hex={} full_len={}",
+                        truncated.len(),
+                        crate::tests::hostile_input::case::hex_prefix(&truncated),
+                        bytes.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "lifecycle-state-loss red oracle: truncation at the state-field start must refuse or preserve the original state; observed mismatches: {mismatches:?}"
+    );
+}
+
 #[test]
 fn mutation_matrix_replacements_and_prefixes() {
     let seeded = seed_persisted();
@@ -585,7 +708,104 @@ fn mutation_matrix_replacements_and_prefixes() {
                 ),
             }
         });
+        // Prefix classes derived from the ACTUAL bytes: for v1, each
+        // per-descriptor `state` field start offset `s` through `s + 3`
+        // inclusive (bounded by the real serialized blob) is a prefix whose
+        // trailing 1..3 stray state bytes bincode's trailing-byte leniency
+        // lets the legacy pre-`state` fallback accept (meta_envelope.rs:94-95,113-115
+        // plain `deserialize` allows trailing bytes; persistence.rs:195-220
+        // fallback decodes the prefix as `PersistedIndexesNoState`). Those
+        // windows are the expected legacy-fallback acceptance class; every
+        // other prefix — including all v2 prefixes — must refuse typed.
+        let (descriptor_count, state_offsets) = if seed_name == "v1" {
+            let (count, offsets) = parse_state_field_offsets(seed_bytes);
+            (Some(count), Some(offsets))
+        } else {
+            (None, None)
+        };
+        let legacy_accept_windows: Vec<usize> = match &state_offsets {
+            Some(offsets) => offsets
+                .iter()
+                .flat_map(|&s| {
+                    (s..=s + 3)
+                        .take_while(|&kept| kept <= seed_bytes.len())
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         for_each_prefix(seed_bytes, |kept, mutated| {
+            if legacy_accept_windows.contains(&kept) {
+                let name = format!("v1-legacy-fallback-prefix@{kept}");
+                let outcome = assert_case(&name, Some((kept, None)), &mutated, || {
+                    run_decode(mutated.clone())
+                });
+                assert!(
+                    outcome.accepted(),
+                    "{name}: v1 prefix within the state-start..=+3 legacy-fallback window (bincode trailing-byte leniency) is the expected acceptance class and must decode; prefix_len={kept} full_len={} hex={} details: {}",
+                    seed_bytes.len(),
+                    crate::tests::hostile_input::case::hex_prefix(&mutated),
+                    outcome.diagnostic(&format!("{outcome:?}"))
+                );
+                let (version, decoded) = run_decode(mutated.clone()).unwrap();
+                assert_eq!(version, 1, "{name}: legacy fallback decodes as v1");
+                // Lift invariant: the legacy shape cannot drop descriptors —
+                // the header count is read from the prefix itself, and each
+                // state-start..=+3 window still contains the full count, so
+                // the exact complete-descriptor count from the header must
+                // survive; every decoded field matches the v1 original
+                // (whose state was Ready, so the lift loses nothing).
+                let expected_count = descriptor_count.unwrap() as usize;
+                assert!(
+                    decoded.descriptors.len() >= expected_count,
+                    "{name}: legacy decode has fewer descriptors ({}) than the header complete-descriptor count ({expected_count}); prefix_len={kept} hex={}",
+                    decoded.descriptors.len(),
+                    crate::tests::hostile_input::case::hex_prefix(&mutated)
+                );
+                assert_eq!(
+                    decoded.descriptors.len(),
+                    expected_count,
+                    "{name}: descriptor count differs from the header complete-descriptor count; prefix_len={kept} hex={}",
+                    crate::tests::hostile_input::case::hex_prefix(&mutated)
+                );
+                let descriptor = &decoded.descriptors[0];
+                let expected = &original.descriptors[0];
+                assert_eq!(descriptor.id, expected.id, "{name}: id differs");
+                assert_eq!(descriptor.name, expected.name, "{name}: name differs");
+                assert_eq!(
+                    descriptor.name_interned, expected.name_interned,
+                    "{name}: name_interned differs"
+                );
+                assert_eq!(descriptor.paths, expected.paths, "{name}: paths differ");
+                assert_eq!(
+                    format!("{:?}", descriptor.kind),
+                    format!("{:?}", expected.kind),
+                    "{name}: kind differs"
+                );
+                assert_eq!(
+                    descriptor.created_at_nanos, expected.created_at_nanos,
+                    "{name}: created_at_nanos differs"
+                );
+                assert_eq!(
+                    descriptor.options, expected.options,
+                    "{name}: options differ"
+                );
+                assert_eq!(
+                    descriptor.state, expected.state,
+                    "{name}: lifted state must match the Ready seed state"
+                );
+                assert_eq!(decoded.next_id, original.next_id, "{name}: next_id differs");
+                // Canonical stability: re-encode and decode again, values stable.
+                let re_encoded = canonical_bytes(version, &decoded);
+                let (_, decoded_again) = run_decode(re_encoded.clone()).unwrap();
+                assert_eq!(
+                    canonical_bytes(version, &decoded_again),
+                    canonical_bytes(version, &decoded),
+                    "{name}: canonical re-encode/decode is not value-stable"
+                );
+                assert_accepted(&name, version, decoded, canonical);
+                return;
+            }
             let name = label(seed_name, kept, None);
             let outcome = assert_case(&name, Some((kept, None)), &mutated, || {
                 run_decode(mutated.clone())

@@ -143,7 +143,7 @@ fn accepted_legacy_unversioned_drop_fixture() {
 }
 
 #[test]
-fn mutation_matrix_replacements_prefixes_and_trailing_red_oracle() {
+fn mutation_matrix_replacements_and_prefixes() {
     let store = new_store();
     for (is_drop, seed) in [
         (true, seed_drop(&new_store())),
@@ -254,18 +254,22 @@ fn mutation_matrix_replacements_prefixes_and_trailing_red_oracle() {
             }
         });
     }
-    let seed = seed_rename(&new_store());
+}
+
+/// RED ORACLE (suspected production defect, kept red on purpose):
+/// `load_renaming_index2` (crates/index/shamir-index-core/src/model/meta/persistence.rs:752) decodes with plain `bincode::deserialize`,
+/// which ALLOWS trailing bytes, so a RENAME tombstone with a trailing
+/// byte decodes successfully today and this refusal assertion stays
+/// red until production switches to a reject-trailing decoder (the
+/// DROP lane already uses `strict_decode_dropping_entries`).
+#[test]
+fn rename_tombstone_trailing_bytes_red_oracle() {
+    let store = new_store();
+    let seed = seed_rename(&store);
     let mut trailing = seed.clone();
     trailing.push(0xff);
     write_store(&store, rename_key(), &trailing);
     let result = assert_case("rename-trailing", None, &trailing, || load_rename(&store));
-    // RED ORACLE (suspected production defect, kept red on purpose)
-    // file: crates/index/shamir-index-core/src/model/meta/persistence.rs:752
-    // — `load_renaming_index2` decodes with plain `bincode::deserialize`,
-    // which ALLOWS trailing bytes, so a RENAME tombstone with a trailing
-    // byte decodes successfully today and this refusal assertion stays
-    // red until production switches to a reject-trailing decoder (the
-    // DROP lane already uses `strict_decode_dropping_entries`).
     assert!(
         result.refused_as(&[DbErrorKind::Codec]),
         "rename trailing bytes must refuse: {}",
