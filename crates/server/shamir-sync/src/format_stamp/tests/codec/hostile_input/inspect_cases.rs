@@ -86,15 +86,13 @@ fn hostile_inspect_junk_file_refusal_writes_nothing() {
     before.assert_unchanged(dir.path());
 }
 
-/// FINDING (reported, asserted here at a bounded size): io/inspect.rs:40-41
-/// `read_to_end`s the whole file BEFORE the capped decoder runs, so the
-/// MAX_BODY_LEN cap (codec/header.rs:18) bounds the decoder but not the
-/// read; a huge format.stamp is fully buffered first. The allocation probe
-/// (test-only helpers in hostile_input::watch) proves it: the bytes
-/// allocated around the synchronous `inspect` call are at least the file
-/// size, even though the final classification is only BadMagic.
+/// `inspect` bounds its read: a file far above the layout-1 frame cap is
+/// never buffered whole (io/inspect.rs reads at most one frame plus one
+/// byte). The allocation probe (test-only helpers in hostile_input::watch)
+/// proves the bytes allocated around the synchronous `inspect` call stay
+/// below the file size, and the classification is only BadMagic.
 #[test]
-fn hostile_inspect_reads_whole_file_far_above_the_cap() {
+fn hostile_inspect_bounds_the_read_far_above_the_cap() {
     let dir = temp_dir();
     let size = MAX_BODY_LEN * 4 + 100;
     let junk = vec![0xffu8; size];
@@ -116,9 +114,9 @@ fn hostile_inspect_reads_whole_file_far_above_the_cap() {
             "case {case_label}: oversized all-ff stamp must be BadMagic"
         );
         assert!(
-            used >= u64::try_from(size).expect("file size fits u64"),
-            "case {case_label}: inspect allocated only {used} bytes; io/inspect.rs:40-41 \
-             reads the whole file before decode, so at least {size} must be buffered"
+            used < u64::try_from(size).expect("file size fits u64"),
+            "case {case_label}: inspect allocated {used} bytes for a file of {size}; \
+             the read must be bounded below the file size"
         );
     });
     before.assert_unchanged(dir.path());
