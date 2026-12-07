@@ -16,6 +16,9 @@ use crate::error::{ClientError, CloseCause};
 
 use super::lifecycle::{Lifecycle, LifecycleHooks, ShutdownGuard};
 
+#[cfg(test)]
+mod hostile_tests;
+
 /// Result of a demux decode: either a response payload or a transport-level
 /// error string, both tagged with the correlation id.
 enum DemuxResult {
