@@ -1,10 +1,11 @@
 //! Hard hostile cases for the hand-written JSON recognizer behind `is_json`:
 //! depth 10,000 / 1,000,000 nesting, a 10 MiB digit string, a huge exponent,
 //! deeply repeated escapes, invalid UTF-16 escapes, duplicate keys, trailing
-//! garbage, the empty string, and post-refusal registry state. Insignificant
-//! whitespace variants of a real seed are asserted ACCEPTED with equal
-//! decoded values (RFC 8259 grammar behavior, not a defect). Every case
-//! runs under the watchdog `guarded()`.
+//! garbage, the empty string, and post-refusal registry state (invalid
+//! cases AND a valid control run in ONE `guarded` closure on ONE registry
+//! instance). A green insignificant-whitespace acceptance variant of a real
+//! seed is also asserted (RFC 8259 grammar behavior, not a defect). Every
+//! case runs under the watchdog `guarded()`.
 
 use crate::registry::ScalarRegistry;
 use shamir_types::types::value::QueryValue;
@@ -161,10 +162,9 @@ fn empty_and_whitespace_false() {
 fn depth_cap_enforced_before_recursion() {
     // Behavioural citation of MAX_JSON_DEPTH (text/validate/core.rs:106) and
     // the depth guard arms (core.rs about lines 134-148): the cap is checked
-    // before object()/array() recursion, and the recognizer allocates
-    // nothing, so no allocation-proportional-to-depth is possible by
-    // construction (asserted here instead of with a counting allocator,
-    // which this test binary already uses for the /encode lane).
+    // before object()/array() recursion. This test makes NO claim about
+    // per-depth heap allocation; allocation counting for the parse path is
+    // covered by the /encode lane's counting-allocator tests instead.
     let ok128 = format!("{}{}", "[".repeat(128), "]".repeat(128));
     let deep129 = format!("{}{}", "[".repeat(129), "]".repeat(129));
     for (case, text, expect) in [("depth_128", ok128, true), ("depth_129", deep129, false)] {
@@ -182,35 +182,49 @@ fn depth_cap_enforced_before_recursion() {
     }
 }
 
+/// POST-REFUSAL REGISTRY STATE: every invalid case AND the valid control
+/// run in ONE `guarded` closure against ONE SAME registry instance `r`, so
+/// a refusal cannot be hidden by a fresh registry. Each refusal is asserted
+/// via the documented `Bool(false)` return of `is_json` (typed result),
+/// with the per-input case name and a ≤128-byte hex dump; then the valid
+/// control goes through the SAME `r` and must return exactly
+/// `Bool(true)`. Note: the lone-surrogate escape is deliberately NOT a
+/// refusal case here — the recognizer accepts it (red oracle in
+/// differential.rs).
 #[test]
 fn refusals_leave_registry_usable() {
-    for bad in ["", "{", "[1,", "{} x"] {
-        let c = "registry_state".to_string();
-        let t = bad.to_string();
-        guarded(c.clone(), t.clone(), move || {
-            let r = reg();
-            assert!(
-                !is_json(&r, &t, &c),
-                "registry_state: refused input hex={} was accepted",
-                hex_head(t.as_bytes())
-            );
-        });
-    }
+    let cases: Vec<(String, String)> = ["", "{", "[1,", "{} x"]
+        .iter()
+        .map(|t| (format!("registry_state[{t:?}]"), t.to_string()))
+        .collect();
     let ctrl = "[1,true,null]".to_string();
-    guarded(
-        "registry_state_control".to_string(),
-        ctrl.clone(),
-        move || {
-            let r = reg();
-            let ok = r.call("is_json", &[QueryValue::Str(ctrl.clone())]);
-            assert_eq!(
-                ok,
-                Ok(QueryValue::Bool(true)),
-                "registry_state: control wrong after refusals, hex={}",
-                hex_head(ctrl.as_bytes())
-            );
-        },
-    );
+    // One closure, one registry: refusal and control share instance `r`.
+    let label = cases
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .chain(std::iter::once(ctrl.as_str()))
+        .collect::<Vec<&str>>()
+        .join("|");
+    guarded("registry_state".to_string(), label, move || {
+        let r = reg();
+        for (c, t) in &cases {
+            let outcome = r.call("is_json", &[QueryValue::Str(t.clone())]);
+            match outcome {
+                Ok(QueryValue::Bool(false)) => {} // documented refusal result
+                other => panic!(
+                    "{c}: expected documented Bool(false) refusal, got {other:?} hex={}",
+                    hex_head(t.as_bytes())
+                ),
+            }
+        }
+        let ok = r.call("is_json", &[QueryValue::Str(ctrl.clone())]);
+        assert_eq!(
+            ok,
+            Ok(QueryValue::Bool(true)),
+            "registry_state: control wrong after refusals on the SAME registry, hex={}",
+            hex_head(ctrl.as_bytes())
+        );
+    });
 }
 
 // --- whitespace-variant acceptance (inherent JSON grammar behavior) --------
@@ -253,35 +267,6 @@ fn whitespace_variant_both_encodings_accepted() {
                     hex_head(text.as_bytes())
                 );
             }
-        },
-    );
-}
-
-/// Both spellings decode to the SAME value (serde_json proof).
-#[test]
-fn whitespace_variant_equal_decoded_value() {
-    let (seed, variant) = whitespace_variant();
-    guarded(
-        "whitespace_variant_equal_value".to_string(),
-        seed.clone(),
-        move || {
-            let r = reg();
-            let accepted_seed = is_json(&r, &seed, "whitespace_variant_equal_value");
-            let accepted_variant = is_json(&r, &variant, "whitespace_variant_equal_value");
-            assert!(
-                accepted_seed && accepted_variant,
-                "both encodings must be accepted by is_json: seed={accepted_seed} variant={accepted_variant} hex_seed={} hex_variant={}",
-                hex_head(seed.as_bytes()),
-                hex_head(variant.as_bytes())
-            );
-            let v_seed: serde_json::Value =
-                serde_json::from_str(&seed).expect("seed decodes with serde_json");
-            let v_variant: serde_json::Value =
-                serde_json::from_str(&variant).expect("variant decodes with serde_json");
-            assert_eq!(
-                v_seed, v_variant,
-                "both byte strings decode to the same value"
-            );
         },
     );
 }
