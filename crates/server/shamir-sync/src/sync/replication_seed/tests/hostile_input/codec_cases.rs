@@ -117,6 +117,10 @@ fn deterministic_prng_mutations_all_asserted() {
                 }
             }
         }
+        // A case where no byte changed is the seed itself: nothing to assert.
+        if mutated_positions.is_empty() {
+            continue;
+        }
         let case = format!("prng-mutation-{case}-mutated-{}", mutated_positions.len());
         let owned = input.clone();
         let result = guarded(case.clone(), &input, move || decode::<Vec<String>>(&owned));
