@@ -271,7 +271,10 @@ where
         let msg = match stream.next().await {
             Some(Ok(m)) => m,
             Some(Err(e)) => return Err(e.into()),
-            None => return Err(WsFrameError::PeerClose),
+            None => {
+                buf.clear();
+                return Err(WsFrameError::PeerClose);
+            }
         };
         match msg {
             Message::Binary(bytes) => {
@@ -311,7 +314,12 @@ where
                 }
                 return Ok(());
             }
-            Message::Close(_) => return Err(WsFrameError::PeerClose),
+            Message::Close(_) => {
+                // The caller's buffer still holds the previous payload; a
+                // closed peer leaves nothing retained.
+                buf.clear();
+                return Err(WsFrameError::PeerClose);
+            }
             // Ping/Pong handled by tungstenite automatically; loop and
             // wait for next "real" message.
             Message::Ping(p) => {
