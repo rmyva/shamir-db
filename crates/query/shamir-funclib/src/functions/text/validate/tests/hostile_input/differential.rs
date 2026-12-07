@@ -351,7 +351,7 @@ fn classify_covered_divergence(text: &str) -> Option<CoveredDivergence> {
 
 /// Classifier control: number-overflow class and its near misses. The
 /// positives are the exact red-oracle input shapes; each near miss (finite
-/// f64::MAX-like boundary `2.7976931348623157e+308`, other finite numbers,
+/// f64::MAX-like boundary `1.7976931348623157e+308`, other finite numbers,
 /// the number inside a quoted string, a leading-zero-shape lexeme, trailing
 /// garbage after the lexeme, and a truncated document `[1e999999` with an
 /// unterminated container) must NOT classify as NumberOutOfRange.
@@ -372,7 +372,7 @@ fn classifier_number_overflow_class_and_near_misses() {
         );
     }
     let near_misses = [
-        "2.7976931348623157e+308", // finite f64::MAX: parses to a finite value
+        "1.7976931348623157e+308", // finite f64::MAX: parses to a finite value
         "1e308",                   // finite
         "-1e308",                  // finite
         "\"1e999999\"",            // inside a quoted string: not a number token
