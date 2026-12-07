@@ -542,6 +542,26 @@ async fn every_prefix_and_replacement_is_typed_with_diagnostics() {
     // encoding when the declared length is < 126 (80 bytes here), so it is
     // tested separately as a refusal below, never as an accepted producer.
     let seed = masked_frame(2, true, 0, &token_payload(&token));
+    // Token-value byte range inside the FRAME, derived by parsing the
+    // producer's MessagePack headers (never hand-computed): frame header
+    // (2) + mask (4), then map header + fixstr key (prefix), then the
+    // value str header width parsed from the actual marker.
+    let payload = token_payload(&token);
+    let (prefix, marker, declared) = parse_producer_headers(&payload);
+    assert_eq!(
+        declared,
+        token.len(),
+        "producer value length must be the token"
+    );
+    // Value str header = the marker byte plus its big-endian length field.
+    let value_header_width = match marker {
+        0xd9 => 2,
+        0xda => 3,
+        _ => 5,
+    };
+    let value_start = 6 + prefix.len() + value_header_width;
+    let value_end = value_start + declared;
+    assert_eq!(value_end, seed.len(), "value must end at frame end");
     {
         // Early EOF: every prefix is refused or yields the full token.
         for end in 0..seed.len() {
@@ -566,7 +586,12 @@ async fn every_prefix_and_replacement_is_typed_with_diagnostics() {
             }
         }
         // Single-byte replacements across ALL parser shapes (header, length,
-        // mask, payload) with case/offset/byte diagnostics.
+        // mask, payload) with case/offset/byte diagnostics. Replacements
+        // OUTSIDE the parsed token-value byte range must be refused.
+        // Replacements INSIDE the value range are accepted only when the
+        // decoded token differs from the seed token at exactly the
+        // corresponding character and matches every other byte (or when the
+        // parser returns a typed Err).
         for offset in 0..seed.len() {
             for replacement in [0x00, 0x7f, 0x80, 0xff] {
                 if seed[offset] == replacement {
@@ -577,19 +602,48 @@ async fn every_prefix_and_replacement_is_typed_with_diagnostics() {
                 let result = outcome(bytes.clone(), "replacement").await;
                 match result {
                     Err(()) => {}
-                    // Mutated input accepted ONLY if it decodes to the seed
-                    // token; compared as a boolean so the real token never
-                    // appears in failure output.
                     Ok(value) => {
-                        let matched = value == token;
+                        let diagnostic = diagnostic(
+                            "replacement accepted",
+                            Some((offset, replacement)),
+                            &bytes[..6],
+                        );
+                        if offset < value_start || offset >= value_end {
+                            panic!(
+                                "replacement outside the token-value byte range \
+                                 [value_start..value_end) must be refused: {diagnostic}"
+                            );
+                        }
+                        // Inside the value: frame payloads are masked, so
+                        // changing the raw frame byte flips the decoded byte
+                        // by XOR with the mask byte of its PAYLOAD position.
+                        // The 4-byte mask key sits right after the 2-byte
+                        // frame header (masked_frame); payload starts at 6.
+                        let mask = &seed[2..6];
+                        let index = offset - value_start;
+                        let payload_index = offset - 6;
+                        // Decoded-byte oracle: undo the WS mask on the raw
+                        // frame byte; it must equal the seed token byte at
+                        // this index (boolean form keeps the token out of
+                        // failure output).
+                        let seed_decoded = seed[offset] ^ mask[payload_index % 4];
+                        let seed_bytes = token.as_bytes();
+                        let seed_byte_matches = seed_decoded == seed_bytes[index];
                         assert!(
-                            matched,
-                            "{}",
-                            diagnostic(
-                                "replacement accepted",
-                                Some((offset, replacement)),
-                                &bytes[..6]
-                            )
+                            seed_byte_matches,
+                            "unmasked frame byte must decode to the seed token byte: {diagnostic}"
+                        );
+                        // Changing the raw frame byte flips the decoded byte
+                        // by XOR with the same mask byte.
+                        let expected_decoded = replacement ^ mask[payload_index % 4];
+                        let differing = value.len() == seed_bytes.len()
+                            && value.as_bytes()[..index] == seed_bytes[..index]
+                            && value.as_bytes()[index + 1..] == seed_bytes[index + 1..]
+                            && value.as_bytes()[index] == expected_decoded;
+                        assert!(
+                            differing,
+                            "accepted in-value replacement must differ from the seed token \
+                             at exactly the replaced byte: {diagnostic}"
                         );
                     }
                 }

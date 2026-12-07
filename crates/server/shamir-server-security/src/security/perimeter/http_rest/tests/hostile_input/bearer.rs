@@ -196,8 +196,32 @@ fn diagnostic(name: &str, value: &[u8]) -> String {
     )
 }
 
+/// Asserts the case never extracts. Values the HTTP-stack constructor
+/// (`HeaderValue::from_bytes`, `http/src/header/value.rs::is_valid`) reject —
+/// CR, LF, and other control bytes — can never reach the extractor through
+/// the real input shape (`shamir-transport-http/src/server/service.rs:420-424`),
+/// so the typed `InvalidHeaderValue` error IS the refusal; the assertion
+/// records it as a typed pre-gate refusal instead of panicking. Values the
+/// constructor accepts are still run through the real extractor path, so a
+/// genuine bearer-extractor failure is never masked.
 fn assert_no_extraction(name: &'static str, value: &[u8]) {
-    let (extracted, diagnostic) = shaped(name, value, |header| outcome(name, header));
+    let header = match HeaderValue::from_bytes(value) {
+        Ok(header) => header,
+        Err(error) => {
+            assert!(
+                matches!(error, InvalidHeaderValue { .. }),
+                "{name}: unexpected constructor error type ({error})"
+            );
+            // Typed pre-gate refusal: the HTTP stack rejects the value before
+            // `bearer` can ever observe it. Case stays covered; nothing else
+            // to assert.
+            return;
+        }
+    };
+    let (extracted, diagnostic) = (
+        outcome(name, OwnedHeader::Single(header.as_bytes().to_vec())),
+        diagnostic(name, value),
+    );
     assert!(extracted.is_none(), "{diagnostic}: extraction must fail");
 }
 
@@ -273,25 +297,36 @@ fn hostile_header_shapes_never_extract() {
     assert_no_extraction("basic scheme", b"Basic dXNlcjpwYXNz");
     assert_no_extraction("no scheme", b"token-value");
     assert_no_extraction("colon scheme", b"Bearer:token-value");
+}
 
-    // RED ORACLES (intentionally failing): the brief promises no successful
-    // slice contains whitespace, but `bearer` (http_rest/gate.rs:115-126)
-    // returns the full suffix after checking only the FIRST value byte, so
-    // interior whitespace after a non-whitespace token prefix is currently
-    // ACCEPTED. Suspected production defect at gate.rs:116-126; production is
-    // NOT changed here. Diagnostics are redacted (no token bytes; these are
-    // fabricated non-secret values anyway).
-    for (name, value) in [
-        ("interior space", &b"Bearer tok en"[..]),
-        ("interior tab", &b"Bearer tok\ten"[..]),
-    ] {
-        let (extracted, diagnostic) = shaped(name, value, |header| outcome(name, header));
-        assert!(
-            extracted.is_none(),
-            "RED oracle: {name} must not extract ({diagnostic}; \
-             bearer at gate.rs:115-126 returns the full suffix)"
-        );
-    }
+/// Shared body of the interior-whitespace oracles: the extractor must refuse
+/// a value that carries whitespace after a non-whitespace token prefix.
+/// Diagnostics are redacted (fabricated non-secret values).
+fn assert_interior_whitespace_refused(name: &'static str, value: &[u8]) {
+    let (extracted, diagnostic) = shaped(name, value, |header| outcome(name, header));
+    assert!(
+        extracted.is_none(),
+        "RED oracle: {name} must not extract ({diagnostic}; \
+         bearer at gate.rs:115-126 returns the full suffix)"
+    );
+}
+
+/// RED ORACLE (suspected production defect, kept red on purpose): `bearer`
+/// (http_rest/gate.rs:115-126) checks only the FIRST value byte, so an
+/// interior space after a non-whitespace prefix is accepted although no
+/// successful slice may contain whitespace. Production is NOT changed here.
+#[test]
+fn interior_space_in_the_value_is_not_extracted() {
+    assert_interior_whitespace_refused("interior space", b"Bearer tok en");
+}
+
+/// RED ORACLE (suspected production defect, kept red on purpose): same
+/// defect as the interior-space case, for a tab (valid in an HTTP header
+/// value, so it reaches the extractor). Separate test so one red case never
+/// hides the other.
+#[test]
+fn interior_tab_in_the_value_is_not_extracted() {
+    assert_interior_whitespace_refused("interior tab", b"Bearer tok\ten");
 }
 
 #[test]

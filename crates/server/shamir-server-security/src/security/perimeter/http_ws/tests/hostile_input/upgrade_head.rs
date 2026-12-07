@@ -345,15 +345,27 @@ fn unknown_and_defensive_header_names_do_not_break_validation() {
         "extra-header accept mismatch: {}",
         diagnostic("extra header", format!("{extra:?}").as_bytes())
     );
-    // An unknown header named like the key but with different casing is a
-    // distinct HeaderName, so it must not satisfy the key requirement.
+    // NOTE: `HeaderName` is case-insensitive (`http/src/header/name.rs`):
+    // `from_bytes(b"Sec-WebSocket-Key")` normalizes to the SAME standard
+    // `sec-websocket-key` name. After removing the lower-case name, inserting
+    // the mixed-case spelling therefore re-creates the REAL key header with
+    // the valid key value, and `validate_head` correctly ACCEPTS it (derived
+    // accept must equal derive_accept_key of THIS set's key value). This is
+    // correct production behavior, not a defect.
     let mut decoy = headers();
     decoy.remove("sec-websocket-key");
     decoy.insert(
         HeaderName::from_bytes(b"Sec-WebSocket-Key").expect("valid name"),
         HeaderValue::from_str(&valid_key()).expect("encoded key"),
     );
-    assert_refused("decoy key name", &decoy, StatusCode::BAD_REQUEST);
+    let decoy_ok = outcome("decoy key name", &decoy)
+        .expect("case-insensitive HeaderName makes the mixed-case spelling the real key");
+    assert_eq!(
+        decoy_ok.accept,
+        expected_accept(&decoy),
+        "decoy key accept mismatch: {}",
+        diagnostic("decoy key name", format!("{decoy:?}").as_bytes())
+    );
 }
 
 #[test]
