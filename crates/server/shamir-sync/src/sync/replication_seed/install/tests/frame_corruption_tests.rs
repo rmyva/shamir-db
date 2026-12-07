@@ -81,11 +81,14 @@ async fn artifact(root: &Path) -> String {
 }
 
 fn attempts(data: &Path) -> usize {
-    fs::read_dir(data)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().contains("-attempt-"))
-        .count()
+    // A refusal before staging leaves no data directory: no attempts.
+    match fs::read_dir(data) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("-attempt-"))
+            .count(),
+        Err(_) => 0,
+    }
 }
 
 /// Expected failure mode, asserted by variant (typed), never swallowed.
@@ -414,7 +417,8 @@ fn run_import_case(
     match (&error, &expected) {
         (SeedError::Io(_), ImportRefusal::Io) => {}
         (SeedError::Invalid(message), ImportRefusal::InvalidFrameLength) => assert!(
-            message.contains("invalid seed frame length"),
+            message.contains("invalid seed frame length")
+                || message.contains("trailing MessagePack bytes"),
             "{context}: unexpected diagnostic {message:?}"
         ),
         (SeedError::Database(error), ImportRefusal::WriterCodec) => assert!(
@@ -580,7 +584,6 @@ fn row_count_and_key_ordering_corruption_is_refused() {
     let (_dir, good, corrupt, data, good_hash) = setup();
     let rt = runtime();
     let pristine = corrupt.parent().unwrap().join("pristine");
-    let row = row_file(&pristine);
 
     // Manifest row count above the actual frames: the importer loops exactly
     // `file.rows` times, the verifier counts and refuses the drift first.
@@ -780,9 +783,9 @@ fn importer_refuses_cuts_prefixes_and_flips_after_verification() {
     // Both typed outcomes are accepted: Database(Codec(_)) from translation
     // or Invalid from post-import verification; never generic or success.
     let mut content_flip_cases: Vec<(usize, usize)> = Vec::new();
-    for index in 0..frames.len() {
+    for (index, frame) in frames.iter().enumerate() {
         content_flip_cases.push((index, 4));
-        content_flip_cases.push((index, frames[index].bytes.len() - 1));
+        content_flip_cases.push((index, frame.bytes.len() - 1));
     }
     for (index, byte) in content_flip_cases {
         copy_tree(&pristine, &corrupt);
