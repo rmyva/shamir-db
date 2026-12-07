@@ -477,6 +477,10 @@ fn request_state_name(state: ActivityRequestState) -> &'static str {
 #[path = "../tests/commands/access/activity_field_tests.rs"]
 mod activity_field_tests;
 
+#[cfg(test)]
+#[path = "../tests/commands/access/activity_hostile_input_tests.rs"]
+mod hostile_input_tests;
+
 /// The fixed lowercase name of one cancellation outcome.
 fn outcome_name(outcome: CancelOutcome) -> &'static str {
     match outcome {

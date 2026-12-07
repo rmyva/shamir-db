@@ -177,3 +177,7 @@ pub(in crate::shell) fn normalized_path(selector: &Selector) -> String {
 #[cfg(test)]
 #[path = "../../tests/commands/selector_tests.rs"]
 mod selector_tests;
+
+#[cfg(test)]
+#[path = "../../tests/commands/selector_hostile_input_tests.rs"]
+mod hostile_input_tests;
