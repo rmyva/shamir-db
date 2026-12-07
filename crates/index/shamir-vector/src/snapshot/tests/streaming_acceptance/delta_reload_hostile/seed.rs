@@ -125,7 +125,8 @@ pub(super) fn delta_offsets(envelope: &[u8], ops: &[DeltaOp]) -> DeltaOffsets {
         .len();
     let seq_len = envelope.len() - payload_len;
     let first_tag = seq_len + 8;
-    let first_vec_len = seq_len + 8 + first_len - 8;
+    // The op ends with its `Vec<f32>`: DIM f32 values preceded by the u64 length.
+    let first_vec_len = seq_len + 8 + first_len - 8 - 4 * DIM;
     let read_u64 = |off: usize| {
         u64::from_le_bytes(envelope[off..off + 8].try_into().expect("in-bounds window"))
     };
