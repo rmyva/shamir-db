@@ -418,3 +418,6 @@ pub(super) fn finish_session(bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<
         Err(_) => Err(ShellError::InvalidSecret),
     }
 }
+
+#[cfg(test)]
+mod hostile_input_tests;
