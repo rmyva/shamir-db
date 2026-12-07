@@ -392,8 +392,8 @@ fn accepted_controls() -> Vec<Case> {
         case(
             "ctl-v6",
             "[2001:db8::9]:443",
-            headers(&[&seed_from_ips(&["2001:db8::5"])]),
-            Want::Exact("[2001:db8::5]:443"),
+            headers(&[&seed_from_ips(&["3fff::5"])]),
+            Want::Exact("[3fff::5]:443"),
         )
         .with_trusted(TRUSTED_V6),
         case(
@@ -427,8 +427,8 @@ fn accepted_controls() -> Vec<Case> {
         case(
             "ctl-v6-socket",
             "[2001:db8::9]:443",
-            headers(&[&seed_from_sockets(&["[2001:db8::5]:443"])]),
-            Want::Exact("[2001:db8::5]:443"),
+            headers(&[&seed_from_sockets(&["[3fff::5]:443"])]),
+            Want::Exact("[3fff::5]:443"),
         )
         .with_trusted(TRUSTED_V6),
         case(
