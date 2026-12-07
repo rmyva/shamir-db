@@ -1,9 +1,10 @@
 //! Shared hostile-case runner: panic isolation (`catch_unwind`), the
 //! 2-second watchdog, allocation caps and case diagnostics.
 
-use std::fmt::Display;
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{Duration, Instant};
+
+use shamir_storage::error::DbError;
 
 use crate::tests::hostile_input::counting_alloc::{tally_of, AllocStats};
 
@@ -25,8 +26,11 @@ pub const DIAG_HEX_MAX: usize = 128;
 pub struct CaseOutcome {
     /// Panic message if the decoder panicked (payload stringified).
     pub panicked: Option<String>,
-    /// Error text if the decoder returned `Err` (already `Display`ed).
+    /// Error text if the decoder returned `Err` (already `Display`ed;
+    /// diagnostics only — assertions MUST use [`CaseOutcome::error_kind`]).
     pub error: Option<String>,
+    /// Structural classification of the returned `DbError` variant.
+    pub error_kind: Option<DbErrorKind>,
     /// Elapsed wall time of the decode call.
     pub elapsed: Duration,
     /// Allocation observation for the window.
@@ -56,6 +60,36 @@ impl CaseOutcome {
             && self.error.is_some()
             && self.elapsed < WATCHDOG
             && self.stats.within_caps()
+    }
+
+    /// True iff the decode completed with a typed `Err` (no panic)
+    /// whose `DbError` variant is one of `kinds`, staying within the
+    /// watchdog and allocation caps.
+    pub fn refused_as(&self, kinds: &[DbErrorKind]) -> bool {
+        self.refused() && self.error_kind.is_some_and(|k| kinds.contains(&k))
+    }
+}
+
+/// Structural classification of the `DbError` every hostile case
+/// closure returns. Assertions match these variants; matching the
+/// `Display` text ("Codec error:" / "Internal error:" prefixes) is
+/// forbidden — the prefixes drift, the variants do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbErrorKind {
+    /// `DbError::Codec(_)` — malformed payload bytes.
+    Codec,
+    /// `DbError::Internal(_)` — envelope/persistence-level refusal.
+    Internal,
+    /// Any other `DbError` variant (storage backend, I/O, ...).
+    Other,
+}
+
+/// Classifies a `DbError` by its variant, never by its `Display` text.
+pub fn db_error_kind(error: &DbError) -> DbErrorKind {
+    match error {
+        DbError::Codec(_) => DbErrorKind::Codec,
+        DbError::Internal(_) => DbErrorKind::Internal,
+        _ => DbErrorKind::Other,
     }
 }
 
@@ -88,23 +122,24 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// `name` identifies the case; `offset`/`byte` describe the mutation
 /// (if any); `input` must be the actual mutated hostile input used for diagnostics.
-pub fn assert_case<T, E: Display>(
+pub fn assert_case<T>(
     name: &str,
     offset: Option<(usize, Option<u8>)>,
     input: &[u8],
-    case: impl FnOnce() -> Result<T, E>,
+    case: impl FnOnce() -> Result<T, DbError>,
 ) -> CaseOutcome {
     let started = Instant::now();
     let (result, stats) = tally_of(|| panic::catch_unwind(AssertUnwindSafe(case)));
     let elapsed = started.elapsed();
-    let (panicked, error) = match &result {
-        Err(payload) => (Some(panic_message(payload.as_ref())), None),
-        Ok(Ok(_)) => (None, None),
-        Ok(Err(e)) => (None, Some(e.to_string())),
+    let (panicked, error, error_kind) = match &result {
+        Err(payload) => (Some(panic_message(payload.as_ref())), None, None),
+        Ok(Ok(_)) => (None, None, None),
+        Ok(Err(e)) => (None, Some(e.to_string()), Some(db_error_kind(e))),
     };
     let outcome = CaseOutcome {
         panicked,
         error,
+        error_kind,
         elapsed,
         stats,
         input_diagnostic: format!(
@@ -138,7 +173,7 @@ pub fn assert_case<T, E: Display>(
     assert!(
         outcome.stats.within_caps(),
         "hostile case '{name}' ({where_at}) exceeded allocation caps \
-         (gross {} bytes, {} calls; caps 1 MiB / 8192); input len {} \
+         (gross {} bytes, {} calls; caps 4 MiB / 8192); input len {} \
          hex[<=128]: {}",
         outcome.stats.gross_bytes,
         outcome.stats.calls,

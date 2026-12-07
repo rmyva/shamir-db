@@ -5,11 +5,22 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-/// Cap on bytes allocated or freed during one armed case window. A tiny
-/// persisted-metadata decode legitimately allocates a few KiB; 1 MiB
-/// leaves two orders of magnitude of headroom while still catching a
-/// hostile preallocation bomb (e.g. a decoded-length `with_capacity`).
-pub const CASE_ALLOC_CAP_BYTES: u64 = 1 << 20;
+/// Cap on bytes allocated or freed during one armed case window.
+///
+/// Established against the pinned dependency source, VERIFIED: the repo-root
+/// `Cargo.lock` pins serde and serde_core at 1.0.229 (registry source), and
+/// `serde_core-1.0.229/src/private/size_hint.rs:13` declares
+/// `const MAX_PREALLOC_BYTES: usize = 1024 * 1024` (used by fn `cautious`
+/// on the same line-region, line 20 divides it by the element size). A
+/// hostile declared count therefore reserves at most 1 MiB up front; CI
+/// observed 1,048,753 gross bytes for a DROP replacement (the 1 MiB reserve
+/// plus small bookkeeping allocations). Reallocation growth is counted
+/// CUMULATIVELY here (`GlobalAlloc::realloc` is the default alloc + copy +
+/// dealloc, and both the fresh allocation and the freed old block are
+/// tallied), so a full 1 MiB -> 2 MiB growth chain reports 3 MiB gross and
+/// 3 MiB freed. 4 MiB covers that worst chain with headroom while remaining
+/// far below any actual declared huge-count allocation.
+pub const CASE_ALLOC_CAP_BYTES: u64 = 4 * (1 << 20);
 
 /// Cap on individual allocation calls during one armed case window.
 pub const CASE_ALLOC_CAP_CALLS: u64 = 8_192;

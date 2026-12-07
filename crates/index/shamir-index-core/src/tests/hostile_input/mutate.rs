@@ -19,6 +19,13 @@ pub fn for_each_replacement(input: &[u8], mut f: impl FnMut(usize, u8, Vec<u8>))
     let mut i = 0;
     while i < input.len() {
         for replacement in [0x00u8, 0xFF, 0x7F, 0x80] {
+            // A replacement equal to the original byte is a no-op: it
+            // would run a control case twice under a mutation label.
+            // Skip it; the four required values remain represented for
+            // every genuinely changed case.
+            if input[i] == replacement {
+                continue;
+            }
             let mut mutated = input.to_vec();
             mutated[i] = replacement;
             f(i, replacement, mutated);
@@ -44,20 +51,6 @@ pub fn inflate_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
 /// Overwrites the 4-byte little-endian u32 at `offset` with `value`.
 pub fn inflate_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-/// Highest top-level bincode count permitted in the blind mutation cases.
-/// Inputs exceeding this bound are logged as unrun because a large Vec
-/// preallocation may abort the process before a decoder can refuse them.
-pub const MAX_BLIND_BINCODE_COUNT: u64 = 1 << 8;
-
-/// True when the 8-byte LE count at `offset` exceeds
-/// [`MAX_BLIND_BINCODE_COUNT`] (or the window is partially out of
-/// range, i.e. the blob is shorter than the field).
-pub fn blind_unsafe_bincode_count(blob: &[u8], offset: usize) -> bool {
-    blob.len() < offset + 8
-        || u64::from_le_bytes(blob[offset..offset + 8].try_into().unwrap())
-            > MAX_BLIND_BINCODE_COUNT
 }
 
 /// Clamps the MessagePack markers whose length field would make

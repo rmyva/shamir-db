@@ -3,7 +3,7 @@
 
 use crate::kind::VectorQuantization;
 use crate::model::meta::index_options::{decode, write};
-use crate::tests::hostile_input::case::assert_case;
+use crate::tests::hostile_input::case::{assert_case, DbErrorKind};
 use crate::tests::hostile_input::mutate::{
     clamp_msgpack_length_markers, for_each_prefix, for_each_replacement,
 };
@@ -69,29 +69,29 @@ fn assert_accepted(name: &str, bytes: &[u8], expected: Option<VectorQuantization
 }
 
 #[test]
-fn accepted_round_trip_and_future_version() {
+fn accepted_round_trip_and_unknown_version_acceptance() {
     let mut seed = Vec::new();
     write(&mut seed, Some(VectorQuantization::Sq8)).unwrap();
     assert_eq!(decode(&seed).unwrap(), Some(VectorQuantization::Sq8));
     let canonical = seed.clone();
     write(&mut seed, Some(VectorQuantization::Sq8)).unwrap();
     assert_eq!(seed, canonical);
+    // Documented acceptance (index_options.rs:16-22): an unknown options
+    // version returns Ok(None) and keeps the bytes opaque — this is the
+    // intended forward-compat behavior, NOT a defect.
     seed[0] = 2;
-    let outcome = assert_case("future-version", Some((0, Some(2))), &seed, || {
+    let outcome = assert_case("unknown-version", Some((0, Some(2))), &seed, || {
         decode(&seed)
     });
     assert!(
-        outcome.refused(),
-        "unknown version must be typed refusal: {}",
-        outcome.diagnostic("future-version")
+        outcome.accepted(),
+        "unknown options version is documented to be accepted as Ok(None): {}",
+        outcome.diagnostic("unknown-version")
     );
-    assert!(
-        outcome
-            .error
-            .as_deref()
-            .is_some_and(|error| error.to_lowercase().contains("version")),
-        "unknown version error must name version: {}",
-        outcome.diagnostic("future-version")
+    assert_eq!(
+        decode(&seed).unwrap(),
+        None,
+        "unknown options version must decode to None (opaque bytes preserved)"
     );
 }
 
@@ -106,12 +106,26 @@ fn mutation_matrix_replacements_and_prefixes() {
         decode_owned(plus_one.clone())
     });
     assert!(
-        outcome.refused(),
-        "map count one beyond remaining entries must be refused: {}",
+        outcome.refused_as(&[DbErrorKind::Codec]),
+        "options-map-count-plus-one: map count one beyond remaining entries \
+         must be a typed Codec refusal: {}",
         outcome.diagnostic("options-map-count-plus-one")
     );
     let max_count = with_map_count(&seed, u32::MAX);
-    eprintln!("unrun options-map-count-u32-max: parsed MessagePack map count=u32::MAX; exact reason: allocator/watchdog oracle not run because safe allocation behavior for this hostile count is unverified; input={}", crate::tests::hostile_input::case::hex_prefix(&max_count));
+    // Max declared map count runs under the 4 MiB counting allocator:
+    // IndexOptionsV1 is a struct visitor (no count-driven preallocation)
+    // and serde's MAX_PREALLOC_BYTES caps any hinted collection at 1 MiB
+    // (counting_alloc docs), so u32::MAX is observable. Assert the
+    // structural Codec refusal instead of logging an unrun band.
+    let outcome = assert_case("options-map-count-u32-max", None, &max_count, || {
+        decode_owned(max_count.clone())
+    });
+    assert!(
+        outcome.refused_as(&[DbErrorKind::Codec]),
+        "options-map-count-u32-max: max declared map count must be a typed \
+         Codec refusal; {}",
+        outcome.diagnostic("options-map-count-u32-max")
+    );
     for_each_replacement(&seed, |offset, byte, mutated| {
         // Safety band: skip only a replacement whose parsed map marker/count
         // becomes a declared count larger than the bounded remaining payload;
@@ -128,9 +142,9 @@ fn mutation_matrix_replacements_and_prefixes() {
             decode_owned(mutated.clone())
         });
         match (&outcome.error, outcome.accepted()) {
-            (Some(error), _) => assert!(
-                error.starts_with("index options") || error.starts_with("trailing index options"),
-                "{name}: untyped refusal {error}; {}",
+            (Some(_), _) => assert!(
+                outcome.refused_as(&[DbErrorKind::Codec]),
+                "{name}: refusal must be typed Codec; {}",
                 outcome.input_diagnostic
             ),
             (None, true) => {
@@ -155,9 +169,9 @@ fn mutation_matrix_replacements_and_prefixes() {
             decode_owned(mutated.clone())
         });
         match (&outcome.error, outcome.accepted()) {
-            (Some(error), _) => assert!(
-                error.starts_with("index options"),
-                "{name}: untyped refusal {error}; {}",
+            (Some(_), _) => assert!(
+                outcome.refused_as(&[DbErrorKind::Codec]),
+                "{name}: prefix refusal must be typed Codec; {}",
                 outcome.input_diagnostic
             ),
             (None, true) => assert_accepted(&name, &mutated, None),
@@ -177,9 +191,9 @@ fn random_inputs_refuse_or_accept() {
             decode_owned(bytes.clone())
         });
         match (&outcome.error, outcome.accepted()) {
-            (Some(error), _) => assert!(
-                error.starts_with("index options"),
-                "random case {index}: untyped refusal {error}; {}",
+            (Some(_), _) => assert!(
+                outcome.refused_as(&[DbErrorKind::Codec]),
+                "random case {index}: refusal must be typed Codec; {}",
                 outcome.input_diagnostic
             ),
             (None, true) => {
@@ -210,10 +224,10 @@ fn hostile_write_is_bounded_and_non_panicking() {
             let mut copy = input.clone();
             write(&mut copy, Some(VectorQuantization::Sq8)).map(|()| copy)
         });
-        if let Some(error) = &outcome.error {
+        if outcome.error.is_some() {
             assert!(
-                error.starts_with("index options") || error.starts_with("trailing index options"),
-                "{name}: untyped write refusal {error}; {}",
+                outcome.refused_as(&[DbErrorKind::Codec]),
+                "{name}: write refusal must be typed Codec; {}",
                 outcome.input_diagnostic
             );
         } else {
@@ -222,6 +236,40 @@ fn hostile_write_is_bounded_and_non_panicking() {
                 "{name}: invalid write result; {}",
                 outcome.diagnostic("write")
             );
+            // assert_case discards the closure's return value, so perform
+            // a FRESH write on a cloned input and inspect the bytes write
+            // actually produced, per the input-version semantic:
+            //   version 1 (or empty input, which the writer upgrades):
+            //     the written bytes must decode back to Some(Sq8);
+            //   any other first byte: write deliberately preserves the
+            //     opaque bytes unchanged (index_options.rs `write`), so the
+            //     written bytes must decode to None.
+            let mut fresh = input.clone();
+            write(&mut fresh, Some(VectorQuantization::Sq8)).unwrap();
+            let decoded = decode(&fresh).unwrap();
+            let version_one_or_empty = input.first().is_none_or(|version| *version == 1);
+            if version_one_or_empty {
+                assert_eq!(
+                    decoded,
+                    Some(VectorQuantization::Sq8),
+                    "{name}: write output must decode to Sq8; {}",
+                    outcome.diagnostic("write")
+                );
+            } else {
+                assert_eq!(
+                    decoded,
+                    None,
+                    "{name}: unknown-version write must preserve opaque bytes \
+                     (decode None); {}",
+                    outcome.diagnostic("write")
+                );
+                assert_eq!(
+                    fresh,
+                    input,
+                    "{name}: unknown-version write must leave bytes unchanged; {}",
+                    outcome.diagnostic("write")
+                );
+            }
         }
     }
 }
