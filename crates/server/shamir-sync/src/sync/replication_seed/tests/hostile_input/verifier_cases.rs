@@ -224,11 +224,30 @@ async fn rewritten_row_frame_headers_reach_frame_parsing() {
     let original_manifest = manifest_bytes(&root);
     let path = root.join(&relative);
     // Real 4-byte big-endian row frame length header (verifier.rs:187-189),
-    // parsed from the producer's row artifact, never scanned.
+    // parsed from the producer's row artifact, never scanned. The file holds
+    // multiple frames, so the first header is not the whole file: derive the
+    // header width and the bytes available after it from the artifact itself.
+    let header_width = std::mem::size_of::<u32>();
     let parsed_len = u32::from_be_bytes([original[0], original[1], original[2], original[3]]);
     assert!(parsed_len > 0 && (parsed_len as u64) < FRAME_LIMIT as u64);
-    let remaining = original.len() as u64 - 4;
-    assert_eq!(parsed_len as u64, remaining, "single-frame row artifact");
+    assert!(
+        original.len() > header_width,
+        "row artifact carries a header"
+    );
+    let after_header = original
+        .len()
+        .checked_sub(header_width)
+        .expect("bytes after first frame header");
+    // Strictly above everything after the first header, so the verifier's
+    // remaining-bytes check (verifier.rs:197-199) sees a truncated frame.
+    let one_beyond = u64::try_from(after_header)
+        .expect("bytes after header fit u64")
+        .checked_add(1)
+        .expect("one-beyond value");
+    assert!(
+        one_beyond <= u32::MAX as u64,
+        "one-beyond fits the u32 header"
+    );
     for (kind, value, needle) in [
         ("zero", 0u64, "invalid row frame length"),
         (
@@ -236,7 +255,11 @@ async fn rewritten_row_frame_headers_reach_frame_parsing() {
             FRAME_LIMIT as u64 + 1,
             "invalid row frame length",
         ),
-        ("one-beyond", parsed_len as u64 + 1, "truncated row frame"),
+        (
+            "one-beyond",
+            one_beyond as u32 as u64,
+            "truncated row frame",
+        ),
         ("u32max", u32::MAX as u64, "invalid row frame length"),
     ] {
         let mut damaged = original.clone();
@@ -333,6 +356,9 @@ async fn verifier_rejects_empty_extra_and_deep_directories() {
         matches!(result, Err(SeedError::Io(_))),
         "empty directory is a typed I/O refusal"
     );
+    // Export to a fresh, nonexistent child path: the exporter correctly
+    // rejects an already-existing output directory such as the empty root.
+    let root = temp.path().join("exported-seed");
     export_open(&db, "app", "main", &root, 1024)
         .await
         .expect("export");
