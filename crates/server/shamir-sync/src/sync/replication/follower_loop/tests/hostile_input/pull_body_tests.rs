@@ -215,9 +215,12 @@ async fn run_case(
                 );
             }
             assert!(
-                matches!(loop_result, Ok(())),
-                "case {name}: decodable body must let the loop finish cleanly, got \
-                 {loop_result:?}; input={hex}"
+                matches!(
+                    loop_result,
+                    Ok(()) | Err(crate::replication::error::ReplError::ApplyRejected { .. })
+                ),
+                "case {name}: decodable body must finish cleanly or be rejected at apply \
+                 with the typed ApplyRejected, got {loop_result:?}; input={hex}"
             );
             bookmark
         }

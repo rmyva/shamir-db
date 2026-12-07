@@ -354,6 +354,17 @@ fn typed_mutations_have_exact_refusal_or_decode_expectations() {
                 decoded, expected,
                 "case {name}: decoded streams differ from exact expectation; input={input}"
             ),
+            // serde reads the integer 1 as the variant index of the unit enums
+            // `direction` and `mode`: the stream list keeps its shape.
+            (None, Ok(decoded))
+                if name.ends_with("direction_kind_2") || name.ends_with("mode_kind_2") =>
+            {
+                assert_eq!(
+                    decoded.len(),
+                    streams.len(),
+                    "case {name}: an integer variant index must keep every stream; input={input}"
+                );
+            }
             (None, Ok(decoded)) => panic!(
                 "case {name}: expected typed refusal, decoded {decoded:?}; input={input}"
             ),

@@ -40,13 +40,15 @@ async fn build_db(owner_label: &str) -> ShamirDb {
 }
 
 async fn create_publication(db: &ShamirDb, name: &str) {
+    // The scope names a repository this store does not host: publishing a local
+    // in-memory repository needs a durability override that is not under test.
     // Publication DDL manages the system catalogue, so it runs through the
     // trusted `execute` path (as the engine DDL tests do), not as a db owner.
     let mut batch = Batch::named(name);
     batch.id(name);
     batch.op(
         name,
-        publication(name).scope(repl_scope("app").repo("main").build()),
+        publication(name).scope(repl_scope("remote").repo("main").build()),
     );
     let resp = db
         .execute("app", &batch.build())
@@ -78,7 +80,7 @@ async fn producer_created_publication_roundtrips_exactly() {
         ops,
         vec![CreatePublicationOp {
             create_publication: "pub_app".to_string(),
-            scopes: vec![repl_scope("app").repo("main").build()],
+            scopes: vec![repl_scope("remote").repo("main").build()],
         }],
         "table state must decode to the exact producer-declared publication"
     );
