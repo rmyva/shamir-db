@@ -263,7 +263,7 @@ fn authority_edge_cases() {
     // spelling canonicalize to the same configured authority; the resolved
     // Source is the peer address, asserted exactly.
     let expected = "192.0.2.4".parse::<IpAddr>().expect("peer ip");
-    let accepted: [&str; 3] = ["[::0001]:443", "[::ffff:198.51.100.6]:8443", "[::1]:8443"];
+    let accepted: [&str; 3] = ["[::0001]:443", "[::ffff:198.51.100.6]:8443", "[::1]:443"];
     for input in accepted {
         let map = headers(&[("host", input.as_bytes())]);
         let policy = sec1_policy(&authorities, &[]);

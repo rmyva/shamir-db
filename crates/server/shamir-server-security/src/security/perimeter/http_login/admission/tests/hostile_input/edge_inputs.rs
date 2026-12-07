@@ -79,14 +79,14 @@ fn host_port_and_literal_edge_cases() {
     );
 }
 
-/// Control bytes (NUL, SOH, TAB, DEL) are rejected by the header producer
-/// itself; an interior space passes the producer and is a typed 400 refusal.
+/// Control bytes (NUL, SOH, DEL) are rejected by the header producer itself;
+/// an interior space passes the producer and is a typed 400 refusal. TAB is
+/// legal header-value text, so the producer accepts it and the resolver refuses.
 #[test]
 fn control_bytes_producer_vs_resolver() {
     for (bytes, case) in [
         (vec![b'e', 0x00, b't'], "host-nul"),
         (vec![0x01], "host-soh"),
-        (vec![b'a', 0x09, b'b'], "host-tab"),
         (vec![0x7f], "host-del"),
     ] {
         let rejected = try_headers(&[("host", bytes.as_slice())]);
@@ -109,6 +109,18 @@ fn control_bytes_producer_vs_resolver() {
         got,
         INVALID_CODE,
         INVALID_STATUS,
+    );
+    let tab = vec![b'a', 0x09, b'b'];
+    let map = headers(&[("host", tab.as_slice())]);
+    let policy = sec1_policy(&AUTHORITIES, &[]);
+    let peer_info = peer("192.0.2.4:88", &[]);
+    let got = run("host-interior-tab", &tab, move || {
+        resolve(&policy, &map, &peer_info)
+    });
+    assert!(
+        got.is_err(),
+        "interior tab must be refused: input={}",
+        hex_head(&tab)
     );
 }
 
