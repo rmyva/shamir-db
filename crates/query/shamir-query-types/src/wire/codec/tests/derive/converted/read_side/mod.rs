@@ -1,4 +1,5 @@
 mod clause;
+mod core;
 mod filter;
 mod tagged;
 mod untagged;
