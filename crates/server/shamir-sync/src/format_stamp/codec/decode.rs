@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::format_stamp::model::{CorruptKind, FormatStamp, StampError, BASE_FORMAT_EPOCH};
 
-use super::header::{read_header, HEADER_LEN, STAMP_LAYOUT_VERSION, TRAILER_LEN};
+use super::header::{read_header, HEADER_LEN, MAX_BODY_LEN, STAMP_LAYOUT_VERSION, TRAILER_LEN};
 
 /// Decode a complete stamp frame. A newer layout version is reported as
 /// [`StampError::NewerLayout`] with the header epoch (design 2.5).
@@ -22,6 +22,12 @@ pub fn decode(bytes: &[u8], dir: &Path) -> Result<FormatStamp, StampError> {
             layout: layout_version,
             epoch: header_epoch,
         });
+    }
+    // The body cap holds for the declared and the actual length, before any
+    // checksum or parse work (design 2.3).
+    let declared_len = u32::from_le_bytes(bytes[14..18].try_into().expect("4 bytes")) as usize;
+    if declared_len > MAX_BODY_LEN || bytes.len() - HEADER_LEN - TRAILER_LEN > MAX_BODY_LEN {
+        return Err(corrupt(CorruptKind::BadBody));
     }
     let body_end = bytes.len() - TRAILER_LEN;
     let expected = Sha256::digest(&bytes[..body_end]);
