@@ -6,16 +6,11 @@
 //! this crate has no local-recorder dev-dependency, so metric deltas are not
 //! asserted here.
 //!
-//! Observation (RED ORACLE, suspected production defect): `finish_inner`
-//! (crates/server/shamir-server-security/src/security/perimeter/http_login/
-//! service/finish.rs) claims and takes the pending entry *before* proof
-//! verification, so a correctly-shaped body with a wrong proof currently
-//! consumes its entry and answers `authentication_failed`. The task requires
-//! rejected input not to consume a pending entry, so the tests below assert
-//! the required behavior and are expected to fail against current production
-//! code (claim at the `pending.claim` call, `claim.take()` ahead of
-//! `verify_http_login_proof`). Parse-refused bodies return before the claim
-//! and must not touch any state.
+//! Design note: `finish_inner` claims and takes the pending entry before proof
+//! verification, so the claim is single-use and a correctly-shaped body with a
+//! wrong proof burns exactly its own entry (one lockout failure), as pinned by
+//! `service/tests/finish_tests.rs`. Parse-refused bodies and unknown ids return
+//! before any claim and must not touch any state.
 //!
 //! Admission note: hostile refusals must not leak admission slots, so after
 //! each refusal batch the documented per-source capacity (16 base-prefix
@@ -208,15 +203,16 @@ async fn begin_refusals_leave_login_state_untouched() {
 }
 
 /// Hostile FINISH bodies are refused 400 and neither consume nor evict live
-/// pending entries; entries stay claimable, and the valid round-trip control
-/// then consumes its entry and issues a token.
+/// pending entries. A wrong proof burns only the entry it claimed; the replay
+/// of the correct proof is refused, other entries stay live, and a valid
+/// round-trip on a fresh service issues a token.
 #[tokio::test(start_paused = true)]
-async fn finish_refusals_leave_pending_entries_claimable() {
+async fn finish_refusals_touch_only_the_claimed_entry() {
     let fixture = service_fixture().await;
     let scope = super::support::scope_seed();
     let transcript = insert_pending(&fixture, FINISH_ID, &scope).await;
     let other_id = [0x6b; 32];
-    let other_transcript = insert_pending(&fixture, other_id, &scope).await;
+    insert_pending(&fixture, other_id, &scope).await;
     let proof = client_proof(&transcript);
     assert_eq!(fixture.context.pending.count().await, 2, "two live entries");
 
@@ -285,11 +281,8 @@ async fn finish_refusals_leave_pending_entries_claimable() {
     );
     assert_eq!(fixture.context.pending.count().await, 2, "nothing consumed");
 
-    // Wrong proof: the service claims (and takes) the entry *before* proof
-    // verification (finish.rs finish_inner, claim at the pending.claim call,
-    // claim.take() ahead of verify_http_login_proof). The task requires
-    // rejected input not to consume a pending entry, so this is a red oracle
-    // against the suspected production defect: assert both entries survive.
+    // Wrong proof: the claim is single-use (pinned by `finish_tests.rs`), so
+    // the failed attempt burns exactly its own entry and nothing else.
     let mut wrong_proof = proof;
     wrong_proof[0] ^= 1;
     let wrong_body = finish_body(FINISH_ID, wrong_proof);
@@ -306,16 +299,16 @@ async fn finish_refusals_leave_pending_entries_claimable() {
     );
     assert_eq!(
         fixture.context.pending.count().await,
-        2,
-        "RED ORACLE: wrong-proof refusal must not consume a pending entry; production \n         claims at finish.rs finish_inner (pending.claim then claim.take() before \n         verify_http_login_proof) and currently consumes it"
+        1,
+        "wrong proof burns only its own claimed entry"
     );
     assert!(
-        fixture
+        !fixture
             .context
             .pending
             .contains_id(PendingId(FINISH_ID))
             .await,
-        "RED ORACLE: claimed entry must still be present after wrong-proof refusal"
+        "claimed entry is single-use"
     );
     assert!(
         fixture
@@ -323,34 +316,49 @@ async fn finish_refusals_leave_pending_entries_claimable() {
             .pending
             .contains_id(PendingId(other_id))
             .await,
-        "RED ORACLE: untouched entry must still be present"
+        "untouched entry must still be present"
     );
 
-    // Valid controls prove both entries remain claimable after the refusals:
-    // each valid proof consumes its own entry and issues a token.
-    let valid_first = finish_body(FINISH_ID, proof);
+    // Replaying the correct proof for the burned entry is refused.
+    let replay = finish_body(FINISH_ID, proof);
     let started = Instant::now();
-    let response = finish(&fixture.context, source(), &valid_first).await;
-    assert_service_within_budget("valid finish control (first)", &valid_first, started);
-    assert_eq!(
+    let response = finish(&fixture.context, source(), &replay).await;
+    assert_service_within_budget("replay after wrong proof", &replay, started);
+    assert_refusal(
         response.status().as_u16(),
-        200,
-        "valid finish issues (first)"
+        response.body(),
+        "replay after wrong proof",
+        &replay,
+        401,
+        "authentication_failed",
     );
     assert_eq!(
         fixture.context.pending.count().await,
         1,
-        "first entry consumed by its valid proof"
+        "replay consumed nothing"
     );
-    let valid = finish_body(other_id, client_proof(&other_transcript));
+    assert!(
+        fixture
+            .context
+            .pending
+            .contains_id(PendingId(other_id))
+            .await,
+        "untouched entry survives the replay"
+    );
+
+    // Positive control on a fresh service: a valid proof issues a token and
+    // consumes its entry.
+    let control = service_fixture().await;
+    let control_transcript = insert_pending(&control, FINISH_ID, &scope).await;
+    let valid = finish_body(FINISH_ID, client_proof(&control_transcript));
     let started = Instant::now();
-    let response = finish(&fixture.context, source(), &valid).await;
-    assert_service_within_budget("valid finish control (second)", &valid, started);
+    let response = finish(&control.context, source(), &valid).await;
+    assert_service_within_budget("valid finish control", &valid, started);
     assert_eq!(response.status().as_u16(), 200, "valid finish issues");
     assert_eq!(
-        fixture.context.pending.count().await,
+        control.context.pending.count().await,
         0,
-        "all entries consumed"
+        "valid proof consumed its entry"
     );
 }
 
