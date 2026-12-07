@@ -450,10 +450,12 @@ pub(super) fn map_entries_at(data: &[u8], value: &MsgValue) -> Vec<(String, MsgV
 /// offsets, so outer map count rewrites splice the parsed header range
 /// instead of hard-coded byte offsets.
 pub(super) fn outer_map_value(data: &[u8]) -> MsgValue {
-    let (outer, end) = parse_value(data, 0).expect("seed outer value parses");
+    // `parse_value` returns the end of the HEADER; the whole value ends at `skip_value`.
+    let (outer, _header_end) = parse_value(data, 0).expect("seed outer value parses");
     if !matches!(outer.kind, ValueKind::Map(_)) {
         panic!("seed outer value is not a map")
     }
+    let end = skip_value(data, &outer).expect("seed outer value skips");
     assert_eq!(end, data.len(), "scanner parsed the complete produced seed");
     outer
 }
