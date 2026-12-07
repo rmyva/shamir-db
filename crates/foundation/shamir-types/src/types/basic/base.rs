@@ -32,3 +32,6 @@ pub fn decode16(s: &str) -> Result<[u8; 16], Base58Error> {
             actual: v.len(),
         })
 }
+
+#[cfg(test)]
+mod hostile_input;

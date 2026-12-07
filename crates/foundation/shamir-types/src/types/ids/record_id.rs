@@ -194,3 +194,6 @@ impl<'de> Deserialize<'de> for RecordId {
         Ok(RecordId(arr))
     }
 }
+
+#[cfg(test)]
+mod hostile_input;
