@@ -1,0 +1,40 @@
+//! Test-only deterministic xorshift64 PRNG for hostile-input case inputs.
+
+/// Fixed stream seed for the pseudo-random byte-string cases.
+pub const RANDOM_CASE_SEED: u64 = 0x243F_6A88_85A3_08D3;
+
+/// Deterministic xorshift64 generator (test-only, fixed-seed).
+pub struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    /// Pseudo-random byte string of the given length.
+    pub fn random_bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        for chunk in out.chunks_mut(8) {
+            let value = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&value[..chunk.len()]);
+        }
+        out
+    }
+}
