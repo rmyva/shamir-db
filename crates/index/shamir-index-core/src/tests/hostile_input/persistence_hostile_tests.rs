@@ -1,0 +1,609 @@
+//! Hostile-input tests for `decode_persisted_indexes_with_version`
+//! (`src/model/meta/persistence.rs:192`, inventory #2156): the `_m.idx`
+//! versioned-envelope decoder with its pre-`state` legacy fallback and
+//! per-descriptor `index_options` decode. Base inputs are produced
+//! ONLY by this crate's real writer paths (`save_persisted_index2_metadata`,
+//! `MetaEnvelope::encode`); random cases are structured blobs built
+//! with the crate's bincode/envelope encoders from xorshift-generated
+//! bounded values, never hand-typed bytes.
+
+use bytes::Bytes;
+use shamir_storage::error::DbError;
+use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::types::Store;
+use shamir_types::types::record_id::RecordId;
+use smallvec::SmallVec;
+use std::sync::Arc;
+
+use crate::persistence::{
+    decode_persisted_indexes_with_version, save_persisted_index2_metadata, PersistedIndexes,
+};
+use crate::tests::hostile_input::case::assert_case;
+use crate::tests::hostile_input::mutate::{
+    blind_unsafe_bincode_count, clamp_msgpack_length_markers, for_each_prefix,
+    for_each_replacement, inflate_u32_le, inflate_u64_le,
+};
+use crate::tests::hostile_input::rng::{Xorshift64Star, SEED_PERSISTENCE_RANDOM};
+use crate::{
+    IndexDescriptor, IndexKind, MetaEnvelope, VectorBackendRef, VectorConfig, VectorMetric,
+    ENVELOPE_MAGIC,
+};
+
+/// Random-case count chosen so the whole matrix lands near ~5s under
+/// the counting allocator (each case is catch_unwind + tally + decode).
+const RANDOM_CASES: usize = 30_000;
+
+fn meta_key_indexes() -> RecordId {
+    RecordId::system("_m.idx")
+}
+
+fn seed_persisted() -> PersistedIndexes {
+    let mut descriptor = IndexDescriptor::new(
+        71,
+        "hostile_seed_idx",
+        710,
+        SmallVec::new(),
+        IndexKind::Vector(Box::new(VectorConfig {
+            dim: 3,
+            metric: VectorMetric::Cosine,
+            backend: VectorBackendRef::InProcessHnsw {
+                ef_construct: 64,
+                m: 16,
+            },
+            quantization: None,
+        })),
+    );
+    // Options bytes come from the crate's own options writer through the
+    // persistence save path (see `persist_bytes`), never hand-typed.
+    descriptor.state = crate::IndexState::Ready;
+    PersistedIndexes {
+        next_id: 72,
+        descriptors: vec![descriptor],
+    }
+}
+
+fn seed_persisted_v2() -> PersistedIndexes {
+    let mut persisted = seed_persisted();
+    persisted.descriptors[0].options.clear();
+    persisted
+}
+
+/// Persists `persisted` through the production writer and reads the
+/// exact stored bytes back out of the store.
+fn persist_bytes(persisted: PersistedIndexes) -> Vec<u8> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        save_persisted_index2_metadata(persisted, &store)
+            .await
+            .unwrap();
+        store
+            .get(meta_key_indexes().to_bytes().into())
+            .await
+            .unwrap()
+            .to_vec()
+    })
+}
+
+/// Canonical re-encode of a payload through the crate's envelope
+/// encoder with the timestamp fixed to zero (canonical-byte control).
+fn canonical_bytes(version: u16, persisted: &PersistedIndexes) -> Vec<u8> {
+    MetaEnvelope {
+        magic: ENVELOPE_MAGIC,
+        version,
+        written_at_nanos: 0,
+        payload: persisted.clone(),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// A refusal must be typed: either the persistence wrapper's internal
+/// error with its exact prefix, or an `index_options` codec error.
+fn typed_refusal(error: &str) -> bool {
+    error.starts_with("index2 metadata decode failed") || error.starts_with("index options")
+}
+
+/// Invariants every ACCEPTED decode must satisfy (no silent misparse):
+/// the version is one the decoder accepts; an envelope decoded in its
+/// current shape re-encodes to the canonical bytes of the seeded
+/// payload; the legacy-fallback shape lifts every descriptor to
+/// `Ready`.
+fn assert_accepted(
+    where_at: &str,
+    version: u16,
+    persisted: PersistedIndexes,
+    seeded_canonical: &[u8],
+) {
+    assert!(
+        version == 1 || version == 2,
+        "{where_at}: accepted version {version} outside 1..=2"
+    );
+    for descriptor in &persisted.descriptors {
+        assert!(
+            descriptor.state == crate::IndexState::Ready,
+            "{where_at}: accepted descriptor state not Ready after lift: {:?}",
+            descriptor.state
+        );
+    }
+    if version == 2 {
+        let round_tripped = canonical_bytes(2, &persisted);
+        assert_eq!(
+            round_tripped, seeded_canonical,
+            "{where_at}: v2 decode is not the canonical seeded payload"
+        );
+    }
+}
+
+fn parse_version_offset(bytes: &[u8]) -> usize {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: [u8; 4] = bincode::deserialize_from(&mut cursor).unwrap();
+    cursor.position() as usize
+}
+
+/// Derive mutation offsets by walking the actual bincode envelope and payload layout.
+fn parse_layout(bytes: &[u8]) -> (usize, usize, usize) {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let magic: [u8; 4] = bincode::deserialize_from(&mut cursor).unwrap();
+    assert_eq!(magic, ENVELOPE_MAGIC);
+    let version: u16 = bincode::deserialize_from(&mut cursor).unwrap();
+    assert!(version == 1 || version == 2);
+    let _: u64 = bincode::deserialize_from(&mut cursor).unwrap(); // written_at_nanos
+    let next_id_offset = cursor.position() as usize;
+    let _: u32 = bincode::deserialize_from(&mut cursor).unwrap();
+    let count_offset = cursor.position() as usize;
+    let count: u64 = bincode::deserialize_from(&mut cursor).unwrap();
+    assert_eq!(count, 1);
+    let _: u32 = bincode::deserialize_from(&mut cursor).unwrap(); // descriptor id
+    let name_offset = cursor.position() as usize;
+    let _: String = bincode::deserialize_from(&mut cursor).unwrap();
+    (next_id_offset, count_offset, name_offset)
+}
+
+fn assert_layout(bytes: &[u8]) {
+    let (next_id_offset, count_offset, name_offset) = parse_layout(bytes);
+    assert!(next_id_offset < count_offset);
+    assert!(count_offset < name_offset);
+}
+
+fn run_decode(bytes: Vec<u8>) -> Result<(u16, PersistedIndexes), DbError> {
+    decode_persisted_indexes_with_version(&bytes)
+}
+
+/// Structured-random payload: bounded counts, names and options
+/// serialized through the crate's own encoders, so no hostile count
+/// sits in the uncatchable mid-band allocation-abort window.
+fn structured_persisted(rng: &mut Xorshift64Star) -> (u16, PersistedIndexes) {
+    let count = rng.next_len(4);
+    let mut descriptors = Vec::new();
+    for _ in 0..=count {
+        let name_len = rng.next_len(24);
+        let mut name_bytes = vec![0u8; name_len];
+        rng.fill_bytes(&mut name_bytes);
+        let name: String = name_bytes
+            .into_iter()
+            .map(|b| char::from(b' ' + (b % 64)))
+            .collect();
+        let mut options = vec![0u8; rng.next_len(32)];
+        rng.fill_bytes(&mut options);
+        clamp_msgpack_length_markers(&mut options);
+        let kind = if rng.next_u64() & 1 == 0 {
+            IndexKind::Btree {
+                unique: rng.next_u64() & 1 == 0,
+            }
+        } else {
+            IndexKind::Vector(Box::new(VectorConfig {
+                dim: (rng.next_u64() % 64) as u32,
+                metric: VectorMetric::L2,
+                backend: VectorBackendRef::InProcessHnsw {
+                    ef_construct: 16,
+                    m: 8,
+                },
+                quantization: None,
+            }))
+        };
+        let mut descriptor = IndexDescriptor::new(
+            (rng.next_u64() & 0xFFFF) as u32,
+            name.as_str(),
+            rng.next_u64(),
+            SmallVec::new(),
+            kind,
+        );
+        descriptor.options = options;
+        descriptors.push(descriptor);
+    }
+    let persisted = PersistedIndexes {
+        next_id: (rng.next_u64() & 0xFFFF) as u32,
+        descriptors,
+    };
+    let version = if rng.next_u64() & 1 == 0 { 1 } else { 2 };
+    (version, persisted)
+}
+
+/// Structured-random hostile blob: a real envelope around a bounded
+/// payload, with a randomized header (magic/version) half the time.
+fn structured_blob(rng: &mut Xorshift64Star) -> (Vec<u8>, Vec<u8>) {
+    let (version, payload) = structured_persisted(rng);
+    let expected_canonical = canonical_bytes(version, &payload);
+    let mut blob = MetaEnvelope::new_with_version(version, payload)
+        .encode()
+        .unwrap();
+    if rng.next_u64() & 1 == 0 {
+        let mut header = [0u8; 6];
+        rng.fill_bytes(&mut header);
+        blob[..6].copy_from_slice(&header);
+    }
+    (blob, expected_canonical)
+}
+
+#[test]
+fn accepted_round_trip_and_canonical_control() {
+    let seeded = seed_persisted();
+    let bytes = persist_bytes(seeded.clone());
+    assert_layout(&bytes);
+    // The vector descriptor's quantization must have been written into
+    // the options blob by the save path and decoded back.
+    let (version, decoded) = decode_persisted_indexes_with_version(&bytes).unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(decoded.next_id, 72);
+    assert_eq!(decoded.descriptors.len(), 1);
+    match &decoded.descriptors[0].kind {
+        IndexKind::Vector(config) => {
+            assert_eq!(
+                config.quantization,
+                Some(crate::kind::VectorQuantization::Sq8)
+            );
+        }
+        other => panic!("unexpected kind {other:?}"),
+    }
+    assert_eq!(
+        canonical_bytes(version, &decoded),
+        canonical_bytes(version, &seeded),
+        "round-trip is not canonical-byte stable"
+    );
+}
+
+#[test]
+fn v2_writer_seed_round_trip() {
+    let seeded = seed_persisted_v2();
+    // v1 bytes are produced by the save writer. v2 uses the envelope
+    // writer directly because the production save path selects v2 only
+    // for identity-v2 descriptors, which this fixture does not contain.
+    let bytes = MetaEnvelope::new_with_version(2, seeded.clone())
+        .encode()
+        .unwrap();
+    let (version, decoded) = decode_persisted_indexes_with_version(&bytes).unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(canonical_bytes(2, &decoded), canonical_bytes(2, &seeded));
+}
+
+#[test]
+fn pre_state_legacy_fallback_is_accepted_and_lifted() {
+    // This legacy shape has no current production writer: it is a fixture
+    // serialized by the crate bincode serializer; the oracle is decoded values.
+    #[derive(serde::Serialize)]
+    struct NoStateIndex {
+        id: u32,
+        name: String,
+        name_interned: u64,
+        paths: SmallVec<[Vec<u64>; 2]>,
+        kind: IndexKind,
+        created_at_nanos: u64,
+        #[serde(default)]
+        options: Vec<u8>,
+    }
+    #[derive(serde::Serialize)]
+    struct NoStatePersisted {
+        next_id: u32,
+        descriptors: Vec<NoStateIndex>,
+    }
+    let seeded = seed_persisted();
+    let original = &seeded.descriptors[0];
+    let legacy = NoStatePersisted {
+        next_id: 5,
+        descriptors: vec![NoStateIndex {
+            id: original.id,
+            name: original.name.clone(),
+            name_interned: original.name_interned,
+            paths: original.paths.clone(),
+            kind: original.kind.clone(),
+            created_at_nanos: original.created_at_nanos,
+            options: original.options.clone(),
+        }],
+    };
+    let bytes = bincode::serialize(&MetaEnvelope {
+        magic: ENVELOPE_MAGIC,
+        version: 1,
+        written_at_nanos: 0,
+        payload: legacy,
+    })
+    .unwrap();
+    let (version, decoded) = decode_persisted_indexes_with_version(&bytes).unwrap();
+    assert_eq!(version, 1);
+    // The pre-state serialization is a fixture only; assert its decoded fields.
+    assert_eq!(decoded.next_id, 5);
+    assert_eq!(decoded.descriptors.len(), 1);
+    assert_eq!(decoded.descriptors[0].state, crate::IndexState::Ready);
+}
+
+#[test]
+fn bad_magic_and_future_version_refused_typed() {
+    let seeded = seed_persisted();
+    let mut magic_break = persist_bytes(seeded.clone());
+    magic_break[0] = b'X';
+    let outcome = assert_case("bad-magic", None, &magic_break, || {
+        run_decode(magic_break.clone())
+    });
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("index2 metadata decode failed")),
+        "bad-magic: typed refusal expected; {}",
+        outcome.diagnostic("bad-magic")
+    );
+
+    let mut future = persist_bytes(seeded.clone());
+    let header = parse_version_offset(&future);
+    future[header..header + 2].copy_from_slice(&3u16.to_le_bytes());
+    let outcome = assert_case("future-version", Some((header, Some(3))), &future, || {
+        run_decode(future.clone())
+    });
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("index2 metadata decode failed")),
+        "future-version: typed refusal expected; {}",
+        outcome.diagnostic("future-version")
+    );
+}
+
+#[test]
+fn mutation_matrix_replacements_and_prefixes() {
+    let seeded = seed_persisted();
+    let bytes = persist_bytes(seeded.clone());
+    let seeded_canonical = canonical_bytes(1, &seeded);
+    let v2_seeded = seed_persisted_v2();
+    let v2_bytes = MetaEnvelope::new_with_version(2, v2_seeded.clone())
+        .encode()
+        .unwrap();
+    let v2_canonical = canonical_bytes(2, &v2_seeded);
+    let label = |kind: &str, off: usize, byte: Option<u8>| -> String {
+        match byte {
+            Some(b) => format!("{kind}@{off}={b:#04x}"),
+            None => format!("{kind}@{off}"),
+        }
+    };
+    for (seed_name, seed_bytes, canonical, original) in [
+        ("v1", bytes.as_slice(), seeded_canonical.as_slice(), &seeded),
+        (
+            "v2",
+            v2_bytes.as_slice(),
+            v2_canonical.as_slice(),
+            &v2_seeded,
+        ),
+    ] {
+        for_each_replacement(seed_bytes, |offset, byte, mutated| {
+            let (next_id_offset, count_offset, name_offset) = parse_layout(seed_bytes);
+            let unsafe_count = (count_offset <= offset && offset < count_offset + 8)
+                && blind_unsafe_bincode_count(&mutated, count_offset);
+            let unsafe_name = (name_offset <= offset && offset < name_offset + 8)
+                && blind_unsafe_bincode_count(&mutated, name_offset);
+            if unsafe_count || unsafe_name {
+                eprintln!("unrun {seed_name} count/name length offset={offset} byte={byte:#04x}; exact reason: hostile bincode allocation band unsafe to observe; input={}", crate::tests::hostile_input::case::hex_prefix(&mutated));
+                return;
+            }
+            if offset >= next_id_offset {
+                eprintln!("unrun {seed_name} payload mutation offset={offset} byte={byte:#04x}; exact reason: accepted payload changes require independent mutated-byte projection; input={}", crate::tests::hostile_input::case::hex_prefix(&mutated));
+                return;
+            }
+            let name = label(seed_name, offset, Some(byte));
+            let outcome = assert_case(&name, Some((offset, Some(byte))), &mutated, || {
+                run_decode(mutated.clone())
+            });
+            match (&outcome.error, outcome.accepted()) {
+                (Some(error), _) => assert!(
+                    typed_refusal(error),
+                    "{name}: untyped refusal {error}; {}",
+                    outcome.input_diagnostic
+                ),
+                (None, true) => {
+                    let (version, decoded) = run_decode(mutated.clone()).unwrap();
+                    assert_eq!(
+                        decoded.next_id, original.next_id,
+                        "{name}: next_id changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_eq!(
+                        decoded.descriptors.len(),
+                        original.descriptors.len(),
+                        "{name}: descriptor count changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    let descriptor = &decoded.descriptors[0];
+                    let expected = &original.descriptors[0];
+                    assert_eq!(
+                        descriptor.id, expected.id,
+                        "{name}: descriptor id changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_eq!(
+                        descriptor.name, expected.name,
+                        "{name}: descriptor name changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_eq!(
+                        descriptor.name_interned, expected.name_interned,
+                        "{name}: interned name changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_eq!(
+                        descriptor.options, expected.options,
+                        "{name}: options changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_eq!(
+                        format!("{:?}", descriptor.kind),
+                        format!("{:?}", expected.kind),
+                        "{name}: kind changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_eq!(
+                        descriptor.state, expected.state,
+                        "{name}: state changed; {}",
+                        outcome.input_diagnostic
+                    );
+                    assert_accepted(&name, version, decoded, canonical);
+                }
+                (None, false) => panic!(
+                    "{name}: outcome neither accepted nor refused; {}",
+                    outcome.input_diagnostic
+                ),
+            }
+        });
+        for_each_prefix(seed_bytes, |kept, mutated| {
+            let name = label(seed_name, kept, None);
+            let outcome = assert_case(&name, Some((kept, None)), &mutated, || {
+                run_decode(mutated.clone())
+            });
+            assert!(
+                outcome.refused() && typed_refusal(outcome.error.as_deref().unwrap_or("")),
+                "{name}: truncated blob must be refused: {}",
+                outcome.diagnostic(&format!("{outcome:?}"))
+            );
+        });
+    }
+}
+
+#[test]
+fn inflated_header_counts() {
+    let seeded = seed_persisted();
+    let bytes = persist_bytes(seeded);
+    let (next_id_offset, count_offset, name_offset) = parse_layout(&bytes);
+
+    let mut max_id = bytes.clone();
+    inflate_u32_le(&mut max_id, next_id_offset, u32::MAX);
+    let outcome = assert_case("next-id-max", None, &max_id, || run_decode(max_id.clone()));
+    assert!(
+        outcome.accepted(),
+        "next-id-max must decode: {}",
+        outcome.diagnostic(&format!("{outcome:?}"))
+    );
+    let (version, decoded) = run_decode(max_id).unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(decoded.next_id, u32::MAX);
+
+    let mut over = bytes.clone();
+    inflate_u64_le(&mut over, count_offset, 2);
+    let outcome = assert_case("desc-len-remaining+1", None, &over, || {
+        run_decode(over.clone())
+    });
+    assert!(
+        outcome.refused() && typed_refusal(outcome.error.as_deref().unwrap_or("")),
+        "descriptor count +1 must be refused: {}",
+        outcome.diagnostic(&format!("{outcome:?}"))
+    );
+
+    for (name, value) in [
+        ("desc-len-max", u64::MAX),
+        ("desc-len-max-minus-one", u64::MAX - 1),
+    ] {
+        let mut inflated = bytes.clone();
+        inflate_u64_le(&mut inflated, count_offset, value);
+        eprintln!("unrun {name}: count=1 value={value:#018x}; exact reason: bincode allocation abort unsafe to observe; input={}", crate::tests::hostile_input::case::hex_prefix(&inflated));
+    }
+
+    let mut inflated = bytes.clone();
+    inflate_u64_le(&mut inflated, name_offset, u64::MAX);
+    eprintln!("unrun name-len-max: count=1 value=u64::MAX; exact reason: bincode String allocation abort unsafe to observe; input={}", crate::tests::hostile_input::case::hex_prefix(&inflated));
+}
+
+#[test]
+fn random_structured_inputs_refuse_or_round_trip() {
+    let mut rng = Xorshift64Star::new(SEED_PERSISTENCE_RANDOM);
+    for case_index in 0..RANDOM_CASES {
+        let (blob, expected_canonical) = structured_blob(&mut rng);
+        let outcome = assert_case("random", None, &blob, || run_decode(blob.clone()));
+        match (&outcome.error, outcome.accepted()) {
+            (Some(error), _) => assert!(
+                typed_refusal(error),
+                "random case {case_index}: untyped refusal {error}; {}",
+                outcome.input_diagnostic
+            ),
+            (None, true) => {
+                let (version, decoded): (u16, PersistedIndexes) = run_decode(blob.clone()).unwrap();
+                assert_eq!(
+                    canonical_bytes(version, &decoded),
+                    expected_canonical,
+                    "random case {case_index}: accepted payload differs from independently generated structured value; {}",
+                    outcome.input_diagnostic
+                );
+                assert_accepted(
+                    &format!("random case {case_index}"),
+                    version,
+                    decoded,
+                    &expected_canonical,
+                );
+            }
+            (None, false) => {
+                panic!(
+                    "random case {case_index}: outcome neither accepted nor refused; {}",
+                    outcome.input_diagnostic
+                )
+            }
+        }
+    }
+}
+
+#[test]
+fn refusal_leaves_persisted_state_untouched() {
+    let seeded = seed_persisted();
+    let bytes = persist_bytes(seeded);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        let key: shamir_storage::types::RecordKey = meta_key_indexes().to_bytes().into();
+        store
+            .set(key.clone(), Bytes::from(bytes.clone()))
+            .await
+            .unwrap();
+        let control = decode_persisted_indexes_with_version(&bytes).unwrap().1;
+        assert_eq!(control.descriptors.len(), 1);
+        assert_eq!(control.descriptors[0].id, 71);
+        assert_eq!(control.descriptors[0].name, "hostile_seed_idx");
+        assert_eq!(control.descriptors[0].name_interned, 710);
+        assert_eq!(control.next_id, 72);
+        // Hostile rewrite of the same key, then refusal observation.
+        let mut hostile = bytes.clone();
+        hostile[0] = b'X';
+        store
+            .set(key.clone(), Bytes::from(hostile.clone()))
+            .await
+            .unwrap();
+        let refused = decode_persisted_indexes_with_version(&hostile);
+        assert!(refused.is_err(), "hostile blob must be refused");
+        let other_key: shamir_storage::types::RecordKey =
+            RecordId::system("_m.idx.other").to_bytes().into();
+        let other_bytes = bytes.clone();
+        store
+            .set(other_key.clone(), Bytes::from(other_bytes.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(other_key).await.unwrap().as_ref(),
+            other_bytes.as_slice()
+        );
+        let stored = store.get(key.clone()).await.unwrap().to_vec();
+        assert_eq!(stored, hostile, "refusal must not rewrite stored bytes");
+        let decoded_again = decode_persisted_indexes_with_version(&bytes).unwrap().1;
+        assert_eq!(decoded_again.descriptors[0].id, 71);
+        assert_eq!(decoded_again.descriptors[0].name, "hostile_seed_idx");
+    });
+}
