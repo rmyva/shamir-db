@@ -309,12 +309,12 @@ fn begin_refuses_width_trailing_and_key_violations() {
     // protocol_version 256 via a wide unsigned encoding.
     let mut wide = seed.clone();
     let version = field_value(&entries, "protocol_version");
-    wide.splice(version.offset..version.body_offset, [0xcd, 0x00, 0x01]);
+    wide.splice(version.offset..version.body_offset, [0xcd, 0x01, 0x00]);
     cases.push((
         "begin version 256",
         wide,
         version.offset,
-        vec![0xcd, 0x00, 0x01],
+        vec![0xcd, 0x01, 0x00],
     ));
     // binding_mode 4 (single-byte header rewrite at the parsed offset).
     let mut binding = seed.clone();
