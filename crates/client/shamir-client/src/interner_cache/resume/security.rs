@@ -11,6 +11,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
+#[path = "hostile_input.rs"]
+mod hostile_input;
+
+#[cfg(test)]
 thread_local! {
     static RESUME_WIPES: std::cell::RefCell<Vec<(usize, bool, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
