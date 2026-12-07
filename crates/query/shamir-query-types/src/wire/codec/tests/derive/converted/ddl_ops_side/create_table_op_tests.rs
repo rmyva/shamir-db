@@ -13,7 +13,7 @@
 
 use crate::admin::{ConstraintsDto, CreateTableOp, FieldRuleDto, Retention};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
-use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
+use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode, StrictIdsError};
 
 fn minimal() -> CreateTableOp {
     CreateTableOp {
@@ -208,7 +208,7 @@ fn create_table_op_rejects_unknown_member_and_positional_payload() {
     let error = wire_decode::<CreateTableOp>(&[0x92, 0xa1, b't', 0xa4, b'm', b'a', b'i', b'n'])
         .unwrap_err();
     assert!(
-        typed_error_contract::matches(&error, Expected::InvalidShape),
+        matches!(error, StrictIdsError::PositionalStruct),
         "{error:?}"
     );
     assert!(!is_wire_mode());

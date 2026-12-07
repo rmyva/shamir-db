@@ -2,7 +2,7 @@
 
 use crate::admin::{ConstraintsDto, FieldRuleDto, SetTableSchemaOp};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
-use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
+use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode, StrictIdsError};
 
 fn minimal() -> SetTableSchemaOp {
     SetTableSchemaOp {
@@ -149,7 +149,7 @@ fn set_table_schema_rejects_unknown_and_positional_payloads() {
     ])
     .unwrap_err();
     assert!(
-        typed_error_contract::matches(&error, Expected::InvalidShape),
+        matches!(error, StrictIdsError::PositionalStruct),
         "{error:?}"
     );
     assert!(!is_wire_mode());

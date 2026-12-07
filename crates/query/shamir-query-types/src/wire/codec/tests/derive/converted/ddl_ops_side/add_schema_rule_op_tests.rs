@@ -2,7 +2,7 @@
 
 use crate::admin::{AddSchemaRuleOp, ConstraintsDto, FieldRuleDto};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
-use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
+use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode, StrictIdsError};
 
 fn value() -> AddSchemaRuleOp {
     AddSchemaRuleOp {
@@ -100,7 +100,7 @@ fn add_schema_rule_rejects_unknown_and_positional_payloads() {
         wire_decode::<AddSchemaRuleOp>(&[0x93, 0xa1, b't', 0xa4, b'm', b'a', b'i', b'n', 0x80])
             .unwrap_err();
     assert!(
-        typed_error_contract::matches(&error, Expected::InvalidShape),
+        matches!(error, StrictIdsError::PositionalStruct),
         "{error:?}"
     );
     assert!(!is_wire_mode());
