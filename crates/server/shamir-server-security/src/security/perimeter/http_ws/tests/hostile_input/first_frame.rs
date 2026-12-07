@@ -417,7 +417,7 @@ fn parse_producer_headers(bytes: &[u8]) -> (Vec<u8>, u8, usize) {
     let value_offset = 2 + key_len;
     let marker = bytes[value_offset];
     assert!(
-        matches!(marker, 0xd9 | 0xda | 0xdb),
+        matches!(marker, 0xd9..=0xdb),
         "producer value must be a str header"
     );
     let declared = match marker {
