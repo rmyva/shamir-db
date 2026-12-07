@@ -93,7 +93,7 @@ fn refusal_diagnostics_name_the_manifest_file() {
 /// A manifest padded above that cap must be refused before allocation;
 /// today it is read, decoded and ACCEPTED, so this assertion fails.
 #[test]
-fn manifest_above_the_program_wide_16mib_cap_is_refused() {
+fn red_oracle_manifest_above_the_program_wide_16mib_cap_is_refused() {
     let fixture = gate_fixture();
     let cap: usize = 16 << 20;
     let target = cap + (1 << 20);

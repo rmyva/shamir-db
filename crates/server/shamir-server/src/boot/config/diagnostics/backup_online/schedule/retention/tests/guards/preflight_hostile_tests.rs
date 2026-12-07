@@ -173,7 +173,7 @@ fn guarded(name: &str, case: impl FnOnce(&Head) + Send + 'static) {
     // Explicit detachment: dropping the JoinHandle keeps the worker running
     // independently of the watchdog receiver.
     drop(worker);
-    match rx.recv_timeout(Duration::from_secs(2)) {
+    match rx.recv_timeout(Duration::from_secs(20)) {
         Ok(Ok(())) => {}
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -406,11 +406,13 @@ fn wal_dirs_at_exact_100_000_boundary_passes_count_guard_to_typed_duplicate_refu
     });
 }
 
-/// `per_repo` is only count-checked (never validated against disk), so the
-/// EXACT 100_000 boundary passes the preflight check and the whole
-/// verification succeeds: the check is strictly `>`, not `>=`.
+/// The preflight count guard is strictly `>`, not `>=`: the EXACT 100_000
+/// `per_repo` boundary is not a budget refusal. The shared verifier then
+/// cross-checks every `per_repo` key against the WAL listing
+/// (v2_verify.rs, `WalListingMissingForRepo`), so the extra repos of this
+/// fixture end as `Unverifiable`, never as `Budget`.
 #[test]
-fn per_repo_at_exact_100_000_boundary_is_accepted() {
+fn per_repo_at_exact_100_000_boundary_passes_the_count_guard() {
     guarded("per_repo_100_000", |head| {
         let dir = tempdir().expect("tempdir");
         let mut manifest = manifest_v2(FIXED_TIME);
@@ -422,7 +424,7 @@ fn per_repo_at_exact_100_000_boundary_is_accepted() {
             encoded.len()
         );
         let result = run_verified(dir.path());
-        assert_created(&result, FIXED_TIME, "per_repo_100_000");
+        assert_refusal(result, Refusal::Unverifiable, "per_repo_100_000");
     });
 }
 

@@ -15,6 +15,13 @@ const REPLACEMENTS: [u8; 4] = [0x00, 0xff, 0x7f, 0x80];
 const RANDOM_CASES: usize = 256;
 const RANDOM_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// Structural JSON whitespace (space, tab, LF, CR) is interchangeable, so
+/// such a swap legitimately decodes equal to the seed.
+fn json_whitespace_swap(original: u8, replacement: u8) -> bool {
+    let is_ws = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+    is_ws(original) && is_ws(replacement)
+}
+
 #[test]
 fn empty_manifest_input_is_a_typed_refusal() {
     let fixture = gate_fixture();
@@ -89,7 +96,8 @@ fn pseudo_random_byte_replacements_refuse_or_decode_differently() {
             Ok(evidence) => {
                 assert_accepted_manifest_is_decode_stable(&case, &bytes);
                 assert!(
-                    !decodes_equal_to_seed(&fixture, &bytes),
+                    json_whitespace_swap(fixture.manifest_bytes[offset], replacement)
+                        || !decodes_equal_to_seed(&fixture, &bytes),
                     "assess accepted a replaced byte that decodes equal to the seed (ignored byte): case {case}; hex head {}",
                     hex_head(&bytes)
                 );
