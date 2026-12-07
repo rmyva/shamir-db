@@ -11,10 +11,13 @@ use shamir_types::types::value::QueryValue;
 // Serialize is a pure passthrough — Direct -> QueryValue::serialize,
 // Inserted -> InsertedRecord::serialize, IdBytes -> ByteBuf (msgpack `bin`);
 // Deserialize uses `deserialize_any`, routing msgpack `bin` to `IdBytes` and
-// every other self-describing value to `Direct(QueryValue)`. There are no
-// struct member keys to index, so numeric (wire) and named bytes are
-// byte-identical for every slot — asserted per case below. Slots pinned:
-// Int, Null, Str, F64, Bin, List, Map plus the IdBytes bin form; Big, Dec
+// every other self-describing value to `Direct(QueryValue)`. Consequence:
+// `Direct(QueryValue::Bin(..))` encodes as `bin` (bin8) but those same bytes
+// decode to `IdBytes`, so the Bin slot is pinned encode-only below while the
+// six non-bin Direct slots round-trip. There are no struct member keys to
+// index, so numeric (wire) and named bytes are byte-identical for every
+// slot — asserted per case below. Slots pinned: Int, Null, Str, F64, List,
+// Map round-trip plus Bin encode-only and the IdBytes bin form; Big, Dec
 // and Set stay unpinned (no sourced golden exists for their encoder output
 // in this crate's oracles, so they are left unpinned rather than guessed).
 
@@ -22,10 +25,12 @@ use shamir_types::types::value::QueryValue;
 fn query_record_direct_slots_have_identical_numeric_and_named_bytes() {
     // Direct slots and their exact passthrough bytes:
     // Int -> bare positive fixint 0x07; Null -> nil 0xc0; Str -> fixstr;
-    // F64 -> 0xcb + 8 bytes; Bin -> bin8 0xc4; List -> fixarray; Map ->
-    // fixmap with a plain string key (see tagged/pagination_tests.rs and
+    // F64 -> 0xcb + 8 bytes; List -> fixarray; Map -> fixmap with a plain
+    // string key (see tagged/pagination_tests.rs and
     // tagged/query_value_parity_tests.rs for the same slot encodings).
-    let cases: [(QueryRecord, &[u8]); 7] = [
+    // Direct(Bin) is pinned separately below: its bin8 bytes decode to
+    // IdBytes, not back to Direct(Bin).
+    let cases: [(QueryRecord, &[u8]); 6] = [
         (QueryRecord::Direct(QueryValue::Int(7)), &[0x07]),
         (QueryRecord::Direct(QueryValue::Null), &[0xc0]),
         (
@@ -35,10 +40,6 @@ fn query_record_direct_slots_have_identical_numeric_and_named_bytes() {
         (
             QueryRecord::Direct(QueryValue::F64(2.0)),
             &[0xcb, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        ),
-        (
-            QueryRecord::Direct(QueryValue::Bin(vec![1, 2])),
-            &[0xc4, 0x02, 0x01, 0x02],
         ),
         (
             QueryRecord::Direct(QueryValue::List(vec![QueryValue::Null])),
@@ -61,6 +62,25 @@ fn query_record_direct_slots_have_identical_numeric_and_named_bytes() {
         assert_eq!(rmp_serde::from_slice::<QueryRecord>(golden).unwrap(), value);
     }
     assert!(!crate::wire::codec::is_wire_mode());
+
+    // Direct(Bin) encodes as bin8 in both modes, but the decoder routes
+    // those bytes to IdBytes (query_record.rs:87-93), so the slot is pinned
+    // encode-only here; the round-trip lives in
+    // query_record_id_bytes_routes_bin_to_id_bytes below.
+    let bin = QueryRecord::Direct(QueryValue::Bin(vec![1, 2]));
+    assert_eq!(wire_encode(&bin).unwrap(), [0xc4, 0x02, 0x01, 0x02]);
+    assert_eq!(
+        rmp_serde::to_vec_named(&bin).unwrap(),
+        [0xc4, 0x02, 0x01, 0x02]
+    );
+    let decoded = wire_decode::<QueryRecord>(&[0xc4, 0x02, 0x01, 0x02]).unwrap();
+    assert_eq!(decoded, QueryRecord::IdBytes(ByteBuf::from(vec![1, 2])));
+    // Non-vacuous: the same bytes do NOT come back as Direct(Bin).
+    assert_ne!(decoded, bin);
+    assert_eq!(
+        rmp_serde::from_slice::<QueryRecord>(&[0xc4, 0x02, 0x01, 0x02]).unwrap(),
+        QueryRecord::IdBytes(ByteBuf::from(vec![1, 2]))
+    );
 }
 
 #[test]
@@ -79,6 +99,9 @@ fn query_record_id_bytes_routes_bin_to_id_bytes() {
     // The named decoder routes the bin marker to IdBytes via
     // visit_bytes/visit_byte_buf (query_record.rs:87-93).
     assert_eq!(rmp_serde::from_slice::<QueryRecord>(&named).unwrap(), value);
+    // Non-vacuous: IdBytes is a distinct variant from Direct(Bin), whose
+    // encoder emits the identical bin8 bytes.
+    assert_ne!(value, QueryRecord::Direct(QueryValue::Bin(vec![1, 2])));
 }
 
 #[test]

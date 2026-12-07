@@ -459,9 +459,10 @@ fn read_query_fully_populated_has_exact_numeric_and_named_bytes() {
 fn read_query_rejects_unknown_member_after_valid_members() {
     // Smallest frame followed by unknown member id 10 (declared ids are 0..=9)
     // under deny_unknown_fields (read_query.rs:14).
-    // 17 bytes; recount: SMALLEST_NUMERIC (15) + key 0x0a + nil 0xc0 = 17.
+    // 17 bytes; recount: map3 header (1) + SMALLEST_NUMERIC members (14) +
+    // unknown key 0x0a + nil 0xc0 = 17.
     let bytes = [
-        0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x82, 0x00, 0x91, 0x00, 0x01, 0xc2,
+        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x82, 0x00, 0x91, 0x00, 0x01, 0xc2,
         0x0a, 0xc0,
     ];
     let error = wire_decode::<ReadQuery>(&bytes).expect_err("unknown ReadQuery member decoded");
@@ -469,6 +470,19 @@ fn read_query_rejects_unknown_member_after_valid_members() {
         typed_error_contract::matches(&error, Expected::Decode),
         "{bytes:02x?}: {error:?}, expected Decode"
     );
+    // StrictIdsError::Decode wraps the underlying rmp_serde error; its Display
+    // prefixes "MessagePack decoding failed: {0}", so assert against the
+    // nested E's exact serde message instead of the wrapper Display
+    // (field_rule_tests.rs:645-648 style).
+    match &error {
+        StrictIdsError::Decode(rmp_serde::decode::Error::Syntax(message)) => {
+            let exact = "invalid value: integer `10`, expected field index 0 <= i < 10";
+            assert_eq!(message, exact, "{bytes:02x?}: {message:?} != {exact:?}");
+        }
+        other => {
+            panic!("{bytes:02x?}: {other:?}, expected Decode(rmp_serde::decode::Error::Syntax(_))")
+        }
+    }
 }
 
 #[test]

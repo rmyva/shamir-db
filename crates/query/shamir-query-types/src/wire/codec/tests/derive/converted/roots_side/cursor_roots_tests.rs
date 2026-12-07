@@ -1,6 +1,6 @@
 use crate::read::{QueryRecord, QueryResult, ReadQuery};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
-use crate::wire::codec::{wire_decode, wire_encode};
+use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 use crate::wire::{CursorId, DbRequest, DbResponse};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
@@ -35,6 +35,14 @@ fn empty_page() -> QueryResult {
     QueryResult::default()
 }
 
+// Numeric CreateCursor golden, shared by the positive encode/decode oracle
+// and the two-entry-root MultipleEntries case (both bytes must agree on the
+// payload so the member-count check is the only thing under test there).
+const CREATE_CURSOR_NUMERIC: &[u8] = &[
+    0x81, 0x11, 0x84, 0x00, 0x04, 0x01, 0xa3, b'd', b'b', b'0', 0x02, 0x82, 0x00, 0xa5, b'u', b's',
+    b'e', b'r', b's', 0x01, 0x82, 0x00, 0x91, 0x00, 0x01, 0xc2, 0x03, 0x32,
+];
+
 #[test]
 fn create_cursor_root_has_exact_numeric_and_named_bytes() {
     let req = DbRequest::CreateCursor {
@@ -47,10 +55,6 @@ fn create_cursor_root_has_exact_numeric_and_named_bytes() {
     // + payload map4 (1) + query_version pair (2) + db pair (1 + 4) +
     // query pair (1 + 15 smallest ReadQuery) + page_size pair (2) = 28.
     // Decoded with the NUMERIC root decoder wire_decode::<DbRequest>.
-    const CREATE_CURSOR_NUMERIC: &[u8] = &[
-        0x81, 0x11, 0x84, 0x00, 0x04, 0x01, 0xa3, b'd', b'b', b'0', 0x02, 0x82, 0x00, 0xa5, b'u',
-        b's', b'e', b'r', b's', 0x01, 0x82, 0x00, 0x91, 0x00, 0x01, 0xc2, 0x03, 0x32,
-    ];
     assert_eq!(wire_encode(&req).unwrap(), CREATE_CURSOR_NUMERIC);
     // DbRequest does not implement PartialEq, so the decoded variant's
     // fields are compared individually (execute_oracle_tests pattern).
@@ -199,10 +203,46 @@ fn cursor_roots_reject_unknown_tag_and_wrong_member_count() {
             "{bytes:02x?}: {error:?}, expected InvalidIdentifier"
         );
     }
-    // Wrong member count: a two-entry root map (Record id 27 + Ping id 0)
-    // is refused with MultipleEntries — exactly one root entry is allowed.
-    let two_entries = [0x82, 0x1b, 0xc0, 0x00, 0xc0];
-    let error = wire_decode::<DbResponse>(&two_entries).expect_err("two-entry root decoded");
+    // Nil root payload on a KNOWN tag is a separate case from MultipleEntries:
+    // Record id 27 with a nil payload (`c0`) fails while decoding the entry's
+    // value, so the external-enum decoder surfaces it as the payload
+    // StrictIdsError::Decode wrapping an rmp_serde Syntax error, NOT
+    // MultipleEntries. One-byte length recount: 3 bytes total — root map1
+    // (0x81, 1) + variant key 27 = 0x1b (1) + nil payload (0xc0, 1).
+    // Decoded with the NUMERIC root decoder wire_decode::<DbResponse>.
+    let nil_payload = &[0x81u8, 0x1b, 0xc0][..];
+    let error = wire_decode::<DbResponse>(nil_payload).expect_err("nil Record payload decoded");
+    assert!(
+        typed_error_contract::matches(&error, Expected::Decode),
+        "{nil_payload:02x?}: {error:?}, expected Decode"
+    );
+    match &error {
+        StrictIdsError::Decode(rmp_serde::decode::Error::Syntax(message)) => {
+            let exact =
+                "invalid type: unit value, expected struct __WireCodecDbResponseRecordPayload";
+            assert_eq!(
+                message, exact,
+                "{nil_payload:02x?}: {message:?} != {exact:?}"
+            );
+        }
+        other => panic!(
+            "{nil_payload:02x?}: {other:?}, expected Decode(rmp_serde::decode::Error::Syntax(_))"
+        ),
+    }
+    // Wrong member count: a two-entry root map is refused with
+    // MultipleEntries — exactly one root entry is allowed. The first entry
+    // must itself decode cleanly (a supported variant id plus a valid
+    // indexed-map struct payload): the external-enum decoder reads the
+    // entry's value BEFORE checking for a second key, so an undecodable
+    // payload (e.g. Record id 27 with a nil payload) surfaces as a payload
+    // Decode error instead of MultipleEntries. CreateCursor (DbRequest id
+    // 17) with the golden payload from
+    // create_cursor_root_has_exact_numeric_and_named_bytes, followed by a
+    // second `{0: nil}` entry, is the simplest clean first entry.
+    let mut two_entries = vec![0x82u8, 0x11];
+    two_entries.extend_from_slice(&CREATE_CURSOR_NUMERIC[2..]);
+    two_entries.extend_from_slice(&[0x00, 0xc0]);
+    let error = wire_decode::<DbRequest>(&two_entries).expect_err("two-entry root decoded");
     assert!(
         typed_error_contract::matches(&error, Expected::MultipleEntries),
         "{two_entries:02x?}: {error:?}, expected MultipleEntries"
@@ -226,7 +266,7 @@ fn get_record_root_has_exact_numeric_and_named_bytes() {
     const GET_RECORD_NUMERIC: &[u8] = &[
         0x81, 0x16, 0x84, 0x00, 0xa3, b'd', b'b', b'0', 0x01, 0xa4, b'm', b'a', b'i', b'n', 0x02,
         0xa5, b'u', b's', b'e', b'r', b's', 0x03, 0xc4, 0x10, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
-        0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+        0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
     ];
     assert_eq!(wire_encode(&req).unwrap(), GET_RECORD_NUMERIC);
     // DbRequest does not implement PartialEq, so the decoded variant's
@@ -236,18 +276,18 @@ fn get_record_root_has_exact_numeric_and_named_bytes() {
         DbRequest::GetRecord { db, repo, table, key }
             if db == "db0" && repo == "main" && table == "users" && *key == RecordId([7u8; 16])
     ));
-    // NAMED, 65 bytes; recount: map5 (1) + "op"/"get_record" (3 + 11) +
+    // NAMED, 66 bytes; recount: map5 (1) + "op"/"get_record" (3 + 11) = 14 +
     // "db"/"db0" (3 + 4) + "repo"/"main" (5 + 5) + "table"/"users" (6 + 6)
-    // + "key"/bin frame (4 + 18) = 65. The key is the same 16-byte msgpack
+    // + "key"/bin frame (4 + 18) = 66. The key is the same 16-byte msgpack
     // bin frame (bin8 `c4 10`, not a string — the private `record_id_wire`
     // adapter is applied on BOTH paths). Decoded with the NAMED root
     // decoder rmp_serde::from_slice::<DbRequest>.
     const GET_RECORD_NAMED: &[u8] = &[
-        0x85, 0xa2, b'o', b'p', 0xa9, b'g', b'e', b't', b'_', b'r', b'e', b'c', b'o', b'r', b'd',
+        0x85, 0xa2, b'o', b'p', 0xaa, b'g', b'e', b't', b'_', b'r', b'e', b'c', b'o', b'r', b'd',
         0xa2, b'd', b'b', 0xa3, b'd', b'b', b'0', 0xa4, b'r', b'e', b'p', b'o', 0xa4, b'm', b'a',
         b'i', b'n', 0xa5, b't', b'a', b'b', b'l', b'e', 0xa5, b'u', b's', b'e', b'r', b's', 0xa3,
         b'k', b'e', b'y', 0xc4, 0x10, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
-        0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+        0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
     ];
     assert_eq!(rmp_serde::to_vec_named(&req).unwrap(), GET_RECORD_NAMED);
     assert!(matches!(

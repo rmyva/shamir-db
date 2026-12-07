@@ -1,4 +1,4 @@
-use crate::batch::TransactionInfo;
+use crate::batch::{TransactionInfo, VisibilityState};
 use crate::read::{
     CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, QueryRecord, QueryResult, QueryStats,
 };
@@ -82,7 +82,12 @@ fn query_result_fully_populated_has_exact_numeric_and_named_bytes() {
             snapshot_version: Some(4),
             commit_version: Some(5),
             materialized: true,
-            visibility: None,
+            // Required for a committed outcome (transaction_info.rs:156-171
+            // rejects committed + None as "malformed transaction visibility
+            // metadata"); the settled-prefix oracle in
+            // batch_side/transaction_info_tests.rs pins Visible as the bare
+            // unit id 0 numeric / {"state":"visible"} named.
+            visibility: Some(VisibilityState::Visible),
         }),
         records: vec![
             QueryRecord::Direct(QueryValue::Int(7)),
@@ -118,16 +123,17 @@ fn query_result_fully_populated_has_exact_numeric_and_named_bytes() {
         ddl_status: Some(crate::read::DdlOpState::Succeeded { completed_at: 7 }),
     };
 
-    // NUMERIC, 126 bytes; recount by segment: map11 header (1) + receipt
-    // entry (1 + 19: map5 1 + tx_id 2 + status 10 + snapshot 2 + commit 2 +
-    // materialized 2) + records entry (1 + 5) + stats entry (1 + 12) +
-    // pagination entry (1 + 13) + value entry (1 + 7) + explain entry
-    // (1 + 11) + skipped entry (2) + versions entry (1 + 4) +
+    // NUMERIC, 128 bytes; recount by segment: map11 header (1) + receipt
+    // entry (1 + 22: map6 1 + tx_id 2 + status 11 + snapshot 2 + commit 2 +
+    // materialized 2 + visibility 2) + records entry (1 + 4) + stats entry
+    // (1 + 12) + pagination entry (1 + 13) + value entry (1 + 7) + explain
+    // entry (1 + 9) + skipped entry (2) + versions entry (1 + 3) +
     // corrupt_records entry (1 + 23) + op_id entry (1 + 17) + ddl_status
-    // entry (1 + 5) = 126.
+    // entry (1 + 5) = 128.
     //
     // Sub-encodings pinned: TransactionInfo {0:9, 1:"committed", 5:4, 6:5,
-    // 7:true}; QueryStats {0:"idx",1:10,2:2,3:3}; PaginationInfo
+    // 7:true, 8: VisibilityState::Visible bare unit id 0}; QueryStats
+    // {0:"idx",1:10,2:2,3:3}; PaginationInfo
     // {0:4,1:1,2:1,3:2,4:true,5:false}; ExplainPlan {0:PlanType::IndexScan
     // bare unit index 3, 1:"i3", 2:11}; CorruptRecordRef numeric ids
     // {0:"t", 1: base58 str}; op_id Some -> bare base58 str (no Option
@@ -135,8 +141,8 @@ fn query_result_fully_populated_has_exact_numeric_and_named_bytes() {
     const FULL_NUMERIC: &[u8] = &[
         0x8b, // 11 present members
         // receipt = 0
-        0x00, 0x85, 0x00, 0x09, 0x01, 0xa9, b'c', b'o', b'm', b'm', b'i', b't', b't', b'e', b'd',
-        0x05, 0x04, 0x06, 0x05, 0x07, 0xc3, // records = 1
+        0x00, 0x86, 0x00, 0x09, 0x01, 0xa9, b'c', b'o', b'm', b'm', b'i', b't', b't', b'e', b'd',
+        0x05, 0x04, 0x06, 0x05, 0x07, 0xc3, 0x08, 0x00, // records = 1
         0x01, 0x92, 0x07, 0xa1, b'x', // stats = 2
         0x02, 0x84, 0x00, 0xa3, b'i', b'd', b'x', 0x01, 0x0a, 0x02, 0x02, 0x03, 0x03,
         // pagination = 3
@@ -156,25 +162,31 @@ fn query_result_fully_populated_has_exact_numeric_and_named_bytes() {
     assert_eq!(wire_encode(&value).unwrap(), FULL_NUMERIC);
     assert_eq!(wire_decode::<QueryResult>(FULL_NUMERIC).unwrap(), value);
 
-    // NAMED, 452 bytes; recount by segment: map11 header (1) + receipt
-    // (8 + 73) + records (8 + 5) + stats (6 + 68) + pagination (11 + 72) +
-    // value (6 + 7) + explain (8 + 51) + skipped (12 + 1) + versions
-    // (15 + 4) + corrupt_records (16 + 30) + op_id (13 + 17) + ddl_status
-    // (11 + 26) = 452. Named-only facts: PlanType keeps its default
-    // PascalCase tag "IndexScan" (no rename_all on PlanType), DdlOpState
-    // tag is snake_case "succeeded", TransactionInfo/PaginationInfo keep
-    // their string keys in declaration order.
+    // NAMED, 478 bytes; recount by segment: map11 header (1) + receipt
+    // (8 + 99: tx_id 7 + status 17 + snapshot 18 + commit 16 + materialized
+    // 14 + visibility {"state":"visible"} 26, plus the 0x86 map header) +
+    // records (8 + 4) + stats (6 + 70) + pagination (11 + 72) + value
+    // (6 + 7) + explain (8 + 51) + skipped (8 + 1) + versions (9 + 3) +
+    // corrupt_records (16 + 30) + op_id (6 + 17) + ddl_status (11 + 26) =
+    // 478. Named-only facts: PlanType keeps its default PascalCase tag
+    // "IndexScan" (no rename_all on PlanType), DdlOpState tag is
+    // snake_case "succeeded", TransactionInfo/PaginationInfo keep their
+    // string keys in declaration order, and VisibilityState is an
+    // internally-tagged {"state":"visible"} singleton (pinned in
+    // batch_side/transaction_info_tests.rs).
     const FULL_NAMED: &[u8] = &[
         0x8b, // 11 named members
-        // "receipt": TransactionInfo named (73)
-        0xa7, b'r', b'e', b'c', b'e', b'i', b'p', b't', 0x85, 0xa5, b't', b'x', b'_', b'i', b'd',
+        // "receipt": TransactionInfo named (99)
+        0xa7, b'r', b'e', b'c', b'e', b'i', b'p', b't', 0x86, 0xa5, b't', b'x', b'_', b'i', b'd',
         0x09, 0xa6, b's', b't', b'a', b't', b'u', b's', 0xa9, b'c', b'o', b'm', b'm', b'i', b't',
         b't', b'e', b'd', 0xb0, b's', b'n', b'a', b'p', b's', b'h', b'o', b't', b'_', b'v', b'e',
         b'r', b's', b'i', b'o', b'n', 0x04, 0xae, b'c', b'o', b'm', b'm', b'i', b't', b'_', b'v',
         b'e', b'r', b's', b'i', b'o', b'n', 0x05, 0xac, b'm', b'a', b't', b'e', b'r', b'i', b'a',
-        b'l', b'i', b'z', b'e', b'd', 0xc3, // "records"
+        b'l', b'i', b'z', b'e', b'd', 0xc3, 0xaa, b'v', b'i', b's', b'i', b'b', b'i', b'l', b'i',
+        b't', b'y', 0x81, 0xa5, b's', b't', b'a', b't', b'e', 0xa7, b'v', b'i', b's', b'i', b'b',
+        b'l', b'e', // "records"
         0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x92, 0x07, 0xa1, b'x',
-        // "stats" (68)
+        // "stats" (70)
         0xa5, b's', b't', b'a', b't', b's', 0x84, 0xaa, b'i', b'n', b'd', b'e', b'x', b'_', b'u',
         b's', b'e', b'd', 0xa3, b'i', b'd', b'x', 0xaf, b'r', b'e', b'c', b'o', b'r', b'd', b's',
         b'_', b's', b'c', b'a', b'n', b'n', b'e', b'd', 0x0a, 0xb0, b'r', b'e', b'c', b'o', b'r',
@@ -215,7 +227,8 @@ fn query_result_fully_populated_has_exact_numeric_and_named_bytes() {
     // Cross-references: TransactionInfo's numeric ids are
     // ops/batch/req/transaction_info.rs:9-65 (0 tx_id, 1 status, 2 reason,
     // 3 abort_code, 4 error, 5 snapshot_version, 6 commit_version,
-    // 7 materialized always-written, 8 visibility skip-None). QueryValue slots
+    // 7 materialized always-written, 8 visibility written here as
+    // Some(Visible) — committed + None fails the v3 validate on decode).
     // Big/Dec/Set are NOT pinned here — no sourced golden exists for their
     // encoder output in this crate's oracles, so they are deliberately left
     // unpinned rather than guessed.
