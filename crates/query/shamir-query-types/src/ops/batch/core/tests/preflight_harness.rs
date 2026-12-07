@@ -169,24 +169,11 @@ impl Xorshift {
     }
 }
 
-/// Exhaustive class check for `rmp_serde::decode::Error`: every variant is
-/// a typed refusal. This match fails to compile if the crate adds a
-/// variant unnoticed. Use [`is_cap_refusal`] / [`is_non_cap_refusal`] to
-/// distinguish the two refusal classes.
-pub fn is_typed_error(error: &rmp_serde::decode::Error) -> bool {
-    match error {
-        rmp_serde::decode::Error::InvalidMarkerRead(_)
-        | rmp_serde::decode::Error::InvalidDataRead(_)
-        | rmp_serde::decode::Error::TypeMismatch(_)
-        | rmp_serde::decode::Error::OutOfRange
-        | rmp_serde::decode::Error::LengthMismatch(_)
-        | rmp_serde::decode::Error::Uncategorized(_)
-        | rmp_serde::decode::Error::Syntax(_)
-        | rmp_serde::decode::Error::Utf8Error(_)
-        | rmp_serde::decode::Error::DepthLimitExceeded => true,
-    }
-}
-
+/// Exhaustive-class documentation for `rmp_serde::decode::Error`: every
+/// variant is a typed refusal. Hostile tests match each variant explicitly
+/// (see `assert_sweep_refusal_class` there); [`is_cap_refusal`] distinguishes
+/// the cap class for the true over-cap assertions.
+///
 /// Cap refusal class: raised through `serde::de::Error::custom`, which
 /// rmp-serde surfaces as the `Syntax` variant ("decode cap exceeded: ..."
 /// in the preflight, "... the decode cap of 1000 alias entries" in
@@ -197,12 +184,6 @@ pub fn is_cap_refusal(error: &rmp_serde::decode::Error) -> bool {
         error,
         rmp_serde::decode::Error::Syntax(msg) if msg.contains("decode cap")
     )
-}
-
-/// Non-cap typed deserialize refusal class: a typed `rmp_serde` error that
-/// is NOT the cap error (structural/type/depth/IO failures).
-pub fn is_non_cap_refusal(error: &rmp_serde::decode::Error) -> bool {
-    is_typed_error(error) && !is_cap_refusal(error)
 }
 
 pub fn decode_typed(bytes: &[u8]) -> Result<DbRequest, rmp_serde::decode::Error> {
@@ -391,15 +372,6 @@ pub fn seed_cases() -> Vec<(&'static str, Vec<u8>, DbRequest)> {
     ]
 }
 
-/// Real `DbRequest::Execute` payload whose `batch.queries` map holds `n`
-/// entries (`n` may exceed the decode cap: only DECODING is capped, the
-/// producer serializes freely).
-pub fn over_cap_queries_wire(n: usize) -> Vec<u8> {
-    let mut batch = seed_batch();
-    batch.queries = queries_map(n);
-    encode(&execute(batch))
-}
-
 /// Real `DbRequest::Execute` payload whose `batch.return_only` array holds
 /// `n` entries.
 pub fn over_cap_return_only_wire(n: usize) -> Vec<u8> {
@@ -409,12 +381,95 @@ pub fn over_cap_return_only_wire(n: usize) -> Vec<u8> {
     encode(&execute(batch))
 }
 
-/// Real `DbRequest::Execute` payload whose `batch.interner_epochs` map
-/// holds `n` entries.
-pub fn over_cap_epochs_wire(n: usize) -> Vec<u8> {
-    let mut batch = seed_batch();
-    batch.interner_epochs = epochs_map(n);
-    encode(&execute(batch))
+/// ---- Minimal valid last-field producers (declared-count inflation) ----
+///
+/// The full `BatchRequest` layout has FOLLOWING SIBLINGS after each capped
+/// collection (`return_all` after `queries`, `limits` after `return_only`,
+/// `result_encoding` after `interner_epochs`), so inflating the declared
+/// count of a mid-body collection is ambiguous: the preflight can consume a
+/// sibling as the extra "entry" (for queries, `return_all` becomes the
+/// 1001st map key and the walk reports a cap `Syntax` instead of a missing
+/// marker). Each producer below is therefore a valid MINIMAL
+/// `DbRequest::Execute` wire shape whose SELECTED collection is the LAST
+/// pair of the encoded `batch` map — every omitted field has a real serde
+/// default on `BatchRequest`, so the unmodified at-cap seed both passes the
+/// preflight AND typed-decodes to the full DTO. Test-only `Serialize`
+/// structs over crate-owned DTO values; no hand-typed bytes, no new
+/// dependencies. After the selected collection the input ENDS, so an
+/// inflated declared count can only fail at the MISSING NEXT MARKER
+/// (`InvalidMarkerRead`) on both the preflight and the typed decode.
+///
+/// Minimal `batch` whose LAST pair is `queries`.
+#[derive(Serialize)]
+struct LastQueriesBatchWire {
+    id: QueryValue,
+    queries: TMap<String, QueryEntry>,
+}
+
+/// Minimal `batch` whose LAST pair is `return_only` (a small REQUIRED
+/// `queries` map precedes it).
+#[derive(Serialize)]
+struct LastReturnOnlyBatchWire {
+    id: QueryValue,
+    queries: TMap<String, QueryEntry>,
+    return_only: Vec<String>,
+}
+
+/// Minimal `batch` whose LAST pair is `interner_epochs`.
+#[derive(Serialize)]
+struct LastEpochsBatchWire {
+    id: QueryValue,
+    queries: TMap<String, QueryEntry>,
+    interner_epochs: TMap<String, u64>,
+}
+
+/// Envelope mirroring the real `DbRequest::Execute` wire layout.
+#[derive(Serialize)]
+struct LastFieldEnvelope<B> {
+    op: &'static str,
+    query_version: u32,
+    db: &'static str,
+    batch: B,
+}
+
+fn last_field_execute<B: Serialize>(batch: B) -> Vec<u8> {
+    rmp_serde::to_vec_named(&LastFieldEnvelope {
+        op: "execute",
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "x",
+        batch,
+    })
+    .expect("the crate's own encoder serializes the minimal last-field producer")
+}
+
+/// Valid minimal Execute wire whose `batch` is exactly `{id, queries}` with
+/// the `queries` map (n entries) LAST: after the n real entries the input
+/// ends, so an inflated declared count fails at the missing next marker.
+pub fn last_queries_wire(n: usize) -> Vec<u8> {
+    last_field_execute(LastQueriesBatchWire {
+        id: QueryValue::Null,
+        queries: queries_map(n),
+    })
+}
+
+/// Valid minimal Execute wire whose `batch` is `{id, queries(1),
+/// return_only}` with the `return_only` array (n items) LAST.
+pub fn last_return_only_wire(n: usize) -> Vec<u8> {
+    last_field_execute(LastReturnOnlyBatchWire {
+        id: QueryValue::Null,
+        queries: queries_map(1),
+        return_only: (0..n).map(|i| format!("a{i}")).collect(),
+    })
+}
+
+/// Valid minimal Execute wire whose `batch` is `{id, queries(1),
+/// interner_epochs}` with the `interner_epochs` map (n entries) LAST.
+pub fn last_epochs_wire(n: usize) -> Vec<u8> {
+    last_field_execute(LastEpochsBatchWire {
+        id: QueryValue::Null,
+        queries: queries_map(1),
+        interner_epochs: epochs_map(n),
+    })
 }
 
 /// Duplicate keys cannot exist in a typed `TMap`, so wire-faithful custom
@@ -527,30 +582,51 @@ struct ShallowBlobWire {
     blob: QueryValue,
 }
 
-/// Wire request with `n` levels of nested single-element arrays inside an
-/// unknown key the preflight skips with `IgnoredAny`
+/// Wire request with `n` levels of TRULY NESTED single-element arrays inside
+/// an unknown key the preflight skips with `IgnoredAny`
 /// (wire_preflight.rs:44-46). Construction is ITERATIVE on the ordinary
-/// test stack: the single-array frame `[nil]` is produced once by this
-/// crate's own serializer, a shallow envelope `{"blob": nil}` is produced
-/// by the same encoder, `blob` is located with the structural parser
-/// ([`find_value_pos`]), and the frame is then spliced in by a plain loop —
-/// the repeated array structure itself comes from the serializer, never
-/// from hand-typed bytes and never from recursion.
+/// test stack: `[QueryValue::Null]` is serialized ONCE by this crate's own
+/// serializer, its array header is PARSED out of those serializer-produced
+/// bytes with the existing structural header parser ([`read_header`]), and
+/// ONLY that serializer-produced header is repeated `n` times, followed by
+/// the serializer-produced `QueryValue::Null` leaf — one array opening
+/// another, so nesting depth (not sibling count) grows with `n`. The nested
+/// bytes are spliced at the structurally located `blob` value offset of the
+/// serializer-produced shallow envelope `{"blob": nil}`. No recursive
+/// fixture construction and no hand-typed MessagePack bytes: every byte
+/// originates from the crate's serializer.
 pub fn depth_wire(n: u32) -> Vec<u8> {
     let frame = rmp_serde::to_vec_named(&[QueryValue::Null][..])
         .expect("the crate's own encoder serializes the single-array frame");
-    let mut body = Vec::with_capacity(frame.len() * n as usize);
-    for _ in 0..n {
-        body.extend_from_slice(&frame);
-    }
+    let header = read_header(&frame, 0)
+        .expect("the serializer-produced frame must begin with an array header");
+    // Serializer-produced header bytes only (no hand-typed markers), and the
+    // serializer-produced leaf they open.
+    let head = frame
+        .get(..header.len)
+        .expect("the parsed header length is inside the frame");
+    let leaf = frame
+        .get(header.len..)
+        .expect("the frame carries a leaf after its array header");
     let shallow = rmp_serde::to_vec_named(&ShallowBlobWire {
         blob: QueryValue::Null,
     })
     .expect("the crate's own encoder serializes the shallow envelope");
     let pos = find_value_pos(&shallow, &["blob"]).expect("'blob' must be located structurally");
-    let mut out = Vec::with_capacity(pos + body.len());
+    let head_len = usize::try_from(n)
+        .ok()
+        .and_then(|count| count.checked_mul(head.len()))
+        .expect("nested header repetition fits usize");
+    let mut out = Vec::with_capacity(
+        pos.checked_add(head_len)
+            .and_then(|capacity| capacity.checked_add(leaf.len()))
+            .expect("capacity does not overflow usize"),
+    );
     out.extend_from_slice(&shallow[..pos]);
-    out.extend_from_slice(&body);
+    for _ in 0..n {
+        out.extend_from_slice(head); // each header opens a nested array
+    }
+    out.extend_from_slice(leaf);
     out
 }
 

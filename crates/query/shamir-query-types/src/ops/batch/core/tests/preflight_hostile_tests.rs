@@ -1,10 +1,12 @@
 //! Hostile-input tests for the untrusted-bytes preflight
 //! `validate_request_alias_caps` (task #2166, brief 302). Every mutation is
-//! asserted: typed refusal (checked by refusal CLASS — cap-kind `Syntax`
-//! vs non-cap typed deserialize refusal — never bare Display) or a
-//! documented `Ok` whose decoded value is verified. Exactly one red oracle
-//! for a suspected production defect is kept failing on purpose and listed
-//! in the lane report.
+//! asserted against a PRECISE expected error class (explicit match arms:
+//! truncated-wire `InvalidMarkerRead`/`InvalidDataRead`, structural
+//! `Syntax`, `DepthLimitExceeded`, shape/semantic variants), with the cap
+//! `Syntax` kind reserved for the true over-cap cases; a documented `Ok`
+//! whose decoded value is verified is asserted for acceptances. Exactly one
+//! red oracle for a suspected production defect is kept failing on purpose
+//! and listed in the lane report.
 
 use rmp_serde::decode::Error as RmpError;
 
@@ -15,11 +17,11 @@ use crate::wire::DbRequest;
 
 use super::preflight_harness::{
     compact_seed, compact_seed_with_bin, compact_seed_with_bin8_tail, decode_typed,
-    decoded_execute_matches, depth_wire, diag, dup_queries_wire, find_collection, find_value_pos,
-    full_seed, inflate_collection, inflate_string_len, is_cap_refusal, is_non_cap_refusal,
-    is_typed_error, nested_dup_queries_wire, over_cap_epochs_wire, over_cap_queries_wire,
-    over_cap_return_only_wire, reencode_matches, request_seed, seed_cases, stable_under_reencode,
-    strbin_header_at, watched, StrBinKind, Xorshift, CAP,
+    decoded_execute_matches, diag, dup_queries_wire, find_collection, find_value_pos, full_seed,
+    inflate_collection, inflate_string_len, is_cap_refusal, last_epochs_wire, last_queries_wire,
+    last_return_only_wire, nested_dup_queries_wire, over_cap_return_only_wire, reencode_matches,
+    request_seed, seed_cases, stable_under_reencode, strbin_header_at, watched, StrBinKind,
+    Xorshift, CAP,
 };
 
 /// The mutation byte table from the brief.
@@ -39,49 +41,49 @@ const RANDOM_CASES: usize = 2000;
 /// Fixed PRNG seed for the random sweep.
 const RANDOM_SEED: u64 = 0x2166_3025_59c9;
 
-/// Deep-nesting depth far beyond rmp-serde's default 1024-frame limit.
-const IGNORED_DEPTH: u32 = 10_000;
-
-/// Allocation-call bound for the cap-refusal path. The global counting
-/// allocator (src/read/tests/allocation_counter.rs:59, TLS bookkeeping at
-/// :10-25, window at :51-56,70-81) counts alloc/alloc_zeroed/realloc CALLS
-/// on the armed thread — NOT bytes. The bound below is derived from the
-/// actual allocation CALL SITES reachable in the walk of THIS test body
-/// (`over_cap_queries_wire(CAP + 1)`, whose entries are
-/// `QueryEntry::from(ReadQuery::new("t"))`):
+/// Byte oracle: MAXIMUM REQUESTED allocator BYTES for the measured
+/// `validate_request_alias_caps` walk, derived conservatively as a function
+/// of the input length `L = input.len()`; the total is checked at the use
+/// site with checked arithmetic. Counting semantics as implemented by
+/// `count_allocation_bytes`: requested bytes = `layout.size()` per
+/// alloc/alloc_zeroed, `new_size` per realloc, dealloc NOT counted,
+/// saturating addition.
 ///
-/// 1. Visited entries: the preflight refuses on the 1001st visited entry
-///    (wire_preflight.rs:66-71), so at most CAP+1 = 1001 entries are ever
-///    visited.
-/// 2. Owned map keys: every `next_key::<String>()` allocates exactly one
-///    `String` (wire_preflight.rs:33). Per visited queries entry the
-///    `Shape::Op` visitor reads the entry's flattened op-map keys — a
-///    serialized `QueryEntry` (flattened `ReadQuery`: from, select,
-///    pagination, plus the conditional where/group_by/order_by,
-///    count_total/temporal/with_version/explain keys, plus QueryEntry's
-///    return_result/after/when/abort_on_skip, plus the "batch"/"for_each"
-///    sub-batch keys) emits at most 17 wire keys, so at most 17 key
-///    `String`s per visited entry. The `CappedMap` keys and every
-///    `IgnoredAny` value allocate NOTHING: serde's `IgnoredAny` visitor
-///    never buffers and rmp-serde reads string leaves by reference.
-/// 3. Top-level request map: 4 owned keys ("op", "query_version", "db",
-///    "batch") → 4 key `String` allocations, a constant.
-/// 4. Error scaffolding: the refusal builds one dynamic message `String`
-///    (`"decode cap exceeded: alias map"`, wire_preflight.rs:70) and
-///    rmp-serde error variants each carry at most one heap `String`, so at
-///    most 8 error-path `String`s in total — a small enumerated constant,
-///    not a fudge factor.
+/// 1. Owned map keys ≤ 2L: the preflight's only per-entry allocation is
+///    `next_key::<String>()` (wire_preflight.rs:33). Every such key's bytes
+///    are part of the input, so the TOTAL key payload across the whole walk
+///    is ≤ L; a `String` may retain up to 2x its payload as capacity, so at
+///    most 2L bytes are REQUESTED for keys.
+/// 2. rmp-serde `ReadReader` scratch ≤ 4L: `read_slice`
+///    (decode.rs:1027-1052) reads borrowed slices through ONE reusable
+///    scratch `Vec` that grows geometrically by REQUESTED size (each
+///    realloc's `new_size` is what the instrumentation counts), retaining
+///    only the largest single value. For a maximum input slice of L bytes
+///    that final requested capacity is ≤ 2L, and a geometric growth
+///    sequence's cumulative REQUESTED sizes sum to at most 2x its final
+///    capacity, so cumulative scratch requests are ≤ 4L.
+/// 3. Fixed error scaffolding ≤ 256 bytes: the refusal message `String`
+///    plus the rmp-serde error variant's optional heap `String`.
 ///
-/// Derived conservative ceiling: 17 * (CAP + 1) + 4 + 8 = 17029 calls.
+/// Total ≤ 2L + 4L + 256 = `6 * L + 256`, with no unexplained padding.
 ///
-/// Relation to the byte-side bound (kept separate): serde's
-/// `serde::de::size_hint::cautious` and rmp-serde's 1 MiB preallocation
-/// ceiling (MAX_PREALLOC_BYTES) bound how many BYTES a declared map/seq
-/// length may cause a deserializer to RESERVE up front; they bound bytes,
-/// not call counts. The 1000-entry decode cap additionally bounds the
-/// number of VISITED entries, which is what bounds the CALL count asserted
-/// here.
-const MAX_ALLOC_CALLS: usize = 17 * (CAP + 1) + 4 + 8;
+/// Scope notes, kept separate from the byte LIMITS: serde's
+/// `size_hint::cautious` and rmp-serde's 1 MiB MAX_PREALLOC_BYTES bound how
+/// many BYTES a declared map/seq length may cause a RESERVATION — they cap
+/// reserved bytes, not the number of allocation calls, and are not a
+/// substitute for this oracle. The preflight itself constructs neither an
+/// alias `Vec` nor a map: rmp-serde map access holds only the declared
+/// MessagePack count (decode.rs:845-883) and serde `IgnoredAny` traverses
+/// values without constructing typed ones. Every allocation component above
+/// is substantiated from the cited source; nothing is guessed.
+///
+/// The byte-bound derivation above, as code: the total
+/// `6 * input_len + 256` computed with checked arithmetic, so the
+/// derived bound is reusable and explicit rather than an inline
+/// expression at the single use site. `None` only on usize overflow.
+fn max_requested_bytes(input_len: usize) -> Option<usize> {
+    input_len.checked_mul(6)?.checked_add(256)
+}
 
 /// Unwrap any refused verdict (preflight or typed decode), failing with
 /// full diagnostics on acceptance.
@@ -95,15 +97,80 @@ fn refused<T>(case: &str, bytes: &[u8], verdict: Result<T, RmpError>) -> RmpErro
     }
 }
 
-/// Class oracle for a preflight refusal in a fuzz-style sweep: it must be
-/// a typed error of a KNOWN class — the cap `Syntax` kind or a non-cap
-/// typed deserialize refusal.
-fn assert_refusal_class(case: &str, err: &RmpError, bytes: &[u8]) {
+/// Permitted refusal classes for the fuzz-style sweeps, asserted with
+/// EXPLICIT match arms (no cap/complement or every-variant helper): a
+/// single-byte replacement or a pseudo-random input can land in any of the
+/// parser's DOCUMENTED outcomes, each named here with its reason. These
+/// GENERIC cases are intentionally multivalued — no single exact class can
+/// be derived from their shape — so this oracle only excludes NON-error
+/// outcomes; the fixed fixtures elsewhere in this file (empty input,
+/// proper prefixes, declared-count inflation, declared string/bin-length
+/// inflation, exact depth boundary, 100k duplicates) assert their EXACT
+/// expected class and are not loosened to this multivalued sweep oracle.
+///
+/// The inputs this oracle sees are additionally constrained by a
+/// source-derived SIZE invariant (asserted at the top of the body): every
+/// swept input is shorter than `CAP + 1` and than 1024 bytes, which makes a
+/// genuine cap refusal or max-depth refusal physically impossible, so
+/// neither class may be accepted here (cap-`Syntax` panics;
+/// `DepthLimitExceeded` is unreachable).
+fn assert_sweep_refusal_class(case: &str, err: &RmpError, bytes: &[u8]) {
+    // SOURCE-DERIVED SIZE INVARIANT: these sweeps only ever feed encoded
+    // seed mutations and pseudo-random bytes shorter than 96 bytes, so the
+    // input physically cannot carry enough structure to legitimately
+    // produce a cap or a max-depth refusal: a 1001-entry array needs at
+    // least 1001 one-byte values plus its header, a cap map needs at least
+    // one key+value per entry, and a depth-1024 chain needs at least one
+    // marker byte per container. Every call must therefore stay under both
+    // CAP + 1 bytes and 1024 bytes; anything larger is a harness bug.
     assert!(
-        is_cap_refusal(err) || is_non_cap_refusal(err),
-        "refusal must be a cap-kind or non-cap typed deserialize refusal, got {err:?}: {}",
+        bytes.len() < CAP + 1,
+        "sweep input must be shorter than CAP + 1 = {} bytes (a genuine \
+         cap/depth refusal is physically impossible below that size): {}",
+        CAP + 1,
         diag(case, None, None, bytes),
     );
+    assert!(
+        bytes.len() < 1024,
+        "sweep input must be shorter than the 1024-slot depth budget in bytes \
+         (one marker per container means a genuine max-depth refusal is \
+         impossible this small): {}",
+        diag(case, None, None, bytes),
+    );
+    match err {
+        // Truncated or malformed marker: the mutation removed/shifted a
+        // header byte, or the sweep produced a byte that is not a marker.
+        RmpError::InvalidMarkerRead(_) => {}
+        // Declared string/bin/map/array length beyond the available bytes.
+        RmpError::InvalidDataRead(_) => {}
+        // A cap refusal (`"decode cap exceeded: ..."`) is IMPOSSIBLE here:
+        // the size invariant above proves the input cannot contain CAP+1
+        // real entries, so preflight must never cap-refuse this input.
+        RmpError::Syntax(msg) if msg.contains("decode cap") => panic!(
+            "sweep input of {} bytes cannot genuinely exceed the cap, yet the \
+             preflight cap-refused: {err:?}: {}",
+            bytes.len(),
+            diag(case, None, None, bytes),
+        ),
+        // Other documented structural syntax refusals.
+        RmpError::Syntax(_) => {}
+        // A max-depth refusal is IMPOSSIBLE under the size invariant above:
+        // a depth-1024 chain needs at least one marker byte per container,
+        // which cannot fit in < 1024 bytes. Kept as an explicit (unreachable)
+        // arm only to preserve the all-variants-explicit match.
+        RmpError::DepthLimitExceeded => unreachable!(
+            "sweep input of {} bytes cannot genuinely exhaust the 1024-slot \
+             depth budget: {err:?}: {}",
+            bytes.len(),
+            diag(case, None, None, bytes),
+        ),
+        // Fewer/more wire fields than the DTO declares, or a field of the
+        // wrong MessagePack type after a header rewrite.
+        RmpError::LengthMismatch(_) | RmpError::TypeMismatch(_) => {}
+        // A value outside the DTO's accepted domain, corrupted UTF-8 in a
+        // string payload, or rmp-serde's residual bucket.
+        RmpError::OutOfRange | RmpError::Utf8Error(_) | RmpError::Uncategorized(_) => {}
+    }
 }
 
 /// Agreement oracle for an ACCEPTED verdict: the typed decoder must agree —
@@ -118,11 +185,30 @@ fn assert_accepted_agreement(case: &str, bytes: &[u8]) {
             "an accepted verdict must decode to a value stable under re-encode: {}",
             diag(case, None, None, bytes),
         ),
-        Err(err) => assert!(
-            is_non_cap_refusal(&err) || is_cap_refusal(&err),
-            "typed decode of an accepted verdict must be a typed refusal, got {err:?}: {}",
-            diag(case, None, None, bytes),
-        ),
+        Err(err) => match &err {
+            // A cap error on the direct fields after a preflight ACCEPTANCE
+            // means the preflight and the typed decoder disagree about the
+            // capped collections — always a failure.
+            RmpError::Syntax(msg) if msg.contains("decode cap") => panic!(
+                "preflight accepted but the typed decoder cap-refused (disagreement), \
+                 got {err:?}: {}",
+                diag(case, None, None, bytes),
+            ),
+            // Specifically permitted non-cap classes, each an explicit arm
+            // with its documented reason.
+            RmpError::InvalidMarkerRead(_) | RmpError::InvalidDataRead(_) => {} // structural
+            // Non-cap `Syntax` is a DOCUMENTED SEMANTIC DTO refusal, not a
+            // structural disagreement: serde `custom` errors raised by the
+            // DTO's own typed-domain checks (unknown isolation/durability/
+            // visibility strings, `deny_unknown_fields`, enum-string
+            // refusals) surface through rmp-serde as `Syntax`. The cap case
+            // is separately excluded above; only this semantic class is
+            // permitted here.
+            RmpError::Syntax(_) => {}          // semantic
+            RmpError::DepthLimitExceeded => {} // nesting
+            RmpError::LengthMismatch(_) | RmpError::TypeMismatch(_) => {} // shape
+            RmpError::OutOfRange | RmpError::Utf8Error(_) | RmpError::Uncategorized(_) => {}
+        },
     }
 }
 
@@ -214,8 +300,8 @@ fn q302_empty_input_typed_refusal_and_repeatable_no_state() {
         }),
     );
     assert!(
-        is_non_cap_refusal(&err),
-        "empty input must be a structural (non-cap) typed refusal, got {err:?}"
+        matches!(err, RmpError::InvalidMarkerRead(_)),
+        "empty input must be a truncated-wire InvalidMarkerRead refusal, got {err:?}"
     );
     // State oracle: `validate_request_alias_caps` is a pure byte function;
     // there is no externally observable state (nothing published, no
@@ -257,8 +343,22 @@ fn q302_every_proper_prefix_terminates_typed() {
                 crate::validate_request_alias_caps(bytes)
             });
             match verdict {
-                Ok(()) => assert_accepted_agreement(&case, prefix),
-                Err(err) => assert_refusal_class(&case, &err, prefix),
+                Ok(()) => panic!(
+                    "a proper prefix of a canonical single-value encoding cannot be a \
+                     complete value and must be refused: {}",
+                    diag(&case, None, None, prefix)
+                ),
+                Err(err) => match &err {
+                    // Truncated wire: the cut can land before a marker
+                    // (InvalidMarkerRead) or inside a declared-length
+                    // payload the reader is draining (InvalidDataRead).
+                    RmpError::InvalidMarkerRead(_) | RmpError::InvalidDataRead(_) => {}
+                    other => panic!(
+                        "proper prefix must be a truncated-wire refusal \
+                         (InvalidMarkerRead or InvalidDataRead), got {other:?}: {}",
+                        diag(&case, None, None, prefix)
+                    ),
+                },
             }
             cases += 1;
         }
@@ -288,7 +388,7 @@ fn q302_single_byte_replacements_terminate_and_agree_with_typed_decode() {
                 });
                 match verdict {
                     Ok(()) => assert_accepted_agreement(&case, &mutated),
-                    Err(err) => assert_refusal_class(&case, &err, &mutated),
+                    Err(err) => assert_sweep_refusal_class(&case, &err, &mutated),
                 }
                 cases += 1;
             }
@@ -299,69 +399,74 @@ fn q302_single_byte_replacements_terminate_and_agree_with_typed_decode() {
 
 /// Inflation suite for the three selected collections
 /// (`batch.queries` map, `batch.return_only` array, `batch.interner_epochs`
-/// map), built from VALID request DTO seeds and rewritten by PARSING the
-/// collection headers (never scanning raw bytes).
+/// map), built from the valid MINIMAL last-field producers
+/// ([`last_queries_wire`] / [`last_return_only_wire`] /
+/// [`last_epochs_wire`]) at exactly CAP = 1000 real entries — never from
+/// already-over-cap fixtures. Each producer is a full-DTO-valid
+/// `DbRequest::Execute` wire whose SELECTED collection is the LAST pair of
+/// the encoded `batch` map, so no following sibling can be consumed as the
+/// extra "entry". The collection header is located by PARSING (never raw
+/// scanning) and ONLY the declared count is rewritten to 1001, 65535,
+/// 65536 and u32::MAX — 3 collections x 4 counts = 12 declared-count
+/// overinflation cases.
 ///
-/// Reservation bound: serde's `serde::de::size_hint::cautious` and
-/// rmp-serde's 1 MiB preallocation ceiling (MAX_PREALLOC_BYTES) bound how
-/// many BYTES a deserializer may reserve from an untrusted declared
-/// length, so even a u32::MAX declared count cannot reserve proportional
-/// memory. The 1000-entry decode cap additionally bounds the number of
-/// VISITED entries. Threshold derivation for the u32::MAX allocation-call
-/// assertion (see `MAX_ALLOC_CALLS`): the refused walk visits at most
-/// 1001 entries (wire_preflight.rs:66-71); per visited entry only the owned
-/// op-map key `String`s allocate (at most 17 wire keys per serialized
-/// `QueryEntry`, one `next_key::<String>()` allocation each at
-/// wire_preflight.rs:33) while `IgnoredAny` values allocate nothing; the
-/// refusal adds one message `String` plus bounded error scaffolding. Full
-/// derivation and ceiling at `MAX_ALLOC_CALLS`.
-///
-/// At the cap (1000) the real encoded request must be accepted; 1001 must
-/// be refused by BOTH the preflight and the typed decoder when the
-/// declared count is structurally complete (declared == actual). For
-/// inflated declared counts (65535, 65536, u32::MAX) over a body of
-/// CAP+1 = 1001 ACTUAL entries, the preflight is still cap-refused (the
-/// 1001st actual entry reaches the counter), while the typed decoder may
-/// refuse STRUCTURALLY first — the internally-tagged `DbRequest`
-/// (db_message.rs:59-62,78-85) buffers the whole body before the typed
-/// cap visitors run — so for those the typed side asserts any typed
-/// `RmpError`, not only the cap error.
+/// Because the real body holds only 1000 entries and NOTHING follows the
+/// selected collection before end-of-input, a rewritten declared count of
+/// 1001+ declares MORE entries than the bytes contain: both the preflight
+/// and the typed decoder consume the 1000 real entries and then fail at the
+/// MISSING NEXT MARKER (EOF right after the collection) as
+/// `InvalidMarkerRead`, unambiguously — there is no following field that
+/// could be misread as element 1001 — so BOTH sides assert
+/// `InvalidMarkerRead` specifically, NOT `is_cap_refusal` (the true
+/// over-cap ACTUAL-count cap behavior is kept in the 100k and
+/// nested-duplicate tests).
 #[test]
-fn q302_inflated_selected_collections_refused_with_typed_cap_errors() {
-    let queries = over_cap_queries_wire(CAP + 1);
-    let queries_header =
-        find_collection(&queries, &["batch", "queries"]).expect("batch.queries header present");
-    let return_only = over_cap_return_only_wire(CAP + 1);
-    let seq_header = find_collection(&return_only, &["batch", "return_only"])
-        .expect("batch.return_only header present");
-    let epochs = over_cap_epochs_wire(CAP + 1);
-    let epochs_header = find_collection(&epochs, &["batch", "interner_epochs"])
-        .expect("batch.interner_epochs header present");
+fn q302_inflated_selected_collections_refused_structurally_invalid_marker_read() {
+    let queries = last_queries_wire(CAP);
+    let return_only = last_return_only_wire(CAP);
+    let epochs = last_epochs_wire(CAP);
+    // Validity control: each unmodified exact-CAP minimal seed is a valid
+    // full-DTO request — the preflight accepts AND the typed decode accepts
+    // (the omitted BatchRequest fields all carry real serde defaults).
+    for name in ["queries_map", "return_only_array", "interner_epochs_map"] {
+        let bytes = match name {
+            "queries_map" => &queries,
+            "return_only_array" => &return_only,
+            _ => &epochs,
+        };
+        let control = format!("q302_inflate/{name}/at_cap_seed");
+        assert!(
+            watched(&control, bytes, |input| {
+                crate::validate_request_alias_caps(input)
+            })
+            .is_ok(),
+            "the unmodified exact-CAP last-field seed must pass the preflight: {}",
+            diag(&control, None, None, bytes),
+        );
+        assert!(
+            watched(&format!("{control}/typed"), bytes, decode_typed).is_ok(),
+            "the unmodified exact-CAP last-field seed must typed-decode: {}",
+            diag(&control, None, None, bytes),
+        );
+    }
     let mut cases = 0;
-    for (name, body, header, path) in [
-        (
-            "queries_map",
-            &queries,
-            &queries_header,
-            ["batch", "queries"],
-        ),
+    for (name, body, path) in [
+        ("queries_map", &queries, &["batch", "queries"][..]),
         (
             "return_only_array",
             &return_only,
-            &seq_header,
-            ["batch", "return_only"],
+            &["batch", "return_only"][..],
         ),
         (
             "interner_epochs_map",
             &epochs,
-            &epochs_header,
-            ["batch", "interner_epochs"],
+            &["batch", "interner_epochs"][..],
         ),
     ] {
-        // Declared counts under test: 1001, 65535, 65536, u32::MAX (the
-        // 1000 at-cap acceptance control runs separately below).
+        let header = find_collection(body, path)
+            .unwrap_or_else(|| panic!("{name} header must be located by structural parse"));
         for count in [1001u32, 65_535, 65_536, u32::MAX] {
-            let inflated = inflate_collection(body, header, count).expect("header rewrite");
+            let inflated = inflate_collection(body, &header, count).expect("header rewrite");
             let case = format!("q302_inflate/{name}/count={count}");
             let err = refused(
                 &case,
@@ -371,97 +476,128 @@ fn q302_inflated_selected_collections_refused_with_typed_cap_errors() {
                 }),
             );
             assert!(
-                is_cap_refusal(&err),
-                "an inflated declared count must hit the preflight cap error, got {err:?}: {}",
+                matches!(err, RmpError::InvalidMarkerRead(_)),
+                "a declared count above the real 1000-entry body must end in a missing \
+                 next marker (InvalidMarkerRead), got {err:?}: {}",
                 diag(&case, None, None, &inflated),
             );
-            // Agreement: with declared == actual (1001) the body is
-            // structurally complete, so the typed decoder must ALSO refuse
-            // with the cap error. With declared > actual the internally
-            // tagged DbRequest may buffer structurally first — assert any
-            // typed RmpError there, not only the cap error.
-            let typed = watched(&format!("{case}/typed"), &inflated, decode_typed);
-            if count == 1001 {
-                let typed_err = refused(&format!("{case}/typed"), &inflated, typed);
-                assert!(
-                    is_cap_refusal(&typed_err),
-                    "structurally complete over-cap count must give the typed cap error, \
-                     got {typed_err:?}: {}",
-                    diag(&case, None, None, &inflated),
-                );
-            } else {
-                assert!(
-                    typed.map_or_else(|err| is_typed_error(&err), |_| false),
-                    "typed decode must refuse the truncated inflation with a typed error: {}",
-                    diag(&case, None, None, &inflated),
-                );
-            }
+            // Agreement: the typed decoder fails at the same missing marker.
+            let typed = refused(
+                &format!("{case}/typed"),
+                &inflated,
+                watched(&format!("{case}/typed"), &inflated, decode_typed),
+            );
+            assert!(
+                matches!(typed, RmpError::InvalidMarkerRead(_)),
+                "typed decode must refuse the declared-count inflation with a missing \
+                 next marker (InvalidMarkerRead), got {typed:?}: {}",
+                diag(&case, None, None, &inflated),
+            );
             cases += 1;
         }
-        // At-cap acceptance control: the REAL encoded request with exactly
-        // CAP entries (declared == actual == 1000) must be accepted by the
-        // preflight AND typed-decode to a value stable under re-encoding.
-        let at_cap_bytes = match path[1] {
-            "queries" => over_cap_queries_wire(CAP),
-            "return_only" => over_cap_return_only_wire(CAP),
-            _ => over_cap_epochs_wire(CAP),
-        };
-        let at_cap_case = format!("q302_inflate/{name}/at_cap_accept");
-        assert!(
-            watched(&at_cap_case, &at_cap_bytes, |bytes| {
-                crate::validate_request_alias_caps(bytes)
-            })
-            .is_ok(),
-            "the real at-cap (1000-entry) encoded request must be accepted: {}",
-            diag(&at_cap_case, None, None, &at_cap_bytes),
-        );
-        assert!(
-            watched(&format!("{at_cap_case}/typed"), &at_cap_bytes, decode_typed).is_ok(),
-            "typed decode must accept the real at-cap request: {}",
-            diag(&at_cap_case, None, None, &at_cap_bytes),
-        );
-        assert!(
-            watched(
-                &format!("{at_cap_case}/stability"),
-                &at_cap_bytes,
-                stable_under_reencode
-            ),
-            "accepted at-cap request must be stable under decode/encode/decode: {}",
-            diag(&at_cap_case, None, None, &at_cap_bytes),
-        );
-        cases += 1;
     }
     assert_eq!(
-        cases, 15,
-        "3 collections x (4 inflated counts + 1 at-cap accept)"
+        cases, 12,
+        "3 collections x 4 inflated declared counts (1001, 65535, 65536, u32::MAX)"
     );
 }
 
-/// Allocation oracle: an inflated u32::MAX declaration over a body of
-/// CAP+1 real entries must be cap-refused with a bounded number of
-/// allocator CALLS (the global counting allocator counts calls, not
-/// bytes). The counting window and the decode run on the SAME synchronous
-/// watched worker thread (the allocator only counts the armed thread).
-/// Threshold derivation in the `MAX_ALLOC_CALLS` doc comment.
+/// At-cap acceptance control, split from the inflation suite: the valid
+/// MINIMAL last-field seed ([`last_queries_wire`] /
+/// [`last_return_only_wire`] / [`last_epochs_wire`]) with exactly
+/// CAP = 1000 entries (declared == actual) per selected collection — the
+/// SAME valid last-field shapes the inflation suite rewrites — must be
+/// ACCEPTED by the preflight, typed-decode to a value, and be stable under
+/// decode/encode/decode — one named case per collection.
 #[test]
-fn q302_allocation_call_count_bounded_on_u32_max_declaration() {
-    let body = over_cap_queries_wire(CAP + 1);
+fn q302_at_cap_selected_collections_accepted_with_stable_typed_decode() {
+    let mut cases = 0;
+    for (name, bytes) in [
+        ("queries_map", last_queries_wire(CAP)),
+        ("return_only_array", last_return_only_wire(CAP)),
+        ("interner_epochs_map", last_epochs_wire(CAP)),
+    ] {
+        let case = format!("q302_at_cap/{name}");
+        assert!(
+            watched(&case, &bytes, |input| {
+                crate::validate_request_alias_caps(input)
+            })
+            .is_ok(),
+            "the real at-cap (1000-entry) encoded request must be accepted: {}",
+            diag(&case, None, None, &bytes),
+        );
+        assert!(
+            watched(&format!("{case}/typed"), &bytes, decode_typed).is_ok(),
+            "typed decode must accept the real at-cap request: {}",
+            diag(&case, None, None, &bytes),
+        );
+        assert!(
+            watched(&format!("{case}/stability"), &bytes, stable_under_reencode),
+            "accepted at-cap request must be stable under decode/encode/decode: {}",
+            diag(&case, None, None, &bytes),
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 3, "one at-cap accepted control per collection");
+}
+
+/// Allocation BYTE oracle: a valid MINIMAL last-field request
+/// ([`last_queries_wire`], real DTO encoding) whose `queries` map holds
+/// exactly CAP = 1000 real entries and is the LAST pair of the encoded
+/// `batch` map has its map header (PARSED, never scanned) rewritten to
+/// declare u32::MAX entries. The preflight consumes the 1000 real entries
+/// and then fails at the missing 1001st marker at end-of-input (nothing
+/// follows the collection), so the expected refusal is the STRUCTURAL
+/// `InvalidMarkerRead` (not a cap error) with NO proportional allocation:
+/// the total REQUESTED bytes measured by
+/// `crate::testing_alloc::count_allocation_bytes` around ONLY the
+/// synchronous `validate_request_alias_caps` call (on the same watched
+/// worker thread — the TLS window arms only that thread) must stay under
+/// `MAX_REQUESTED_BYTES = 6 * input.len() + 256`, computed with checked
+/// arithmetic (step-by-step derivation in the constant's doc comment above:
+/// owned key bytes ≤ 2L; ReadReader scratch REQUESTS, including each
+/// realloc's `new_size`, ≤ 4L for a maximum input slice L; a fixed 256-byte
+/// error-scaffolding budget; no unexplained padding). Measurement
+/// semantics: requested bytes = `layout.size()` per alloc/alloc_zeroed,
+/// `new_size` per realloc, dealloc NOT counted, saturating addition. The
+/// typed decode (also watched) must agree on the structural refusal; it
+/// runs OUTSIDE the measured window.
+#[test]
+fn q302_allocation_requested_bytes_bounded_on_u32_max_declaration() {
+    let body = last_queries_wire(CAP);
     let header =
         find_collection(&body, &["batch", "queries"]).expect("batch.queries header present");
     let inflated = inflate_collection(&body, &header, u32::MAX).expect("header rewrite");
-    let case = "q302_alloc/u32_max_queries";
-    let (calls, verdict) = watched(case, &inflated, move |bytes| {
-        crate::testing_alloc::count_allocations(move || crate::validate_request_alias_caps(bytes))
+    let bound = max_requested_bytes(inflated.len()).expect("the byte bound fits usize");
+    let case = "q302_alloc/u32_max_queries_bytes";
+    let (bytes_requested, verdict) = watched(case, &inflated, move |input| {
+        crate::testing_alloc::count_allocation_bytes(move || {
+            crate::validate_request_alias_caps(input)
+        })
     });
     let err = refused(case, &inflated, verdict);
     assert!(
-        is_cap_refusal(&err),
-        "the u32::MAX declaration must be cap-refused, got {err:?}: {}",
+        matches!(err, RmpError::InvalidMarkerRead(_)),
+        "the u32::MAX declaration over a 1000-entry body must be refused \
+         structurally (InvalidMarkerRead), got {err:?}: {}",
         diag(case, None, None, &inflated),
     );
     assert!(
-        calls <= MAX_ALLOC_CALLS,
-        "allocation calls {calls} exceed the derived bound {MAX_ALLOC_CALLS}: {}",
+        bytes_requested <= bound,
+        "requested allocation bytes {bytes_requested} exceed the derived bound {bound} \
+         (6 * {} + 256): {}",
+        inflated.len(),
+        diag(case, None, None, &inflated),
+    );
+    let typed = refused(
+        &format!("{case}/typed"),
+        &inflated,
+        watched(&format!("{case}/typed"), &inflated, decode_typed),
+    );
+    assert!(
+        matches!(typed, RmpError::InvalidMarkerRead(_)),
+        "typed decode must agree on the structural InvalidMarkerRead refusal, \
+         got {typed:?}: {}",
         diag(case, None, None, &inflated),
     );
 }
@@ -470,7 +606,8 @@ fn q302_allocation_call_count_bounded_on_u32_max_declaration() {
 /// widths, a declared length exceeding the bytes remaining after the value
 /// must be refused STRUCTURALLY by both the preflight (the value sits under
 /// an unknown key and is skipped via `IgnoredAny`) and the typed decoder;
-/// assert the non-cap typed refusal class on both sides.
+/// both sides assert the truncated-wire `InvalidDataRead` class specifically
+/// (rmp-serde `ReadReader::read_slice` cannot supply the declared bytes).
 ///
 /// Targets are structurally located in COMPACT VALID request producers
 /// (`compact_seed` / `compact_seed_with_bin`, real DTO encodings whose
@@ -583,9 +720,9 @@ fn q302_string_and_bin_declared_length_inflation_refused_structurally() {
             }),
         );
         assert!(
-            is_non_cap_refusal(&err),
+            matches!(err, RmpError::InvalidDataRead(_)),
             "a declared string/binary length beyond the remaining bytes must be a \
-             STRUCTURAL (non-cap) typed refusal, got {err:?}: {}",
+             truncated-wire InvalidDataRead refusal, got {err:?}: {}",
             diag(&case, None, None, &inflated),
         );
         let typed = refused(
@@ -594,8 +731,9 @@ fn q302_string_and_bin_declared_length_inflation_refused_structurally() {
             watched(&format!("{case}/typed"), &inflated, decode_typed),
         );
         assert!(
-            is_non_cap_refusal(&typed),
-            "typed decode must refuse the inflated length structurally, got {typed:?}: {}",
+            matches!(typed, RmpError::InvalidDataRead(_)),
+            "typed decode must refuse the inflated length with InvalidDataRead \
+             (ReadReader::read_slice cannot supply the declared bytes), got {typed:?}: {}",
             diag(&case, None, None, &inflated),
         );
     }
@@ -746,24 +884,6 @@ fn q302_nested_duplicate_alias_preflight_refuses_typed_buffers_and_collapses() {
 }
 
 #[test]
-fn q302_ignored_field_depth_10000_refused_without_stack_overflow() {
-    let deep = depth_wire(IGNORED_DEPTH);
-    let err = refused(
-        "q302_ignored_depth_10000",
-        &deep,
-        watched("q302_ignored_depth_10000", &deep, |bytes| {
-            crate::validate_request_alias_caps(bytes)
-        }),
-    );
-    assert!(
-        matches!(err, RmpError::DepthLimitExceeded),
-        "deep nesting inside a skipped field must hit rmp-serde's typed depth limit, \
-         got {err:?}: {}",
-        diag("q302_ignored_depth_10000", None, None, &deep),
-    );
-}
-
-#[test]
 fn q302_pseudo_random_inputs_each_under_named_watchdog() {
     let mut rng = Xorshift::new(RANDOM_SEED);
     let mut cases = 0;
@@ -778,7 +898,7 @@ fn q302_pseudo_random_inputs_each_under_named_watchdog() {
             crate::validate_request_alias_caps(input)
         });
         match verdict {
-            Err(err) => assert_refusal_class(&case, &err, &bytes),
+            Err(err) => assert_sweep_refusal_class(&case, &err, &bytes),
             Ok(()) => assert_accepted_agreement(&case, &bytes),
         }
         cases += 1;
