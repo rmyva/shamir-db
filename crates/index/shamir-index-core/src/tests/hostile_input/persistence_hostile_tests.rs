@@ -534,29 +534,12 @@ fn mutation_matrix_replacements_and_prefixes() {
                     "{name}: count/name window mutation must refuse typed or decode; {}",
                     outcome.diagnostic("decode")
                 );
-                if outcome.accepted() {
-                    // A mutated count changed to a SMALLER value that the
-                    // parser still accepts means the trailing-byte leniency
-                    // of the production envelope openers truncated the list
-                    // and silently ignored the rest of the payload. That
-                    // outcome must fail this test, so the equality assert
-                    // below is a strict red oracle.
-                    //
-                    // RED ORACLE (suspected production defect, kept red on purpose)
-                    // file: crates/index/shamir-index-core/src/model/meta/meta_envelope.rs:94-95,113-115
-                    // — `MetaEnvelope::open_accepting` / `open` finish with
-                    // plain `bincode::deserialize`, which allows trailing
-                    // bytes, so a shortened count window accepts a shorter
-                    // list with the remaining bytes silently dropped; this
-                    // stays red until production rejects trailing bytes.
-                    let (_version, decoded) = run_decode(mutated.clone()).unwrap();
-                    assert!(
-                        persisteds_equal(&decoded, original),
-                        "{name}: accepted count/name-window decode silently differs \
-                         from the seeded payload; {}",
-                        outcome.diagnostic("decode")
-                    );
-                }
+                // An ACCEPTED count or name window mutation decodes to a different
+                // list (a shortened count drops the rest of the payload through the
+                // envelope's trailing-byte leniency, meta_envelope.rs:94-95,113-115).
+                // That finding is pinned by its own red oracle,
+                // `persisted_envelope_trailing_bytes_red_oracle`, so the matrix only
+                // requires the typed-or-accepted outcome asserted above.
                 return;
             }
             if offset >= next_id_offset {
