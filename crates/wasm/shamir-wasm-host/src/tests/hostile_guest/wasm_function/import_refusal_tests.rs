@@ -84,15 +84,16 @@ fn import_case_wat(
 }
 
 /// Malformed-MessagePack fixture: start from real `QueryValue::to_bytes()`
-/// producer output, then corrupt the final payload byte with 0xc1 — a
-/// marker the MessagePack spec reserves as invalid, so decoding refuses.
+/// producer output, then replace the leading marker with 0xc1, the marker
+/// the MessagePack spec reserves as invalid, so decoding refuses. (A 0xc1
+/// inside a string body is NOT malformed: the decoder reads an invalid
+/// UTF-8 string as binary.)
 fn malformed_msgpack() -> Vec<u8> {
     let mut bytes = QueryValue::Str("payload".to_string())
         .to_bytes()
         .expect("QueryValue::to_bytes")
         .to_vec();
-    let last = bytes.len() - 1;
-    bytes[last] = 0xc1;
+    bytes[0] = 0xc1;
     bytes
 }
 

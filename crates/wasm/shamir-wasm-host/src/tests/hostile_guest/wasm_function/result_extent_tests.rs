@@ -167,17 +167,16 @@ fn in_bounds_results_refuse_at_decode_not_extent() {
         constant_return_wat(0, ""),
         "result decode error",
     );
-    // Encoder-produced seed (`QueryValue::to_bytes`) with its final payload
-    // byte corrupted into 0xc1 — a MessagePack marker the spec reserves as
-    // invalid — so the decode refusal is exercised on real producer output,
-    // not a hand-typed byte; `echo_wat` derives the packed pointer/length
-    // from the actual byte length.
+    // Encoder-produced seed (`QueryValue::to_bytes`) with its leading marker
+    // replaced by 0xc1, a MessagePack marker the spec reserves as invalid, so
+    // the decode refusal is exercised on real producer output (a 0xc1 inside
+    // a string body would decode as binary); `echo_wat` derives the packed
+    // pointer/length from the actual byte length.
     let mut bytes = QueryValue::Str("payload".to_string())
         .to_bytes()
         .expect("QueryValue::to_bytes")
         .to_vec();
-    let last = bytes.len() - 1;
-    bytes[last] = 0xc1;
+    bytes[0] = 0xc1;
     call_case(
         "result_extent/in-bounds-invalid-msgpack".to_string(),
         echo_wat(&bytes),
