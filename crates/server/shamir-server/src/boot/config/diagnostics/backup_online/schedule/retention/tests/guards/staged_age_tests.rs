@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime};
 
-use super::super::ownership::staged_debris_old_enough;
+use super::super::super::ownership::staged_debris_old_enough;
 
 const MIN_AGE: Duration = Duration::from_secs(15 * 60);
 
