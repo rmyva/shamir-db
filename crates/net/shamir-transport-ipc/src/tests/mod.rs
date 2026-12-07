@@ -1,3 +1,5 @@
+pub mod endpoint_hostile_tests;
+
 #[cfg(unix)]
 pub mod unix_tests;
 #[cfg(windows)]
