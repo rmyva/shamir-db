@@ -215,11 +215,13 @@ fn every_proper_prefix_of_seed_header_refuses() {
             "prefix cut {cut}"
         );
     }
-    // Full header control decodes.
-    let outcome = guarded("prefix-full", bytes, move || {
-        parse_outcome("prefix-full", bytes)
+    // Control: the complete shipped document decodes (the header line alone
+    // is not a complete config, so it cannot be the control).
+    let full = EXAMPLE.as_bytes();
+    let outcome = guarded("prefix-full", full, move || {
+        parse_outcome("prefix-full", full)
     });
-    assert!(outcome.is_ok());
+    assert!(outcome.is_ok(), "complete producer document must decode");
 }
 
 /// Single-byte replacements (00, 7f, 80, ff) at every stride-512
