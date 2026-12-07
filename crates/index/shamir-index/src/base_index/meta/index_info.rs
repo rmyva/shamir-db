@@ -406,3 +406,7 @@ impl Eq for IndexInfo {}
 #[cfg(test)]
 #[path = "tests/index_info_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/decode_bytes_hostile_tests.rs"]
+mod decode_bytes_hostile_tests;
