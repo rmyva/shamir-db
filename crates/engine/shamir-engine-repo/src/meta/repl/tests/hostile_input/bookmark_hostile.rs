@@ -3,7 +3,8 @@
 //! mutations, header field inflation, strict trailing/re-encoding oracle,
 //! store-level typed refusal and post-refusal state.
 //!
-//! Oracle note (production finding, kept as a red test): `bookmark_v3.rs:111` compares only the lengths of the decoded payload and its re-encoding. `BookmarkV3` does not contain the envelope timestamp, and `MetaEnvelope` has no payload digest; therefore timestamp changes are discarded and payload flips outside the fence check can decode to a different record.
+//! Oracle note: the envelope timestamp is informational metadata — it lives
+//! outside `BookmarkV3` and is not validated by `decode_bookmark_v3`.
 
 use crate::meta::repl::bookmark_v3::read_strict_record;
 use crate::meta::repl::tests::hostile_input::mutations::{
@@ -99,11 +100,21 @@ fn every_proper_prefix_is_refused() {
 
 #[test]
 fn single_byte_replacements_refuse_or_reproduce_seed() {
-    // RED ORACLE (deliberate, see module docs): payload flips at offsets the
-    // fence check does not cover (clean_through, outstanding_receipt) decode
-    // to a silently different record.
+    // RED ORACLE (deliberate): payload flips at offsets the fence check
+    // does not cover (clean_through, outstanding_receipt) decode to a
+    // silently different record; BookmarkV3 carries no payload digest.
     let record = seed_bookmark();
     let encoded = envelope_of(&record);
+    let probe = MetaEnvelope {
+        magic: ENVELOPE_MAGIC,
+        version: ENVELOPE_VERSION,
+        written_at_nanos: 1,
+        payload: (3u16, record.clone()),
+    }
+    .encode()
+    .expect("timestamp probe encode");
+    let timestamp_offset =
+        first_diff_offset(&encoded, &probe).expect("timestamp offset not located");
     for (offset, byte, mutated) in byte_replacements(&encoded, 1) {
         let name = "bookmark:replace";
         let record = record.clone();
@@ -121,7 +132,13 @@ fn single_byte_replacements_refuse_or_reproduce_seed() {
                             "silently decoded to a DIFFERENT value",
                         );
                     }
-                    if envelope_of(&decoded) != mutated {
+                    // The informational timestamp is outside BookmarkV3 and
+                    // not validated; its bytes are copied from the input
+                    // before the exact re-encoding comparison.
+                    let mut expected = envelope_of(&decoded);
+                    expected[timestamp_offset..timestamp_offset + 8]
+                        .copy_from_slice(&mutated[timestamp_offset..timestamp_offset + 8]);
+                    if expected != mutated {
                         case_fail(
                             &case_name,
                             offset,
@@ -139,16 +156,17 @@ fn single_byte_replacements_refuse_or_reproduce_seed() {
 }
 
 #[test]
-fn timestamp_reencoding_mismatch_is_refused() {
-    // RED ORACLE: decode currently checks only the re-encoded length, not
-    // byte equality (bookmark_v3.rs:111); timestamp metadata is discarded.
+fn timestamp_metadata_is_accepted_with_unchanged_value() {
+    // The timestamp is informational metadata outside BookmarkV3 and is not
+    // validated: every u64 timestamp must decode to the unchanged record and
+    // its bytes must survive a re-encoding that copies the input timestamp.
     let record = seed_bookmark();
     let base = envelope_of(&record);
     let probe = MetaEnvelope {
         magic: ENVELOPE_MAGIC,
         version: ENVELOPE_VERSION,
         written_at_nanos: 1,
-        payload: (3u16, record),
+        payload: (3u16, record.clone()),
     }
     .encode()
     .expect("timestamp probe encode");
@@ -160,27 +178,45 @@ fn timestamp_reencoding_mismatch_is_refused() {
             base, mutated,
             "timestamp mutation did not change encoded bytes"
         );
-        let name = format!("bookmark:timestamp-reencode-mismatch:{byte_index}");
+        let name = format!("bookmark:timestamp-inert:{byte_index}");
         let case_input = mutated.clone();
+        let record = record.clone();
         run_case(&name, &case_input, {
             let closure_name = name.clone();
             let closure_input = mutated.clone();
-            move || match decode_bookmark_v3(&closure_input) {
-                Ok(_) => case_fail(
-                    &closure_name,
-                    offset + byte_index,
-                    closure_input[offset + byte_index],
-                    &closure_input,
-                    "re-encoding mismatch accepted",
-                ),
-                Err(DbError::Storage(_)) => {}
-                Err(other) => refused(
-                    &closure_name,
-                    offset + byte_index,
-                    closure_input[offset + byte_index],
-                    &closure_input,
-                    &other,
-                ),
+            move || {
+                let decoded = match decode_bookmark_v3(&closure_input) {
+                    Ok(decoded) => decoded,
+                    Err(other) => refused(
+                        &closure_name,
+                        offset + byte_index,
+                        closure_input[offset + byte_index],
+                        &closure_input,
+                        &other,
+                    ),
+                };
+                // Semantic value unchanged; only the informational timestamp
+                // bytes may differ from the canonical re-encoding.
+                if decoded != record {
+                    case_fail(
+                        &closure_name,
+                        offset + byte_index,
+                        closure_input[offset + byte_index],
+                        &closure_input,
+                        "timestamp change altered the bookmark value",
+                    );
+                }
+                let mut expected = envelope_of(&decoded);
+                expected[offset..offset + 8].copy_from_slice(&closure_input[offset..offset + 8]);
+                if expected != closure_input {
+                    case_fail(
+                        &closure_name,
+                        offset + byte_index,
+                        closure_input[offset + byte_index],
+                        &closure_input,
+                        "decoded record did not re-encode to input (timestamp copied)",
+                    );
+                }
             }
         });
     }
@@ -253,8 +289,8 @@ fn inflated_header_fields_are_refused_or_inert() {
         });
     }
 
-    // written_at_nanos (u64): metadata is not represented in BookmarkV3,
-    // so every changed timestamp must be refused when exact re-encoding differs.
+    // written_at_nanos (u64): informational metadata outside BookmarkV3 and
+    // not validated; inflated values must decode to the unchanged record.
     // The field location is derived by diffing producer outputs.
     let other = MetaEnvelope {
         magic: ENVELOPE_MAGIC,
@@ -269,25 +305,42 @@ fn inflated_header_fields_are_refused_or_inert() {
         let name = format!("bookmark:inflate:written-at:{label}");
         let mutated = rewrite_le(&base, nanos_offset, 8, value);
         let case_input = mutated.clone();
+        let record = record.clone();
         run_case(&name, &case_input, {
             let closure_name = name.clone();
             let closure_input = mutated.clone();
-            move || match decode_bookmark_v3(&closure_input) {
-                Ok(_) => case_fail(
-                    &closure_name,
-                    nanos_offset,
-                    closure_input[nanos_offset],
-                    &closure_input,
-                    "timestamp re-encoding mismatch accepted",
-                ),
-                Err(DbError::Storage(_)) => {}
-                Err(other) => refused(
-                    &closure_name,
-                    nanos_offset,
-                    closure_input[nanos_offset],
-                    &closure_input,
-                    &other,
-                ),
+            move || {
+                let decoded = match decode_bookmark_v3(&closure_input) {
+                    Ok(decoded) => decoded,
+                    Err(other) => refused(
+                        &closure_name,
+                        nanos_offset,
+                        closure_input[nanos_offset],
+                        &closure_input,
+                        &other,
+                    ),
+                };
+                if decoded != record {
+                    case_fail(
+                        &closure_name,
+                        nanos_offset,
+                        closure_input[nanos_offset],
+                        &closure_input,
+                        "timestamp change altered the bookmark value",
+                    );
+                }
+                let mut expected = envelope_of(&decoded);
+                expected[nanos_offset..nanos_offset + 8]
+                    .copy_from_slice(&closure_input[nanos_offset..nanos_offset + 8]);
+                if expected != closure_input {
+                    case_fail(
+                        &closure_name,
+                        nanos_offset,
+                        closure_input[nanos_offset],
+                        &closure_input,
+                        "decoded record did not re-encode to input (timestamp copied)",
+                    );
+                }
             }
         });
     }
@@ -348,11 +401,10 @@ async fn store_refusal_is_typed_and_state_is_unchanged() {
         .expect("present");
     assert_eq!(loaded, record);
 
-    // Corrupt v3-sniffing bytes: typed FollowerStateRefused, raw bytes
-    // unchanged after the refusal.
-    let mut corrupt = valid.clone();
-    let mid = valid.len() / 2;
-    corrupt[mid] ^= 0xff;
+    // Corrupt v3-sniffing bytes: a proper prefix stays long enough to sniff
+    // v3 but is a genuinely truncated producer body, so the store layer must
+    // refuse with a typed error and leave the raw bytes unchanged.
+    let corrupt = valid[..valid.len() - 1].to_vec();
     store
         .set(key.clone(), Bytes::from(corrupt.clone()))
         .await

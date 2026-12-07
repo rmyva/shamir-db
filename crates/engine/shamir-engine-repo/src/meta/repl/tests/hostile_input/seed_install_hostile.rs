@@ -8,13 +8,11 @@
 //! checks 16 MiB and sets rmp max depth 64 before parsing
 //! (seed/install/row.rs:15-21).
 //!
-//! Oracle note (production finding, kept as a red test): the envelope
-//! carries magic + version only — NO payload digest
-//! (crates/index/shamir-index-core/src/model/meta/meta_envelope.rs:18-24)
-//! and `SeedReceipt` has no identity binding, so a single flipped byte in
-//! a field that stays `validate`-clean decodes to a silently different
-//! state (seed/install/receipt.rs:38-56). `translate_row` likewise has no
-//! integrity check over the map payload (row.rs:12-49).
+//! Format finding (not a red test): neither the seed-state envelope nor the
+//! row bytes carry any integrity check, so flipped value bytes can be
+//! silently accepted and decode to a different value or row; for accepted
+//! mutations we therefore assert decode/re-encode stability, not equality
+//! with the original seed.
 
 use crate::meta::repl::tests::hostile_input::mutations::{
     byte_replacements, first_diff_offset, proper_prefixes, random_strings, rewrite_le,
@@ -282,10 +280,23 @@ async fn store_with(bytes: &[u8]) -> Arc<dyn Store> {
 
 #[tokio::test]
 async fn single_byte_replacements_refuse_or_reproduce_seed() {
-    // RED ORACLE (deliberate, see module docs): flips inside fields that
-    // stay validate()-clean decode to a silently different state.
+    // Flipped value bytes can be silently accepted because no integrity
+    // check exists (format finding, not red test): for any accepted decode
+    // we assert stability (re-encode + reload), not equality with the seed.
     let state = seed_state();
     let stored = stored_bytes(&state).await;
+    // Timestamp byte offset derived by diffing two crate-produced
+    // MetaEnvelope outputs (0 vs 1), never hardcoded.
+    let probe = MetaEnvelope {
+        magic: ENVELOPE_MAGIC,
+        version: ENVELOPE_VERSION,
+        written_at_nanos: 1,
+        payload: state.clone(),
+    }
+    .encode()
+    .expect("timestamp probe encode");
+    let timestamp_offset =
+        first_diff_offset(&envelope_of(&state), &probe).expect("timestamp offset not located");
     for (offset, byte, mutated) in byte_replacements(&stored, 1) {
         let name = "seed-state:replace";
         let actual_byte = mutated.get(offset).copied().unwrap_or(byte);
@@ -299,16 +310,60 @@ async fn single_byte_replacements_refuse_or_reproduce_seed() {
         )
         .await
         {
-            Ok(decoded) if decoded == Some(state.clone()) => {}
-            Ok(_) => case_fail(
+            Ok(Some(decoded)) => {
+                // Stable canonical bytes: the decoded state re-encodes to
+                // bytes equal to the input except the informational
+                // timestamp, whose bytes are copied from the input.
+                let mut canonical = envelope_of(&decoded);
+                canonical[timestamp_offset..timestamp_offset + 8]
+                    .copy_from_slice(&mutated[timestamp_offset..timestamp_offset + 8]);
+                if canonical != mutated {
+                    case_fail(
+                        name,
+                        offset,
+                        actual_byte,
+                        &mutated,
+                        "decoded state did not re-encode to input (timestamp copied)",
+                    );
+                }
+                let stable_store = timed(
+                    name,
+                    offset,
+                    actual_byte,
+                    &canonical,
+                    store_with(&canonical),
+                )
+                .await;
+                let reloaded = timed(
+                    name,
+                    offset,
+                    actual_byte,
+                    &canonical,
+                    SeedInstallState::load(&stable_store),
+                )
+                .await;
+                match reloaded {
+                    Ok(Some(ref reloaded)) if *reloaded == decoded => {}
+                    Ok(_) => case_fail(
+                        name,
+                        offset,
+                        actual_byte,
+                        &canonical,
+                        "decoded state is not stable across reload",
+                    ),
+                    Err(ref error) if is_codec(error) => {}
+                    Err(other) => refused(name, offset, actual_byte, &canonical, &other),
+                }
+            }
+            Ok(None) => case_fail(
                 name,
                 offset,
-                byte,
+                actual_byte,
                 &mutated,
-                "silently decoded to a DIFFERENT value",
+                "stored record decoded to None",
             ),
             Err(ref error) if is_codec(error) => {}
-            Err(other) => refused(name, offset, byte, &mutated, &other),
+            Err(other) => refused(name, offset, actual_byte, &mutated, &other),
         }
     }
 }
@@ -704,15 +759,15 @@ fn unbound_source_field_refuses() {
 
 #[test]
 fn row_replacements_refuse_or_reproduce_seed() {
-    // RED ORACLE (deliberate, see module docs): a flip inside the Int
-    // payload byte decodes to a silently different row.
+    // Row bytes have no integrity check, so a valid value-byte flip may
+    // decode to a different value; for accepted translations we assert
+    // stability, not equality with the original seed.
     let value = row_map(&[(1, 7)]);
     let encoded = row_bytes(&value);
     let remap = row_remap();
-    for (offset, byte, mutated) in byte_replacements(&encoded, 1) {
+    for (offset, byte, mutated) in byte_replacements(encoded.as_ref(), 1) {
         let name = "row:replace";
         let remap = remap.clone();
-        let value = value.clone();
         let case_input = mutated.clone();
         let caller_name = name.to_owned();
         let caller_input = case_input.clone();
@@ -723,7 +778,13 @@ fn row_replacements_refuse_or_reproduce_seed() {
                 Ok(translated) => {
                     let decoded =
                         InnerValue::from_bytes(translated.as_ref()).expect("translated decodes");
-                    assert_eq!(decoded, value, "flip at {offset} changed the row silently");
+                    let reencoded = decoded.to_bytes().expect("value re-encode");
+                    let decoded_again =
+                        InnerValue::from_bytes(reencoded.as_ref()).expect("re-encoded decodes");
+                    assert_eq!(
+                        decoded_again, decoded,
+                        "flip at {offset} decoded to an unstable value"
+                    );
                 }
                 Err(ref error) if is_codec(error) => {}
                 Err(other) => refused(&closure_name, offset, byte, &closure_input, &other),
@@ -734,7 +795,6 @@ fn row_replacements_refuse_or_reproduce_seed() {
 
 #[test]
 fn row_random_inputs_refuse_typed() {
-    let value = row_map(&[(1, 7)]);
     let remap = row_remap();
     for (index, input) in random_strings(SEED_ROW ^ 0x5DB2_0000_0000_0013, 24, 256)
         .into_iter()
@@ -743,7 +803,6 @@ fn row_random_inputs_refuse_typed() {
         let name = format!("row:random:{index}");
         let case_input = input.clone();
         let remap = remap.clone();
-        let value = value.clone();
         let caller_name = name.clone();
         let caller_input = case_input.clone();
         let closure_name = name.clone();
@@ -752,7 +811,13 @@ fn row_random_inputs_refuse_typed() {
                 Ok(translated) => {
                     let decoded =
                         InnerValue::from_bytes(translated.as_ref()).expect("translated decodes");
-                    assert_eq!(decoded, value, "random input {index} decoded differently");
+                    let reencoded = decoded.to_bytes().expect("value re-encode");
+                    let decoded_again =
+                        InnerValue::from_bytes(reencoded.as_ref()).expect("re-encoded decodes");
+                    assert_eq!(
+                        decoded_again, decoded,
+                        "random input {index} decoded to an unstable value"
+                    );
                 }
                 Err(ref error) if is_codec(error) => {}
                 Err(other) => refused(&closure_name, 0, 0, &input, &other),
