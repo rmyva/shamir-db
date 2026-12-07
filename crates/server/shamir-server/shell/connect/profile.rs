@@ -375,12 +375,10 @@ fn open_verified_dir(root: &Path) -> Result<std::os::fd::OwnedFd, ShellError> {
     // NOTE: `Mode` bitflag `BitOr` is not `const`, so the mask is built
     // in an ordinary expression instead of a `const` item.
     let dir_mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
-
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let euid = geteuid().as_raw();
     let components = unix_components(root)?;
     let last = components.len() - 1;
-
     let mut fd = openat(rustix::fs::CWD, "/", dir_flags, Mode::empty())
         .map_err(|_| ShellError::InsecureProfile)?;
     for (index, component) in components.iter().enumerate() {
@@ -998,3 +996,5 @@ fn verified_dir_names(root: &Path) -> Result<Vec<String>, ShellError> {
     drop(handles);
     Ok(names)
 }
+#[cfg(test)]
+mod hostile_tests;
