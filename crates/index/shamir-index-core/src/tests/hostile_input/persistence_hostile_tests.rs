@@ -146,31 +146,6 @@ fn canonical_bytes(version: u16, persisted: &PersistedIndexes) -> Vec<u8> {
     .unwrap()
 }
 
-/// A refusal must be typed: assertions use the `DbError` variant via
-/// [`CaseOutcome::refused_as`], never a `Display`-text prefix.
-/// Fieldwise equality for a decoded `PersistedIndexes` against the known
-/// reference (no `PartialEq` on the production type, and no canonical-byte
-/// proxy that could hide a non-canonical-but-equal misparse): every field
-/// of `next_id` and of every descriptor is compared individually, so a
-/// silently different decode cannot pass as "equal".
-fn persisteds_equal(a: &PersistedIndexes, b: &PersistedIndexes) -> bool {
-    a.next_id == b.next_id
-        && a.descriptors.len() == b.descriptors.len()
-        && a.descriptors
-            .iter()
-            .zip(b.descriptors.iter())
-            .all(|(x, y)| {
-                x.id == y.id
-                    && x.name == y.name
-                    && x.name_interned == y.name_interned
-                    && x.paths == y.paths
-                    && x.options == y.options
-                    && x.created_at_nanos == y.created_at_nanos
-                    && x.state == y.state
-                    && format!("{:?}", x.kind) == format!("{:?}", y.kind)
-            })
-}
-
 /// Invariants every ACCEPTED decode must satisfy (no silent misparse):
 /// the version is one the decoder accepts; an envelope decoded in its
 /// current shape re-encodes to the canonical bytes of the seeded
