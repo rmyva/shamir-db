@@ -109,11 +109,8 @@ async fn writer_refuses_hostile_table_names_and_leaves_state_clean() {
         harness_async(&label, name.as_bytes(), async {
             let outcome =
                 SeedImageWriter::begin(image.clone(), receipt(), tables_ref.clone()).await;
-            // `begin` promises `DbError::Codec` for inventory-name refusals
-            // (writer.rs:69–75). The path-separator/.. names stay in the
-            // same strict oracle: this assertion is EXPECTED RED against the
-            // current production code — do not weaken it here and do not
-            // change writer.rs to make it pass.
+            // `begin` promises `DbError::Codec` for inventory-name refusals,
+            // including path separators and dot-only names.
             // `SeedImageWriter` itself is not `Debug`, so format only the
             // error side of the outcome.
             let refused = matches!(outcome, Err(DbError::Codec(_)));

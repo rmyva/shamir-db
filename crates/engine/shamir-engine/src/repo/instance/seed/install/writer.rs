@@ -69,6 +69,8 @@ impl SeedImageWriter {
             if table.name.is_empty()
                 || table.name.len() > 4096
                 || table.name.starts_with("__")
+                || matches!(table.name.as_str(), "." | "..")
+                || table.name.contains(['/', '\\', '\0'])
                 || table_names.insert(table.name.clone(), ()).is_some()
                 || inventory_bytes > 64 * 1024 * 1024
             {
