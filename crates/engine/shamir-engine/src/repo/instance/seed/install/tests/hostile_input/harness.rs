@@ -284,3 +284,14 @@ pub(super) async fn store() -> Arc<dyn Store> {
         .await
         .unwrap()
 }
+
+/// Envelope bytes without the wall-clock `written_at_nanos` field (magic 4,
+/// version 2, then a u64): it differs on every encode, so a re-encode can
+/// only be compared without it.
+pub(super) fn without_write_time(bytes: &[u8]) -> Vec<u8> {
+    const BEFORE_TIME: usize = 6;
+    const TIME: usize = 8;
+    let mut out = bytes[..BEFORE_TIME.min(bytes.len())].to_vec();
+    out.extend_from_slice(bytes.get(BEFORE_TIME + TIME..).unwrap_or(&[]));
+    out
+}

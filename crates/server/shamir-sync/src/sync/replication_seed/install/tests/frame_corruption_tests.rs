@@ -26,15 +26,67 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use shamir_db::engine::meta::repo_identity::RepoIdentity;
-use shamir_db::engine::repo::{SeedInstallState, SeedReceipt};
-use tokio::runtime::Runtime;
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig, SeedInstallState, SeedReceipt};
+use shamir_db::storage::types::RecordKey;
+use shamir_db::ShamirDb;
+use shamir_query_builder::doc;
+use shamir_types::codecs::interned::query_value_to_inner;
+use tokio::runtime::{Builder, Runtime};
 
 use crate::replication_seed::codec::{decode, digest, encode, FRAME_LIMIT};
+use crate::replication_seed::exporter::export_open;
 use crate::replication_seed::install::installer::{install, install_with};
 use crate::replication_seed::install::staging::{destination, find_complete, open_image};
 use crate::replication_seed::{verify, Manifest, SeedError};
 
-use super::disk_tests::{artifact, attempts, runtime};
+// Local copies of the `disk_tests` helpers: those are private there and a
+// visibility change of an existing item is out of scope for this lane.
+fn runtime() -> Runtime {
+    Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+async fn artifact(root: &Path) -> String {
+    let source = ShamirDb::init_memory().await.unwrap();
+    source.create_db("app").await.expect("create_db");
+    source
+        .add_repo("app", RepoConfig::new("main", BoxRepoFactory::in_memory()))
+        .await
+        .unwrap();
+    source
+        .add_table("app", "main", "rows", false)
+        .await
+        .unwrap();
+    source
+        .add_table("app", "main", "empty", false)
+        .await
+        .unwrap();
+    let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
+    let table = repo.get_table("rows").await.unwrap();
+    let value = query_value_to_inner(
+        &doc! { "name" => "seeded" }.into(),
+        table.interner_for_test().get().await.unwrap(),
+    )
+    .unwrap();
+    for key in [b"opaque".as_slice(), b"second".as_slice()] {
+        table
+            .mvcc_store_for_test()
+            .unwrap()
+            .set_versioned_no_wait(RecordKey::from_slice(key), value.to_bytes().unwrap())
+            .await
+            .unwrap();
+    }
+    export_open(&source, "app", "main", root, 1024)
+        .await
+        .unwrap()
+}
+
+fn attempts(data: &Path) -> usize {
+    fs::read_dir(data)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains("-attempt-"))
+        .count()
+}
 
 /// Expected failure mode, asserted by variant (typed), never swallowed.
 enum Refusal {

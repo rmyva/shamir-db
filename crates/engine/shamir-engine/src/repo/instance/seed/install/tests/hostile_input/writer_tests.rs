@@ -257,36 +257,37 @@ async fn writer_refuses_hostile_rows_and_never_completes() {
     })
     .await;
 
-    // Keys out of strictly increasing order and duplicates are refused.
-    let image = repo(Arc::new(InMemoryRepo::new()), Vec::new());
-    let mut writer = SeedImageWriter::begin(image, receipt(), inventory())
-        .await
-        .unwrap();
-    writer.binding(700, "outer").await.unwrap();
-    writer.binding(900, "inner").await.unwrap();
-    harness_async("keys-out-of-order", &good, async {
-        let first = writer.row(0, Bytes::from_static(b"b"), good.clone()).await;
-        assert!(
-            first.is_ok(),
-            "the first in-order key must be admitted: {first:?}",
-        );
-        let backwards = writer.row(0, Bytes::from_static(b"a"), good.clone()).await;
-        assert!(
-            matches!(backwards, Err(DbError::Codec(_))),
-            "out-of-order key must be a typed Codec refusal: {backwards:?}",
-        );
-        let duplicate = writer.row(0, Bytes::from_static(b"b"), good.clone()).await;
-        assert!(
-            matches!(duplicate, Err(DbError::Codec(_))),
-            "duplicate key must be a typed Codec refusal: {duplicate:?}",
-        );
-        // The out-of-order/duplicate refusals poisoned the attempt, so
-        // `finish()` returns the typed fresh-staging storage error.
-        let finished = writer.finish(&[]).await;
-        assert!(
-            matches!(&finished, Err(DbError::Storage(message)) if message.contains("fresh staging")),
-            "poisoned attempt must refuse finish with fresh-staging storage error: {finished:?}",
-        );
-    })
-    .await;
+    // Keys out of strictly increasing order and duplicates are refused. The
+    // first refusal poisons the attempt, so each case gets a fresh writer.
+    for (case, second) in [
+        ("keys-out-of-order", b"a".as_slice()),
+        ("keys-duplicate", b"b".as_slice()),
+    ] {
+        let image = repo(Arc::new(InMemoryRepo::new()), Vec::new());
+        let mut writer = SeedImageWriter::begin(image, receipt(), inventory())
+            .await
+            .unwrap();
+        writer.binding(700, "outer").await.unwrap();
+        writer.binding(900, "inner").await.unwrap();
+        harness_async(case, &good, async {
+            let first = writer.row(0, Bytes::from_static(b"b"), good.clone()).await;
+            assert!(
+                first.is_ok(),
+                "the first in-order key must be admitted: {first:?}",
+            );
+            let refused = writer.row(0, Bytes::copy_from_slice(second), good.clone()).await;
+            assert!(
+                matches!(refused, Err(DbError::Codec(_))),
+                "{case}: must be a typed Codec refusal: {refused:?}",
+            );
+            // The refusal poisoned the attempt, so `finish()` returns the
+            // typed fresh-staging storage error.
+            let finished = writer.finish(&[]).await;
+            assert!(
+                matches!(&finished, Err(DbError::Storage(message)) if message.contains("fresh staging")),
+                "poisoned attempt must refuse finish with fresh-staging storage error: {finished:?}",
+            );
+        })
+        .await;
+    }
 }

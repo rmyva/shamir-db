@@ -1,8 +1,8 @@
 use super::super::helpers::inventory;
 use super::super::helpers::receipt;
 use super::harness::{
-    harness, harness_async, replaced, store, Xorshift, INVENTORY_CAP, INVENTORY_KEY, RECEIPT_CAP,
-    RECEIPT_KEY, TABLE_COUNT_CAP,
+    harness, harness_async, replaced, store, without_write_time, Xorshift, INVENTORY_CAP,
+    INVENTORY_KEY, RECEIPT_CAP, RECEIPT_KEY, TABLE_COUNT_CAP,
 };
 use crate::meta::MetaEnvelope;
 use crate::repo::SeedInstallState;
@@ -97,8 +97,9 @@ async fn receipt_case_lenient(store: Arc<dyn Store>, name: &str, input: &[u8]) {
                     .encode()
                     .unwrap_or_else(|e| panic!("{name}: state re-encode failed: {e}"));
                 assert_eq!(
-                    reencoded, input,
-                    "{name}: loaded state must re-encode to the exact input bytes",
+                    without_write_time(&reencoded),
+                    without_write_time(input),
+                    "{name}: loaded state must re-encode to the input bytes (write time aside)",
                 );
                 match &state {
                     SeedInstallState::Complete(receipt)
@@ -230,8 +231,9 @@ async fn inventory_case(
                         .encode()
                         .unwrap_or_else(|e| panic!("{name}: inventory re-encode failed: {e}"));
                     assert_eq!(
-                        reencoded, input,
-                        "{name}: loaded inventory must re-encode to the exact input bytes",
+                        without_write_time(&reencoded),
+                        without_write_time(input),
+                        "{name}: loaded inventory must re-encode to the input bytes (write time aside)",
                     );
                     assert!(
                         tables.len() <= TABLE_COUNT_CAP,
