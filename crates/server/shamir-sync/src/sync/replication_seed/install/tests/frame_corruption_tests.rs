@@ -518,7 +518,12 @@ fn inflated_frame_lengths_are_refused_and_stage_is_not_published() {
             Refusal::Invalid(Some("invalid row frame length")),
         ),
         (u32::MAX, Refusal::Invalid(Some("invalid row frame length"))),
-        (actual + 1, Refusal::Invalid(Some("truncated row frame"))),
+        // Frame 0 swallows the first prefix byte of frame 1 (the fixture has
+        // two or more frames), so the body decodes with one trailing byte.
+        (
+            actual + 1,
+            Refusal::Invalid(Some("trailing MessagePack bytes")),
+        ),
     ];
     for (len, expected) in cases {
         copy_tree(&pristine, &corrupt);
@@ -711,7 +716,8 @@ fn importer_refuses_cuts_prefixes_and_flips_after_verification() {
     }
 
     // Inflated frame-0 prefixes: length gate for 0/over-limit, short read
-    // for in-limit lengths larger than the remaining file.
+    // for in-limit lengths larger than the remaining file, trailing-byte
+    // refusal when frame 0 swallows one byte of frame 1 (actual + 1).
     let limit = u32::try_from(FRAME_LIMIT).unwrap();
     let actual = u32::from_be_bytes(frames[0].bytes[..4].try_into().unwrap());
     let prefix_cases: [(u32, ImportRefusal, &str); 5] = [
@@ -723,7 +729,11 @@ fn importer_refuses_cuts_prefixes_and_flips_after_verification() {
             "frame limit + 1",
         ),
         (u32::MAX, ImportRefusal::InvalidFrameLength, "u32::MAX"),
-        (actual + 1, ImportRefusal::Io, "actual length + 1"),
+        (
+            actual + 1,
+            ImportRefusal::InvalidFrameLength,
+            "actual length + 1",
+        ),
     ];
     for (len, expected, label) in prefix_cases {
         copy_tree(&pristine, &corrupt);
