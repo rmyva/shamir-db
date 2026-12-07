@@ -79,6 +79,18 @@ fn assert_canonical_acceptance<T: serde::Serialize>(name: &str, input: &[u8], en
     );
 }
 
+/// RENAME decoding ignores trailing bytes (the red oracle below pins that
+/// defect), so an accepted mutated blob is canonical OR the canonical
+/// re-encoding is a strict prefix of it: any other shape is a new finding.
+fn assert_canonical_or_trailing<T: serde::Serialize>(name: &str, input: &[u8], entries: &T) {
+    let encoded = bincode::serialize(entries).unwrap();
+    assert!(
+        encoded == input || (encoded.len() < input.len() && input.starts_with(&encoded)),
+        "{name}: accepted decode is neither canonical nor a canonical prefix; input={}",
+        crate::tests::hostile_input::case::hex_prefix(input)
+    );
+}
+
 /// Parse the fixed-int bincode Vec count prefix from actual seed bytes.
 /// Returns the byte offset of the count FIELD itself (the position BEFORE
 /// the u64 is deserialized), not the position after it: a count mutation
@@ -221,7 +233,7 @@ fn mutation_matrix_replacements_and_prefixes() {
                     load_rename(&store)
                 });
                 if result.accepted() {
-                    assert_canonical_acceptance(&name, &mutated, &load_rename(&store).unwrap());
+                    assert_canonical_or_trailing(&name, &mutated, &load_rename(&store).unwrap());
                 } else {
                     assert!(
                         result.refused_as(&[DbErrorKind::Codec]),
