@@ -197,7 +197,7 @@ fn every_proper_prefix_of_seed_header_refuses() {
     let start = SMALL
         .find("data_dir: ")
         .expect("producer carries data_dir line");
-    let end = SMALL[start..].find('\n').expect("data_dir line terminated");
+    let end = start + SMALL[start..].find('\n').expect("data_dir line terminated");
     let header = &SMALL[start..=end];
     let bytes = header.as_bytes();
     for cut in 0..bytes.len() {
@@ -326,7 +326,19 @@ fn inflated_scalars_end_in_typed_refusals() {
                 assert!(msg.contains(field), "validation must name {field}");
             }
             Err(ConfigError::Io(_)) => panic!("io variant leaked into load"),
-            Ok(_) => panic!("inflated scalar accepted"),
+            Ok(cfg) => {
+                assert!(*valid_parse, "case {name}: overflow accepted at parse");
+                let field = from.split(':').next().expect("field name");
+                match cfg.validate() {
+                    Err(ConfigError::Validation(msg)) => {
+                        assert!(msg.contains(field), "validation must name {field}")
+                    }
+                    other => panic!(
+                        "case {name}: floor violation accepted (validate ok: {})",
+                        other.is_ok()
+                    ),
+                }
+            }
         }
     }
 }
