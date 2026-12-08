@@ -131,6 +131,22 @@ export interface InsertSelect {
   fields?: string[];
 }
 
+/**
+ * Get-or-create conflict resolution for INSERT (task #2197; sibling field of
+ * `write/types.rs::InsertOp.on_conflict`). `target` is EXACTLY the field set
+ * of a unique index (or a unique schema field) of the table; `action`
+ * currently has the single value `"select"` (DO SELECT — return the existing
+ * row instead of writing).
+ *
+ * `#[serde(default, skip_serializing_if = "Option::is_none")]` → omitted
+ * unless `.onConflictSelect(...)` was called on the insert; absent = today's
+ * plain insert, byte-for-byte.
+ */
+export interface InsertOnConflict {
+  target: string[];
+  action: 'select';
+}
+
 // ── Write operations ─────────────────────────────────────────────────
 
 /**
@@ -158,6 +174,12 @@ export interface InsertOp {
    * one. Omitted when empty.
    */
   records_idmsgpack?: Uint8Array[];
+  /**
+   * Get-or-create conflict resolution (see {@link InsertOnConflict}). When
+   * present the op MUST stay on the `values` channel — an `on_conflict`
+   * insert carrying `records_idmsgpack` is rejected by the server.
+   */
+  on_conflict?: InsertOnConflict;
 }
 
 /**

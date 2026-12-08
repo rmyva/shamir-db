@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { encode, decode } from '@msgpack/msgpack';
 import { write } from '../write.js';
 import { filter } from '../../read/filter.js';
 
@@ -55,6 +56,97 @@ describe('insert', () => {
   it('without returningFields omits select key', () => {
     const op = write.insert('users', { name: 'Alice' });
     expect(op).not.toHaveProperty('select');
+  });
+
+  // ── on_conflict select (task #2197) ────────────────────────────────
+
+  it('.onConflictSelect emits exactly {target, action:"select"} and stays on values', () => {
+    const op = write
+      .insert('tags', [{ name: 'gold' }])
+      .onConflictSelect(['name']);
+    // Exact wire shape — no extra keys.
+    expect(op).toEqual({
+      insert_into: 'tags',
+      values: [{ name: 'gold' }],
+      on_conflict: { target: ['name'], action: 'select' },
+    });
+    expect(Object.keys(op.on_conflict ?? {}).sort()).toEqual([
+      'action',
+      'target',
+    ]);
+  });
+
+  it('without .onConflictSelect the op is byte-identical to the legacy shape', () => {
+    const op = write.insert('users', { name: 'Alice' });
+    // `toEqual` is an exact-shape check: the op carries NO `on_conflict`
+    // key at all (omitted on the wire → today's bytes, byte-for-byte).
+    expect(op).toEqual({
+      insert_into: 'users',
+      values: [{ name: 'Alice' }],
+    });
+    expect(op).not.toHaveProperty('on_conflict');
+    expect(op).not.toHaveProperty('records_idmsgpack');
+  });
+
+  it('chains fluently and returns the same op object', () => {
+    const op = write.insert('tags', [{ name: 'gold' }]);
+    expect(op.onConflictSelect(['name'])).toBe(op);
+    expect(op.on_conflict).toEqual({ target: ['name'], action: 'select' });
+  });
+
+  it('empty target → TypeError (builder argument-validation convention)', () => {
+    expect(() =>
+      write.insert('tags', [{ name: 'x' }]).onConflictSelect([]),
+    ).toThrow(TypeError);
+    expect(() =>
+      write.insert('tags', [{ name: 'x' }]).onConflictSelect([]),
+    ).toThrow(/non-empty/);
+  });
+
+  it('duplicate target names → TypeError', () => {
+    expect(() =>
+      write
+        .insert('tags', [{ name: 'x' }])
+        .onConflictSelect(['name', 'name']),
+    ).toThrow(/duplicate target field 'name'/);
+  });
+
+  // ── msgpack wire bytes (task #2197) ────────────────────────────────
+
+  it('on_conflict round-trips through msgpack as exactly {target, action:"select"}', () => {
+    const op = write
+      .insert('tags', [{ name: 'gold' }])
+      .onConflictSelect(['name']);
+    const decoded = decode(encode(op)) as typeof op;
+    expect(decoded).toEqual({
+      insert_into: 'tags',
+      values: [{ name: 'gold' }],
+      on_conflict: { target: ['name'], action: 'select' },
+    });
+    // Exactly two keys on the wire inside on_conflict — no extra fields.
+    expect(Object.keys(decoded.on_conflict ?? {}).sort()).toEqual([
+      'action',
+      'target',
+    ]);
+  });
+
+  it('legacy insert (no onConflictSelect) encodes to the exact legacy byte vector', () => {
+    // Hard-coded vector for write.insert('users', { name: 'Alice' }).
+    // fixmap(2); "insert_into"; "users"; "values"; fixarray(1);
+    // fixmap(1); "name"; "Alice" — no on_conflict key on the wire.
+    expect(encode(write.insert('users', { name: 'Alice' }))).toEqual(
+      new Uint8Array([
+        0x82, // fixmap(2): {insert_into, values}
+        0xab, 0x69, 0x6e, 0x73, 0x65, 0x72, 0x74, 0x5f, 0x69, 0x6e, 0x74,
+        0x6f, // fixstr(11) "insert_into"
+        0xa5, 0x75, 0x73, 0x65, 0x72, 0x73, // fixstr(5) "users"
+        0xa6, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x73, // fixstr(6) "values"
+        0x91, // fixarray(1)
+        0x81, // fixmap(1): {name}
+        0xa4, 0x6e, 0x61, 0x6d, 0x65, // fixstr(4) "name"
+        0xa5, 0x41, 0x6c, 0x69, 0x63, 0x65, // fixstr(5) "Alice"
+      ]),
+    );
   });
 });
 

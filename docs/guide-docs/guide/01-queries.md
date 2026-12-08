@@ -587,6 +587,40 @@ await db.run(ddl.createIndex('name_idx', 'users', [['name']]));
 await db.run(ddl.createIndex('email_idx', 'users', [['email']], { unique: true }));
 ```
 
+### Get-or-create: insert with on_conflict select
+
+Если по уникальному индексу запись уже есть — вернуть существующую строку и
+ничего не писать; иначе — обычная вставка. Классический «get-or-create»:
+
+```ts
+const result = await db.run(
+  write.insert('tags', [{ name: 'gold' }]).onConflictSelect(['name']),
+);
+const rows = result.records; // `db.run` возвращает QueryResult
+```
+
+`target` — ровно набор полей уникального индекса (или уникального поля
+схемы); каждая запись обязана нести поля `target`. Дубликаты одного target
+внутри одной операции сводятся к первой записи; счётчик `affected` движка (`WriteResult`, не поле
+`QueryResult`) считает только вставленные строки; строки в ответе — в порядке ввода. При неявном
+исполнении конкурентная вставка того же нового target закрывается
+ограниченным серверным ретраем (все callers получают один и тот же id);
+внутри явной интерактивной транзакции конкурентный победитель роняет commit
+с `unique_violation`. Тот же ограниченный неявный ретрай делает конкурентный
+upsert нового ключа по уникальному индексу успешным для каждого
+вызывающего. Сквозной (pass-through) `records_idmsgpack` вместе с
+`on_conflict` отвергается: такая вставка всегда остаётся на канале `values`.
+
+Rust-клиент — тот же builder-вызов:
+
+```rust
+write::insert("tags").row(mpack!({"name": "gold"})).on_conflict_select(["name"])
+```
+
+Отличие от `write.upsert`: upsert — это `ON CONFLICT … DO UPDATE`
+(перезаписывает значение), `on_conflict select` — `DO SELECT` (возвращает
+существующую строку, ничего не пишет).
+
 ### Sorted-индекс (для диапазонов, сортировки, MIN/MAX)
 
 Ключевое отличие: **значения хранятся упорядоченно**. Это даёт O(log n)
