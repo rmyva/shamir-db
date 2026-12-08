@@ -25,6 +25,19 @@ pub mod store_defaults {
     /// Batch size for version-log history range reads (get_at slow path,
     /// history-of, seek-latest) — small bounded reads.
     pub const HISTORY_SCAN_BATCH: usize = 64;
+    /// Row-count estimate at or below which a pinned snapshot scan stays on
+    /// the serial `MvccStore::snapshot_stream` path instead of paying the
+    /// chunk-split + ordered-merge overhead of `ChunkedSnapshotScan`.
+    /// Conservative: small tables gain nothing from parallel chunks, and the
+    /// estimate is the O(1) stored counter (never an exact count), so the
+    /// threshold is deliberately coarse.
+    pub const SMALL_TABLE_SCAN_ROW_ESTIMATE: u64 = 8_192;
+    /// Maximum number of chunk streams (scan "workers") a single chunked
+    /// snapshot scan may run concurrently. Caps both the key-space split
+    /// granularity and the active-chunk merge width; replaces an unbounded
+    /// `available_parallelism()`-derived count so a 64-core host cannot
+    /// multiply scan memory footprint.
+    pub const MAX_SCAN_WORKERS: usize = 4;
 }
 
 /// Knobs whose natural owner is the instance / deployment level.

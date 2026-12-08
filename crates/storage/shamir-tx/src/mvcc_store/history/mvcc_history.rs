@@ -730,6 +730,7 @@ impl MvccStore {
         batch: usize,
         at_version: u64,
         include_tombstones: bool,
+        bounds: crate::mvcc_store::history::version_entry::ChunkBounds,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
         let history = Arc::clone(&self.history);
         // R3: capture committed floor at stream-open time (explicit parameter).
@@ -744,12 +745,54 @@ impl MvccStore {
         // `Bytes` `orig` recovered from each history version-key. Convert the
         // overlay side ONCE here at stream-open (byte-identical) — it is the
         // small, bounded side of the merge, not a per-row hot-path cost.
-        let overlay: shamir_collections::TMap<Bytes, (u64, Bytes)> = self
+        let overlay: crate::mvcc_store::history::version_entry::OverlayWinners = self
             .overlay
             .snapshot_le(floor)
             .into_iter()
+            // Task #2200: restrict overlay winners to the chunk range BEFORE
+            // the merge — a pure predicate on the decoded key, so per-key
+            // winners are unchanged and per-chunk winners equal the
+            // unbounded stream's winners for the keys in range.
+            .filter(|(k, _, _)| bounds.contains(k))
             .map(|(k, v, val)| (Bytes::from(k), (v, val)))
             .collect();
+        // Task #2200: bound the history scan's physical start at the chunk's
+        // inclusive lower bound. `encode_version_key(lo, 0)` would NOT be a
+        // safe start: it appends the `0xFF` separator immediately after the
+        // 8-byte timestamp prefix, and a real 16-byte record-id whose 9th
+        // byte is `< 0xFF` sorts BEFORE that physical key — its version entry
+        // (and the whole enclosing decoded-key group) would be skipped, and
+        // the previous chunk's exclusive `hi` stops before it too, so the row
+        // is lost entirely. The raw `lo` bytes ARE a safe inclusive lower
+        // bound: physical version keys only ever EXTEND their original key,
+        // so every entry of every decoded key `>= lo` sorts `>= lo`, and the
+        // group-by state machine's `hi` side still stops the scan at the
+        // chunk's exclusive upper bound (`hi` threaded into the `Streaming`
+        // state below). Point reads elsewhere keep the existing
+        // `encode_version_key` lower logic — they bound a SINGLE key's
+        // version namespace.
+        let history_start = bounds.lo.as_deref().map(Bytes::copy_from_slice);
+        // Task #2200 (continuation 3, C): bound the physical scan's END at
+        // the chunk's raw exclusive decoded-key upper bound `bounds.hi`,
+        // passed as the Store's INCLUSIVE physical upper bound. Why the raw
+        // bytes are safe here:
+        // * Physical version keys only ever EXTEND their decoded key
+        //   (`<key> || 0xFF || version_be`). For any out-of-range decoded key
+        //   `d >= hi`, its physical keys sort strictly above `hi` (d == hi
+        //   extends it with 0xFF..; d > hi sorts above outright), so an
+        //   inclusive physical `hi` excludes exactly the out-of-range keys —
+        //   the NEXT chunk's data can never be read into this chunk's
+        //   batches (the previous `None` upper bound let a full batch pull in
+        //   the next range and depend solely on the group-by `hi` check).
+        // * No in-range row is lost: record keys are FIXED-WIDTH 16 bytes,
+        //   so a decoded key can never be a strict lexical prefix of the
+        //   16-byte split boundary `hi`; every in-range physical key is
+        //   `<= hi` (equal only for `d == hi`, which is out of range anyway).
+        // * The raw `hi` itself can never equal an encoded version key:
+        //   encoded keys are 16 bytes + `0xFF` separator + 8-byte version,
+        //   strictly longer than the 16-byte bound. The group-by `hi` check
+        //   (threaded into the `Streaming` state below) stays as defense.
+        let history_end = bounds.hi.clone();
         // Box::pin so the returned stream is `Unpin` — callers (e.g.
         // `TableManager::list_stream`) consume it via `.next()` without
         // pinning, matching the P1 `Pin<Box<dyn Stream>>` contract. A raw
@@ -761,49 +804,63 @@ impl MvccStore {
                 floor,
                 overlay,
                 include_tombstones,
+                bounds,
             },
-            |state| async move {
-                match state {
-                    StreamingGroupByState::Start {
-                        history,
-                        batch_size,
-                        floor,
-                        overlay,
-                        include_tombstones,
-                    } => {
-                        // Boundary: the store now yields `RecordKey` keys; the
-                        // group-by state machine is `Bytes`-keyed throughout, so
-                        // convert each batch key back to `Bytes` (byte-identical)
-                        // at the stream boundary.
-                        let stream =
-                            futures::StreamExt::map(history.iter_stream(batch_size), |batch| {
-                                batch.map(|rows| {
-                                    rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect()
-                                })
-                            });
-                        let pin = Box::pin(stream);
-                        let s = StreamingGroupByState::Streaming {
-                            stream: pin,
+            move |state| {
+                // FnMut: clone per call, then move the clone into the future.
+                let history_start = history_start.clone();
+                let history_end = history_end.clone();
+                async move {
+                    match state {
+                        StreamingGroupByState::Start {
+                            history,
                             batch_size,
                             floor,
                             overlay,
-                            cur_key: None,
-                            last_val: None,
-                            last_ver: 0,
-                            out_batch: Vec::new(),
                             include_tombstones,
-                        };
-                        s.drain_and_emit().await
+                            bounds,
+                        } => {
+                            // Boundary: the store now yields `RecordKey` keys; the
+                            // group-by state machine is `Bytes`-keyed throughout, so
+                            // convert each batch key back to `Bytes` (byte-identical)
+                            // at the stream boundary.
+                            let stream = futures::StreamExt::map(
+                                // Physical upper bound = raw chunk `hi` (see the
+                                // safety argument above); the group-by `hi` in
+                                // the state below remains as defense.
+                                history.iter_range_stream(history_start, history_end, batch_size),
+                                |batch| {
+                                    batch.map(|rows| {
+                                        rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect()
+                                    })
+                                },
+                            );
+                            let pin = Box::pin(stream);
+                            let s = StreamingGroupByState::Streaming {
+                                stream: pin,
+                                batch_size,
+                                floor,
+                                overlay,
+                                cur_key: None,
+                                last_val: None,
+                                last_ver: 0,
+                                out_batch: Vec::new(),
+                                include_tombstones,
+                                hi: bounds.hi,
+                                range_order: bounds.range_order,
+                            };
+                            s.drain_and_emit().await
+                        }
+                        // C2 fix: a Streaming state returned by a prior
+                        // drain_and_emit (when out_batch filled to batch_size, or
+                        // on a stream error) must CONTINUE draining — not panic.
+                        // The previous `unreachable!()` paniced on the second pull
+                        // whenever the current-key set exceeded one batch.
+                        s @ StreamingGroupByState::Streaming { .. } => s.drain_and_emit().await,
+                        // P1b: overlay-only drain phase (after history exhausted).
+                        s @ StreamingGroupByState::DrainOverlay { .. } => s.drain_and_emit().await,
+                        StreamingGroupByState::Done => None,
                     }
-                    // C2 fix: a Streaming state returned by a prior
-                    // drain_and_emit (when out_batch filled to batch_size, or
-                    // on a stream error) must CONTINUE draining — not panic.
-                    // The previous `unreachable!()` paniced on the second pull
-                    // whenever the current-key set exceeded one batch.
-                    s @ StreamingGroupByState::Streaming { .. } => s.drain_and_emit().await,
-                    // P1b: overlay-only drain phase (after history exhausted).
-                    s @ StreamingGroupByState::DrainOverlay { .. } => s.drain_and_emit().await,
-                    StreamingGroupByState::Done => None,
                 }
             },
         ))

@@ -205,6 +205,16 @@ impl MvccStore {
         }
     }
 
+    /// Task #2200 — whether this store's HISTORY backend performs NATIVE
+    /// range scans (`Store::supports_native_range_scan`). The chunked
+    /// snapshot scan (`snapshot_stream_range` over a key-space split) is
+    /// only a performance win when each chunk seeks to its lower bound;
+    /// on a default-range backend every chunk would re-read all earlier
+    /// keys, so callers must fall back to the serial `snapshot_stream`.
+    pub fn supports_native_range_scan(&self) -> bool {
+        self.history.supports_native_range_scan()
+    }
+
     /// #1032 test seam: hold `drain_exclusive` externally so a test can
     /// deterministically prove `write_committed_batch_to_history`/
     /// `drain_to_history` back off / block on contention, without timing.

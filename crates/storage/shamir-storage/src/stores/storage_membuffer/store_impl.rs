@@ -358,6 +358,17 @@ impl Store for MemBufferStore {
         self.inner.supports_atomic_transact()
     }
 
+    /// Must NOT report native range scanning: this layer's `iter_range_stream`
+    /// builds its overlay contribution by snapshotting/filtering the FULL
+    /// dirty map (a full-map scan, not a seek to the range bounds), so the
+    /// composed scan is not truly ranged and callers that rely on this
+    /// capability (e.g. bounded chunk scans) must not assume bound-seek
+    /// behavior from the composed stack. Capabilities are otherwise
+    /// unchanged (task #2200 continuation 3, D).
+    fn supports_native_range_scan(&self) -> bool {
+        false
+    }
+
     async fn insert_many(&self, values: Vec<Bytes>) -> DbResult<Vec<RecordKey>> {
         let mut keys = Vec::with_capacity(values.len());
         let mut _mutation = self.state.mutation_lock.lock().await;

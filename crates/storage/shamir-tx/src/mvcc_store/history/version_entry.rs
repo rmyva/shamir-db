@@ -1,11 +1,11 @@
 use super::super::MvccStore;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::version_codec::encode_version_key;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use shamir_collections::TMap;
 use shamir_storage::error::DbError;
 use shamir_storage::types::RecordKey;
 use shamir_storage::types::Store;
@@ -40,10 +40,83 @@ pub(crate) type BoxedLogStream = std::pin::Pin<Box<dyn futures::Stream<Item = Lo
 /// P1b: per-key overlay winner `≤ floor`, materialised at stream-open.
 /// `key → (version, value)`; tombstone value is empty `Bytes`. The merge
 /// consumes entries from this map as history keys are flushed, and emits the
-/// leftover (overlay-only) keys at stream end.
-pub(crate) type OverlayWinners = TMap<Bytes, (u64, Bytes)>;
+/// leftover (overlay-only) keys at stream end. Key-ordered: removal by key
+/// and removal of the smallest key are both O(log N), so a scan over a large
+/// undrained overlay (a bulk load the drainer has not caught up with) stays
+/// linear instead of paying an O(N) shift per history row.
+pub(crate) type OverlayWinners = BTreeMap<Bytes, (u64, Bytes)>;
 
 use shamir_storage::error::DbResult;
+
+/// Task #2200 — half-open decoded-record-key range `[lo, hi)` bounding a
+/// snapshot stream (`None` = unbounded on that side). See
+/// [`MvccStore::snapshot_stream_range`](super::super::MvccStore::snapshot_stream_range).
+#[derive(Debug, Clone)]
+pub(crate) struct ChunkBounds {
+    /// Inclusive lower bound on the decoded record key.
+    pub(crate) lo: Option<Bytes>,
+    /// Exclusive upper bound on the decoded record key.
+    pub(crate) hi: Option<Bytes>,
+    /// #2200 range-output ordering: when `true`, the stream MUST emit keys in
+    /// ascending order — unmatched overlay winners are emitted before the
+    /// history key they sort below (and the remainder at history end) instead
+    /// of being deferred to a post-history drain. Set by every constructor:
+    /// [`ChunkBounds::unbounded`](Self::unbounded) (the serial streams) and
+    /// [`ChunkBounds::bounded`](Self::bounded) (`snapshot_stream_range`), so
+    /// every snapshot stream is ascending in key order.
+    pub(crate) range_order: bool,
+}
+
+impl ChunkBounds {
+    /// The whole key space — the bound of every serial stream variant.
+    /// `range_order` is `true`: overlay-only winners are interleaved at
+    /// their key position, so the output is ascending (a table-level tx
+    /// scan merges the staged overlay into it assuming ascending input).
+    pub(crate) fn unbounded() -> Self {
+        Self {
+            lo: None,
+            hi: None,
+            range_order: true,
+        }
+    }
+
+    /// A bounded range chunk (`snapshot_stream_range`). Sets `range_order`
+    /// so each chunk's output is ascending in key order.
+    pub(crate) fn bounded(lo: Option<Bytes>, hi: Option<Bytes>) -> Self {
+        Self {
+            lo,
+            hi,
+            range_order: true,
+        }
+    }
+
+    /// Pure predicate: is `key` inside `[lo, hi)`?
+    pub(super) fn contains(&self, key: &[u8]) -> bool {
+        self.lo.as_deref().is_none_or(|lo| lo <= key)
+            && self.hi.as_deref().is_none_or(|hi| key < hi)
+    }
+}
+
+/// Private finalization state bundle for [`StreamingGroupByState::finish_history`]:
+/// the group-by fields (plus their outputs) that end-of-history finalization
+/// consumes. Closely coupled with `StreamingGroupByState`.
+struct FinishHistory {
+    /// Overlay winners still unmatched (mutated by the flush/drain).
+    overlay: OverlayWinners,
+    /// The in-flight group being accumulated (already `take()`n by the
+    /// caller when the history stream ended naturally).
+    cur_key: Option<Bytes>,
+    last_val: Option<Bytes>,
+    /// Highest history version accumulated for `cur_key`.
+    last_ver: u64,
+    /// Output batch being built (flushed in place).
+    out_batch: Vec<(Bytes, Bytes)>,
+    batch_size: usize,
+    /// CR-B1: see `Start::include_tombstones`.
+    include_tombstones: bool,
+    /// #2200: range-output ordering mode (see `ChunkBounds::range_order`).
+    range_order: bool,
+}
 
 /// One step of the `unfold` driving `current_stream`: an emitted batch (or
 /// error) paired with the next [`StreamingGroupByState`], or `None` when the
@@ -56,7 +129,7 @@ type GroupByStep = Option<(Result<Vec<(Bytes, Bytes)>, DbError>, StreamingGroupB
 /// versions of a key have been seen.
 /// `floor` caps visible versions. The overlay winner is merged with each key's
 /// durable versions (newer wins; tombstones suppress); overlay-only keys are
-/// emitted after history drains.
+/// interleaved at their key position (ascending output).
 pub(crate) enum StreamingGroupByState {
     Start {
         history: Arc<dyn Store>,
@@ -71,6 +144,11 @@ pub(crate) enum StreamingGroupByState {
         /// passes `false`, preserving its existing CURRENT-state semantics
         /// for every other caller.
         include_tombstones: bool,
+        /// Task #2200: half-open record-key range restriction. `lo` bounds
+        /// the history scan's physical start; `hi` stops the scan at the
+        /// first decoded key outside the range; overlay winners are
+        /// pre-filtered at stream-open.
+        bounds: ChunkBounds,
     },
     Streaming {
         stream: BoxedLogStream,
@@ -89,6 +167,15 @@ pub(crate) enum StreamingGroupByState {
         out_batch: Vec<(Bytes, Bytes)>,
         /// CR-B1: see `Start::include_tombstones`.
         include_tombstones: bool,
+        /// Task #2200: exclusive upper bound on decoded record keys — the
+        /// scan finishes (like a natural stream end) at the first key
+        /// outside the range. See `snapshot_stream_range`'s key-space
+        /// note for the fixed-length ordering assumption this relies on.
+        hi: Option<Bytes>,
+        /// #2200: range-output ordering mode (see `ChunkBounds::range_order`)
+        /// — emit unmatched overlay winners before the history key they sort
+        /// below instead of deferring them to the end drain.
+        range_order: bool,
     },
     /// P1b: history stream exhausted — drain the leftover overlay-only keys
     /// (those never matched by a history key) in batches.
@@ -118,10 +205,8 @@ impl StreamingGroupByState {
         hist_val: Bytes,
         include_tombstones: bool,
     ) {
-        // shift_remove keeps remaining keys for the overlay-only drain phase
-        // (order-preserving but O(N) per removal — the overlay is the bounded
-        // small side, see TMap docs).
-        let winner = match overlay.shift_remove(&key) {
+        // Remaining keys stay (key-ordered) for the overlay-only drain.
+        let winner = match overlay.remove(&key) {
             // Overlay version strictly newer than history → overlay wins.
             // Versions are globally unique so equality never occurs; if it did,
             // the values are identical (WAL determinism), so either is correct.
@@ -134,8 +219,28 @@ impl StreamingGroupByState {
         }
     }
 
+    fn emit_overlay_below(
+        overlay: &mut OverlayWinners,
+        out_batch: &mut Vec<(Bytes, Bytes)>,
+        bound: Option<&[u8]>,
+        include_tombstones: bool,
+    ) {
+        // `overlay` is key-ordered: the entries below `bound` are exactly a
+        // leading run, popped one by one in O(log N) each.
+        while let Some(first) = overlay.first_entry() {
+            if bound.is_some_and(|b| first.key().as_ref() >= b) {
+                return;
+            }
+            let (key, (_ver, val)) = first.remove_entry();
+            if include_tombstones || !val.is_empty() {
+                out_batch.push((key, val));
+            }
+        }
+    }
+
     /// Drain log batches through the group-by, emitting whenever the
-    /// output batch reaches `batch_size` or the stream ends.
+    /// output batch reaches `batch_size`, the stream ends, or the scan hits
+    /// the chunk's exclusive `hi` bound (task #2200).
     /// Returns `Option<(Item, NextState)>` for `futures::stream::unfold`.
     pub(crate) async fn drain_and_emit(self) -> GroupByStep {
         // Pull the streaming fields out; re-pack on return.
@@ -149,6 +254,8 @@ impl StreamingGroupByState {
             mut last_ver,
             mut out_batch,
             include_tombstones,
+            hi,
+            range_order,
         ) = match self {
             StreamingGroupByState::Streaming {
                 stream,
@@ -160,6 +267,8 @@ impl StreamingGroupByState {
                 last_ver,
                 out_batch,
                 include_tombstones,
+                hi,
+                range_order,
             } => (
                 stream,
                 batch_size,
@@ -170,6 +279,8 @@ impl StreamingGroupByState {
                 last_ver,
                 out_batch,
                 include_tombstones,
+                hi,
+                range_order,
             ),
             // P1b: overlay-only drain phase.
             StreamingGroupByState::DrainOverlay {
@@ -185,6 +296,25 @@ impl StreamingGroupByState {
                 Some(Ok(batch)) => {
                     for (phys_key, val) in batch {
                         if let Some((orig, v)) = decode_version_key(&phys_key) {
+                            // Task #2200: exclusive upper chunk bound. For
+                            // fixed-length keys, keys arrive in ascending
+                            // decoded order (see `snapshot_stream_range`'s
+                            // key-space note), so the FIRST
+                            // key at/after `hi` ends the history scan exactly
+                            // like a natural stream end; everything after it
+                            // in this physical batch is outside the range too.
+                            if hi.as_deref().is_some_and(|h| orig >= h) {
+                                return Self::finish_history(FinishHistory {
+                                    overlay,
+                                    cur_key,
+                                    last_val,
+                                    last_ver,
+                                    out_batch,
+                                    batch_size,
+                                    include_tombstones,
+                                    range_order,
+                                });
+                            }
                             // R3 + I3: skip versions above the committed floor.
                             // No floor==0 exemption: versions start at 1, so a
                             // floor of 0 means nothing is published yet —
@@ -204,6 +334,22 @@ impl StreamingGroupByState {
                                         ck,
                                         last_ver,
                                         lv,
+                                        include_tombstones,
+                                    );
+                                }
+                                // #2200 range-order: overlay-only keys sorting
+                                // strictly below the group now starting are
+                                // emitted HERE, between the previous history
+                                // group and this one, so per-chunk output is
+                                // globally ascending (across batch cutoffs
+                                // too — the unemitted winners stay in
+                                // `overlay` and are retried on the next
+                                // flush point).
+                                if range_order {
+                                    Self::emit_overlay_below(
+                                        &mut overlay,
+                                        &mut out_batch,
+                                        Some(orig),
                                         include_tombstones,
                                     );
                                 }
@@ -228,6 +374,8 @@ impl StreamingGroupByState {
                                 last_ver,
                                 out_batch,
                                 include_tombstones,
+                                hi,
+                                range_order,
                             },
                         ));
                     }
@@ -245,51 +393,104 @@ impl StreamingGroupByState {
                             last_ver,
                             out_batch,
                             include_tombstones,
+                            hi,
+                            range_order,
                         },
                     ))
                 }
                 None => {
-                    // History stream ended — flush final history group.
-                    if let (Some(ck), Some(lv)) = (cur_key.take(), last_val.take()) {
-                        Self::flush_group(
-                            &mut overlay,
-                            &mut out_batch,
-                            ck,
-                            last_ver,
-                            lv,
-                            include_tombstones,
-                        );
-                    }
-                    // P1b: leftover overlay keys never matched a history key →
-                    // overlay-only. Emit non-tombstone ones in the drain phase
-                    // (unless `include_tombstones`).
-                    let leftover: Vec<(Bytes, (u64, Bytes))> = overlay.drain(..).collect();
-                    if out_batch.is_empty() {
-                        // Nothing from history this round — go straight to the
-                        // overlay drain (which may itself yield None when empty).
-                        return Self::drain_overlay(batch_size, leftover, include_tombstones);
-                    }
-                    let emit: Vec<_> = out_batch;
-                    if leftover.is_empty() {
-                        return Some((Ok(emit), StreamingGroupByState::Done));
-                    }
-                    return Some((
-                        Ok(emit),
-                        StreamingGroupByState::DrainOverlay {
-                            batch_size,
-                            leftover,
-                            include_tombstones,
-                        },
-                    ));
+                    // History stream ended — flush the final group and drain
+                    // the overlay-only leftovers (shared with the #2200 `hi`
+                    // early stop).
+                    return Self::finish_history(FinishHistory {
+                        overlay,
+                        cur_key: cur_key.take(),
+                        last_val: last_val.take(),
+                        last_ver,
+                        out_batch,
+                        batch_size,
+                        include_tombstones,
+                        range_order,
+                    });
                 }
             }
         }
     }
 
+    /// Shared end-of-history finisher behind the natural stream end and the
+    /// task #2200 `hi`-bound early stop: flush the final in-flight group,
+    /// collect overlay-only leftovers, and hand them to the drain phase.
+    fn finish_history(
+        FinishHistory {
+            mut overlay,
+            cur_key,
+            last_val,
+            last_ver,
+            out_batch,
+            batch_size,
+            include_tombstones,
+            range_order,
+        }: FinishHistory,
+    ) -> GroupByStep {
+        let mut out_batch = out_batch;
+        if let (Some(ck), Some(lv)) = (cur_key, last_val) {
+            Self::flush_group(
+                &mut overlay,
+                &mut out_batch,
+                ck,
+                last_ver,
+                lv,
+                include_tombstones,
+            );
+        }
+        // #2200 range-order: every remaining overlay winner sorts strictly
+        // above the last flushed history key, so emitting them all here (in
+        // ascending order) keeps the chunk output ascending. The drain phase
+        // below then sees an empty `overlay` and yields `Done`.
+        if range_order {
+            Self::emit_overlay_below(&mut overlay, &mut out_batch, None, include_tombstones);
+        }
+        // P1b: leftover overlay keys never matched a history key →
+        // overlay-only. Emit non-tombstone ones in the drain phase
+        // (unless `include_tombstones`).
+        //
+        // #2200 ORDERING FIX: `drain_overlay` pops from the END of the
+        // leftover stack, so the stack is REVERSED here to make the emitted
+        // sequence ASCENDING in key order. Previously the leftovers were
+        // emitted in DESCENDING key order — inconsistent with the documented
+        // ascending-order guarantee of every stream (the history portion of
+        // the SAME stream was ascending), and it made a chunk-split parallel
+        // scan non-equivalent to the serial scan (per-chunk descending runs
+        // concatenated by ascending chunk boundaries do not compose into the
+        // serial global order). The overlay map is key-ordered, so
+        // `leftover` is ascending; REVERSING it makes `pop()` emit ascending.
+        let mut leftover: Vec<(Bytes, (u64, Bytes))> = overlay.into_iter().collect();
+        leftover.reverse();
+        if out_batch.is_empty() {
+            // Nothing from history this round — go straight to the
+            // overlay drain (which may itself yield None when empty).
+            return Self::drain_overlay(batch_size, leftover, include_tombstones);
+        }
+        let emit: Vec<_> = out_batch;
+        if leftover.is_empty() {
+            return Some((Ok(emit), StreamingGroupByState::Done));
+        }
+        Some((
+            Ok(emit),
+            StreamingGroupByState::DrainOverlay {
+                batch_size,
+                leftover,
+                include_tombstones,
+            },
+        ))
+    }
+
     /// P1b: emit a batch of leftover overlay-only keys, returning the next
     /// `DrainOverlay`/`Done` state. Tombstone (empty) leftovers are skipped
     /// UNLESS `include_tombstones` is `true` (CR-B1). Yields `None` when no
-    /// leftovers remain to emit.
+    /// leftovers remain to emit. The leftover stack is passed REVERSED
+    /// (descending) so `pop()` emits ASCENDING key order (#2200 fix — see
+    /// `finish_history` for why the input is ascending before the reverse).
     fn drain_overlay(
         batch_size: usize,
         mut leftover: Vec<(Bytes, (u64, Bytes))>,
@@ -474,7 +675,49 @@ impl MvccStore {
         batch: usize,
         at_version: u64,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        self.snapshot_stream_impl(batch, at_version, false)
+        self.snapshot_stream_impl(batch, at_version, false, ChunkBounds::unbounded())
+    }
+
+    /// Task #2200 — range-bounded twin of
+    /// [`snapshot_stream`](Self::snapshot_stream): the same version-pinned
+    /// scan restricted to the half-open record-key range
+    /// `[lo, hi)` (`None` = unbounded on that side).
+    ///
+    /// Snapshot-equivalence contract (proven by construction and pinned by
+    /// `mvcc_store::tests::read_tests::range_stream_tests`): the winner of
+    /// every key inside the range is resolved at the SAME `at_version` floor
+    /// exactly as the unbounded scan resolves it, and the chunk streams of a
+    /// contiguous split (`shamir_storage::core::range_split`) concatenated in
+    /// key order yield the same key/value sequence as the unbounded stream —
+    /// keys outside `[lo, hi)` are skipped, never re-resolved differently.
+    /// The bound filter is a pure predicate on the DECODED record key, so it
+    /// cannot change any key's winner.
+    ///
+    /// # Output ordering (#2200)
+    ///
+    /// Every chunk's output is in ASCENDING key order: overlay-only winners
+    /// sorting before/between/after history keys are interleaved at their
+    /// key position (see `ChunkBounds::range_order` / `emit_overlay_below`),
+    /// so chunks of a contiguous split concatenated in increasing range
+    /// order form an ascending sequence — the same ascending order the
+    /// unbounded serial `snapshot_stream` emits.
+    ///
+    /// # Key-space assumption
+    ///
+    /// The history log is scanned from the inclusive physical start bound
+    /// `encode_version_key(lo, 0)` and the scan STOPS at the first decoded
+    /// key `>= hi`. Ascending physical order implies ascending decoded key
+    /// order only for FIXED-LENGTH keys (record keys are 16-byte `RecordId`s
+    /// — the documented grammar in `version_codec` allows variable-length
+    /// keys to prefix-collide; record-key streams never do).
+    pub fn snapshot_stream_range(
+        &self,
+        batch: usize,
+        at_version: u64,
+        lo: Option<Bytes>,
+        hi: Option<Bytes>,
+    ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
+        self.snapshot_stream_impl(batch, at_version, false, ChunkBounds::bounded(lo, hi))
     }
 
     /// Shared implementation behind [`current_stream`](Self::current_stream)
@@ -488,7 +731,12 @@ impl MvccStore {
         batch: usize,
         include_tombstones: bool,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        self.snapshot_stream_impl(batch, self.gate.last_committed(), include_tombstones)
+        self.snapshot_stream_impl(
+            batch,
+            self.gate.last_committed(),
+            include_tombstones,
+            ChunkBounds::unbounded(),
+        )
     }
 
     /// Look up the latest committed version for `key` in the in-memory cache.

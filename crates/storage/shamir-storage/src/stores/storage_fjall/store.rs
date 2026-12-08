@@ -187,6 +187,68 @@ impl Store for FjallStore {
         .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
+    /// Native forward range scan via fjall's `keyspace.range(...)`, which
+    /// seeks directly to the lower bound in the LSM tree — O(log N + K),
+    /// replacing the default full-scan + filter impl. Bounds are inclusive
+    /// per the `Store` contract; each batch resumes just past the previous
+    /// batch's last key with `Bound::Excluded`, so batches concatenate in
+    /// ascending key order (same cursor pattern as `iter_stream` and
+    /// `iter_range_stream_reverse`).
+    fn iter_range_stream(
+        &self,
+        start_inclusive: Option<Bytes>,
+        end_inclusive: Option<Bytes>,
+        batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>> {
+        let keyspace = self.keyspace.clone();
+        let start_bytes = start_inclusive.map(|b| b.to_vec());
+        let end_bytes = end_inclusive.map(|b| b.to_vec());
+
+        Box::pin(stream! {
+            if batch_size == 0 { return; }
+            // Cursor walks upward; lower bound moves past each batch.
+            let mut cursor: Option<Vec<u8>> = None;
+
+            loop {
+                let keyspace_clone = keyspace.clone();
+                let cur = cursor.clone();
+                let lower_init = start_bytes.clone();
+                let upper_init = end_bytes.clone();
+
+                let batch: DbResult<Vec<(RecordKey, Bytes)>> = task::spawn_blocking(move || {
+                    let lower: Bound<Vec<u8>> = match (&cur, &lower_init) {
+                        (Some(c), _) => Bound::Excluded(c.clone()),
+                        (None, Some(s)) => Bound::Included(s.clone()),
+                        (None, None) => Bound::Unbounded,
+                    };
+                    let upper: Bound<Vec<u8>> = match &upper_init {
+                        Some(e) => Bound::Included(e.clone()),
+                        None => Bound::Unbounded,
+                    };
+
+                    let mut items = Vec::new();
+                    for guard in keyspace_clone.range((lower, upper)).take(batch_size) {
+                        let (key, val) = guard
+                            .into_inner()
+                            .map_err(|e| DbError::Storage(e.to_string()))?;
+                        // §1.1: zero-copy conversion (see `get`).
+                        items.push((RecordKey::from(Bytes::from(key)), Bytes::from(val)));
+                    }
+                    Ok(items)
+                })
+                .await
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+
+                let batch = batch?;
+                if batch.is_empty() {
+                    break;
+                }
+                cursor = batch.last().map(|(k, _)| k.to_vec());
+                yield Ok(batch);
+            }
+        })
+    }
+
     /// Reverse range scan using fjall's `keyspace.range(...)` which
     /// implements `DoubleEndedIterator` — so `.rev()` walks the
     /// LSM tree backwards natively, no in-memory collect.
@@ -272,6 +334,12 @@ impl Store for FjallStore {
     /// guarantee is withdrawn until reads are publication-bounded.
     fn supports_atomic_transact(&self) -> bool {
         false
+    }
+
+    /// `true` — `iter_range_stream` seeks the LSM tree directly to the lower
+    /// bound (see its override above), no full-scan + filter fallback.
+    fn supports_native_range_scan(&self) -> bool {
+        true
     }
 
     /// `true` — raw fjall backend: the repo-wide atomic batch writes

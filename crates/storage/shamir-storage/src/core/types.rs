@@ -480,8 +480,12 @@ pub trait Store: Send + Sync {
     /// order). `None` on either side = unbounded.
     ///
     /// The in-memory backend overrides this with a native range scan.
-    /// The default implementation, also used by Fjall, filters `iter_stream`, scanning until the
-    /// upper bound is passed (or the source ends).
+    /// Fjall also overrides this with a native range scan (it seeks the LSM
+    /// tree directly to the lower bound and advertises
+    /// `supports_native_range_scan() == true`). The default implementation —
+    /// the fallback for backends without a native override — filters
+    /// `iter_stream`, scanning until the upper bound is passed (or the source
+    /// ends).
     ///
     /// # Arguments
     /// * `start_inclusive` — lower bound. `None` = scan from the start.
@@ -501,6 +505,25 @@ pub trait Store: Send + Sync {
         // make it O(log N + K) by seeking into the B-tree.
         let inner = self.iter_stream(batch_size);
         Box::pin(default_range_filter(inner, start_inclusive, end_inclusive))
+    }
+
+    /// Whether [`Self::iter_range_stream`] is a NATIVE range scan — i.e. the
+    /// backend seeks directly to the lower bound (O(log N + K)) instead of
+    /// falling back to the default full-scan + filter.
+    ///
+    /// Default: `false` (the safe answer — the default impl IS the
+    /// full-iter + filter fallback). Backends with a genuine native range
+    /// cursor override to `true`; wrappers override to forward the query to
+    /// the wrapped store ONLY when the wrapper itself passes the range bounds
+    /// through unchanged (no full re-iteration of its own).
+    ///
+    /// Task #2200: the MVCC chunked snapshot scan splits the key space and
+    /// scans each chunk via `iter_range_stream`; when this capability is
+    /// `false` each chunk would re-read every earlier key, so the engine
+    /// falls back to the serial scan. Ordering alone does NOT prove
+    /// performance safety — only a `true` here does.
+    fn supports_native_range_scan(&self) -> bool {
+        false
     }
 
     /// Same as `iter_range_stream`, but walks the range in

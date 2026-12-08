@@ -10,6 +10,7 @@ use shamir_types::record_view::RecordView;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use super::chunked_snapshot_scan::ChunkedSnapshotScan;
 use crate::record_cow::RecordCow;
 use crate::support::model::table::Table;
 use crate::support::test_seams::tx_scan_overlay::{
@@ -20,36 +21,43 @@ use shamir_engine_query::query::filter::eval::{compile_filter, predicate_to_inde
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::Filter;
 
+/// Decode a raw byte-batch stream into record batches, preserving the serial
+/// fail-fast contract: rows stream through until the first `Err`, which is
+/// yielded and terminates the stream (drop cancels everything under it).
+fn decoded_batch_stream(
+    raw: impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send,
+) -> impl futures::Stream<Item = DbResult<Vec<(RecordId, RecordCow)>>> + Send {
+    async_stream::stream! {
+        futures::pin_mut!(raw);
+        while let Some(batch) = raw.next().await {
+            match batch {
+                Ok(bytes) => {
+                    for decoded in Table::decode_raw_batch(bytes) {
+                        yield decoded;
+                    }
+                }
+                Err(e) => {
+                    yield Err(e);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 // ── F-65 (#891) test-only failure-injection seam ────────────────────────────
-//
-// Mirrors the `TEST_*_HOOK` family (`table_manager_crud.rs::TEST_POST_BARRIER_PRE_WRITE_HOOK`,
-// `commit.rs::TEST_POST_VALIDATE_PRE_PUBLISH_HOOK`, etc.): a `#[cfg(test)]`
-// `OnceLock<Arc<Hook>>` global, zero cost when unset. Where those seams are
-// pause/resume handshakes for ordering tests, this one is a one-shot FAILURE
-// injector: it lets a test make the NEXT `read_one_tx_bytes` call for a given
-// `(table_token, RecordId)` return a genuine `Err(DbError::Storage)` instead of
-// reading the bytes — so an FK indexed-action fast-path candidate RE-READ hits a
-// real read error deterministically (no sleeps, no timing races).
-//
-// The injector is one-shot per arm: once an armed `(table_token, id)` fires it
-// is consumed, so a retry of the SAME id reads normally — keeping the injection
-// scoped to exactly one call and avoiding an accidental infinite-failure loop.
-// `read_one_tx_bytes` does NOT decode (it returns raw bytes), so corrupting
-// storage bytes cannot reach its `Err` branch — that is why a dedicated seam is
-// the cleanest deterministic way to exercise the `Err` path here.
-//
-// Task-group-2 (2026-09, shamir-engine review) extension: the same injector
-// also gates [`TableManager::read_one_tx`] (this file) and
-// [`TableManager::get`] (`table_manager_crud.rs`) — the write-path pre-reads
-// behind `delete`/`set`/`update_tx` — so a test can force any of those three
-// call sites' pre-read to fail with a genuine `Err(DbError::Storage)` and
-// assert the write fails closed instead of silently treating the row as
-// absent (the F-65 defect class, applied to the three sites F-65 itself
-// didn't cover).
-//
-// `std::sync::Mutex` is used (not a lock-free map) because this is a test-only,
-// cold, zero-contention path behind a `OnceLock::get()` that is `None` for every
-// non-test build — the lock-free-first rule applies to hot paths, not to this.
+// Mirrors the `TEST_*_HOOK` family (see `table_manager_crud.rs` and
+// `commit.rs`): a `#[cfg(test)]` `OnceLock<Arc<Hook>>` global, zero cost when
+// unset. One-shot FAILURE injector: makes the NEXT `read_one_tx_bytes` call
+// for a given `(table_token, RecordId)` return a genuine
+// `Err(DbError::Storage)` instead of reading the bytes, so an FK
+// indexed-action fast-path candidate RE-READ hits a real read error
+// deterministically. One-shot per arm (a retry of the SAME id reads
+// normally). `read_one_tx_bytes` does NOT decode (raw bytes), so corrupting
+// storage bytes cannot reach its `Err` branch — hence this seam. Also gates
+// [`TableManager::read_one_tx`] (this file) and [`TableManager::get`]
+// (`table_manager_crud.rs`). `std::sync::Mutex` (not lock-free) is fine:
+// test-only, cold, zero-contention path.
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -60,16 +68,12 @@ pub static TEST_READ_ONE_TX_BYTES_FAILURE: std::sync::OnceLock<
 /// Test-only one-shot failure injector for [`TableManager::read_one_tx_bytes`].
 /// See [`TEST_READ_ONE_TX_BYTES_FAILURE`]'s doc for the rationale.
 ///
-/// Also carries a sibling CORRUPT-bytes injector (added alongside the
-/// decode-error fail-closed fix for `fk_actions.rs` / `fk_on_update.rs` /
-/// `fk_restrict.rs`'s `RecordView::new`-then-`InnerValue::from_bytes` decode
-/// idiom): a WHERE-filtered scan (`collect_parent_values`) can never see a
-/// genuinely undecodable row reach its own decode step, because the SAME
-/// row already failed the upstream filter-decode gate — but
-/// `plan_cascade_for_ids`'s grandchild ref-field collection loop re-reads an
-/// ALREADY-classified cascade candidate via `read_one_tx_bytes` with no such
-/// gate, so substituting undecodable bytes for exactly that second read
-/// (while the earlier classifying scan still sees the real, valid bytes)
+/// Also carries a sibling CORRUPT-bytes injector: `collect_parent_values`
+/// (a WHERE-filtered scan) can never see an undecodable row reach its own
+/// decode step (the upstream filter-decode gate already failed it), but
+/// `plan_cascade_for_ids`'s grandchild ref-field collection loop re-reads
+/// an ALREADY-classified cascade candidate via `read_one_tx_bytes` with no
+/// such gate — substituting undecodable bytes for exactly that second read
 /// deterministically exercises its fail-closed `Err(DbError::Codec)` path.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -176,22 +180,14 @@ impl TableManager {
     }
 
     /// CR-B1 (#767): like `list_stream`, but a tombstoned CURRENT winner is
-    /// yielded (empty `RecordCow`) instead of being suppressed from
-    /// enumeration.
-    ///
-    /// Used ONLY by `TableManager::read_as_of`'s enumeration source. A
+    /// yielded (empty `RecordCow`) instead of being suppressed.
+    /// Used ONLY by `TableManager::read_as_of`'s enumeration source: a
     /// cursor's / `AsOf` read's pinned snapshot version can predate a
-    /// concurrent DELETE — the deleted key's CURRENT winner is now a
-    /// tombstone, but the pinned version should still see the pre-delete
-    /// value. `list_stream`'s enumeration (via `MvccStore::current_stream`)
-    /// suppresses that key entirely, so `read_as_of` never even attempts an
-    /// as-of `get_at` for it. This variant emits it so `read_as_of`'s
-    /// `get_at(id, pinned_version)` call gets a chance to resolve the
-    /// pre-delete value; a non-MVCC table has no tombstone concept, so it
-    /// falls back to the plain `list_stream` (no behavior change there).
-    ///
-    /// `list_stream` itself is completely untouched — every other caller of
-    /// it keeps the CURRENT-state-only enumeration.
+    /// concurrent DELETE — `list_stream` (via `MvccStore::current_stream`)
+    /// suppresses the tombstoned key entirely, so `read_as_of` would never
+    /// attempt its `get_at(id, pinned_version)`; this variant emits it so the
+    /// pre-delete value can still resolve. Non-MVCC tables fall back to plain
+    /// `list_stream` (unchanged); `list_stream`'s other callers are untouched.
     pub(crate) fn list_stream_with_tombstones(
         &self,
         batch_size: usize,
@@ -367,6 +363,8 @@ impl TableManager {
     }
 
     /// Committed scan source; staging is merged only after SSI recording.
+    /// Task #2200: the Snapshot/Serializable MVCC branch scans in parallel
+    /// key-range chunks (see `chunked_snapshot_scan.rs`); latest stays serial.
     fn committed_stream_tx<'a>(
         &'a self,
         tx: Option<&'a shamir_tx::TxContext>,
@@ -383,21 +381,43 @@ impl TableManager {
                 ) =>
             {
                 let mvcc = Arc::clone(mvcc);
+                // ONE pinned `version`; the estimate/fallback selection below
+                // runs lazily in the stream body (this is a sync fn — the
+                // record-count await must not happen before `async_stream!`).
+                let version = t.snapshot_version;
                 Box::pin(async_stream::stream! {
-                    let raw = mvcc.snapshot_stream(batch_size, t.snapshot_version);
-                    futures::pin_mut!(raw);
-                    while let Some(batch) = raw.next().await {
-                        match batch {
-                            Ok(bytes) => {
-                                for decoded in Table::decode_raw_batch(bytes) {
-                                    yield decoded;
-                                }
-                            }
-                            Err(e) => {
-                                yield Err(e);
-                                return;
-                            }
-                        }
+                    // Fallbacks (serial): counter error → 0 rows; small
+                    // estimate; or a history backend that does NOT scan
+                    // ranges NATIVELY (a default-range backend such as
+                    // `CachedStore` would make every chunk re-read all
+                    // earlier keys — ordering alone is not a perf proof).
+                    let estimate = self
+                        .count()
+                        .await
+                        .map_or(0u64, |n| u64::try_from(n).unwrap_or(u64::MAX));
+                    let small =
+                        estimate < shamir_tunables::store_defaults::SMALL_TABLE_SCAN_ROW_ESTIMATE;
+                    let overlay_empty = mvcc.overlay_len() == 0;
+                    let mut source: CommittedScan<'a> = if small
+                        || !mvcc.supports_native_range_scan()
+                        || !overlay_empty
+                    {
+                        Box::pin(decoded_batch_stream(mvcc.snapshot_stream(batch_size, version)))
+                    } else {
+                        // Task #2200 — parallel chunk scan: contiguous
+                        // key-range chunks scanned by `snapshot_stream_range`
+                        // at the SAME pinned `version` the serial scan used;
+                        // merged by `ChunkedSnapshotScan` (drop cancels).
+                        Box::pin(decoded_batch_stream(ChunkedSnapshotScan::split_over(
+                            mvcc,
+                            batch_size,
+                            version,
+                            estimate,
+                            shamir_tunables::store_defaults::MAX_SCAN_WORKERS,
+                        )))
+                    };
+                    while let Some(batch) = source.next().await {
+                        yield batch;
                     }
                 })
             }
@@ -582,40 +602,28 @@ impl TableManager {
 
     /// tx-aware single-record read.
     ///
-    /// - `tx == None` → same as `get`: direct read from main data_store.
-    /// - `tx == Some(tx)` and no `mvcc_store` attached → same as `get`.
-    /// - `tx == Some(tx)` and `mvcc_store` attached →
-    ///   - `Pessimistic` isolation → `mvcc.get_current_bytes(rid.to_bytes())`
-    ///     (the LATEST COMMITTED value), because the caller has already
-    ///     acquired a Shared lock on the key (see
-    ///     `acquire_pessimistic_read_lock` above) — possibly after waiting
-    ///     for an Exclusive holder to release. A read taken under a held
-    ///     lock MUST reflect the latest committed value at the moment the
-    ///     lock was granted, not the tx's original snapshot, otherwise a
-    ///     read-modify-write cycle would compute from stale data and lose
-    ///     the just-released committer's update (A4 fix b).
-    ///   - `Snapshot` / `Serializable` isolation →
-    ///     `mvcc.get_at(rid.to_bytes(), tx.snapshot_version)`
-    ///     (snapshot-gated read, unchanged):
-    ///     - `Some(bytes)` → deserialize and return.
-    ///     - `None` → `DbError::NotFound`.
-    ///
-    /// I.4 — read-your-own-writes. Before consulting the snapshot base, the
-    /// tx's own staging overlay (`tx.write_set[token]`, the `StagingStore`
-    /// holding this tx's un-committed set/remove ops) is checked for `key`:
-    ///   - staged `Set(bytes)` → return the staged value (read-your-own-write);
-    ///   - staged `Remove`     → return `NotFound` (read-your-own-delete);
-    ///   - not staged          → fall through to `get_at(snapshot)` (the base).
-    ///
-    /// HIGH-C — SSI read tracking. When `tx` is `Some`, the key and the
-    /// version observed at read time are recorded into the tx's read-set via
-    /// [`record_read_shared`](shamir_tx::TxContext::record_read_shared) (a
-    /// no-op under Snapshot isolation, so callers pay nothing there).
-    ///
-    /// §5b floor (#61): point-read API returns an OWNED `InnerValue` — the
-    /// caller owns the deserialized record. Narrowing this to the lens would
-    /// ripple across all callers. See `docs/dev-artifacts/perf/innervalue-floor.md`
-    /// (Category 4 — owned-value boundaries).
+    /// - `tx == None`, or no `mvcc_store` attached → same as `get`.
+    /// - `Pessimistic` isolation → `mvcc.get_current_bytes` (LATEST COMMITTED
+    ///   value): the caller already acquired a Shared lock
+    ///   (`acquire_pessimistic_read_lock`), and a read under a held lock MUST
+    ///   reflect the latest committed value at grant time, not the tx's
+    ///   original snapshot — otherwise a read-modify-write cycle would
+    ///   compute from stale data and lose the just-released committer's
+    ///   update (A4 fix b).
+    /// - `Snapshot` / `Serializable` → `mvcc.get_at(rid, tx.snapshot_version)`
+    ///   (snapshot-gated): `Some(bytes)` → deserialize and return;
+    ///   `None` → `DbError::NotFound`.
+    /// - I.4 read-your-own-writes: the tx's staging overlay is checked first
+    ///   (staged `Set` → staged value; staged `Remove` → `NotFound`; not
+    ///   staged → fall through to `get_at(snapshot)`).
+    /// - HIGH-C SSI read tracking: under `Some(tx)` the key and observed
+    ///   version are recorded via
+    ///   [`record_read_shared`](shamir_tx::TxContext::record_read_shared) (a
+    ///   no-op under Snapshot isolation).
+    /// - §5b floor (#61): point-read API returns an OWNED `InnerValue` (the
+    ///   caller owns the deserialized record; narrowing to the lens would
+    ///   ripple across callers). See
+    ///   `docs/dev-artifacts/perf/innervalue-floor.md` (Category 4).
     pub async fn read_one_tx(
         &self,
         id: RecordId,
@@ -648,15 +656,13 @@ impl TableManager {
             // `get_at(key, tx.snapshot_version)` (snapshot-gated), so the
             // returned bytes never correspond to a version newer than the
             // tx's snapshot. A concurrent committer can push the cell's
-            // current version past the snapshot BETWEEN this `version_of`
-            // call and the `get_at` call (or the cell may already be ahead
-            // before the read starts); recording that newer version would
-            // mask the conflict at `validate_read_set` (which checks
-            // `current > version_seen`). Clamping to
-            // `min(version_of(key), snapshot_version)` guarantees the
-            // recorded version never exceeds what could possibly have been
-            // read, so any post-snapshot commit is correctly detected.
-            // No-op for Snapshot isolation.
+            // current version past the snapshot between this `version_of`
+            // call and the `get_at` call; recording that newer version would
+            // mask the conflict at `validate_read_set` (`current >
+            // version_seen`). Clamping to `min(version_of(key),
+            // snapshot_version)` guarantees the recorded version never
+            // exceeds what could possibly have been read, so any
+            // post-snapshot commit is correctly detected. No-op for Snapshot.
             let version = self.mvcc_store.as_ref().map_or(0, |mvcc| {
                 mvcc.version_of(key.as_ref()).min(tx.snapshot_version)
             });
