@@ -740,3 +740,6 @@ impl UserDirectory for FjallUserDirectory {
         })
     }
 }
+
+#[cfg(test)]
+mod hostile_updates;

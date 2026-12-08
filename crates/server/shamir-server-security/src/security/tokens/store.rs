@@ -316,3 +316,6 @@ impl TokenStore {
         self.write_record(db, records, record)
     }
 }
+
+#[cfg(test)]
+mod locked_scan;

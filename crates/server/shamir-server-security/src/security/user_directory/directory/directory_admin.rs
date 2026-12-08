@@ -34,6 +34,9 @@ impl FjallUserDirectory {
     ///
     /// Returns `Ok(false)` for an already-absent username (idempotent no-op),
     /// `Ok(true)` if the account was removed.
+    ///
+    /// Refuses with `Error::Encoding` (writing nothing) when the stored
+    /// user_id is indexed under a different username (task #2193).
     pub fn remove(&self, username: &str) -> Result<bool> {
         let _guard = self.write_lock.lock();
 
@@ -46,6 +49,34 @@ impl FjallUserDirectory {
         let user_id = user
             .user_id_array()
             .ok_or_else(|| Error::Encoding("corrupt user_id in persisted record".to_string()))?;
+
+        // Stale-index integrity guard (task #2193): refuse before any
+        // write when the decoded id and `username` disagree, or the
+        // username is indexed under a different key.
+        match self
+            .user_id_index
+            .get(&user_id[..])
+            .map_err(|e| Error::Encoding(format!("user_id_index get: {e}")))?
+        {
+            // Fast path: indexed and consistent (raw byte compare).
+            Some(indexed) if indexed.as_ref() == username.as_bytes() => {}
+            Some(_) => {
+                return Err(Error::Encoding(
+                    "remove: stored user_id is indexed under a different username".to_string(),
+                ));
+            }
+            // Absent decoded-id lookup does NOT prove no stale entry: the
+            // username may still be indexed under a different key. Scan
+            // values; iteration errors are a refusal-grade failure, not
+            // "absent".
+            None => {
+                if self.username_indexed(username)? {
+                    return Err(Error::Encoding(
+                        "remove: username is indexed under a different user_id".to_string(),
+                    ));
+                }
+            }
+        }
 
         if user.superuser && self.superuser_count.load(Ordering::Relaxed) <= 1 {
             return Err(Error::InvalidInput(
@@ -83,6 +114,21 @@ impl FjallUserDirectory {
         }
 
         Ok(true)
+    }
+
+    /// Fallible scan of `user_id_index` VALUES: is `username` indexed
+    /// under any user id (any key)? Read/iteration errors propagate as
+    /// `Error::Encoding` instead of masquerading as "not indexed".
+    fn username_indexed(&self, username: &str) -> Result<bool> {
+        for guard in self.user_id_index.iter() {
+            let (_, value) = guard
+                .into_inner()
+                .map_err(|e| Error::Encoding(format!("user_id_index iteration: {e}")))?;
+            if value.as_ref() == username.as_bytes() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Grant or revoke superuser status (task #557). Idempotent (no-op if
@@ -296,3 +342,6 @@ impl FjallUserDirectory {
         Ok(user_id)
     }
 }
+
+#[cfg(test)]
+mod hostile_input;
