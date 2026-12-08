@@ -10,7 +10,7 @@
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -266,9 +266,20 @@ fn write_marker_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bounded ownership read: reads at most `expected.len() + 1` bytes, so a
+/// damaged, huge `.owner` file never allocates its full size. Longer or
+/// different content is not ours.
+fn marker_is_expected(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
+    let file = fs::File::open(path)?;
+    let mut found = Vec::with_capacity(expected.len() + 1);
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut found)?;
+    Ok(found == expected)
+}
+
 fn remove_owned_marker(path: &Path, expected: &[u8]) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || fs::read(path)? != expected {
+    if !metadata.file_type().is_file() || !marker_is_expected(path, expected)? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "stage ownership sidecar does not match this target",
@@ -299,8 +310,11 @@ fn remove_stale(
         let path = entry.path();
         let marker = stage_marker_path(&path);
         match fs::symlink_metadata(&marker) {
-            Ok(metadata) if metadata.file_type().is_file() => match fs::read(&marker) {
-                Ok(found) if found == marker_content => {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                // Unmarked-but-nonempty, foreign-marked, longer, or
+                // unreadable markers leave the stage untouched, without
+                // failing import.
+                if let Ok(true) = marker_is_expected(&marker, marker_content) {
                     fs::remove_dir_all(&path).map_err(|e| {
                         stage_err(format!("cannot remove stale stage {}: {e}", path.display()))
                     })?;
@@ -311,10 +325,7 @@ fn remove_stale(
                         ))
                     })?;
                 }
-                // Unmarked-but-nonempty, foreign-marked, or unreadable
-                // markers leave the stage untouched, without failing import.
-                Ok(_) | Err(_) => {}
-            },
+            }
             Ok(_) => {}
             // No sidecar at all: delete only an empty directory.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -338,7 +349,7 @@ fn remove_stale(
                 .file_type()
                 .map(|file_type| file_type.is_file())
                 .unwrap_or(false)
-            || fs::read(entry.path()).map_or(true, |found| found != marker_content)
+            || !marker_is_expected(&entry.path(), marker_content).unwrap_or(false)
         {
             continue;
         }
