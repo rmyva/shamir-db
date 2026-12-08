@@ -639,11 +639,31 @@ export async function executeWithTouch(
 
   // Collect field names per repo (write ops only).
   const perRepo = new Map<string, string[]>();
+  // True when any get-or-create (`on_conflict`) insert is present. Such a
+  // batch must NOT use id-keyed result encoding: even with no touch, a
+  // returned EXISTING row can contain unknown interned fields, and
+  // de-internResponse has no field-name map in that case (follow-on to
+  // task #2197). Keeping results name-keyed needs no touch at all.
+  let hasOnConflictInsert = false;
   // Collect ALL repos referenced by any data op (read + write) for
   // de-interning the response.
   const allRepos = new Set<string>();
 
   for (const entry of Object.values(queries)) {
+    // Get-or-create (`on_conflict`) inserts skip field-name collection: they
+    // MUST stay on the `values` channel (an `on_conflict` insert with
+    // `records_idmsgpack` is rejected, task #2197), so their record field
+    // names must NOT trigger a touch — skipping prevents the idmsgpack
+    // encode path from ever seeing them. The repo is still tracked for
+    // interner-epoch attachment and response de-interning.
+    if ('insert_into' in entry && 'on_conflict' in entry) {
+      hasOnConflictInsert = true;
+      const repo = extractRepo(entry);
+      if (repo !== undefined) {
+        allRepos.add(repo);
+      }
+      continue;
+    }
     collectFieldNames(entry, perRepo);
     // Extract repo from table-ref for all data ops.
     const repo = extractRepo(entry);
@@ -696,6 +716,12 @@ export async function executeWithTouch(
   if (serverQueryVersion >= 2) {
     for (const entry of Object.values(queries)) {
       if ('insert_into' in entry && Array.isArray(entry['values'])) {
+        // Get-or-create (`on_conflict`) inserts MUST stay on the `values`
+        // channel — the server rejects an `on_conflict` insert carrying
+        // `records_idmsgpack` (task #2197).
+        if ('on_conflict' in entry) {
+          continue;
+        }
         const tableRef = entry['insert_into'];
         const repo = tableRefToRepo(tableRef);
         const fm = internerCache.getOrCreate(db, repo);
@@ -724,7 +750,7 @@ export async function executeWithTouch(
     // Request id-keyed result rows only when no query-ref or sub-batch
     // dependencies exist — those rely on server-side intermediate results
     // staying name-keyed for path resolution ($param, queryRef).
-    if (!batchHasRefs(queries)) {
+    if (!batchHasRefs(queries) && !hasOnConflictInsert) {
       batchObj['result_encoding'] = 'id';
     }
   }

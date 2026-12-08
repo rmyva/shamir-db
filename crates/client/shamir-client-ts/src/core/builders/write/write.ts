@@ -4,7 +4,8 @@
  * `crates/query/shamir-query-types/src/write/types.rs`.
  *
  * Provides ergonomic constructors:
- *   - `insert(table, values, opts?)` → InsertOp
+ *   - `insert(table, values, opts?)` → FluentInsertOp (InsertOp plus the
+ *     optional `.onConflictSelect(target)` chain)
  *   - `update(table, opts?)` → UpdateBuilder (fluent `.where()`, `.set()`,
  *     `.returning()`, `.build()`)
  *   - `upsert(table, key, value, opts?)` → SetOp
@@ -23,6 +24,7 @@ import type {
   UpdateSelect,
   DeleteSelect,
   InsertSelect,
+  InsertOnConflict,
   InsertOp,
   UpdateOp,
   SetOp,
@@ -62,6 +64,76 @@ export function assertSafeVersion(
 
 // ── insert ───────────────────────────────────────────────────────────
 
+/** Fluent insert op: an `InsertOp` plus the `.onConflictSelect(...)` chain. */
+export interface FluentInsertOp extends InsertOp {
+  /**
+   * Get-or-create mode (task #2197). Marks the insert with
+   * `{ on_conflict: { target, action: "select" } }` on the wire.
+   *
+   * `target` must be EXACTLY the field set of a unique index (or a unique
+   * schema field) of the table, and every record must carry the target
+   * fields. A record whose target already exists returns the EXISTING row
+   * and writes nothing; otherwise the record inserts as by a plain insert.
+   * Duplicate target values inside one op resolve to the first record's
+   * row; `affected` counts only inserted rows; returned rows keep input
+   * order. In implicit (non-interactive) execution a concurrent insert of
+   * the same new target is closed by a bounded server-side retry (every
+   * caller gets the same id); inside an explicit interactive transaction a
+   * concurrent winner fails the commit with `unique_violation`.
+   *
+   * The op stays on the `values` channel — an `on_conflict` insert with
+   * `records_idmsgpack` is rejected.
+   *
+   * Throws `TypeError` (the builder's argument-validation convention, see
+   * {@link assertSafeVersion}) for an empty target or duplicate target
+   * names.
+   */
+  onConflictSelect(target: string[]): FluentInsertOp;
+}
+
+/**
+ * Attach the `.onConflictSelect` chain link to a built `InsertOp` as a
+ * NON-enumerable own property, so the op's serialised shape (Object.keys,
+ * `toEqual`, msgpack encoding) stays byte-identical to today's until the
+ * method actually runs.
+ */
+function fluent(op: InsertOp): FluentInsertOp {
+  Object.defineProperty(op, 'onConflictSelect', {
+    value: (target: string[]): FluentInsertOp => {
+      if (!Array.isArray(target) || target.length === 0) {
+        throw new TypeError(
+          'insert.onConflictSelect: target must be a non-empty string[] ' +
+            '— exactly the field set of a unique index or unique schema field',
+        );
+      }
+      const seen = new Set<string>();
+      for (const field of target) {
+        if (typeof field !== 'string' || field.length === 0) {
+          throw new TypeError(
+            'insert.onConflictSelect: target fields must be non-empty strings',
+          );
+        }
+        if (seen.has(field)) {
+          throw new TypeError(
+            `insert.onConflictSelect: duplicate target field '${field}'`,
+          );
+        }
+        seen.add(field);
+      }
+      const onConflict: InsertOnConflict = {
+        target: [...target],
+        action: 'select',
+      };
+      op.on_conflict = onConflict;
+      return op as FluentInsertOp;
+    },
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  return op as FluentInsertOp;
+}
+
 /**
  * Build an `InsertOp`. Accepts a single record or an array; normalises to
  * an array internally.
@@ -73,18 +145,22 @@ export function assertSafeVersion(
  * `opts.returningFields`, when provided, emits an `InsertSelect` projection
  * on the wire so each returned row carries only the named fields. Mirror of
  * `UpdateBuilder.returning(..., fields)` / `DeleteBuilder.returning(fields)`.
+ *
+ * The returned op is a `FluentInsertOp`: `.onConflictSelect(['name'])`
+ * opts the op into get-or-create mode (wire field `on_conflict`); without
+ * the call the op is exactly today's shape, byte-for-byte.
  */
 export function insert(
   table: string,
   values: WriteValue | WriteValue[],
   opts?: { repo?: string; returningFields?: string[] },
-): InsertOp {
+): FluentInsertOp {
   const rows = (Array.isArray(values) ? values : [values]) as WireValue[];
   const op: InsertOp = { insert_into: tableRef(opts?.repo, table), values: rows };
   if (opts?.returningFields !== undefined) {
     op.select = { fields: opts.returningFields };
   }
-  return op;
+  return fluent(op);
 }
 
 // ── update (fluent builder) ──────────────────────────────────────────

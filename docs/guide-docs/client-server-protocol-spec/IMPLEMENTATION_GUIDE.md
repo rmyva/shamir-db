@@ -951,7 +951,57 @@ Schemas очевидны из имени; semantic см. в AUTH_PROTOCOL §12, 
 
 ---
 
-## 14. См. также
+## 14. Get-or-create: insert with on_conflict select
+
+`InsertOp` gains one **optional** field:
+
+```json
+"on_conflict": { "target": ["name"], "action": "select" }
+```
+
+`target` is an array of field names, `action` currently has the single value
+`"select"`. The field is
+`#[serde(default, skip_serializing_if = "Option::is_none")]` — **absent =
+today's insert, byte-for-byte**. Builders: Rust
+`write::insert(...).on_conflict_select(["name"])`, TypeScript
+`write.insert(...).onConflictSelect(['name'])`.
+
+### 14.1. Validation [NORMATIVE]
+
+- `target` MUST be **exactly** the field set of a unique index (or a unique
+  schema field) of the table; otherwise the server rejects the op.
+- Every record in the op MUST carry the target fields.
+- `on_conflict` together with pass-through `records_idmsgpack` is
+  **rejected**; clients MUST keep an `on_conflict` insert on the `values`
+  channel.
+
+### 14.2. Semantics [NORMATIVE]
+
+- A record whose target already exists returns the **EXISTING** row and
+  writes nothing (no data, no index, no WAL).
+- Otherwise the record is inserted as by a plain insert.
+- Duplicates of one target value inside one op resolve to the **first**
+  record's row.
+- `affected` counts only inserted rows.
+- Returned rows keep **input order**.
+- Non-interactive (implicit) execution: a concurrent insert of the same new
+  target is closed by a **bounded server-side retry**, so every caller gets
+  the **same id**. The same retry also makes a concurrent `upsert` of one
+  new key on a unique index succeed for every caller.
+- Explicit interactive transaction: a concurrent winner makes this
+  transaction's commit fail with `unique_violation`.
+
+### 14.3. Comparison with `upsert`
+
+| | `upsert` (SET op) | `insert … on_conflict select` |
+|---|---|---|
+| SQL analogue | `ON CONFLICT … DO UPDATE` | `ON CONFLICT … DO SELECT` (return existing) |
+| Conflict resolution | overwrite with the new value | return the existing row, write nothing |
+| Key model | key field (`SetOp.key`) | unique-index field set (`target`) |
+
+---
+
+## 15. См. также
 
 - **AUTH_PROTOCOL.md** — нормативный протокол
 - **SECURITY_MODEL.md** — adversary model + threat coverage

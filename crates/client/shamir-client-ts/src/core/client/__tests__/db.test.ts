@@ -17,6 +17,8 @@ import { write } from '../../builders/write/write.js';
 import * as ddl from '../../builders/ddl/index.js';
 import { SubscriptionRouter } from '../subscription-router.js';
 import { subscribe } from '../../builders/stream/subscribe.js';
+import { executeWithTouch } from '../client-internals.js';
+import { InternerCacheRegistry } from '../../support/field-map.js';
 
 // ─── fake infrastructure ────────────────────────────────────────────────────
 
@@ -709,5 +711,99 @@ describe('Db.run edge cases', () => {
     await db.run(rawOp as unknown as object);
     const sent = (captured[0].batch as { queries: { _: object } }).queries._;
     expect(sent).toEqual(rawOp);
+  });
+});
+
+// ─── executeWithTouch: on_conflict inserts stay on `values` (task #2197) ────
+
+describe('executeWithTouch — on_conflict guard', () => {
+  /** Response used by the fake transport (shape only; never inspected). */
+  const resp: BatchResponse = {
+    id: 1 as WireValue,
+    results: {},
+    execution_plan: [],
+    execution_time_us: 0,
+  };
+
+  function captureExecute(): {
+    batches: object[];
+    execute: (db: string, batch: object) => Promise<BatchResponse>;
+  } {
+    const batches: object[] = [];
+    return {
+      batches,
+      execute: async (_db: string, batch: object): Promise<BatchResponse> => {
+        batches.push(batch);
+        return resp;
+      },
+    };
+  }
+
+  it('a literal insert (control) touches fields and follows the idmsgpack path', async () => {
+    const { batches, execute } = captureExecute();
+    // The touch stub must seed the registry's FieldMap — the id-keyed
+    // encoder throws when a field name is missing from the cache.
+    const registry = new InternerCacheRegistry();
+    const touched: Array<[string, string[]]> = [];
+    await executeWithTouch(
+      registry,
+      2,
+      execute,
+      async (_db, repo, names) => {
+        touched.push([repo, names]);
+        const fm = registry.getOrCreate('test_db', repo);
+        const out = new Map<string, bigint>();
+        let id = 1n;
+        for (const name of names) {
+          fm.insertEntry(name, id);
+          out.set(name, id);
+          id += 1n;
+        }
+        return out;
+      },
+      'test_db',
+      { queries: { _: { insert_into: 'tags', values: [{ name: 'gold' }] } } },
+    );
+    // Plain literal insert follows the touch path: fields are collected and
+    // the touch callback fires before encoding.
+    expect(touched).toEqual([['main', ['name']]]);
+    const op = (batches[0] as { queries: { _: Record<string, unknown> } })
+      .queries._;
+    expect(op['records_idmsgpack']).toBeDefined();
+    expect(op['values']).toEqual([]);
+  });
+
+  it('an insert with on_conflict keeps its values and emits NO records_idmsgpack', async () => {
+    const { batches, execute } = captureExecute();
+    const touched: Array<[string, string[]]> = [];
+    const op = write
+      .insert('tags', [{ name: 'gold' }])
+      .onConflictSelect(['name']);
+    await executeWithTouch(
+      new InternerCacheRegistry(),
+      2,
+      execute,
+      async (db, repo, names) => {
+        touched.push([repo, names]);
+        void db;
+        return new Map<string, bigint>();
+      },
+      'test_db',
+      { queries: { _: op as unknown as object } },
+    );
+    // No field-name collection for the on_conflict insert → no touch callback.
+    expect(touched).toEqual([]);
+    const sent = (batches[0] as { queries: { _: Record<string, unknown> } })
+      .queries._;
+    expect(sent['values']).toEqual([{ name: 'gold' }]);
+    expect(sent).not.toHaveProperty('records_idmsgpack');
+    expect(sent['on_conflict']).toEqual({
+      target: ['name'],
+      action: 'select',
+    });
+    // A returned EXISTING row may carry unknown interned fields and the
+    // touch never ran, so id-keyed result encoding must stay disabled:
+    // result rows remain name-keyed without any touch (task #2197).
+    expect(batches[0]).not.toHaveProperty('result_encoding');
   });
 });
