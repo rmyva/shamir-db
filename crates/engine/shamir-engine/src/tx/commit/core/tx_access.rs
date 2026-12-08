@@ -263,7 +263,7 @@ impl RepoCore {
     /// calls `repo.drainer().wake()` after publishing a version to nudge
     /// the loop.
     pub(crate) fn drainer(&self) -> Arc<crate::tx::drainer::Drainer> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if self
             .background_drainer_disabled
             .load(std::sync::atomic::Ordering::Acquire)

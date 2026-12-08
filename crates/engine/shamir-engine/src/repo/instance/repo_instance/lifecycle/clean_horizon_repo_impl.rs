@@ -24,11 +24,24 @@ impl RepoInstance {
         self.core.wal_segment_bytes = bytes;
     }
 
-    #[cfg(test)]
+    /// Test seam: disable this open's autonomous background drainer so the
+    /// test drives `drain_all` explicitly and deterministically (the same
+    /// skip is applied in `RepoCore::drainer`). `#[cfg(any(test, feature =
+    /// "test-util"))]` like all seams so production never sees it.
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn disable_background_drainer_for_test(&self) {
         self.core
             .background_drainer_disabled
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Test-util-only caller for cross-crate dev-dependency tests
+    /// (shamir-sync): forwards to the internal `pub(crate)` seam without
+    /// widening that item's visibility. Never compiled into production.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn disable_background_drainer_for_test_support(&self) {
+        self.disable_background_drainer_for_test();
     }
 
     #[cfg(test)]

@@ -64,6 +64,6 @@ pub struct RepoCore {
     #[cfg(test)]
     pub(crate) clean_horizon_test_state:
         Arc<std::sync::OnceLock<Arc<std::sync::Mutex<test_seam::State>>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) background_drainer_disabled: Arc<std::sync::atomic::AtomicBool>,
 }
