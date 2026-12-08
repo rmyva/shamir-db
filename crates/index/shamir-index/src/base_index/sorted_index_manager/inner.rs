@@ -594,9 +594,21 @@ impl SortedIndexManager {
     /// the caller scans the table and calls `insert_entry` for each
     /// existing record.
     ///
-    /// Last-write-wins matches the previous `DashMap::insert` semantics:
-    /// if a definition with the same `name_interned` exists, it is
-    /// replaced in-place; otherwise appended.
+    /// #2205 (same-name direct-create race): registration is now
+    /// add-if-ABSENT — an existing same-`name_interned` definition is
+    /// rejected with `DbError::KeyExists` and NOTHING is modified (no
+    /// generation bump, no persist). The historical last-write-wins
+    /// `DashMap::insert` replacement is gone: a second same-name register
+    /// (raw `SortedIndexManager` is publicly reachable via
+    /// `TableManager::sorted_indexes()`) must not silently overwrite an
+    /// in-flight `Building` definition nor re-register over a live one —
+    /// otherwise the first build's name-keyed `mark_ready_at` flip could
+    /// prematurely publish the foreign definition. Legitimate
+    /// register-over-the-same-name flows all DROP first (doctor `repair`
+    /// drops every definition before its `register` loop; the p03b
+    /// drop-then-recreate flow), so the reject-if-present guard does not
+    /// affect them. Atomic: the check and the insert are one `rcu` CAS
+    /// pass, so no check-then-act window exists.
     pub async fn register(&self, def: SortedIndexDefinition) -> DbResult<()> {
         // P0-3b (#972) sub-bug 3b: reject CREATE for a name whose DROP is
         // still in flight — a tombstoned name has had (or is having) its
@@ -610,17 +622,29 @@ impl SortedIndexManager {
                 def.name_interned
             )));
         }
+        let rejected = std::cell::Cell::new(None);
         self.indexes.rcu(|cur| {
+            rejected.set(None);
             let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
-            match new_vec
+            if let Some(existing) = new_vec
                 .iter()
-                .position(|d| d.name_interned == def.name_interned)
+                .find(|d| d.name_interned == def.name_interned)
             {
-                Some(pos) => new_vec[pos] = def.clone(),
-                None => new_vec.push(def.clone()),
+                rejected.set(Some(existing.clone()));
+                return (*cur).clone();
             }
+            new_vec.push(def.clone());
             new_vec
         });
+        if let Some(existing) = rejected.into_inner() {
+            return Err(shamir_storage::error::DbError::KeyExists(format!(
+                "sorted index '{}' already exists (state={:?}, instance_epoch={}); \
+                 a CREATE SORTED INDEX may not overlap an in-flight or completed \
+                 same-name registration — drop the existing index first or use \
+                 a different name",
+                existing.name_interned, existing.state, existing.instance_epoch
+            )));
+        }
         // F-50 Step 2 (#870): the queryable def set changed — advance the
         // generation so the commit pipeline's re-derivation gate fires for
         // any tx that staged before this register.

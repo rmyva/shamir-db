@@ -287,6 +287,49 @@ impl IndexInfo {
         self.mark_pending();
     }
 
+    /// #2205 (same-name direct-create race): atomic conditional state
+    /// replacement — flips the definition named `name_interned` to
+    /// `new_state` ONLY if its current `instance_epoch` equals
+    /// `expected_epoch`. Returns the updated definition on success;
+    /// `None` when the name is absent OR held by a definition with a
+    /// different epoch (e.g. a concurrent same-name CREATE replaced the
+    /// entry mid-build) — in that case nothing is modified.
+    ///
+    /// `IndexDefinition`'s `PartialEq` deliberately excludes
+    /// `instance_epoch`, so equality-based publication cannot distinguish
+    /// two same-shape builds; this primitive binds publication to the exact
+    /// instance the calling build registered, atomically inside the same
+    /// `rcu` CAS pass that performs the flip.
+    /// `pub(crate)`: in-crate regular-family CREATE publication only (#2205).
+    pub(crate) fn set_state_if_epoch_matches(
+        &self,
+        name_interned: u64,
+        expected_epoch: u64,
+        new_state: crate::state::IndexState,
+    ) -> Option<IndexDefinition> {
+        let flipped = std::cell::Cell::new(None);
+        self.indexes.rcu(|cur| {
+            flipped.set(None);
+            let mut new_vec: Vec<IndexDefinition> = (*cur).clone();
+            if let Some(d) = new_vec
+                .iter_mut()
+                .find(|d| d.name_interned == name_interned)
+            {
+                if d.instance_epoch == expected_epoch {
+                    d.state = new_state;
+                    flipped.set(Some(d.clone()));
+                    return new_vec;
+                }
+            }
+            (*cur).clone()
+        });
+        let flipped = flipped.into_inner();
+        if flipped.is_some() {
+            self.mark_pending();
+        }
+        flipped
+    }
+
     /// Remove an index by its interned name (copy-on-write under a CAS loop).
     /// Returns true if an index was removed.
     pub fn remove_index(&self, name_interned: u64) -> bool {

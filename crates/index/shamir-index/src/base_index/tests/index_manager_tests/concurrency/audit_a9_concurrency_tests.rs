@@ -9,14 +9,38 @@
 //! The tests deterministically force the race by directly calling the
 //! lower-level pieces in sequence (snapshot → register → concurrent write →
 //! backfill), rather than relying on real scheduler timing.
+//!
+//! ---
+//!
+//! #2205 — same-name direct-create race: stale-finisher publication oracles.
+//!
+//! Two direct `IndexManager` regular creates race on the SAME
+//! `name_interned`. Pre-fix, publication (`flip_to_ready`) is keyed by NAME
+//! only, so the FIRST build to finish its backfill flips WHATEVER
+//! definition is currently registered under that name — including a
+//! concurrent, differently-shaped, still-`Building` build's definition.
+//!
+//! Fix under test (minimal, publication-only): each direct regular create
+//! mints a FRESH `instance_epoch` at its registration (before `add_index`)
+//! and publishes via an epoch-conditional flip
+//! (`IndexInfo::set_state_if_epoch_matches`); a stale finisher gets a typed
+//! `DbError::KeyExists` instead of silently publishing a foreign build.
+//!
+//! Runtime note: the #2205 oracles below were authored as inspection only
+//! in this continuation — no cargo command was run against them, so their
+//! runtime behavior is unverified here.
 
+use crate::base_index::backfill_pause_hook::BackfillPauseHook;
 use crate::base_index::index_definition::IndexDefinition;
 use crate::base_index::index_info_item::IndexInfoItem;
 use crate::base_index::index_keys::{build_index_key_from_record, build_posting_key};
 use crate::base_index::tests::index_manager_tests::helpers::{create_manager, create_test_value};
 use crate::base_index::write_barrier_flags::REGULAR_INDEX_EXISTS;
+use crate::state::IndexState;
+use shamir_storage::error::DbError;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
+use std::sync::Arc;
 
 // ============================================================================
 // Plain CREATE INDEX — register-first closes the lost-write window
@@ -267,5 +291,269 @@ async fn create_index_from_records_full_concurrent_write_survives() {
     assert!(
         result.contains(&post_id),
         "post-create write must be indexed"
+    );
+}
+
+// ============================================================================
+// #2205 Oracle 1 — differing shapes: A must never flip B's still-Building def
+// ============================================================================
+
+/// Differing-shape stale-finisher oracle, driven entirely through the two
+/// existing pause seams so the interleaving is deterministic:
+///
+/// 1. Build A (name 9001, paths=[1]) parks at `create_index_backfill_hook`
+///    — its postings are written, its publication has NOT happened.
+/// 2. Build B (same name 9001, paths=[2], real backfill record) parks at
+///    `post_flag_set_pre_gen_bump_hook` — B's `Building` definition is
+///    ALREADY registered (over A's, `add_index` is name-keyed) but B has
+///    NOT backfilled anything yet, so B is genuinely incomplete.
+/// 3. Release A and join it (raw join result, no assert yet). Under the fix
+///    A's epoch-bound publication finds B's epoch under the name and A
+///    returns `Err(DbError::KeyExists)`; on the pre-fix shape A flips B's
+///    definition `Ready` and returns `Ok`.
+/// 4. Capture B's registered definition state WHILE B is still parked.
+/// 5. Disarm the backfill seam (so B does not park there on its way out),
+///    release B, and join BOTH tasks before ANY assertion — a failing
+///    oracle must never leave a task parked/unjoined at runtime teardown.
+#[tokio::test]
+async fn stale_finisher_cannot_publish_replaced_same_name_building_def() {
+    let (_, _, manager) = create_manager();
+
+    // Build A's backfill source: one real record on field 1.
+    let rid_a = RecordId::new();
+    let val_a = create_test_value(&[(1, InnerValue::Str("a".to_string()))]);
+    let records_a = vec![(rid_a, val_a)];
+
+    // Build A parks exactly before its publication.
+    let hook_a = Arc::new(BackfillPauseHook::new());
+    manager
+        .create_index_backfill_hook
+        .store(Some(Arc::clone(&hook_a)));
+
+    let mut def_a = IndexDefinition::new(9001, vec![IndexInfoItem::new(vec![1])]);
+    def_a.state = IndexState::Building;
+    let mgr_for_a = manager.clone();
+    let build_a =
+        tokio::spawn(async move { mgr_for_a.create_index_from_records(def_a, records_a).await });
+
+    // A is parked at its pre-publication seam.
+    hook_a.wait_until_parked().await;
+
+    // Build B: same name, DIFFERENT paths, real record — with a distinct
+    // seam that fires after B's Building definition is registered but
+    // BEFORE B's backfill, so B is provably still incomplete.
+    let hook_b = Arc::new(BackfillPauseHook::new());
+    manager
+        .post_flag_set_pre_gen_bump_hook
+        .store(Some(Arc::clone(&hook_b)));
+
+    let mut def_b = IndexDefinition::new(9001, vec![IndexInfoItem::new(vec![2])]);
+    def_b.state = IndexState::Building;
+    let epoch_b_incoming = def_b.instance_epoch;
+    let rid_b = RecordId::new();
+    let val_b = create_test_value(&[(2, InnerValue::Str("b".to_string()))]);
+    let records_b = vec![(rid_b, val_b)];
+    let mgr_for_b = manager.clone();
+    let build_b =
+        tokio::spawn(async move { mgr_for_b.create_index_from_records(def_b, records_b).await });
+
+    // B has registered its (differently-shaped) Building definition and is
+    // parked before its own backfill.
+    hook_b.wait_until_parked().await;
+
+    // Release A and join it BEFORE touching the registry or releasing B:
+    // this closes A's publication window deterministically (raw result —
+    // no unwrap yet, a panic must not strand B parked).
+    hook_a.release();
+    let result_a = build_a.await;
+
+    // Capture B's observed definition state while B is STILL parked.
+    let observed = manager
+        .indexes
+        .get_index(9001)
+        .map(|d| (d.paths.clone(), d.state, d.instance_epoch));
+
+    // Disarm the backfill seam so B does not park at A's (already-consumed)
+    // hook on its way out, then release B and join it.
+    manager.create_index_backfill_hook.store(None);
+    manager.post_flag_set_pre_gen_bump_hook.store(None);
+    hook_b.release();
+    let result_b = build_b.await;
+
+    // ── Both tasks are released and joined; assert only now ──
+
+    let outcome_a = result_a.expect("build A task must not panic");
+    assert!(
+        matches!(&outcome_a, Err(DbError::KeyExists(_))),
+        "stale finisher A must be rejected with DbError::KeyExists (its epoch \
+         no longer owns the registry entry), got: {outcome_a:?}"
+    );
+
+    let (observed_paths, observed_state, observed_epoch) =
+        observed.expect("a definition must be registered while B is parked");
+    assert_eq!(
+        observed_paths,
+        vec![IndexInfoItem::new(vec![2])],
+        "B's differently-shaped definition must be the one registered under \
+         the name while B is parked"
+    );
+    assert_eq!(
+        observed_state,
+        IndexState::Building,
+        "A's publication must not flip a definition it does not own — B's \
+         definition must still be Building while B is parked (the pre-fix \
+         name-keyed flip left it Ready here)"
+    );
+    assert_ne!(
+        observed_epoch, epoch_b_incoming,
+        "registration mints a FRESH instance_epoch distinct from B's incoming \
+         clone value — this is what epoch-binds B's publication"
+    );
+
+    let outcome_b = result_b.expect("build B task must not panic");
+    outcome_b.expect("build B (the current registry owner) must succeed");
+
+    let def = manager
+        .indexes
+        .get_index(9001)
+        .expect("definition 9001 must remain registered after B completes");
+    assert_eq!(def.state, IndexState::Ready);
+    assert_eq!(
+        def.instance_epoch, observed_epoch,
+        "the finally published definition must be B's registered instance"
+    );
+    assert_eq!(def.paths, vec![IndexInfoItem::new(vec![2])]);
+}
+
+// ============================================================================
+// #2205 Oracle 2 — clone-based same-shape race: B is `def_a.clone()` (same
+// incoming epoch), registration mints B a fresh one, stale A gets KeyExists
+// ============================================================================
+
+/// Clone-based same-shape stale-finisher oracle, driven through both pause
+/// seams so the interleaving is deterministic:
+///
+/// 1. Build A (name 9002, paths=[1]) parks at `create_index_backfill_hook`
+///    — postings written, publication NOT happened.
+/// 2. Build B is `def_a.clone()` — IDENTICAL shape and, crucially, the SAME
+///    incoming `instance_epoch` as A (the exact case a fresh-mint-at-
+///    registration must handle). B parks at `post_flag_set_pre_gen_bump_hook`
+///    with its Building definition already registered over A's.
+/// 3. While B is parked, the registered entry's epoch is read: it MUST differ
+///    from A's captured incoming epoch — the registration minted B a fresh
+///    epoch, so epoch-bound publication can tell the two clones apart.
+/// 4. A is released and joined (raw result): its epoch no longer owns the
+///    registry entry, so it returns `Err(DbError::KeyExists)`.
+/// 5. Both seams are disarmed, B is released, and BOTH tasks are joined
+///    before ANY assertion — a failing oracle must never leave a task
+///    parked/unjoined at runtime teardown. B then publishes Ready under its
+///    own minted epoch.
+#[tokio::test]
+async fn clone_same_shape_stale_finisher_returns_key_exists_and_b_publishes() {
+    let (_, info_store, manager) = create_manager();
+
+    // Build A's backfill source: one real record on field 1.
+    let rid_a = RecordId::new();
+    let val_a = create_test_value(&[(1, InnerValue::Str("a".to_string()))]);
+    let records_a = vec![(rid_a, val_a.clone())];
+
+    let hook_a = Arc::new(BackfillPauseHook::new());
+    manager
+        .create_index_backfill_hook
+        .store(Some(Arc::clone(&hook_a)));
+
+    let mut def_a = IndexDefinition::new(9002, vec![IndexInfoItem::new(vec![1])]);
+    def_a.state = IndexState::Building;
+    let epoch_a_incoming = def_a.instance_epoch;
+
+    // THE clone path under test: B retains A's incoming epoch verbatim —
+    // only a fresh mint at B's registration can distinguish the two.
+    let def_b = def_a.clone();
+    assert_eq!(
+        def_b.instance_epoch, epoch_a_incoming,
+        "precondition: the clone must retain A's incoming epoch"
+    );
+
+    let mgr_for_a = manager.clone();
+    let build_a =
+        tokio::spawn(async move { mgr_for_a.create_index_from_records(def_a, records_a).await });
+    hook_a.wait_until_parked().await;
+
+    // B parks AFTER its (cloned) Building definition is registered but
+    // BEFORE its backfill — provably incomplete.
+    let hook_b = Arc::new(BackfillPauseHook::new());
+    manager
+        .post_flag_set_pre_gen_bump_hook
+        .store(Some(Arc::clone(&hook_b)));
+
+    let rid_b = RecordId::new();
+    let val_b = create_test_value(&[(1, InnerValue::Str("b".to_string()))]);
+    let records_b = vec![(rid_b, val_b)];
+    let mgr_for_b = manager.clone();
+    let build_b =
+        tokio::spawn(async move { mgr_for_b.create_index_from_records(def_b, records_b).await });
+    hook_b.wait_until_parked().await;
+
+    // Read B's registered epoch WHILE B is parked (Building, pre-publication).
+    let epoch_b_registered = manager
+        .indexes
+        .get_index(9002)
+        .map(|d| (d.state, d.instance_epoch));
+    let (b_state_while_parked, epoch_b_registered) =
+        epoch_b_registered.expect("B's definition must be registered while B is parked");
+    assert_eq!(
+        b_state_while_parked,
+        IndexState::Building,
+        "B must remain Building until its hook resumes"
+    );
+    assert_ne!(
+        epoch_b_registered, epoch_a_incoming,
+        "registration must mint a FRESH epoch for the cloned definition, \
+         distinct from A's captured incoming epoch"
+    );
+
+    // Release A and join it BEFORE touching the registry or releasing B
+    // (raw result — no unwrap yet, a panic must not strand B parked).
+    hook_a.release();
+    let result_a = build_a.await;
+
+    // Disarm both seams so B does not park on its way out, then release B
+    // and join BOTH tasks before any assertion.
+    manager.create_index_backfill_hook.store(None);
+    manager.post_flag_set_pre_gen_bump_hook.store(None);
+    hook_b.release();
+    let result_b = build_b.await;
+
+    // ── Both tasks are released and joined; assert only now ──
+
+    let outcome_a = result_a.expect("build A task must not panic");
+    assert!(
+        matches!(&outcome_a, Err(DbError::KeyExists(_))),
+        "stale finisher A must be rejected with DbError::KeyExists once B's \
+         fresh-epoch registration replaced the entry, got: {outcome_a:?}"
+    );
+
+    let outcome_b = result_b.expect("build B task must not panic");
+    outcome_b.expect("build B (the current registry owner) must succeed");
+
+    // The surviving entry is B's registered instance, Ready.
+    let def = manager
+        .indexes
+        .get_index(9002)
+        .expect("definition 9002 must be registered after the race");
+    assert_eq!(
+        def.instance_epoch, epoch_b_registered,
+        "the published definition must carry build B's freshly minted epoch"
+    );
+    assert_eq!(def.state, IndexState::Ready);
+
+    // Build A's backfill genuinely produced a posting for the record it was
+    // given (the records Vec, not an empty data_store).
+    let (irk, _) = build_index_key_from_record(false, 9002, &val_a, &[IndexInfoItem::new(vec![1])])
+        .expect("field-1 index key for the backfilled record must build");
+    let posting = build_posting_key(&irk.to_bytes(), &rid_a);
+    assert!(
+        info_store.get(posting.into()).await.is_ok(),
+        "build A's backfill must have written a posting for the provided record"
     );
 }

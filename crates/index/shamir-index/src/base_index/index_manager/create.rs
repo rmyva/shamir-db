@@ -42,6 +42,12 @@ impl IndexManager {
         let name_interned = index_def.name_interned;
         let mut index_def = index_def;
         index_def.state = crate::state::IndexState::Building;
+        // #2205: mint a FRESH instance epoch at this direct regular manager
+        // registration (the incoming definition may be a clone retaining a
+        // stale epoch already registered by a concurrent same-name build),
+        // THEN capture `expected_epoch` from the assigned value.
+        index_def.instance_epoch = crate::base_index::index_definition::next_instance_epoch();
+        let expected_epoch = index_def.instance_epoch;
 
         // P0-3 (#959) sub-bug 3b: reject CREATE INDEX for a name whose DROP
         // is still in flight — a tombstoned name has had (or is having) its
@@ -177,7 +183,8 @@ impl IndexManager {
             }
         }
 
-        self.flip_to_ready(name_interned).await?;
+        self.flip_to_ready_if_epoch_matches(name_interned, expected_epoch)
+            .await?;
 
         log::info!(
             "Created index '{}' with {} entries (streamed)",
@@ -256,6 +263,12 @@ impl IndexManager {
         records: Vec<(RecordId, InnerValue)>,
     ) -> DbResult<()> {
         let name_interned = index_def.name_interned;
+        let mut index_def = index_def;
+        // #2205: mint a FRESH instance epoch at this direct regular manager
+        // registration, THEN capture `expected_epoch` from the assigned
+        // value (see `create_index` for the clone-stale-epoch rationale).
+        index_def.instance_epoch = crate::base_index::index_definition::next_instance_epoch();
+        let expected_epoch = index_def.instance_epoch;
 
         // P0-3 (#959) sub-bug 3b: reject CREATE for a name whose DROP is
         // still in flight (see `create_index`'s matching guard).
@@ -388,19 +401,30 @@ impl IndexManager {
         // P1-2 (#967): if this Phase 3 persist fails, the index is Ready
         // in THIS process's memory but durably Building on disk — enrich
         // the error so the caller knows the state split and how to resolve.
-        self.flip_to_ready(name_interned).await.map_err(|e| {
-            let detail = format!(
-                "CREATE INDEX '{name_interned}': the backfill completed and the \
-                 index was flipped to Ready in memory, but the final durable \
-                 persist of the Ready state (Phase 3) failed: {e}. The index is \
-                 queryable in THIS process but durably Building on disk — a \
-                 restart will reload it as Building (planner-invisible). Call \
-                 TableManager::verify() to confirm state, or \
-                 TableManager::repair() to rebuild it."
-            );
-            log::error!("{}", detail);
-            crate::backend::contextualize_db_error(e, detail)
-        })?;
+        self.flip_to_ready_if_epoch_matches(name_interned, expected_epoch)
+            .await
+            .map_err(|e| {
+                // #2205: `DbError::KeyExists` here means the epoch check rejected
+                // this build BEFORE any flip — a concurrent same-name CREATE
+                // replaced the registry entry, so nothing was flipped Ready in
+                // memory and nothing needs persisting. Pass it through unchanged;
+                // the persistence-failure enrichment below must not claim a flip
+                // that never happened.
+                if matches!(&e, shamir_storage::error::DbError::KeyExists(_)) {
+                    return e;
+                }
+                let detail = format!(
+                    "CREATE INDEX '{name_interned}': the backfill completed and the \
+                     index was flipped to Ready in memory, but the final durable \
+                     persist of the Ready state (Phase 3) failed: {e}. The index is \
+                     queryable in THIS process but durably Building on disk — a \
+                     restart will reload it as Building (planner-invisible). Call \
+                     TableManager::verify() to confirm state, or \
+                     TableManager::repair() to rebuild it."
+                );
+                log::error!("{}", detail);
+                crate::backend::contextualize_db_error(e, detail)
+            })?;
 
         log::info!(
             "Created index '{}' with {} entries (from seam)",
@@ -474,6 +498,12 @@ impl IndexManager {
         S: futures::Stream<Item = DbResult<Vec<(RecordId, InnerValue)>>> + Unpin,
     {
         let name_interned = index_def.name_interned;
+        let mut index_def = index_def;
+        // #2205: mint a FRESH instance epoch at this direct regular manager
+        // registration, THEN capture `expected_epoch` from the assigned
+        // value (see `create_index` for the clone-stale-epoch rationale).
+        index_def.instance_epoch = crate::base_index::index_definition::next_instance_epoch();
+        let expected_epoch = index_def.instance_epoch;
 
         // P0-3 (#959) sub-bug 3b: reject CREATE for a name whose DROP is
         // still in flight (see `create_index`'s matching guard).
@@ -597,19 +627,30 @@ impl IndexManager {
         // (Identical to `create_index_from_records` — see that method's doc.)
         // P1-2 (#967): Phase 3 persist — same enrichment as
         // `create_index_from_records` (see that method's matching comment).
-        self.flip_to_ready(name_interned).await.map_err(|e| {
-            let detail = format!(
-                "CREATE INDEX '{name_interned}': the backfill completed and the \
-                 index was flipped to Ready in memory, but the final durable \
-                 persist of the Ready state (Phase 3) failed: {e}. The index is \
-                 queryable in THIS process but durably Building on disk — a \
-                 restart will reload it as Building (planner-invisible). Call \
-                 TableManager::verify() to confirm state, or \
-                 TableManager::repair() to rebuild it."
-            );
-            log::error!("{}", detail);
-            crate::backend::contextualize_db_error(e, detail)
-        })?;
+        self.flip_to_ready_if_epoch_matches(name_interned, expected_epoch)
+            .await
+            .map_err(|e| {
+                // #2205: `DbError::KeyExists` here means the epoch check rejected
+                // this build BEFORE any flip — a concurrent same-name CREATE
+                // replaced the registry entry, so nothing was flipped Ready in
+                // memory and nothing needs persisting. Pass it through unchanged;
+                // the persistence-failure enrichment below must not claim a flip
+                // that never happened.
+                if matches!(&e, shamir_storage::error::DbError::KeyExists(_)) {
+                    return e;
+                }
+                let detail = format!(
+                    "CREATE INDEX '{name_interned}': the backfill completed and the \
+                     index was flipped to Ready in memory, but the final durable \
+                     persist of the Ready state (Phase 3) failed: {e}. The index is \
+                     queryable in THIS process but durably Building on disk — a \
+                     restart will reload it as Building (planner-invisible). Call \
+                     TableManager::verify() to confirm state, or \
+                     TableManager::repair() to rebuild it."
+                );
+                log::error!("{}", detail);
+                crate::backend::contextualize_db_error(e, detail)
+            })?;
 
         log::info!(
             "Created index '{}' with {} entries in {:.1}s (streamed from seam)",
@@ -634,6 +675,40 @@ impl IndexManager {
             let mut ready_def = def;
             ready_def.state = crate::state::IndexState::Ready;
             self.indexes.add_index(ready_def);
+        }
+        self.save_index_info().await
+    }
+
+    /// #2205 (same-name direct-create race): epoch-bound publication for the
+    /// direct regular CREATE routes (`create_index`,
+    /// `create_index_from_records`, `create_index_from_stream`). Atomically
+    /// flips the definition under `name_interned` from `Building` to `Ready`
+    /// ONLY if its `instance_epoch` still equals `expected_epoch` — the
+    /// fresh epoch THIS build minted and registered. A concurrent same-name
+    /// CREATE that replaced the registry entry makes this a no-op and this
+    /// method returns a typed
+    /// `DbError::KeyExists` — never silent success — so a stale finisher can
+    /// never flip (and persist as `Ready`) a foreign build's definition.
+    async fn flip_to_ready_if_epoch_matches(
+        &self,
+        name_interned: u64,
+        expected_epoch: u64,
+    ) -> DbResult<()> {
+        if self
+            .indexes
+            .set_state_if_epoch_matches(
+                name_interned,
+                expected_epoch,
+                crate::state::IndexState::Ready,
+            )
+            .is_none()
+        {
+            return Err(shamir_storage::error::DbError::KeyExists(format!(
+                "CREATE INDEX '{name_interned}': the expected instance this \
+                 build registered (instance_epoch={expected_epoch}) is missing \
+                 or has been replaced by a concurrent same-name CREATE under \
+                 this name; this build's Ready publication is rejected"
+            )));
         }
         self.save_index_info().await
     }
