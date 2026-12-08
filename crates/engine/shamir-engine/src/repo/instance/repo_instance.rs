@@ -176,7 +176,7 @@ impl RepoInstance {
             table_init_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             #[cfg(test)]
             clean_horizon_test_state: Arc::new(std::sync::OnceLock::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             background_drainer_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         Self {
