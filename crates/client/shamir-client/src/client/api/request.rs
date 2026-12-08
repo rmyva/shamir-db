@@ -969,3 +969,6 @@ impl Drop for Client {
 pub(crate) fn should_advertise_interner_epochs(server_version: u8, _has_epochs: bool) -> bool {
     server_version >= 2
 }
+
+#[cfg(test)]
+mod hostile_input;

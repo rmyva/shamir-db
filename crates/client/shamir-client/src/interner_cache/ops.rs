@@ -761,3 +761,6 @@ fn complete_value(value: &RecordValue<'_>) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod hostile_input;
