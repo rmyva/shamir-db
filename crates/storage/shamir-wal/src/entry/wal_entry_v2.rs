@@ -21,6 +21,8 @@
 //! cleaner than reverse-extracting MetaEnvelope into shamir-types.
 //! See architectural-decisions.md if we revisit.
 
+use std::io::{self, Write};
+
 use bincode::Options;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -103,6 +105,30 @@ pub enum WalOpV2 {
     /// Net counter delta to apply (e.g. +N for batch insert, -K for
     /// batch delete). Per (interned) table id.
     CounterDelta { table_id_interned: u64, delta: i64 },
+}
+
+impl WalOpV2 {
+    /// Exact bincode length of this operation in a `WalEntryV2::ops` vector.
+    pub fn encoded_len(&self) -> usize {
+        let mut writer = CountingWriter::default();
+        bincode::serialize_into(&mut writer, self)
+            .expect("counting writer cannot fail while serializing WalOpV2");
+        writer.0
+    }
+}
+
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Helper that serializes `bytes::Bytes` through serde_bytes
@@ -265,6 +291,14 @@ impl WalEntryV2 {
     pub fn with_commit_version(mut self, commit_version: u64) -> Self {
         self.commit_version = commit_version;
         self
+    }
+
+    /// Exact length of `encode()` without materializing the encoded body.
+    pub fn encoded_len(&self) -> DbResult<usize> {
+        let mut writer = CountingWriter::default();
+        bincode::serialize_into(&mut writer, self)
+            .map_err(|e| DbError::Codec(format!("wal_v2 encode: {e}")))?;
+        Ok(5 + writer.0)
     }
 
     /// Encode as `[magic][version][bincode body]`.

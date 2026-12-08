@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 
 use crate::replication_seed::artifact::logical_dump::{
     codec::{encode_canonical, validate_item_section},
-    content::{BindingKind, IdentityKind, PortableItem},
+    content::{BindingKind, IdentityKind, PortableItem, RecordItem},
     header::LogicalDumpHeader,
     section::{SectionKind, SectionRecord},
     trailer::TrailerSection,
@@ -31,6 +31,37 @@ pub(crate) struct DumpState {
     pub active: Option<SectionState>,
     pub next_section: usize,
     pub reports: Vec<TrailerSection>,
+    pub record_order_violation: Option<Box<RecordOrderViolation>>,
+}
+
+/// Record ordering failure found while validating one item in the stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordOrderViolation {
+    pub repository: String,
+    pub table: String,
+    pub raw_key_preview: Vec<u8>,
+    pub raw_key_len: usize,
+    pub kind: RecordOrderViolationKind,
+}
+
+/// Whether the current record repeats a key or breaks the canonical order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordOrderViolationKind {
+    Duplicate,
+    OutOfOrder,
+}
+
+fn record_order_violation(
+    record: &RecordItem,
+    kind: RecordOrderViolationKind,
+) -> RecordOrderViolation {
+    RecordOrderViolation {
+        repository: record.repository.clone(),
+        table: record.table.clone(),
+        raw_key_preview: record.raw_key.iter().take(16).copied().collect(),
+        raw_key_len: record.raw_key.len(),
+        kind,
+    }
 }
 
 impl DumpState {
@@ -49,7 +80,12 @@ impl DumpState {
             active: None,
             next_section: 0,
             reports: Vec::with_capacity(SectionKind::ORDERED.len()),
+            record_order_violation: None,
         }
+    }
+
+    pub(super) fn take_record_order_violation(&mut self) -> Option<Box<RecordOrderViolation>> {
+        self.record_order_violation.take()
     }
 
     pub fn current_section(&self) -> Option<SectionKind> {
@@ -106,6 +142,7 @@ impl DumpState {
     }
 
     pub fn add_item(&mut self, payload: &[u8], item: &PortableItem) -> Result<(), SeedError> {
+        self.record_order_violation = None;
         let section = self
             .active
             .as_ref()
@@ -122,14 +159,31 @@ impl DumpState {
             return Err(invalid("imported identities must be disabled"));
         }
         let order = item_order(item);
-        let active = self.active.as_mut().expect("section checked above");
-        if active
+        let last = self
+            .active
+            .as_ref()
+            .expect("section checked above")
             .last_order
             .as_ref()
-            .is_some_and(|last| last >= &order)
-        {
+            .filter(|last| *last >= &order);
+        if let Some(last) = last {
+            // Every section rejects a repeated or descending item; only a
+            // record also carries the typed context for the importer.
+            if let PortableItem::Record(record) = item {
+                let is_duplicate = last.len() == 3
+                    && last[0].as_slice() == record.repository.as_bytes()
+                    && last[1].as_slice() == record.table.as_bytes()
+                    && last[2].as_slice() == record.raw_key.as_slice();
+                let kind = if is_duplicate {
+                    RecordOrderViolationKind::Duplicate
+                } else {
+                    RecordOrderViolationKind::OutOfOrder
+                };
+                self.record_order_violation = Some(Box::new(record_order_violation(record, kind)));
+            }
             return Err(invalid("duplicate or out-of-order logical item"));
         }
+        let active = self.active.as_mut().expect("section checked above");
         let count = active
             .count
             .checked_add(1)

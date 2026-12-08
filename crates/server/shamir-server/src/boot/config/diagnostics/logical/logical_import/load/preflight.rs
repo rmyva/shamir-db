@@ -4,12 +4,13 @@
 //! later reused by load and validate.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use shamir_sync::replication_seed::{
-    verify_dump_file, AclItem, DatabaseItem, DumpReader, DumpReport, IdentityItem, IdentityKind,
-    LogicalDumpHeader, LogicalValue, PortableItem, RecordItem, RepositoryItem, SettingItem,
-    SettingKey, TableItem,
+    verify_dump_file_with_diagnostics, AclItem, DatabaseItem, DumpReader, DumpReport, IdentityItem,
+    IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem, RecordItem, RecordOrderViolation,
+    RecordOrderViolationKind, RepositoryItem, SettingItem, SettingKey, TableItem,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -38,7 +39,8 @@ impl Preflight {
         args: &LogicalImportArgs,
         cancel: &CancellationToken,
     ) -> Result<Self, LogicalImportError> {
-        let report = verify_dump_file(input).map_err(|e| artifact(e, cancel))?;
+        let report = verify_dump_file_with_diagnostics(input)
+            .map_err(|error| verification_error(error, cancel))?;
         check_header(&report.header, args)?;
         let mut inventory = Inventory::default();
         let file = std::fs::File::open(input)?;
@@ -271,6 +273,58 @@ fn check_header(
         )));
     }
     Ok(())
+}
+
+fn verification_error(
+    error: shamir_sync::replication_seed::DumpVerificationError,
+    cancel: &CancellationToken,
+) -> LogicalImportError {
+    if cancel.is_cancelled() {
+        return LogicalImportError::Cancelled;
+    }
+    if let Some(violation) = error.record_order_violation {
+        return order_refusal(*violation);
+    }
+    LogicalImportError::Artifact(error.source)
+}
+
+fn order_refusal(violation: RecordOrderViolation) -> LogicalImportError {
+    match violation.kind {
+        RecordOrderViolationKind::Duplicate => LogicalImportError::DuplicateRecordKey {
+            repository: escape_diagnostic(&violation.repository),
+            table: escape_diagnostic(&violation.table),
+            key_preview: escape_key(&violation.raw_key_preview),
+            raw_key_len: violation.raw_key_len,
+        },
+        RecordOrderViolationKind::OutOfOrder => LogicalImportError::OutOfOrderRecordKey {
+            repository: escape_diagnostic(&violation.repository),
+            table: escape_diagnostic(&violation.table),
+            key_preview: escape_key(&violation.raw_key_preview),
+            raw_key_len: violation.raw_key_len,
+        },
+    }
+}
+
+fn escape_key(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut preview, byte| {
+        let _ = write!(preview, "\\x{byte:02x}");
+        preview
+    })
+}
+
+fn escape_diagnostic(value: &str) -> String {
+    let mut escaped = String::new();
+    for character in value.chars().take(128) {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    if value.chars().count() > 128 {
+        escaped.push_str("...");
+    }
+    escaped
 }
 
 fn refuse(reason: impl std::fmt::Display) -> LogicalImportError {

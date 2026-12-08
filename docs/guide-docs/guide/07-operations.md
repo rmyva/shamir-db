@@ -2550,6 +2550,9 @@ Fail-closed: неподдерживаемое содержимое вызыва�
   overrides, non-default buffer sizing/flusher (кроме `ttl_ms`), quarantined
   (`resync_required`) и rename-in-doubt repositories, application-schema
   version в заголовке артефакта, required features, unknown поля каталога.
+* Импорт отклоняет raw key, повторяющий ключ предыдущей записи той же таблицы.
+* Импорт также отклоняет ключи, не строго возрастающие внутри одной таблицы:
+  порядок является частью канонического формата дампа.
 
 ### Ограничения и бюджеты
 
