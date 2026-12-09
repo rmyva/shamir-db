@@ -14,7 +14,11 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use catalog::group_tables_by_repo;
-pub use catalog::{ArtifactKind, ShutdownReport, KIND_FIELD};
+pub(crate) use catalog::{database_name_case_duplicate, database_name_duplicate_refusal};
+pub use catalog::{
+    database_name_refusal_rule, is_reserved_db_name, ArtifactKind, ShutdownReport, KIND_FIELD,
+    RESERVED_DB_NAMES,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use catalog::{
     FinalWriteBarrierForTest, SeedCatalogueFlushFaultForTest, TerminalRowSetFaultForTest,

@@ -22,6 +22,63 @@ use crate::sync::durability::backup::open_plain_snapshot_file;
 use crate::sync::durability::backup::ManifestFileEntry;
 
 use super::RestoreError;
+pub(super) fn has_external_staging_location(data_dir: &Path) -> bool {
+    let Ok(target) = canonicalize_target(data_dir) else {
+        return false;
+    };
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    if parent == target {
+        return false;
+    }
+    let stage_sibling = parent.join(format!(
+        "{}.restore_tmp_probe",
+        target.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    !stage_sibling.starts_with(&target)
+}
+
+pub(super) fn canonicalize_target(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut candidate = absolute.as_path();
+    let mut suffix = Vec::new();
+    let canonical = loop {
+        match fs::canonicalize(candidate) {
+            Ok(canonical) => break canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = candidate.file_name() else {
+                    return Err(error);
+                };
+                suffix.push(name.to_os_string());
+                candidate = candidate.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut resolved = canonical;
+    for component in suffix.iter().rev() {
+        resolved.push(component);
+    }
+    #[cfg(windows)]
+    let resolved = PathBuf::from(plain_path_text(&resolved.to_string_lossy()));
+    Ok(resolved)
+}
+
+/// Plain spelling of a verbatim Windows path, as text only: `\\?\UNC\srv\share\x`
+/// becomes the absolute UNC path `\\srv\share\x`, every other verbatim prefix
+/// (`\\?\C:\x`) just loses `\\?\`, anything else is returned unchanged.
+#[cfg(any(windows, test))]
+pub(super) fn plain_path_text(text: &str) -> String {
+    if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{unc}");
+    }
+    text.strip_prefix("\\\\?\\").unwrap_or(text).to_string()
+}
 
 /// Verify that every manifest-listed file exists as a regular file under the
 /// staged temp dir and re-hashes to its verified entry (the second line of
@@ -50,7 +107,7 @@ pub(super) fn verify_staged_files(
             // A vanished parent directory surfaces as NotADirectory on both
             // platforms; anything else is not proof of absence.
             Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
-                return Err(RestoreError::StagedFileMissing(PathBuf::from(&entry.path)))
+                return Err(RestoreError::StagedFileMissing(PathBuf::from(&entry.path)));
             }
             Err(e) => return Err(RestoreError::Io(e)),
         };
@@ -91,10 +148,10 @@ pub(super) fn verify_staged_files(
             // which opens successfully on Unix and is refused by the
             // regularity check inside the open).
             Err(e) if e.kind() == ErrorKind::InvalidData => {
-                return Err(RestoreError::StagedFileNotARegularFile(entry.path.clone()))
+                return Err(RestoreError::StagedFileNotARegularFile(entry.path.clone()));
             }
             Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
-                return Err(RestoreError::StagedFileMissing(PathBuf::from(&entry.path)))
+                return Err(RestoreError::StagedFileMissing(PathBuf::from(&entry.path)));
             }
             Err(e) => return Err(RestoreError::Io(e)),
         }

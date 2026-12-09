@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::path::Path;
 
+use shamir_db::access::{Actor, ResourceMeta};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
@@ -142,6 +143,82 @@ fn offline_writes_real_verified_container_and_never_replaces() {
     let bad = dir.path().join("corrupt");
     fs::write(&bad, corrupt).unwrap();
     assert!(verify_dump_file(bad).is_err());
+}
+
+#[test]
+fn legacy_portability_refused_database_name_loads_dumps_and_can_be_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shamir_db_meta.redb");
+    runtime().block_on(async {
+        let home = ShamirDb::init(SystemStoreConfig::Fjall(path.clone()))
+            .await
+            .unwrap();
+        let mut fields = shamir_types::types::common::new_map();
+        fields.insert("name".into(), QueryValue::Str("CON.txt".into()));
+        fields.insert(
+            "identity".into(),
+            QueryValue::Str(
+                shamir_db::shamir_db::system_store::DatabaseIdentity::new().to_string(),
+            ),
+        );
+        fields.insert("created_at".into(), QueryValue::Int(0));
+        home.system_store()
+            .save_database(
+                "CON.txt",
+                &QueryValue::Map(fields),
+                &ResourceMeta::owned_enforced(Actor::System),
+            )
+            .await
+            .unwrap();
+        home.flush_all_waiting().await.unwrap();
+        drop(home);
+    });
+
+    runtime().block_on(async {
+        let reopened = ShamirDb::init(SystemStoreConfig::Fjall(path.clone()))
+            .await
+            .unwrap();
+        assert!(reopened.get_db("CON.txt").is_some());
+        assert!(reopened.list_dbs().iter().any(|name| name == "CON.txt"));
+        assert!(reopened
+            .system_store()
+            .load_database("CON.txt")
+            .await
+            .unwrap()
+            .is_some());
+        reopened
+            .add_repo(
+                "CON.txt",
+                RepoConfig::new(
+                    "main",
+                    BoxRepoFactory::fjall_raw(dir.path().join("legacy-data")),
+                ),
+            )
+            .await
+            .unwrap();
+        reopened
+            .add_table("CON.txt", "main", "rows", false)
+            .await
+            .unwrap();
+        reopened.flush_all_waiting().await.unwrap();
+    });
+
+    let output = dir.path().join("legacy-dump.mpack");
+    let mut options = args(&output);
+    options.db = "CON.txt".into();
+    let report = runtime()
+        .block_on(export(dir.path(), &options, CancellationToken::new()))
+        .unwrap();
+    assert_eq!(report.header.scope.repository.as_deref(), Some("main"));
+    assert_eq!(verify_dump_file(&output).unwrap(), report);
+
+    runtime().block_on(async {
+        let reopened = ShamirDb::init(SystemStoreConfig::Fjall(path))
+            .await
+            .unwrap();
+        assert!(reopened.remove_db("CON.txt").await.unwrap());
+        assert!(reopened.get_db("CON.txt").is_none());
+    });
 }
 
 #[test]

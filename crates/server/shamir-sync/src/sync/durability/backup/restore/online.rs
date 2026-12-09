@@ -155,7 +155,7 @@ fn captured_repos(manifest: &ManifestV2) -> Result<Vec<CapturedRepo>, RestoreErr
                     reason: "online manifest lists no wal directory for this \
                              repository"
                         .into(),
-                })
+                });
             }
         };
         captured.push(CapturedRepo {

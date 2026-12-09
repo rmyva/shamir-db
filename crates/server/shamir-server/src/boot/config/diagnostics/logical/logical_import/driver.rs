@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use sha2::Digest;
-use shamir_db::{ShamirDb, SystemStoreConfig};
+use shamir_db::{database_name_refusal_rule, DbError, ShamirDb, SystemStoreConfig};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::format_stamp::{inspect, StampState};
 use std::io::Read;
@@ -35,6 +35,15 @@ pub use super::load::stage_load::CommitBoundary;
 /// to drop its lock before failing closed.
 const STORE_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn reject_reserved_name(name: &str) -> Result<(), LogicalImportError> {
+    if let Some(rule) = database_name_refusal_rule(name) {
+        return Err(LogicalImportError::Engine(DbError::Validation(format!(
+            "database name '{name}' {rule}"
+        ))));
+    }
+    Ok(())
+}
+
 /// Summary of a completed (or idempotently accepted) import.
 #[derive(Clone, Debug)]
 pub struct ImportReport {
@@ -58,6 +67,11 @@ pub struct ImportReport {
 /// join this future (the CLI does), signalling cancellation with the token.
 /// The lock is held for the whole run and removed only after the stage
 /// discard/publish outcome is resolved (RAII drop at function exit).
+///
+/// New imports require an absent or empty target. Non-empty targets are handled
+/// only by `retry_existing`, which verifies the existing import receipt rather
+/// than merging a second database catalog. Thus there is no pre-existing
+/// destination namespace to compare with an incoming `--as-db` name.
 pub async fn import(
     args: LogicalImportArgs,
     cancel: CancellationToken,
@@ -79,6 +93,11 @@ async fn import_inner(
     cancel: CancellationToken,
     boundary: Option<CommitBoundary>,
 ) -> Result<ImportReport, LogicalImportError> {
+    // Reject the reserved-name override before acquiring the sibling lock;
+    // the broken ordering leaves a stale lock behind.
+    if let Some(name) = args.as_db.as_deref() {
+        reject_reserved_name(name)?;
+    }
     // Exclusive ownership BEFORE the target is inspected.
     let lock = ImportLock::acquire(&args.target)?;
     progress("lock acquired");
@@ -86,7 +105,6 @@ async fn import_inner(
         drop(lock);
         return Ok(report);
     }
-    prepare_target_name(&args.target)?;
     let preflight_started = Instant::now();
     let preflight_result = Preflight::run(&args.input, &args, &cancel);
     let preflight_outcome = outcome_of(preflight_result.as_ref().err());
@@ -106,12 +124,16 @@ async fn import_inner(
         preflight_started,
         &format!("outcome={preflight_outcome}"),
     );
+    // Reject the effective destination name (override or artifact source)
+    // before any stage is created.
+    reject_reserved_name(args.as_db.as_deref().unwrap_or(&preflight.database.name))?;
     progress(&format!(
         "preflight verified: {} identities, {} repositories, {} tables",
         preflight.identities.len(),
         preflight.repos.len(),
         preflight.tables.len()
     ));
+    prepare_target_name(&args.target)?;
     let stage = ImportStage::prepare(&args.target)?;
     let outcome = import_into_stage(&stage, &args, &preflight, &cancel, boundary).await;
     match outcome {
@@ -358,6 +380,23 @@ async fn retry_existing(
             args.target.display()
         )));
     }
+    let mut entries = std::fs::read_dir(&args.target).map_err(|e| {
+        LogicalImportError::Target(format!(
+            "cannot inspect existing target {}: {e}",
+            args.target.display()
+        ))
+    })?;
+    match entries.next() {
+        Some(entry) => {
+            entry.map_err(|e| {
+                LogicalImportError::Target(format!(
+                    "cannot inspect existing target {}: {e}",
+                    args.target.display()
+                ))
+            })?;
+        }
+        None => return Ok(None),
+    }
     let preflight_started = Instant::now();
     let preflight_result = Preflight::run(&args.input, args, cancel);
     let preflight_outcome = outcome_of(preflight_result.as_ref().err());
@@ -377,6 +416,11 @@ async fn retry_existing(
         preflight_started,
         &format!("stage=retry outcome={preflight_outcome}"),
     );
+    let db_name = args
+        .as_db
+        .clone()
+        .unwrap_or_else(|| preflight.database.name.clone());
+    reject_reserved_name(&db_name)?;
     let receipt = match Receipt::read(&args.target)? {
         Some(receipt) => receipt,
         None => {
@@ -386,10 +430,6 @@ async fn retry_existing(
             )))
         }
     };
-    let db_name = args
-        .as_db
-        .clone()
-        .unwrap_or_else(|| preflight.database.name.clone());
     let hash_started = Instant::now();
     let hashed = artifact_sha256(&args.input, cancel);
     phase(

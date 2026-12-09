@@ -10,7 +10,7 @@ use shamir_storage::types::{RecordKey, Store};
 use shamir_types::types::value::QueryValue;
 
 use crate::access::{Actor, ResourceMeta};
-use crate::shamir_db::shamir_db::SYSTEM_DB_NAME;
+use crate::shamir_db::shamir_db::{database_name_duplicate_refusal, database_name_refusal_rule};
 use crate::{DbError, DbResult, ShamirDb};
 
 use super::records_codec::decode_schema_records;
@@ -38,12 +38,14 @@ impl ShamirDb {
         #[cfg(not(feature = "fjall"))]
         let _ = image;
         receipt.validate()?;
-        // The reserved internal name must never become a user database, on
-        // this catalogue-writing path as on create and rename.
-        if db == SYSTEM_DB_NAME || receipt.source_db == SYSTEM_DB_NAME {
-            return Err(DbError::Validation(
-                "database name '__system__' is reserved".into(),
-            ));
+        if let Some(rule) = database_name_refusal_rule(db) {
+            return Err(DbError::Validation(format!("database name '{db}' {rule}")));
+        }
+        if let Some(rule) = database_name_refusal_rule(&receipt.source_db) {
+            return Err(DbError::Validation(format!(
+                "database name '{}' {rule}",
+                receipt.source_db
+            )));
         }
         // R1c-4 follow-up defect 2: refuse seed publication onto a database
         // with an in-doubt marker — the install persists a `databases` row
@@ -73,6 +75,13 @@ impl ShamirDb {
             }
         }
         let databases = self.system_store.load_databases().await?;
+        if let Some(existing_name) = databases
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .find(|existing| *existing != db && existing.eq_ignore_ascii_case(db))
+        {
+            return Err(database_name_duplicate_refusal(existing_name));
+        }
         let database = databases
             .iter()
             .find(|row| row["name"].as_str() == Some(db));

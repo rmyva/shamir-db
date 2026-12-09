@@ -67,7 +67,7 @@ pub(super) async fn validate_staged_wire_tables(stage: &Path) -> Result<(), Rest
                     "staging wire-table registry check: reading {}: {e}",
                     path.display()
                 ),
-            })
+            });
         }
     };
     if let Err(e) = rmp_serde::from_slice::<StagedWireTablesSnapshot>(&bytes) {

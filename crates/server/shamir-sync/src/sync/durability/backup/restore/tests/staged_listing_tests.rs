@@ -32,7 +32,10 @@ use tempfile::TempDir;
 use crate::sync::durability::backup::offline::{verify_manifest, Manifest, ManifestFileEntry};
 use crate::sync::durability::backup::online::copy_engine::hash_file;
 use crate::sync::durability::backup::online::manifest::BACKUP_META_FILE_NAME;
-use crate::sync::durability::backup::restore::{restore_impl, RestoreError};
+use crate::sync::durability::backup::restore::staged_listing::{
+    canonicalize_target, has_external_staging_location, plain_path_text,
+};
+use crate::sync::durability::backup::restore::{restore_impl, restore_with_probe, RestoreError};
 use crate::sync::durability::backup::snapshot_lease;
 
 /// The listed file lives under `payload/`, NOT under `users/`: the restore
@@ -137,6 +140,131 @@ fn dir_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn staging_guard_uses_canonical_target_not_lexical_parent() {
+    // Catches the lexical-parent guard: `<temp>/x/..` resolves to `<temp>` and must stage beside that canonical target.
+    let root = TempDir::new().expect("temp root");
+    let x = root.path().join("x");
+    fs::create_dir(&x).expect("create path component before ..");
+    let spelled = x.join("..");
+    assert_eq!(
+        canonicalize_target(&spelled).expect("canonicalize alias"),
+        canonicalize_target(root.path()).expect("canonical root")
+    );
+    assert!(has_external_staging_location(&spelled));
+
+    // Catches accepting a filesystem-root target, whose canonical form has no external parent.
+    let canonical_root = root.path().ancestors().last().expect("filesystem root");
+    assert!(!has_external_staging_location(canonical_root));
+}
+
+#[test]
+fn plain_path_text_maps_verbatim_prefixes_as_text() {
+    // Catches stripping only `\\?\` from a verbatim UNC path: that produced the RELATIVE path `UNC\srv\share\data` for restore I/O.
+    let cases = [
+        (r"\\?\C:\data\x", r"C:\data\x"),
+        (r"\\?\UNC\srv\share\data", r"\\srv\share\data"),
+        (r"\\srv\share\data", r"\\srv\share\data"),
+        (r"C:\data\x", r"C:\data\x"),
+        (r"data\x", r"data\x"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(plain_path_text(input), expected, "input {input}");
+    }
+}
+
+#[test]
+fn aliased_target_refusal_never_stages_inside_its_canonical_target() {
+    // Catches alias-path staging inside the target before the reserved staged catalogue refuses publication; the public callback observes the live stage before cleanup.
+    let root = TempDir::new().expect("temp root");
+    let x = root.path().join("x");
+    fs::create_dir(&x).expect("create path component before ..");
+    let source = root.path().join("source");
+    fs::create_dir_all(source.join("payload")).expect("source payload");
+    fs::write(source.join("payload/keeper.bin"), LISTED_BYTES).expect("source payload file");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("catalogue runtime");
+    runtime.block_on(async {
+        let store = shamir_db::shamir_db::system_store::SystemStore::init(
+            shamir_db::shamir_db::system_store::SystemStoreConfig::Fjall(
+                source.join("shamir_db_meta.redb"),
+            ),
+        )
+        .await
+        .expect("initialize source catalogue");
+        let mut record = shamir_types::types::common::new_map();
+        record.insert(
+            "name".to_string(),
+            shamir_types::types::value::QueryValue::Str("users".into()),
+        );
+        store
+            .save_database(
+                "users",
+                &shamir_types::types::value::QueryValue::Map(record),
+                &shamir_db::access::ResourceMeta::default(),
+            )
+            .await
+            .expect("inject reserved catalogue row");
+        drop(store);
+    });
+    drop(runtime);
+    let destination = root.path().join("snapshots");
+    fs::create_dir_all(&destination).expect("snapshot destination");
+    let snapshot = crate::sync::durability::backup::backup(&source, &destination)
+        .expect("backup source with reserved catalogue")
+        .dest_dir;
+
+    let target_spelling = x.join("..");
+    let resolved_target = canonicalize_target(&target_spelling).expect("resolve target");
+    let observed = std::cell::RefCell::new(Vec::new());
+    let error = restore_with_probe(&snapshot, &target_spelling, false, |canonical_data_dir| {
+        let entries = fs::read_dir(
+            canonical_data_dir
+                .parent()
+                .expect("canonical target parent"),
+        )
+        .expect("list live staging parent");
+        let stages: Vec<PathBuf> = entries
+            .map(|entry| entry.expect("stage entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".restore_tmp_"))
+            })
+            .collect();
+        assert_eq!(
+            stages.len(),
+            1,
+            "callback runs while exactly one stage exists"
+        );
+        assert_eq!(stages[0].parent(), canonical_data_dir.parent());
+        assert!(
+            !stages[0].starts_with(canonical_data_dir),
+            "stage must not be inside canonical target"
+        );
+        observed.replace(stages);
+        Ok(())
+    })
+    .expect_err("reserved catalogue row must refuse restore");
+    assert_eq!(
+        observed.borrow().len(),
+        1,
+        "offline restore must invoke callback after staging"
+    );
+    assert!(matches!(error, RestoreError::Catalogue(_)));
+    assert!(
+        fs::read_dir(&resolved_target)
+            .expect("read canonical target")
+            .all(|entry| !entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .contains(".restore_tmp_")),
+        "a refused aliased restore must not leave staging inside the resolved target"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -659,4 +787,16 @@ fn managed_snapshot_lease_blocks_retention_until_the_refusal_releases_it() {
 
     assert_staged_file_missing(err, root.path());
     assert_target_and_siblings_clean(root.path(), &data_dir);
+}
+
+/// Catches staging inside the live root, which makes pre-swap refusals write into the target.
+#[test]
+fn staging_location_rejects_root_paths_but_allows_normal_targets() {
+    // A drive root is a root only on Windows; elsewhere `C:/` is an ordinary relative path.
+    if cfg!(windows) {
+        assert!(!has_external_staging_location(Path::new("C:/")));
+    }
+    assert!(!has_external_staging_location(Path::new("/")));
+    let normal_target = std::env::temp_dir().join("restore-target");
+    assert!(has_external_staging_location(&normal_target));
 }
