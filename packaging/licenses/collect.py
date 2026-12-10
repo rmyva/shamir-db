@@ -166,17 +166,27 @@ def term_match(term: str, name: str, body: bytes) -> bool:
     return token in filename.replace("-", "") or term.casefold() in text[:512]
 
 
+def exception_present(exception: str, body: bytes) -> bool:
+    text = legal_text(body)
+    key = exception.casefold()
+    if key.startswith("llvm-exception"):
+        return "llvm exception" in text
+    return key in text or key.replace("-", " ") in text
+
+
 def complete_text(term: str, body: bytes) -> bool:
     text = legal_text(body)
     token = term.casefold().replace("-", "")
     requirements = {
         "mit": ("permission is hereby granted", "included in all copies", "provided as is"),
         "apache": ("end of terms and conditions", "redistribution", "limitation of liability"),
-        "isc": ("permission to use, copy, modify, and/or distribute", "disclaimer"),
+        "isc": ("permission to use, copy, modify, and/or distribute", "disclaim"),
+        "0bsd": ("permission to use, copy, modify, and/or distribute", "provided as is"),
+        "unlicense": ("this is free and unencumbered software released into the public domain", "for more information"),
         "bsd3": ("redistribution and use in source and binary forms", "neither the name", "disclaimer"),
         "bsd2": ("redistribution and use in source and binary forms", "disclaimer"),
         "bsd1": ("redistribution and use in source and binary forms", "disclaimer"),
-        "mpl": ("mozilla public license", "definitions", "limitations under the license"),
+        "mpl": ("mozilla public license", "definitions", "limitation of liability"),
         "gpl": ("gnu general public license", "terms and conditions"),
         "lgpl": ("gnu lesser general public license", "terms and conditions"),
         "zlib": ("zlib license", "this software is provided"),
@@ -188,6 +198,8 @@ def complete_text(term: str, body: bytes) -> bool:
     }
     if token.startswith("mit") and "the software is provided as is" in text:
         return True
+    if token.startswith("llvmexception"):
+        return "llvm exception" in text and len(body) > 64
     if token.startswith("classpathexception"):
         return "classpath exception" in text and len(body) > 64
     if token.startswith("bsd-3"):
@@ -259,7 +271,7 @@ def checked_bodies(profile: str, name: str, version: str, source: str, checksum:
         bodies.extend(matches)
     for exception in sorted(exceptions):
         matches = [body for path, body in normalized_files
-                   if exception.casefold() in body.decode("utf-8").casefold() and complete_text(exception, body)]
+                   if exception_present(exception, body) and complete_text(exception, body)]
         if not matches:
             fallback = evidence_text(profile, name, version, source, checksum, exception)
             if fallback is None:
@@ -376,6 +388,7 @@ def rust_rows(profile: str, target: str, features: list[str]) -> list[tuple[dict
     metadata, selected = cargo_metadata(profile, target, features)
     lock = lock_packages()
     rows = []
+    refusals: list[str] = []
     for package in selected:
         source = package_source(package)
         if source == "first-party":
@@ -404,9 +417,15 @@ def rust_rows(profile: str, target: str, features: list[str]) -> list[tuple[dict
         if not expression:
             raise CollectionError(f"{package['name']} {package['version']}: missing license expression")
         declared = manifest.get("license-file", "")
-        bodies = checked_bodies(profile, package["name"], package["version"], source, checksum, expression, files, declared)
+        try:
+            bodies = checked_bodies(profile, package["name"], package["version"], source, checksum, expression, files, declared)
+        except CollectionError as exc:
+            refusals.append(str(exc))
+            continue
         rows.append(({"name": package["name"], "version": package["version"], "source": source,
                       "expression": expression}, bodies))
+    if refusals:
+        raise CollectionError("; ".join(refusals))
     if not rows:
         raise CollectionError("empty native dependency closure")
     rows.extend(rust_stdlib())
