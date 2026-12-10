@@ -459,13 +459,15 @@ describe('qvHasOperandMarker: executable operand matrix', () => {
     expect(qvHasOperandMarker({ name: 'Alice', age: 30 })).toBe(false);
     expect(qvHasOperandMarker({ profile: { city: 'Berlin' } })).toBe(false);
   });
+
+  it('keeps standalone $ref data literal and retains nested $fn argument refs', () => {
+    expect(qvHasOperandMarker({ $ref: ['email'] } as unknown as WireValue)).toBe(false);
+    const nested = { normalized: { $fn: { name: 'strings/lower', args: [{ $ref: ['email'] }] } } };
+    expect(qvHasOperandMarker(nested as unknown as WireValue)).toBe(true);
+  });
 });
 
 // ── wire-dict-2 operand preflight: executeWithTouch INSERT drain ────────────
-//
-// Desired behavior (design §3): any row carrying any of the five executable
-// marker names anywhere in its tree stays on `values` with `records_idmsgpack`
-// empty; fully literal rows are drained into `records_idmsgpack`.
 
 /** Minimal BatchResponse for the execute callback. */
 function minimalBatchResponse(): BatchResponse {

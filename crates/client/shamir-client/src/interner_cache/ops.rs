@@ -517,6 +517,9 @@ fn collect_field_names<'a>(op: &'a BatchOp, out: &mut BTreeMap<&'a str, BTreeSet
 fn collect_map_keys<'a>(v: &'a QueryValue, out: &mut BTreeSet<&'a str>) {
     match v {
         Value::Map(m) => {
+            if has_executable_operand_key(m) {
+                return;
+            }
             for (k, child) in m {
                 out.insert(k.as_str());
                 collect_map_keys(child, out);
@@ -538,30 +541,51 @@ fn collect_map_keys<'a>(v: &'a QueryValue, out: &mut BTreeSet<&'a str>) {
 
 // ─── v2 id-keyed helpers ──────────────────────────────────────────────────────
 
-/// Executable operand markers the server resolves on the `values` path
-/// (`param_subst` write-value resolver and the table computed-field pass).
-const OPERAND_MARKERS: [&str; 5] = ["$fn", "$param", "$query", "$cond", "$expr"];
+fn has_executable_operand_key(map: &shamir_types::types::common::TMap<String, QueryValue>) -> bool {
+    map.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "$fn" | "$param" | "$query" | "$cond" | "$expr"
+        )
+    })
+}
 
-/// Returns `true` if `v` contains a map with any executable operand marker key
-/// (`$fn`, `$param`, `$query`, `$cond`, `$expr`) anywhere in the value tree.
-/// Records containing a marker rely on server-side resolution and MUST NOT be
-/// encoded as id-keyed storage bytes.
-///
-/// The check is recursive: a marker nested anywhere (including inside a list
-/// or set of maps or a nested map value) marks the whole record as non-literal.
-fn qv_has_operand_marker(v: &QueryValue) -> bool {
-    match v {
-        Value::Map(m) => {
-            if OPERAND_MARKERS.iter().any(|marker| m.contains_key(*marker)) {
+/// Executable markers are all server-resolved keys except contextual `$ref`.
+fn contains_ref_in_function_argument(value: &QueryValue, in_args: bool) -> bool {
+    match value {
+        Value::Map(map) => {
+            if in_args && map.contains_key("$ref") {
                 return true;
             }
-            m.values().any(qv_has_operand_marker)
+            let function_args = map.contains_key("$fn");
+            map.iter().any(|(key, child)| {
+                contains_ref_in_function_argument(
+                    child,
+                    in_args || (function_args && key == "args"),
+                )
+            })
         }
-        Value::List(items) => items.iter().any(qv_has_operand_marker),
-        Value::Set(items) => items.iter().any(qv_has_operand_marker),
-        // Scalars: no marker possible.
+        Value::List(items) => items
+            .iter()
+            .any(|item| contains_ref_in_function_argument(item, in_args)),
+        Value::Set(items) => items
+            .iter()
+            .any(|item| contains_ref_in_function_argument(item, in_args)),
         _ => false,
     }
+}
+
+/// `$ref` is kept on the literal path unless its marker map sits in `$fn.args`.
+fn qv_has_operand_marker(v: &QueryValue) -> bool {
+    contains_ref_in_function_argument(v, false)
+        || match v {
+            Value::Map(map) => {
+                has_executable_operand_key(map) || map.values().any(qv_has_operand_marker)
+            }
+            Value::List(items) => items.iter().any(qv_has_operand_marker),
+            Value::Set(items) => items.iter().any(qv_has_operand_marker),
+            _ => false,
+        }
 }
 
 /// Finding 1.4: returns `true` if the batch carries any cross-query reference

@@ -8,6 +8,9 @@ use shamir_types::types::value::QueryValue;
 
 use crate::filter::Filter;
 use crate::write::insert_conflict::InsertConflict;
+use crate::write::operand::{
+    deserialize_value, deserialize_values, serialize_value, serialize_values,
+};
 use crate::TableRef;
 
 // ============================================================================
@@ -95,6 +98,10 @@ pub struct InsertOp {
     pub insert_into: TableRef,
 
     /// Records to insert (format-agnostic; deserialized directly from wire).
+    #[serde(
+        serialize_with = "serialize_values",
+        deserialize_with = "deserialize_values"
+    )]
     pub values: Vec<QueryValue>,
 
     /// Each element is ONE record's id-keyed storage msgpack (the bytes
@@ -111,7 +118,7 @@ pub struct InsertOp {
     /// Optional projection over the returned inserted records.
     ///
     /// Backward-compatible: when `None` (the default), inserted records
-    /// come back unchanged. When `Some(InsertSelect { fields: Some(names) })`,
+    /// come back unchanged. When `Some(InsertSelect { fields: Some(names) }),
     /// each returned row is restricted to the named fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub select: Option<InsertSelect>,
@@ -135,6 +142,10 @@ pub struct UpdateOp {
     pub where_clause: Option<Filter>,
 
     /// Fields to update (partial) or full record (format-agnostic).
+    #[serde(
+        serialize_with = "serialize_value",
+        deserialize_with = "deserialize_value"
+    )]
     pub set: QueryValue,
 
     /// Optional select configuration for returning updated records.
@@ -171,9 +182,17 @@ pub struct SetOp {
     pub set: TableRef,
 
     /// Key to match (id or unique field, format-agnostic).
+    #[serde(
+        serialize_with = "serialize_value",
+        deserialize_with = "deserialize_value"
+    )]
     pub key: QueryValue,
 
     /// Value to set (merged with existing on update, format-agnostic).
+    #[serde(
+        serialize_with = "serialize_value",
+        deserialize_with = "deserialize_value"
+    )]
     pub value: QueryValue,
 }
 

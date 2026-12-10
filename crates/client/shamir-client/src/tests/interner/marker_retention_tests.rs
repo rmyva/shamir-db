@@ -3,11 +3,10 @@
 //! §3 of `wire-dict-2-operands-preflight.md`: the drain in
 //! `interner_cache/ops.rs` (`execute_with_touch`) must keep every executable
 //! marker row — `$param`, `$query` (including optional `path`), `$fn`,
-//! `$cond`, `$expr` — on `InsertOp.values` at ANY nested depth (map / list /
-//! set), and divert only fully-literal rows into `records_idmsgpack`.
-//! The `qv_has_operand_marker` predicate recognizes all five markers; before
-//! the fix it recognized only `$fn`, so the non-`$fn` marker rows below failed
-//! (CI run of the test-only branch state).
+//! `$cond`, `$expr`, plus contextual `$ref` inside a `$fn` argument — on
+//! `InsertOp.values` at ANY nested depth (map / list / set), and divert only
+//! fully-literal rows into `records_idmsgpack`.
+//! The client-recognized marker families and literal `$ref` have distinct flows.
 //!
 //! REAL outgoing-request capture seam: `Client::for_test` duplex pipes plus
 //! an emulated server that decodes the client's single `DbRequest::Execute`
@@ -317,6 +316,31 @@ async fn rv_client_6f13e5aa_expr_marker_in_set_stays_in_values() {
     );
     let expected = mpack!({ "sku": 1, "spec": [ { "$expr": { "op": "add", "args": [ 1, 1 ] } } ] });
     assert_eq!(op.values[0], expected);
+}
+
+/// A standalone `$ref` map is ordinary data, while `$ref` nested in a `$fn`
+/// argument is retained for the table-layer source-record resolver.
+#[tokio::test]
+async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
+    let literal_ref = mpack!({ "$ref": [ "other" ] });
+    let harness = harness(&[("$ref", 2), ("other", 3)]).await;
+    let op = execute_and_capture(harness, literal_ref.clone()).await;
+    assert_eq!(op.values, vec![literal_ref.clone()]);
+    assert!(op.records_idmsgpack.is_empty());
+
+    let row = mpack!({ "normalized": { "$fn": { "name": "strings/lower", "args": [ { "$ref": [ "email" ] } ] } } });
+    let harness = harness(&[
+        ("normalized", 1),
+        ("$fn", 2),
+        ("name", 3),
+        ("args", 4),
+        ("$ref", 5),
+        ("email", 6),
+    ])
+    .await;
+    let op = execute_and_capture(harness, row.clone()).await;
+    assert_eq!(op.values, vec![row]);
+    assert!(op.records_idmsgpack.is_empty());
 }
 
 /// CONTROL: a fully-literal row IS diverted — `values` empties and exactly
