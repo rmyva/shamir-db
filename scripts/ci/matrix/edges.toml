@@ -102,6 +102,20 @@ propagate = "tests"
 reason = "shamir-sync owns the logical dump codec and verifier; shamir-db owns the logical source/load contract exercised by export and import round-trips. Changes to the online export service, gate and boot wiring, the offline driver and projection, live publication staging, or the client mux export API also run shamir-db tests: reverse dependency selection reaches server and e2e, but not db"
 
 [[edge]]
+paths = ["packaging/licenses/**", "crates/client/shamir-client-node/package.json", "crates/client/shamir-client-node/package-lock.json"]
+crates = []
+propagate = "tests"
+flags = ["node", "ts"]
+reason = "third-party license collector, evidence, and package metadata changes require binding and TS packaging checks"
+
+[[edge]]
+paths = [".github/workflows/package-artifacts.yml", ".github/workflows/release.yml", "deploy/Dockerfile"]
+crates = []
+propagate = "tests"
+flags = ["node", "ts"]
+reason = "release packaging recipe changes require Node and TS acceptance checks"
+
+[[edge]]
 paths = ["Cargo.lock"]
 crates = ["shamir-storage"]
 propagate = "tests"

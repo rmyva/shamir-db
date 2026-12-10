@@ -9,7 +9,10 @@
     "js/wrapper.d.ts",
     "native/index.js",
     "native/index.d.ts",
-    "native/shamir-client.*.node"
+    "native/shamir-client.*.node",
+    "THIRD-PARTY-LICENSES",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "license": "MIT OR Apache-2.0",
   "engines": {
@@ -28,7 +31,8 @@
   "scripts": {
     "build": "napi build --platform --release --output-dir native --js index.js --dts index.d.ts",
     "prebuild:debug": "tsc --target ES2022 --module commonjs --moduleResolution bundler --skipLibCheck --rootDir .. --outDir node_modules/.builder-test src/tests/builder-example.ts && node --test src/tests/wrapper.test.js",
-    "build:debug": "napi build --platform --output-dir native --js index.js --dts index.d.ts"
+    "build:debug": "napi build --platform --output-dir native --js index.js --dts index.d.ts",
+    "prepack": "python -I ../../../packaging/licenses/collect.py --profile binding --output THIRD-PARTY-LICENSES --project-licenses"
   },
   "dependencies": {
     "@msgpack/msgpack": "3.1.3"

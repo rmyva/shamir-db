@@ -1,0 +1,10 @@
+[[evidence]]
+profile = "server"
+name = "anndists"
+version = "0.1.2"
+source = "registry"
+checksum = "EXACT-LOCK-CHECKSUM-REQUIRED"
+term = "Apache-2.0"
+provenance = "Immutable upstream release archive; add exact checksum and verbatim complete terms before use."
+sha256 = "REVIEWED-BODY-DIGEST-REQUIRED"
+text = ""
