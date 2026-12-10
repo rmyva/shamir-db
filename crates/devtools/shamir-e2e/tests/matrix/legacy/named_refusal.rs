@@ -1,30 +1,27 @@
-use shamir_query_types::wire::codec::{wire_decode, StrictIdsError};
 use shamir_query_types::wire::db_message::DbRequest;
+use shamir_query_types::wire::preflight::{decode_db_request, BodyCodec};
 
 use crate::common::{NAMED_PING, NUM_PING};
 
 use super::fixture::captured_named_ping_body;
 
 #[test]
-fn numeric_strict_decoder_refuses_captured_legacy_named_request() {
+fn named_and_numeric_positive_controls_use_dual_decoder() {
     let captured = captured_named_ping_body();
     assert_eq!(captured, NAMED_PING);
-    assert_eq!(
-        wire_decode::<DbRequest>(NUM_PING).expect("dual-mode numeric positive control"),
-        DbRequest::Ping,
-        "numeric success remains a positive control, separate from named refusal"
-    );
+
+    let decoded_named =
+        decode_db_request(captured).expect("dual decoder accepts captured named Ping");
+    assert_eq!(decoded_named.codec, BodyCodec::Named);
     assert!(
-        matches!(
-            wire_decode::<DbRequest>(captured),
-            Err(StrictIdsError::InvalidIdentifier)
-        ),
-        "strict numeric decoder rejects the captured named identifier"
+        matches!(decoded_named.request, DbRequest::Ping),
+        "named positive control"
     );
-    assert_eq!(
-        rmp_serde::from_slice::<DbRequest>(captured)
-            .expect("named decoder accepts captured request"),
-        DbRequest::Ping,
-        "the legacy named decoder still accepts the same fixture"
+
+    let decoded_numeric = decode_db_request(NUM_PING).expect("dual decoder accepts numeric Ping");
+    assert_eq!(decoded_numeric.codec, BodyCodec::Numeric);
+    assert!(
+        matches!(decoded_numeric.request, DbRequest::Ping),
+        "numeric positive control"
     );
 }

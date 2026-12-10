@@ -54,8 +54,8 @@ const TOKEN_WS_RS: &str = include_str!("../token/ws.rs");
 fn captured_named_batch_fixture_decodes_at_ffi_boundary_and_keeps_named_output() {
     let request: core::BatchRequest = rmp_serde::from_slice(LEGACY_NAMED_BATCH_REQUEST)
         .expect("native FFI accepts the captured legacy named request");
+    assert_eq!(request.id.as_str(), Some("q"));
     assert!(request.queries.contains_key("rows"));
-    assert_eq!(request.id, core::QueryValue::Str("q".into()));
     let response = rmp_serde::from_slice::<core::BatchResponse>(LEGACY_NAMED_BATCH_RESPONSE)
         .expect("native FFI accepts the captured legacy named response");
     assert_eq!(response.results["rows"].records.len(), 1);
@@ -81,8 +81,6 @@ fn captured_named_batch_fixture_decodes_at_ffi_boundary_and_keeps_named_output()
         "re-encoded FFI request retains the named queries field"
     );
     assert_eq!(named_request, LEGACY_NAMED_BATCH_REQUEST);
-    let named_output = rmp_serde::to_vec_named(&response).expect("encode named FFI output");
-    assert_eq!(named_output, LEGACY_NAMED_BATCH_RESPONSE);
     let named_output = rmp_serde::to_vec_named(&response).expect("encode named FFI output");
     assert_eq!(named_output, LEGACY_NAMED_BATCH_RESPONSE);
 }
