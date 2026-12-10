@@ -131,10 +131,19 @@ def license_expression(expression: str) -> tuple[set[str], set[str]]:
     return terms, exceptions
 
 
+def legal_text(body: bytes) -> str:
+    """Casefolded text with quotes removed and whitespace collapsed, so hard-wrapped
+    or quoted ("AS IS") texts match the completeness markers."""
+    text = body.decode("utf-8", errors="ignore").casefold()
+    for quote in ('"', "“", "”", "'", "‘", "’"):
+        text = text.replace(quote, "")
+    return " ".join(text.split())
+
+
 def term_match(term: str, name: str, body: bytes) -> bool:
     filename = pathlib.PurePosixPath(name).name.casefold().replace("_", "-")
     token = term.casefold().replace("-", "")
-    text = body[:8192].decode("utf-8", errors="ignore").casefold()
+    text = legal_text(body[:8192])
     hints = {
         "mit": ("mit" in filename, "permission is hereby granted, free of charge" in text),
         "apache": ("apache" in filename, "apache license" in text or "licensed under the apache license" in text),
@@ -158,7 +167,7 @@ def term_match(term: str, name: str, body: bytes) -> bool:
 
 
 def complete_text(term: str, body: bytes) -> bool:
-    text = body.decode("utf-8", errors="ignore").casefold()
+    text = legal_text(body)
     token = term.casefold().replace("-", "")
     requirements = {
         "mit": ("permission is hereby granted", "included in all copies", "provided as is"),

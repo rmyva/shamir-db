@@ -52,6 +52,30 @@ def fixture_graph() -> dict:
 
 
 class CollectorFixtures(unittest.TestCase):
+    def test_wrapped_and_quoted_mit_text_is_complete(self) -> None:
+        wrapped = (
+            b"Copyright (c) 2020 author
+
+Permission is hereby granted, free of charge, to any
+"
+            b"person obtaining a copy of this software.
+
+The above copyright notice and this permission notice
+"
+            b"shall be included in all copies or substantial portions
+of the Software.
+
+"
+            b'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED.
+'
+        )
+        self.assertTrue(collector.complete_text("MIT", wrapped))
+        self.assertTrue(collector.term_match("MIT", "LICENSE-MIT", wrapped))
+        self.assertFalse(collector.complete_text("MIT", b"Copyright 2024 author
+see the website
+"))
+
     def test_cargo_graph_selects_normal_build_and_excludes_dev(self) -> None:
         selected = collector.graph_closure(fixture_graph(), "root")
         names = {(item["name"], item["version"]) for item in selected}

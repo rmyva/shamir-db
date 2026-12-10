@@ -57,8 +57,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
-      - name: Build release binary
-        run: cargo build --release --locked -p shamir-server --target ${{ matrix.target }}
       - name: Generate validated target notice
         shell: bash
         run: |
@@ -66,6 +64,8 @@ jobs:
           mkdir -p stage
           python3 -I packaging/licenses/collect.py --profile server --target '${{ matrix.target }}' --output stage/THIRD-PARTY-LICENSES
           cp stage/THIRD-PARTY-LICENSES "NOTICE-${{ matrix.target }}"
+      - name: Build release binary
+        run: cargo build --release --locked -p shamir-server --target ${{ matrix.target }}
       - name: Stage release files
         shell: bash
         run: |
