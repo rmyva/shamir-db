@@ -21,7 +21,7 @@ use crate::builder::write::Insert;
 use crate::client::{await_pending_response, Lifecycle};
 use crate::interner_cache::InternerCacheRegistry;
 use crate::receipts::{changes_since_via, execute_with_receipts_via, wait_for_visibility_via};
-use crate::{ChangesSinceResponse, ClientError, DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use crate::{ClientError, DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
 const BIG: u64 = 9_007_199_254_740_993; // 2^53 + 1
 
@@ -209,14 +209,7 @@ async fn transport_timeout_sends_exactly_once_and_never_replays() {
                     1,
                 )
                 .await?;
-                rmp_serde::from_slice(&payload)
-                    .map(|decoded| {
-                        (
-                            decoded,
-                            shamir_query_types::wire::preflight::BodyCodec::Named,
-                        )
-                    })
-                    .map_err(ClientError::from)
+                rmp_serde::from_slice(&payload).map_err(ClientError::from)
             }
         },
         None,

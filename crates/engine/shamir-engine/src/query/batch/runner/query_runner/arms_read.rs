@@ -217,7 +217,7 @@ impl<'a> QueryRunner<'a> {
             records: Vec::new(),
             stats: None,
             pagination: None,
-            value,
+            value: Some(value),
             explain: None,
             skipped: false,
             versions: None,

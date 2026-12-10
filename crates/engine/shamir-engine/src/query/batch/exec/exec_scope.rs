@@ -12,6 +12,7 @@ use shamir_engine_query::query::read::value_bytes::ValueBytes;
 use shamir_query_types::batch::RequestMetadata;
 use shamir_storage::error::DbError;
 use shamir_tx::CancelHandle;
+use shamir_types::types::value::QueryValue;
 
 /// Per-read credit, never a delta of the shared root counter.
 /// Intermediate charges are retained; only surviving, charged output rows

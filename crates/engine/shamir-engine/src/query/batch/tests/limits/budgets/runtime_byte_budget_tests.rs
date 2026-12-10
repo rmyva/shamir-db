@@ -6,7 +6,7 @@ use serde_bytes::ByteBuf;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::write::{doc, insert};
 use shamir_query_builder::Query;
-use shamir_query_types::admin::{
+use shamir_query_types::admin::types::{
     ChangeOpKind, ChangesSinceEvent, ChangesSinceRecordChange, ChangesSinceResponse,
 };
 use shamir_query_types::batch::{BatchLimits, BatchRequest, ExecPolicy, LimitKind};
