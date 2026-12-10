@@ -18,7 +18,8 @@ use shamir_query_types::wire::db_message::DbResponse;
 use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
 use shamir_test_diag::FlakeGuard;
 
-use crate::common::{boot, NAMED_PING, NAMED_PONG, NUM_PING, NUM_PONG};
+use super::fixture::captured_named_ping_body;
+use crate::common::{boot, NAMED_PONG, NUM_PING, NUM_PONG};
 use crate::numeric::native_wire::RawNative;
 
 /// Bound for the whole raw wire run and the shutdown await.
@@ -63,11 +64,15 @@ async fn named_and_numeric_interleaved_on_one_connection_no_codec_leak() {
         // connection; every reply must be encoded in the codec of ITS
         // OWN request. (The handshake itself was neither named nor
         // numeric DB traffic — no codec may be borrowed from it.)
-        let r1 = raw.request(1, NAMED_PING).expect("named ping reply");
+        let r1 = raw
+            .request(1, captured_named_ping_body())
+            .expect("captured old named ping reply");
         assert_reply(1, NAMED_PONG, SniffCodec::Named, &r1.res);
         let r2 = raw.request(2, NUM_PING).expect("numeric ping reply");
         assert_reply(2, NUM_PONG, SniffCodec::Numeric, &r2.res);
-        let r3 = raw.request(3, NAMED_PING).expect("named ping reply again");
+        let r3 = raw
+            .request(3, captured_named_ping_body())
+            .expect("captured old named ping reply again");
         assert_reply(3, NAMED_PONG, SniffCodec::Named, &r3.res);
         let r4 = raw.request(4, NUM_PING).expect("numeric ping reply again");
         assert_reply(4, NUM_PONG, SniffCodec::Numeric, &r4.res);

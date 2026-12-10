@@ -8,6 +8,20 @@ use shamir_client as core;
 use shamir_query_types::wire::DbResponse;
 use zeroize::Zeroizing;
 
+const LEGACY_NAMED_BATCH_REQUEST: &[u8] = &[
+    0x82, 0xa2, b'i', b'd', 0xa1, b'q', 0xa7, b'q', b'u', b'e', b'r', b'i', b'e', b's', 0x81, 0xa4,
+    b'r', b'o', b'w', b's', 0x81, 0xa4, b'f', b'r', b'o', b'm', 0xa5, b'i', b't', b'e', b'm', b's',
+];
+
+const LEGACY_NAMED_BATCH_RESPONSE: &[u8] = &[
+    0x84, 0xa2, b'i', b'd', 0xa1, b'q', 0xa7, b'r', b'e', b's', b'u', b'l', b't', b's', 0x81, 0xa4,
+    b'r', b'o', b'w', b's', 0x81, 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x91, 0x82, 0xa2,
+    b'i', b'd', 0x29, 0xa5, b'l', b'a', b'b', b'e', b'l', 0xa6, b'l', b'e', b'g', b'a', b'c', b'y',
+    0xae, b'e', b'x', b'e', b'c', b'u', b't', b'i', b'o', b'n', b'_', b'p', b'l', b'a', b'n', 0x91,
+    0x91, 0xa4, b'r', b'o', b'w', b's', 0xd9, 0x11, b'e', b'x', b'e', b'c', b'u', b't', b'i', b'o',
+    b'n', b'_', b't', b'i', b'm', b'e', b'_', b'u', b's', 0x07,
+];
+
 const CLIENT_RS: &str = include_str!("../client.rs");
 const CV_MOD_RS: &str = include_str!("../connect_variants/mod.rs");
 const CV_CONNECT_LOCAL_RS: &str = include_str!("../connect_variants/connect_local.rs");
@@ -35,6 +49,43 @@ const TOKEN_LOGIN_RS: &str = include_str!("../token/login.rs");
 const TOKEN_MOD_RS: &str = include_str!("../token/mod.rs");
 const TOKEN_VIEWS_RS: &str = include_str!("../token/views.rs");
 const TOKEN_WS_RS: &str = include_str!("../token/ws.rs");
+
+#[test]
+fn captured_named_batch_fixture_decodes_at_ffi_boundary_and_keeps_named_output() {
+    let request: core::BatchRequest = rmp_serde::from_slice(LEGACY_NAMED_BATCH_REQUEST)
+        .expect("native FFI accepts the captured legacy named request");
+    assert!(request.queries.contains_key("rows"));
+    assert_eq!(request.id, core::QueryValue::Str("q".into()));
+    let response = rmp_serde::from_slice::<core::BatchResponse>(LEGACY_NAMED_BATCH_RESPONSE)
+        .expect("native FFI accepts the captured legacy named response");
+    assert_eq!(response.results["rows"].records.len(), 1);
+    assert_eq!(
+        response.results["rows"].records[0].get_value_i64("id"),
+        Some(41)
+    );
+    assert_eq!(
+        response.results["rows"].records[0].get_value_str("label"),
+        Some("legacy")
+    );
+    let named_request = rmp_serde::to_vec_named(&request).expect("encode named request");
+    assert!(
+        named_request
+            .windows(3)
+            .any(|window| window == [0xa2, b'i', b'd']),
+        "re-encoded FFI request retains the named id field"
+    );
+    assert!(
+        named_request
+            .windows(8)
+            .any(|window| window == [0xa7, b'q', b'u', b'e', b'r', b'i', b'e', b's']),
+        "re-encoded FFI request retains the named queries field"
+    );
+    assert_eq!(named_request, LEGACY_NAMED_BATCH_REQUEST);
+    let named_output = rmp_serde::to_vec_named(&response).expect("encode named FFI output");
+    assert_eq!(named_output, LEGACY_NAMED_BATCH_RESPONSE);
+    let named_output = rmp_serde::to_vec_named(&response).expect("encode named FFI output");
+    assert_eq!(named_output, LEGACY_NAMED_BATCH_RESPONSE);
+}
 
 #[test]
 fn native_db_error_named_messagepack_matches_wrapper_discriminator() {

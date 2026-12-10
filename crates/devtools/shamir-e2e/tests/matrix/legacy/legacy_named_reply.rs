@@ -3,17 +3,19 @@
 //!
 //! The named client default is what ships today; this leg pins the
 //! compatibility promise that the numeric rollout never changes what an
-//! old named body gets back. The fixture file name is stable — the later
-//! strict-refusal and rollback rehearsal reuses
-//! `fixtures/captured_named_ping_body.bin` unchanged.
+//! old named body gets back. Strict-mode refusal is kept in its separate
+//! decoder oracle; this live-server leg is positive compatibility evidence.
 
 use std::time::Duration;
 
+use shamir_query_types::wire::codec::wire_decode;
+use shamir_query_types::wire::db_message::DbRequest;
 use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
+
 use shamir_test_diag::FlakeGuard;
 
 use super::fixture::captured_named_ping_body;
-use crate::common::{boot, NAMED_PONG};
+use crate::common::{boot, NAMED_PONG, NUM_PING};
 use crate::numeric::native_wire::RawNative;
 
 /// Bound for the whole raw wire run and the shutdown await.
@@ -50,6 +52,18 @@ async fn captured_named_fixture_gets_legacy_named_reply() {
     let run = tokio::task::spawn_blocking(move || {
         let mut raw = RawNative::connect_plain(plain).expect("raw plain connect + SCRAM handshake");
         let fixture = captured_named_ping_body();
+        assert_eq!(fixture, NAMED_PING);
+        let numeric = raw.request(0, NUM_PING).expect("numeric success control");
+        assert_eq!(numeric.res, crate::common::NUM_PONG);
+        assert_eq!(
+            wire_decode::<DbRequest>(NUM_PING).expect("numeric request decode"),
+            DbRequest::Ping
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<DbRequest>(fixture).expect("legacy named decode"),
+            DbRequest::Ping,
+            "named decoder accepts the captured old-client request"
+        );
         let reply = raw.request(1, fixture).expect("legacy named reply");
         // Decoded payload, not only status: the reply body is exactly the
         // named Pong, and the reply envelope is the named shape.
