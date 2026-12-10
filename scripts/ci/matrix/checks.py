@@ -346,7 +346,7 @@ def run_checks(root, metadata, edge_text, content_provider=None, source_paths=No
     findings.extend(_ts_external_refs(root, edges))
     guard, _ = unit_path_audit(root, metadata, sources, content_provider, config)
     findings.extend(guard)
-    known = {".cargo", ".config", ".github", ".rust-guard", "crates", "deploy", "docs", "scripts", "vendor", ".githooks", ".gitignore", ".gitattributes", ".git-blame-ignore-revs", "Cargo.lock", "Cargo.toml", "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md", "deny.toml", "clippy.toml", "bench-iters.txt", "cooldown.toml", "cooldown-exceptions.toml", "rust-toolchain.toml", "rust-toolchain", ".claude", ".crush", "examples", "tests", "tools"}
+    known = {".cargo", ".config", ".github", ".rust-guard", "crates", "deploy", "docs", "scripts", "vendor", ".githooks", ".gitignore", ".gitattributes", ".git-blame-ignore-revs", "Cargo.lock", "Cargo.toml", "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md", "deny.toml", "clippy.toml", "bench-iters.txt", "cooldown.toml", "cooldown-exceptions.toml", "rust-toolchain.toml", "rust-toolchain", ".claude", ".crush", "examples", "tests", "tools", "packaging"}
     for entry in _top_entries(root):
         if entry not in known:
             findings.append(f"unclassified tracked top-level entry; selector must use all: {entry}")
