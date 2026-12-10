@@ -4,6 +4,9 @@
 
 use shamir_query_types::admin::{ChangesSinceOp, ChangesSinceResponse};
 use shamir_query_types::batch::{BatchOp, BatchRequest, ResultEncoding};
+use shamir_query_types::read::TypedReplyDto;
+use shamir_query_types::wire::preflight::BodyCodec;
+use shamir_types::types::common::TMap;
 use shamir_types::types::value::QueryValue;
 
 use crate::builder::batch::Batch;
@@ -75,6 +78,28 @@ fn payload(response: &ChangesSinceResponse) -> QueryValue {
     rmp_serde::from_slice(&bytes).unwrap()
 }
 
+fn typed_batch_response(typed: &ChangesSinceResponse) -> shamir_query_types::batch::BatchResponse {
+    let mut results = TMap::default();
+    results.insert(
+        "changes_since".to_string(),
+        shamir_query_types::read::QueryResult {
+            records: vec![shamir_query_types::read::QueryRecord::TypedReply(
+                TypedReplyDto::ChangesSinceResponse(typed.clone()),
+            )],
+            ..Default::default()
+        },
+    );
+    shamir_query_types::batch::BatchResponse {
+        id: QueryValue::Null,
+        results,
+        execution_plan: Vec::new(),
+        edge_provenance: TMap::default(),
+        execution_time_us: 0,
+        transaction: None,
+        interner_delta: TMap::default(),
+    }
+}
+
 fn batch_response(payload: QueryValue) -> shamir_query_types::batch::BatchResponse {
     let mut results = shamir_collections::TMap::default();
     results.insert(
@@ -103,8 +128,23 @@ fn decode_reads_visible_through_when_present() {
         gap_at: None,
         visible_through: Some(BIG),
     };
-    let decoded = decode_changes_since(&batch_response(payload(&typed))).unwrap();
+    let decoded = decode_changes_since(&typed_batch_response(&typed), BodyCodec::Numeric).unwrap();
     assert_eq!(decoded, typed);
+}
+
+#[test]
+fn numeric_changes_since_refuses_direct_payload() {
+    let typed = ChangesSinceResponse {
+        changes_since: 41,
+        events: Vec::new(),
+        gap_at: None,
+        visible_through: None,
+    };
+    let result = decode_changes_since(&batch_response(payload(&typed)), BodyCodec::Numeric);
+    assert!(matches!(
+        result,
+        Err(ClientError::Protocol(message)) if message.contains("expected typed reply")
+    ));
 }
 
 #[test]
@@ -117,7 +157,7 @@ fn decode_defaults_visible_through_when_absent() {
     })
     .unwrap();
     let payload: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    let decoded = decode_changes_since(&batch_response(payload)).unwrap();
+    let decoded = decode_changes_since(&batch_response(payload), BodyCodec::Named).unwrap();
     assert_eq!(decoded.visible_through, None);
     assert_eq!(decoded.gap_at, Some(38));
     assert_eq!(decoded.changes_since, 41);

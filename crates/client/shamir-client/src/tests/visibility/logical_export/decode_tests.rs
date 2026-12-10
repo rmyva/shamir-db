@@ -557,3 +557,55 @@ async fn cancel_sends_typed_op_and_decodes_receipt() {
     assert!(receipt.cancelled);
     bound(peer).await.expect("peer task");
 }
+
+#[tokio::test]
+async fn numeric_export_refuses_a_named_direct_receipt_map() {
+    use shamir_query_types::wire::preflight::BodyCodec;
+
+    let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = crate::Client::for_test_with_auth_and_codec(
+        client_reader,
+        client_to_server,
+        crate::client::LifecycleHooks::default(),
+        crate::client::AuthKind::Scram,
+        BodyCodec::Numeric,
+    );
+    let peer = tokio::spawn(async move {
+        let mut writer = server_writer;
+        let mut reader = server_reader;
+        let (rid, request) = bound(read_request(&mut reader))
+            .await
+            .expect("read numeric status request");
+        let (_, alias, op) = export_op(&request);
+        assert_eq!(alias, "export_status");
+        assert!(matches!(op, BatchOp::ExportStatus(_)));
+        respond_admin_payload(&mut writer, rid, &alias, valid_done_status_payload()).await;
+    });
+    let error = bound(client.export_status(ENVELOPE_DB))
+        .await
+        .expect_err("named map is wrong for numeric");
+    assert!(matches!(error, ClientError::Protocol(message) if message.contains("numeric payload")));
+    bound(peer).await.expect("peer task");
+}
+
+#[tokio::test]
+async fn named_export_still_accepts_legacy_direct_receipt_map() {
+    let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let mut writer = server_writer;
+        let mut reader = server_reader;
+        let (rid, request) = bound(read_request(&mut reader))
+            .await
+            .expect("read named status request");
+        let (_, alias, _) = export_op(&request);
+        respond_admin_payload(&mut writer, rid, &alias, valid_done_status_payload()).await;
+    });
+    let receipt = bound(client.export_status(ENVELOPE_DB))
+        .await
+        .expect("named map remains valid");
+    assert_eq!(receipt.phase, ExportPhase::Done);
+    bound(peer).await.expect("peer task");
+}

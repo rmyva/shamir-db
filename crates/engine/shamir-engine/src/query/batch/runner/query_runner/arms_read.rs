@@ -207,8 +207,12 @@ impl<'a> QueryRunner<'a> {
                     .saturating_add(ResultSize::assembled(&inner_results)),
             )?;
         }
-        let value =
-            crate::query::batch::query_value_serializer::to_query_value(&inner_results).ok();
+        let value = crate::query::batch::query_value_serializer::to_query_value(&inner_results)
+            .map_err(|error| BatchError::QueryError {
+                alias: alias.to_string(),
+                message: format!("sub-batch result conversion failed: {error}"),
+                code: None,
+            })?;
         Ok(QueryResult {
             records: Vec::new(),
             stats: None,
@@ -533,8 +537,11 @@ impl<'a> QueryRunner<'a> {
                 }
                 let value =
                     crate::query::batch::query_value_serializer::to_query_value(&inner_results)
-                        .ok()
-                        .unwrap_or(QueryValue::Null);
+                        .map_err(|error| BatchError::QueryError {
+                            alias: alias.to_string(),
+                            message: format!("for_each result conversion failed: {error}"),
+                            code: None,
+                        })?;
                 iterations.push(value);
             }
 

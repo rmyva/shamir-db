@@ -1,7 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(in crate::wire::tests::wire_dictionary) const TERMINALS: &[&str] =
-    &["QueryValue", "RecordId", "InsertedRecord", "SecretString"];
+pub(in crate::wire::tests::wire_dictionary) const TERMINALS: &[&str] = &[
+    "QueryValue",
+    "RecordId",
+    "InsertedRecord",
+    "SecretString",
+    "ChangesSinceResponse",
+];
 
 pub(in crate::wire::tests::wire_dictionary) const NAMED_ONLY_HELPERS: &[(&str, &str)] = &[
     ("CancelRequestWire", "BatchOp"),

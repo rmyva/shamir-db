@@ -483,6 +483,15 @@ impl Client {
     /// `cursor_stream`'s `CursorStream` — can drive their own
     /// request/response cycles without duplicating this primitive.
     pub(crate) async fn roundtrip(&self, req: &DbRequest) -> Result<DbResponse, ClientError> {
+        self.roundtrip_with_codec(req)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    pub(crate) async fn roundtrip_with_codec(
+        &self,
+        req: &DbRequest,
+    ) -> Result<(DbResponse, shamir_query_types::wire::preflight::BodyCodec), ClientError> {
         // FAST PATH ONLY: `closed_hint` is not authoritative; the locked
         // recheck below is the authoritative closed check.
         if self.state.closed_hint.load(Ordering::Acquire) {
@@ -670,8 +679,8 @@ impl Client {
             let removed = self.state.pending.map.remove_sync(&rid).map(|(_, tx)| tx);
             if removed.is_none() {
                 let payload = await_pending_response(rx, None, &self.state, rid).await?;
-                let (response, _) = decode_db_response(&payload)?;
-                return crate::visibility::map_response(response);
+                let (response, codec) = decode_db_response(&payload)?;
+                return Ok((crate::visibility::map_response(response)?, codec));
             }
             return Err(ClientError::transport("send", e));
         }
@@ -683,8 +692,8 @@ impl Client {
         let payload = await_pending_response(rx, self.request_timeout, &self.state, rid).await?;
 
         drop(registration_guard);
-        let (response, _) = decode_db_response(&payload)?;
-        crate::visibility::map_response(response)
+        let (response, codec) = decode_db_response(&payload)?;
+        Ok((crate::visibility::map_response(response)?, codec))
     }
 
     /// Read-only operator activity view (release-1 R4b step 1).
