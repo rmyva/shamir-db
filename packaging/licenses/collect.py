@@ -93,42 +93,105 @@ def collect_archive(path: pathlib.Path, declared: str = "") -> tuple[dict, list[
         raise CollectionError("cannot inspect the checksum-verified registry archive") from exc
 
 
-def license_expression(expression: str) -> tuple[set[str], set[str]]:
+def expression_tree(expression: str) -> tuple:
+    """Parse an SPDX expression into a tree: WITH > AND > OR, parentheses honored."""
     source = expression.replace("/", " OR ")
     tokens = re.findall(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9.+-]+", source, re.IGNORECASE)
     if not tokens or "".join(tokens).casefold() != re.sub(r"\s+", "", source).casefold():
         raise CollectionError(f"unclassified license expression: {expression}")
-    terms: set[str] = set()
-    exceptions: set[str] = set()
-    expect_term = True
-    previous = ""
-    depth = 0
-    for token in tokens:
-        upper = token.upper()
-        if upper in {"AND", "OR", "WITH"}:
-            if expect_term or previous in {"AND", "OR", "WITH"}:
+    position = 0
+
+    def parse_atom() -> tuple:
+        nonlocal position
+        token = tokens[position]
+        if token.upper() in ("AND", "OR", "WITH") or token == ")":
+            raise CollectionError(f"invalid license expression: {expression}")
+        if token == "(":
+            position += 1
+            node = parse_or()
+            if position >= len(tokens) or tokens[position] != ")":
                 raise CollectionError(f"invalid license expression: {expression}")
-            expect_term = True
-            previous = upper
-        elif token == "(":
-            if not expect_term:
+            position += 1
+            return node
+        position += 1
+        return ("term", token)
+
+    def parse_with() -> tuple:
+        nonlocal position
+        node = parse_atom()
+        while position < len(tokens) and tokens[position].upper() == "WITH":
+            position += 1
+            if position >= len(tokens) or tokens[position] in ("(", ")"):
                 raise CollectionError(f"invalid license expression: {expression}")
-            depth += 1
-            previous = token
-        elif token == ")":
-            if expect_term or not depth:
+            node = ("with", node, tokens[position])
+            position += 1
+        return node
+
+    def parse_and() -> tuple:
+        nonlocal position
+        children = [parse_with()]
+        while position < len(tokens) and tokens[position].upper() == "AND":
+            position += 1
+            if position >= len(tokens):
                 raise CollectionError(f"invalid license expression: {expression}")
-            depth -= 1
-            previous = token
-        else:
-            if not expect_term and previous != "WITH":
-                raise CollectionError(f"invalid license expression: {expression}")
-            (exceptions if previous == "WITH" else terms).add(token)
-            expect_term = False
-            previous = ""
-    if expect_term or depth or not terms:
+            children.append(parse_with())
+        return children[0] if len(children) == 1 else ("and", children)
+
+    def parse_or() -> tuple:
+        nonlocal position
+        children = [parse_and()]
+        while position < len(tokens) and tokens[position].upper() == "OR":
+            position += 1
+            children.append(parse_and())
+        return children[0] if len(children) == 1 else ("or", children)
+
+    root = parse_or()
+    if position != len(tokens):
         raise CollectionError(f"invalid license expression: {expression}")
-    return terms, exceptions
+    return root
+
+
+def evaluate_tree(node: tuple, find_term, find_exception) -> tuple[dict[str, list[bytes]], list[str]]:
+    """Return satisfied term texts and the ids whose text is missing."""
+    kind = node[0]
+    if kind == "term":
+        bodies = find_term(node[1])
+        return ({node[1]: bodies}, []) if bodies else ({}, [node[1]])
+    if kind == "with":
+        satisfied: dict[str, list[bytes]] = {}
+        missing: list[str] = []
+        bodies = find_term(node[1])
+        exception = find_exception(node[2])
+        if bodies:
+            satisfied[node[1]] = bodies
+        else:
+            missing.append(node[1])
+        if exception:
+            satisfied[node[2]] = exception
+        else:
+            missing.append(node[2])
+        return satisfied, missing
+    if kind == "and":
+        satisfied, missing = {}, []
+        for child in node[1]:
+            child_satisfied, child_missing = evaluate_tree(child, find_term, find_exception)
+            for term, bodies in child_satisfied.items():
+                satisfied.setdefault(term, []).extend(bodies)
+            missing.extend(item for item in child_missing if item not in missing)
+        return satisfied, missing
+    if kind == "or":
+        satisfied, collected_missing = {}, []
+        for child in node[1]:
+            child_satisfied, child_missing = evaluate_tree(child, find_term, find_exception)
+            if child_missing:
+                collected_missing.extend(item for item in child_missing if item not in collected_missing)
+                continue
+            for term, bodies in child_satisfied.items():
+                satisfied.setdefault(term, []).extend(bodies)
+        if satisfied:
+            return satisfied, []
+        return {}, collected_missing
+    raise CollectionError(f"unknown license tree node: {kind}")
 
 
 def legal_text(body: bytes) -> str:
@@ -143,7 +206,7 @@ def legal_text(body: bytes) -> str:
 def term_match(term: str, name: str, body: bytes) -> bool:
     filename = pathlib.PurePosixPath(name).name.casefold().replace("_", "-")
     token = term.casefold().replace("-", "")
-    text = legal_text(body[:8192])
+    text = legal_text(body)
     hints = {
         "mit": ("mit" in filename, "permission is hereby granted, free of charge" in text),
         "apache": ("apache" in filename, "apache license" in text or "licensed under the apache license" in text),
@@ -153,7 +216,7 @@ def term_match(term: str, name: str, body: bytes) -> bool:
         "gpl": ("gpl" in filename, "gnu general public license" in text),
         "unlicense": ("unlicense" in filename, "unlicense" in text),
         "cc": ("cc" in filename, "creative commons" in text),
-        "zlib": ("zlib" in filename, "zlib license" in text),
+        "zlib": ("zlib" in filename, "permission is granted to anyone to use this software" in text),
         "bsl": ("bsl" in filename, "boost software license" in text),
         "cc0": ("cc0" in filename, "cc0 1.0 universal" in text),
         "unicode": ("unicode" in filename, "unicode license" in text),
@@ -181,7 +244,7 @@ def complete_text(term: str, body: bytes) -> bool:
         "mit": ("permission is hereby granted", "included in all copies", "provided as is"),
         "apache": ("end of terms and conditions", "redistribution", "limitation of liability"),
         "isc": ("permission to use, copy, modify, and/or distribute", "disclaim"),
-        "0bsd": ("permission to use, copy, modify, and/or distribute", "provided as is"),
+        "0bsd": ("permission to use, copy, modify, and/or distribute", "disclaims all warranties"),
         "unlicense": ("this is free and unencumbered software released into the public domain", "for more information"),
         "bsd3": ("redistribution and use in source and binary forms", "neither the name", "disclaimer"),
         "bsd2": ("redistribution and use in source and binary forms", "disclaimer"),
@@ -189,7 +252,8 @@ def complete_text(term: str, body: bytes) -> bool:
         "mpl": ("mozilla public license", "definitions", "limitation of liability"),
         "gpl": ("gnu general public license", "terms and conditions"),
         "lgpl": ("gnu lesser general public license", "terms and conditions"),
-        "zlib": ("zlib license", "this software is provided"),
+        "zlib": ("this software is provided", "permission is granted to anyone to use this software for any purpose",
+                 "altered source versions must be plainly marked"),
         "bsl": ("boost software license", "permission is hereby granted"),
         "cc0": ("cc0 1.0 universal", "waiver"),
         "unicode": ("unicode license", "permission is hereby granted"),
@@ -247,9 +311,59 @@ def apache_terms() -> bytes:
     return body[:boundary].rstrip() + b"\n"
 
 
+def attribution(manifest: dict | None) -> str:
+    """Authors and repository URL as declared by the package manifest; never invented."""
+    if not manifest:
+        return ""
+    authors = manifest.get("authors", "")
+    if isinstance(authors, dict):
+        authors = authors.get("name", "")
+    if isinstance(authors, list):
+        authors = ", ".join(str(item) for item in authors if item)
+    repository = manifest.get("repository", "")
+    if isinstance(repository, dict):
+        repository = repository.get("url", "")
+    parts = [str(item).strip() for item in (authors, repository) if item]
+    return " / ".join(parts)
+
+
+def canonical_apache_terms(name: str, version: str, manifest: dict | None) -> bytes:
+    header = f"Crate {name} {version}"
+    declared = attribution(manifest)
+    if declared:
+        header = f"{header}: {declared}"
+    return header.encode("utf-8") + b"\n\n" + apache_terms()
+
+
+def find_term_bodies(term: str, profile: str, name: str, version: str, source: str, checksum: str,
+                     normalized_files: list[tuple[str, bytes]], manifest: dict | None) -> list[bytes]:
+    matches = [body for path, body in normalized_files if term_match(term, path, body) and complete_text(term, body)]
+    if name == "hnsw_rs" and source == "path-vendor" and term.casefold().startswith("apache"):
+        matches.append(apache_terms())
+    if matches:
+        return matches
+    fallback = evidence_text(profile, name, version, source, checksum, term)
+    if fallback is not None:
+        return [fallback]
+    has_apache_file = any("apache" in pathlib.PurePosixPath(path).name.casefold() for path, _ in normalized_files)
+    if term.casefold() == "apache-2.0" and not has_apache_file:
+        return [canonical_apache_terms(name, version, manifest)]
+    return []
+
+
+def find_exception_bodies(exception: str, profile: str, name: str, version: str, source: str,
+                          checksum: str, normalized_files: list[tuple[str, bytes]]) -> list[bytes]:
+    matches = [body for path, body in normalized_files
+               if exception_present(exception, body) and complete_text(exception, body)]
+    if matches:
+        return matches
+    fallback = evidence_text(profile, name, version, source, checksum, exception)
+    return [fallback] if fallback is not None else []
+
+
 def checked_bodies(profile: str, name: str, version: str, source: str, checksum: str,
-                   expression: str, files: list[tuple[str, bytes]], declared: str = "") -> list[bytes]:
-    terms, exceptions = license_expression(expression)
+                   expression: str, files: list[tuple[str, bytes]], declared: str = "",
+                   manifest: dict | None = None) -> list[bytes]:
     label = f"{name} {version}"
     normalized_files = [(path, normalize(data, label)) for path, data in files]
     if declared and not any(path == declared or path.endswith("/" + declared) for path, _ in files):
@@ -258,26 +372,21 @@ def checked_bodies(profile: str, name: str, version: str, source: str, checksum:
         names = {pathlib.PurePosixPath(path).name for path, _ in normalized_files}
         if not {"LICENSE-MIT", "LICENSE-APACHE"}.issubset(names):
             raise CollectionError(f"{label}: vendored dual-license files are missing")
-    bodies = []
-    for term in sorted(terms):
-        matches = [body for path, body in normalized_files if term_match(term, path, body) and complete_text(term, body)]
-        if name == "hnsw_rs" and source == "path-vendor" and term.casefold().startswith("apache"):
-            matches.append(apache_terms())
-        if not matches:
-            fallback = evidence_text(profile, name, version, source, checksum, term)
-            if fallback is None:
-                raise CollectionError(f"{label}: missing complete license text for {term}")
-            matches = [fallback]
-        bodies.extend(matches)
-    for exception in sorted(exceptions):
-        matches = [body for path, body in normalized_files
-                   if exception_present(exception, body) and complete_text(exception, body)]
-        if not matches:
-            fallback = evidence_text(profile, name, version, source, checksum, exception)
-            if fallback is None:
-                raise CollectionError(f"{label}: missing exception text for {exception}")
-            matches = [fallback]
-        bodies.extend(matches)
+    tree = expression_tree(expression)
+
+    def find_term(term: str) -> list[bytes]:
+        return find_term_bodies(term, profile, name, version, source, checksum, normalized_files, manifest)
+
+    def find_exception(exception: str) -> list[bytes]:
+        return find_exception_bodies(exception, profile, name, version, source, checksum, normalized_files)
+
+    satisfied, missing = evaluate_tree(tree, find_term, find_exception)
+    bodies = [body for texts in satisfied.values() for body in texts]
+    if missing:
+        present = sorted({pathlib.PurePosixPath(path).name.casefold() for path, _ in normalized_files})
+        raise CollectionError(f"{label}: license {expression} is not satisfied; "
+                              f"missing complete text for {', '.join(missing)}; "
+                              f"legal files present: {', '.join(present) if present else 'none'}")
     for path, body in normalized_files:
         filename = pathlib.PurePosixPath(path).name.casefold()
         if any(item in filename for item in ("notice", "copyright", "copying")):
@@ -418,7 +527,7 @@ def rust_rows(profile: str, target: str, features: list[str]) -> list[tuple[dict
             raise CollectionError(f"{package['name']} {package['version']}: missing license expression")
         declared = manifest.get("license-file", "")
         try:
-            bodies = checked_bodies(profile, package["name"], package["version"], source, checksum, expression, files, declared)
+            bodies = checked_bodies(profile, package["name"], package["version"], source, checksum, expression, files, declared, manifest)
         except CollectionError as exc:
             refusals.append(str(exc))
             continue
@@ -524,7 +633,7 @@ def npm_rows(root: pathlib.Path, profile: str) -> list[tuple[dict, list[bytes]]]
         if not isinstance(expression, str) or not expression:
             raise CollectionError(f"npm {name} {version}: missing license expression")
         files = collect_directory(package_root)
-        bodies = checked_bodies(profile, name, version, "npm", integrity, expression, files)
+        bodies = checked_bodies(profile, name, version, "npm", integrity, expression, files, "", actual)
         rows.append(({"name": name, "version": version, "source": "npm", "expression": expression}, bodies))
     if not rows:
         raise CollectionError("empty npm production closure")
@@ -566,6 +675,9 @@ def render(rows: list[tuple[dict, list[bytes]]]) -> bytes:
     packages.sort(key=lambda row: (row[0]["name"].casefold(), row[0]["version"], row[0]["source"], row[0]["expression"]))
     output = [b"THIRD-PARTY-LICENSES\n====================\n\nCoverage follows the resolved build-input graph and may include conservative build inputs.\n\n"]
     for identity, hashes in packages:
+        label = f"{identity['name']} {identity['version']}"
+        for digest in hashes:
+            reject_leaks(bodies[digest], label)
         output.append((f"PACKAGE {identity['name']} {identity['version']} [{identity['source']}]\n"
                        f"LICENSE {identity['expression']}\nBODIES {', '.join(hashes)}\n\n").encode("utf-8"))
     output.append(b"LEGAL TEXTS\n===========\n\n")
@@ -581,23 +693,36 @@ def render(rows: list[tuple[dict, list[bytes]]]) -> bytes:
     return result
 
 
-def reject_leaks(data: bytes) -> None:
+def leak_findings(text: str) -> list[str]:
+    """Name the pattern class only; the contents themselves are never echoed."""
+    normalized = text.replace(chr(92), "/").casefold()
+    findings: list[str] = []
+    host_values = [str(ROOT), os.getcwd()]
+    for key in ("HOME", "USERPROFILE", "GITHUB_WORKSPACE", "RUNNER_TEMP", "TMP", "TEMP"):
+        value = os.environ.get(key, "")
+        if value and len(value) > 4:
+            host_values.append(value)
+    for value in host_values:
+        candidate = value.replace(chr(92), "/").casefold()
+        if not candidate.endswith("/"):
+            candidate += "/"
+        if candidate in normalized:
+            findings.append("a current-host directory path")
+    for prefix in ("/tmp/", "/runner/temp/", "/builds/", "/private/var/folders/"):
+        if prefix in normalized:
+            findings.append(f"a runner path ({prefix})")
+    return list(dict.fromkeys(findings))
+
+
+def reject_leaks(data: bytes, label: str = "generated legal text") -> None:
     text = data.decode("utf-8")
-    slash, colon = chr(47), chr(58)
-    patterns = (
-        r"(?i)[a-z]" + re.escape(colon) + r"[\\/]",
-        r"(?i)" + re.escape(chr(92) * 2) + r"[^\\/]+[\\/][^\\/]+",
-        r"(?i)file" + re.escape(colon) + r"/{2}",
-        r"(?i)(?:" + re.escape(slash + "home" + slash) + "|" + re.escape(slash + "users" + slash) + "|" +
-        re.escape(slash + "tmp" + slash) + "|" + re.escape(slash + "private" + slash + "var" + slash + "folders" + slash) +
-        "|" + re.escape(slash + "runner" + slash + "temp" + slash) + "|" + re.escape(slash + "builds" + slash) + ")",
-    )
-    if any(re.search(pattern, text) for pattern in patterns):
-        raise CollectionError("generated legal text contains a host-specific path")
+    findings = leak_findings(text)
+    if findings:
+        raise CollectionError(f"{label}: generated legal text contains {findings[0]}")
     for key in ("HOME", "USERPROFILE", "RUNNER_TEMP", "GITHUB_WORKSPACE", "TMP", "TEMP", "USERNAME", "USER", "HOSTNAME", "COMPUTERNAME"):
         value = os.environ.get(key, "")
         if value and len(value) > 2 and value.casefold() in text.casefold():
-            raise CollectionError("generated legal text contains a host-specific environment value")
+            raise CollectionError(f"{label}: generated legal text contains the value of {key}")
 
 
 def collect(profile: str, target: str, features: list[str], npm_root: pathlib.Path | None = None) -> bytes:
@@ -632,7 +757,7 @@ def collect(profile: str, target: str, features: list[str], npm_root: pathlib.Pa
             expression = expression.get("type", "")
         if not isinstance(expression, str) or not expression:
             raise CollectionError("NAPI-RS generator is missing its license expression")
-        bodies = checked_bodies("binding", "@napi-rs/cli", entry.get("version", ""), "npm", entry["integrity"], expression, collect_directory(root))
+        bodies = checked_bodies("binding", "@napi-rs/cli", entry.get("version", ""), "npm", entry["integrity"], expression, collect_directory(root), "", package)
         rows.append(({"name": "@napi-rs/cli", "version": entry["version"], "source": "npm", "expression": expression}, bodies))
     for item in evidence_rows():
         identity = (item.get("profile"), item.get("name"), item.get("version"), item.get("source"), item.get("checksum"), item.get("term"))

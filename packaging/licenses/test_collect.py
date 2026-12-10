@@ -21,6 +21,25 @@ SHORT_APACHE = b"Copyright vendor\nLicensed under the Apache License, Version 2.
 NOTICE = b"Copyright 2025 bundled component\n"
 EXCEPTION = b"Classpath exception 2.0: permission to link this library with independent modules.\n"
 ISC = b"ISC License\nCopyright 2025 npm author\n\nPermission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.\n\nTHE SOFTWARE IS PROVIDED AS IS AND THE AUTHOR DISCLAIMS ALL WARRANTIES.\n"
+CC0 = (b"CC0 1.0 Universal\n\nLegal Code\n\nThe person who associated a work with this deed has dedicated the\n"
+       b"work to the public domain and waives all of his or her rights to the work worldwide\n"
+       b"under copyright law.\n")
+ZLIB = (b"Copyright (C) 2022 fixture author\n\nThis software is provided 'as-is', without any express or implied\n"
+        b"warranty. In no event will the authors be held liable for any damages.\n\n"
+        b"Permission is granted to anyone to use this software for any purpose, including commercial\n"
+        b"applications, and to alter it and redistribute it freely.\n\n"
+        b"1. The origin of this software must not be misrepresented.\n"
+        b"2. Altered source versions must be plainly marked as such.\n"
+        b"3. This notice may not be removed from any source distribution.\n")
+ZERO_BSD = (b"Copyright 2025 fixture author\n\nPermission to use, copy, modify, and/or distribute this software\n"
+            b"for any purpose with or without fee is hereby granted.\n\n"
+            b"THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED\n"
+            b"WARRANTIES OF MERCHANTABILITY AND FITNESS.\n")
+LLVM_EXCEPTION = (b"LLVM Exception to the Apache License:\n\nAs an exception, the code inside this file may be\n"
+                  b"combined with other files under the compiler project's license.\n")
+APACHE_HEAD = (b"Apache License Version 2.0\n\nRedistribution of the terms is permitted under these conditions.\n\n"
+               b"9. Limitation of Liability.\n\nEND OF TERMS AND CONDITIONS\n")
+COMPOSITE = APACHE_HEAD + b"\n\nISC license:\n\n" + ISC
 
 
 def sha256(data: bytes) -> str:
@@ -135,6 +154,108 @@ class CollectorFixtures(unittest.TestCase):
             (root / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": lock}), encoding="utf-8")
             with self.assertRaises(collector.CollectionError):
                 collector.npm_rows(root, "ts")
+
+    def test_or_expression_is_satisfied_by_one_complete_alternative(self) -> None:
+        bodies = collector.checked_bodies("server", "choice", "1.0.0", "registry", "checksum",
+                                          "MIT OR CC0-1.0", [("LICENSE-CC0", CC0)])
+        self.assertEqual(bodies, [CC0])
+
+    def test_or_refusal_names_the_expression_missing_terms_and_files(self) -> None:
+        with self.assertRaises(collector.CollectionError) as raised:
+            collector.checked_bodies("server", "choice", "1.0.0", "registry", "checksum",
+                                     "MIT OR ISC", [("NOTICE", NOTICE)])
+        message = str(raised.exception)
+        self.assertIn("MIT OR ISC", message)
+        self.assertIn("MIT", message)
+        self.assertIn("ISC", message)
+        self.assertIn("NOTICE", message)
+
+    def test_nested_parentheses_require_every_and_branch(self) -> None:
+        files = [("LICENSE-MIT", MIT_ONE), ("LICENSE-0BSD", ZERO_BSD)]
+        bodies = collector.checked_bodies("server", "nested", "1.0.0", "registry", "checksum",
+                                          "(MIT OR ISC) AND 0BSD", files)
+        self.assertIn(MIT_ONE, bodies)
+        self.assertIn(ZERO_BSD, bodies)
+        with self.assertRaises(collector.CollectionError) as raised:
+            collector.checked_bodies("server", "nested", "1.0.0", "registry", "checksum",
+                                     "(MIT OR ISC) AND 0BSD", [("LICENSE-MIT", MIT_ONE)])
+        self.assertIn("0BSD", str(raised.exception))
+
+    def test_with_exception_needs_both_term_and_exception_texts(self) -> None:
+        bodies = collector.checked_bodies("server", "with-exc", "1.0.0", "registry", "checksum",
+                                          "Apache-2.0 WITH LLVM-exception",
+                                          [("LICENSE-APACHE", APACHE_HEAD), ("LICENSE-EXCEPTION", LLVM_EXCEPTION)])
+        self.assertIn(APACHE_HEAD, bodies)
+        self.assertIn(LLVM_EXCEPTION, bodies)
+        with self.assertRaises(collector.CollectionError) as raised:
+            collector.checked_bodies("server", "with-exc", "1.0.0", "registry", "checksum",
+                                     "Apache-2.0 WITH LLVM-exception", [("LICENSE-APACHE", APACHE_HEAD)])
+        self.assertIn("LLVM-exception", str(raised.exception))
+
+    def test_apache_without_any_license_file_falls_back_to_canonical_terms_with_header(self) -> None:
+        manifest = {"authors": ["Jane Doe <jane@example.invalid>"],
+                    "repository": "https://example.invalid/acme/crate-a"}
+        bodies = collector.checked_bodies("server", "crate-a", "1.0.0", "registry", "checksum",
+                                          "Apache-2.0", [("NOTICE", NOTICE)], manifest=manifest)
+        self.assertTrue(any(body.startswith(b"Crate crate-a 1.0.0: Jane Doe <jane@example.invalid>"
+                                       b" / https://example.invalid/acme/crate-a\n")
+                            and collector.apache_terms() in body for body in bodies))
+
+    def test_apache_with_an_incomplete_apache_file_still_refuses(self) -> None:
+        with self.assertRaises(collector.CollectionError):
+            collector.checked_bodies("server", "pointer", "1.0.0", "registry", "checksum",
+                                     "Apache-2.0", [("LICENSE-APACHE", SHORT_APACHE)])
+
+    def test_mit_without_a_file_is_never_synthesized(self) -> None:
+        with self.assertRaises(collector.CollectionError) as raised:
+            collector.checked_bodies("server", "no-mit", "1.0.0", "registry", "checksum", "MIT", [])
+        self.assertNotIn("permission is hereby granted", str(raised.exception).casefold())
+
+    def test_plain_zlib_text_without_the_title_is_complete(self) -> None:
+        self.assertTrue(collector.term_match("Zlib", "LICENSE-ZLIB", ZLIB))
+        self.assertTrue(collector.complete_text("Zlib", ZLIB))
+        bodies = collector.checked_bodies("server", "plain-zlib", "1.0.0", "registry", "checksum",
+                                          "Zlib", [("LICENSE-ZLIB", ZLIB)])
+        self.assertEqual(bodies, [ZLIB])
+
+    def test_composite_file_satisfies_both_apache_and_isc_terms(self) -> None:
+        self.assertTrue(collector.term_match("ISC", "LICENSE", COMPOSITE))
+        self.assertTrue(collector.complete_text("ISC", COMPOSITE))
+        self.assertTrue(collector.complete_text("Apache-2.0", COMPOSITE))
+        bodies = collector.checked_bodies("server", "composite", "1.0.0", "registry", "checksum",
+                                          "Apache-2.0 OR ISC", [("LICENSE", COMPOSITE)])
+        self.assertEqual(bodies, [COMPOSITE])
+
+    def test_term_match_scans_beyond_the_first_bytes(self) -> None:
+        far_text = b"leading unrelated bytes.\n" * 700 + ISC
+        self.assertGreater(len(far_text), 8192)
+        self.assertTrue(collector.term_match("ISC", "LICENSE", far_text))
+        self.assertTrue(collector.complete_text("ISC", far_text))
+
+    def test_leak_canary_names_the_package_and_pattern(self) -> None:
+        identity = {"name": "path-canary-crate", "version": "1.0.0", "source": "registry", "expression": "MIT"}
+        with self.assertRaises(collector.CollectionError) as raised:
+            collector.render([(identity, [MIT_ONE + b"\nsee the build cache in /tmp/build-area\n"])])
+        message = str(raised.exception)
+        self.assertIn("path-canary-crate", message)
+        self.assertIn("runner path", message)
+
+    def test_prose_path_like_text_does_not_trip_the_leak_check(self) -> None:
+        identity = {"name": "prose", "version": "1.0.0", "source": "registry", "expression": "MIT"}
+        prose = MIT_ONE + b"\nDocumentation lives at https://example.invalid/licenses/mit\n"
+        self.assertEqual(collector.render([(identity, [prose])]).count(b"BODY SHA256 "), 1)
+
+    def test_expression_tree_rejects_malformed_input(self) -> None:
+        for expression in ("", "MIT AND", "(MIT OR ISC", "MIT WITH", "AND MIT", "MIT MIT"):
+            with self.subTest(expression=expression):
+                with self.assertRaises(collector.CollectionError):
+                    collector.expression_tree(expression)
+
+    def test_tree_operator_precedence_is_with_then_and_then_or(self) -> None:
+        self.assertEqual(collector.expression_tree("MIT AND ISC OR CC0-1.0"),
+                         ("or", [("and", [("term", "MIT"), ("term", "ISC")]), ("term", "CC0-1.0")]))
+        self.assertEqual(collector.expression_tree("MIT WITH LLVM-exception AND ISC"),
+                         ("and", [("with", ("term", "MIT"), "LLVM-exception"), ("term", "ISC")]))
 
     def test_output_is_order_independent_deduplicated_and_leak_checked(self) -> None:
         left = {"name": "z", "version": "1", "source": "registry", "expression": "MIT"}
