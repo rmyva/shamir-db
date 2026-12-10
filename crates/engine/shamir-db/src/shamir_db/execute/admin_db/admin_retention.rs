@@ -4,14 +4,13 @@ use crate::access::{Action, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::{QueryRecord, QueryResult};
 use crate::types::value::QueryValue;
-use shamir_query_types::admin::{
-    ChangeOpKind, ChangesSinceEvent, ChangesSinceRecordChange, ChangesSinceResponse,
-};
+use shamir_query_types::admin::types::ChangeOpKind;
+use shamir_query_types::admin::ChangesSinceResponse;
 use shamir_tx::changefeed::{ChangeOp, ChangelogEvent, RecordChange};
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, apply_table_retention, resolve_table_mvcc, to_qv};
+use super::helpers::{admin_result, apply_table_retention, resolve_table_mvcc};
 
 impl ShamirAdminExecutor {
     // T3: change a live table's history-retention policy on the fly.
@@ -274,8 +273,8 @@ fn change_from_source(
         table: change.table.clone(),
         key: change.key.to_vec(),
         op: match change.op {
-            ChangeOp::Put => shamir_query_types::admin::ChangeOpKind::Put,
-            ChangeOp::Delete => shamir_query_types::admin::ChangeOpKind::Delete,
+            ChangeOp::Put => ChangeOpKind::Put,
+            ChangeOp::Delete => ChangeOpKind::Delete,
         },
         value: change.value.as_ref().map(|value| value.to_vec()),
     }
