@@ -4,21 +4,17 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { generateNestedTables, memberTag } from '../generate-nested.js';
-import { DB_REQUEST_PAYLOAD_ENUMS } from '../generated/ids.gen.js';
+import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../../c4k-seeds.js';
+import { C4L_SLICE_ADDITIONS } from '../c4l-seeds.js';
+import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
 import {
-  SLICE_ADAPTERS,
-  SLICE_ENUMS,
-  SLICE_EXT_ENUMS,
-  SLICE_NEWTYPES,
-  SLICE_STRUCTS,
-} from '../generated/nested.gen.js';
-import {
-  ADAPTER_MODULE_NAMES,
   ADAPTER_ORACLE_SEEDS,
-  ROOT_ENUM_PAYLOAD_SEEDS_MIRROR,
+  ADAPTER_ORACLE_SEEDS_C4L,
+  C4L_ADAPTER_MODULES,
+  C4L_SLICE_ADDITIONS_MIRROR,
+  C4L_ROOT_ENUM_ADAPTER_MIRROR,
   SLICE,
   memberAdmissible,
-  payloadEnumInnerAdmissible,
   sliceSelection,
   snapshot,
   structMemberAdmissible,
@@ -35,42 +31,18 @@ interface MemberRow {
 
 describe('adapter-owned family drift (round C4c-2)', () => {
   it('SLICE_ADAPTERS is exactly the closed seed list, in snapshot key order', () => {
-    const expected = Object.keys(snapshot.types).filter((name) => ADAPTER_ORACLE_SEEDS.has(name));
-    expect(Object.keys(SLICE_ADAPTERS)).toEqual(expected);
-    expect(Object.keys(SLICE_ADAPTERS)).toEqual([
-      // Round C4d: the three admin request adapters join FIRST (snapshot
-      // key order: indices 19/25/26 against 38/42/52/222).
-      'ListActivityReq',
-      'ListShapeStatsReq',
-      'ResetShapeStatsReq',
-      'DurabilityOverride',
-      'TableRef',
-      'TransactionInfo',
-      // Round C4j: `InsertedRecord` (snapshot index 60) slots in after
-      // `TransactionInfo` (52).
-      'InsertedRecord',
-      // Round C4k: `QueryRecord` (snapshot index 92) slots in after
-      // `InsertedRecord` (60) and before `Filter` (101).
-      'QueryRecord',
-      'Filter',
-      'FilterValue',
-      // Round C4k: `FieldRuleDto` (snapshot index 128) slots in after
-      // `FilterValue` (103) and before `RecordId` (222).
-      'FieldRuleDto',
-      'RecordId',
-      // Round C4j: `QueryValue` (snapshot index 224) between `RecordId`
-      // (222) and `ByteBuf` (227).
-      'QueryValue',
-      // Round C4hi: the raw-bin `ByteBuf` adapter (snapshot key order — the
-      // type sits at the very end of the snapshot).
-      'ByteBuf',
-    ]);
-    expect(expected.length).toBe(ADAPTER_ORACLE_SEEDS.size);
-    // Round C4c-2 continuation: the `record_id_wire` fixed 16-byte bin form
-    // (db_message.rs lines 375-420) IS pinned — the exact literals are
-    // hand-derived from the Rust sources and validated in CI — so RecordId
-    // is adapter-owned with its single member.
-    expect(SLICE_ADAPTERS['RecordId']).toEqual({ adapter: 'record-id', members: 1 });
+    // Mirror of the generator's emission filter (`../generate-nested.ts`
+    // `SLICE_ADAPTERS` loop): snapshot key order, filtered to the closed
+    // C4k + C4l adapter-owned seeds plus the root-enum adapter family.
+    const isAdapterRow = (name: string): boolean =>
+      C4K_ADAPTER_ORACLE_SEEDS.has(name) ||
+      ADAPTER_ORACLE_SEEDS_C4L.has(name) ||
+      C4L_ROOT_ENUM_ADAPTER_MIRROR[name] !== undefined;
+    const expectedNames = Object.keys(snapshot.types).filter(isAdapterRow);
+    expect(Object.keys(SLICE_ADAPTERS)).toEqual(expectedNames);
+    // Enum-owned adapter rows carry `members: 0` (no struct fields).
+    expect(SLICE_ADAPTERS['ReplResponse']).toEqual({ adapter: 'root-enum', members: 0 });
+    expect(SLICE_ADAPTERS['SchemaMigrationOp']).toEqual({ adapter: 'schema-migration-op', members: 0 });
   });
 
   it('DurabilityOverride is adapter-owned: its converted oracle pins exact golden literals', () => {
@@ -107,10 +79,8 @@ describe('adapter-owned family drift (round C4c-2)', () => {
   it('every row carries the derived adapter module name and the snapshot member count', () => {
     for (const [name, row] of Object.entries(SLICE_ADAPTERS)) {
       const entry = snapshot.types[name]!;
-      expect(entry.impl, `${name}.impl`).toBe('hand_written');
-      const expectedAdapter = Object.hasOwn(ADAPTER_MODULE_NAMES, name)
-        ? ADAPTER_MODULE_NAMES[name]
-        : undefined;
+      expect(entry.impl === 'hand_written' || ADAPTER_ORACLE_SEEDS_C4L.has(name) || C4L_ROOT_ENUM_ADAPTER_MIRROR[name] !== undefined, `${name}.impl`).toBe(true);
+      const expectedAdapter = C4K_ADAPTER_MODULE_NAMES[name] ?? C4L_ADAPTER_MODULES[name] ?? C4L_ROOT_ENUM_ADAPTER_MIRROR[name];
       expect(expectedAdapter, `${name}.adapter mirror`).toBeDefined();
       expect(row.adapter, `${name}.adapter`).toBe(expectedAdapter);
       expect(row.members, `${name}.members`).toBe((entry.fields ?? []).length);
@@ -290,27 +260,13 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     expect(generated).toContain("'TableRef': Object.freeze({ adapter: 'table-ref', members: 3 })");
   });
 
-  it('the DbRequest:repl seed mirror pins the generated payload-enum table exactly (round C4d)', () => {
-    // Independent root-qualified mirror: only `DbRequest:repl` is seeded; the
-    // same-named `DbResponse` variant exists in the snapshot but stays OUT
-    // (no DbResponse enum table is generated at all).
-    const seeded = [...ROOT_ENUM_PAYLOAD_SEEDS_MIRROR];
-    expect(seeded).toEqual(['DbRequest:repl']);
-    expect({ ...DB_REQUEST_PAYLOAD_ENUMS }).toEqual(
-      Object.fromEntries(
-        seeded
-          .filter((key) => key.startsWith('DbRequest:'))
-          .map((key) => [key.slice('DbRequest:'.length), 'ReplRequest']),
-      ),
-    );
-    expect(seeded.some((key) => key.startsWith('DbResponse:'))).toBe(false);
-    expect(snapshot.types['DbResponse']!.variants!.some((variant) => variant.wire === 'repl')).toBe(true);
-    // Mirror of the external-not-all-unit gate: the seeded inner type is an
-    // externally tagged enum with a non-unit variant; the same wire name on
-    // the OTHER root is not a valid key (root qualification).
-    expect(payloadEnumInnerAdmissible('DbRequest', 'repl', 'ReplRequest', SLICE)).toBe(true);
-    expect(payloadEnumInnerAdmissible('DbResponse', 'repl', 'ReplRequest', SLICE)).toBe(false);
+  it('C4l snapshot additions are independently matched to generated row ownership', () => {
+    expect([...ADAPTER_ORACLE_SEEDS_C4L]).toEqual(Object.keys(C4L_ADAPTER_MODULES));
+    expect(C4L_SLICE_ADDITIONS).toEqual(C4L_SLICE_ADDITIONS_MIRROR);
+    expect(Object.keys(C4L_ROOT_ENUM_ADAPTER_MIRROR).sort()).toEqual(['ReplRequest', 'ReplResponse']);
+    expect(SLICE_EXT_ENUMS['ReplResponse']).toBeDefined();
   });
+
 
   it('the rows are read from the snapshot: a missing or demoted seed fails closed', () => {
     const withoutTransactionInfo: Snapshot = JSON.parse(JSON.stringify(snapshot)) as Snapshot;

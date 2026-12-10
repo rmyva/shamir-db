@@ -57,15 +57,33 @@ export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
   // there — inserted_record_tests.rs 22-59, value.rs 60-95).
   InsertedRecord: 'inserted-record',
   QueryValue: 'query-value',
-  // Round C4k (task #2030, prompt 277): the flat 21-field `FieldRuleDto`
-  // mode-aware pair (exact numeric goldens `field_rule_tests.rs` lines
-  // 94-199/290-446) and the `QueryRecord` passthrough record terminal
-  // (exact golden literals `query_record_tests.rs`: six round-trip Direct
-  // slots, the encode-only Bin slot and the IdBytes bin routing).
+  // Round C4k: adapters selected from its independent seed module.
   FieldRuleDto: 'field-rule-dto',
   QueryRecord: 'query-record',
+  // Round C4l: external enum adapters for replication request and response.
+  ReplRequest: 'root-enum',
+  ReplResponse: 'root-enum',
+  BatchResponse: 'batch-response',
+  SchemaMigrationSubmission: 'schema-migration-submission',
+  SchemaMigrationMetadata: 'schema-migration-metadata',
+  SchemaMigrationFunctionDependencies: 'schema-migration-function-dependencies',
+  SchemaMigrationOp: 'schema-migration-op',
 };
 export const ADAPTER_ORACLE_SEEDS: ReadonlySet<string> = new Set(Object.keys(ADAPTER_MODULE_NAMES));
+export const ADAPTER_ORACLE_SEEDS_C4L: ReadonlySet<string> = new Set([
+  'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp',
+]);
+export const C4L_ROOT_ENUM_ADAPTER_MIRROR: Readonly<Record<string, string>> = {
+  ReplRequest: 'root-enum',
+  ReplResponse: 'root-enum',
+};
+export const C4L_ADAPTER_MODULES: Readonly<Record<string, string>> = {
+  BatchResponse: 'batch-response',
+  SchemaMigrationSubmission: 'schema-migration-submission',
+  SchemaMigrationMetadata: 'schema-migration-metadata',
+  SchemaMigrationFunctionDependencies: 'schema-migration-function-dependencies',
+  SchemaMigrationOp: 'schema-migration-op',
+};
 // Round C4f item 4: the FIRST adapter-membership parent seed (mirror of
 // `ADAPTER_MEMBER_STRUCT_SEEDS` in `../nested-seeds.ts`; the pinning
 // composition and the root-oracle sample are cited there). Round C4hi adds
@@ -112,11 +130,7 @@ export const QUALIFIED_SKIP_VALUES: ReadonlySet<string> = new Set([
   'Pagination::is_none', 'Temporal::is_latest', 'std::ops::Not::not',
 ]);
 
-/** Round C4d INDEPENDENT root-qualified enum-payload seed mirror (must mirror
- * `ROOT_ENUM_PAYLOAD_SEEDS` in `../nested-seeds.ts`): keys are `<root>:<wire>`
- * because the same-named `repl` variant exists on BOTH roots; only the
- * `DbRequest` one joins the `<ROOT>_PAYLOAD_ENUMS` table. */
-export const ROOT_ENUM_PAYLOAD_SEEDS_MIRROR: ReadonlySet<string> = new Set(['DbRequest:repl']);
+export const ROOT_ENUM_PAYLOAD_SEEDS_MIRROR: ReadonlySet<string> = new Set(['DbRequest:repl', 'DbResponse:repl']);
 
 // Round 373 (`InsertOp.on_conflict` wire closure) INDEPENDENT inventory
 // mirror of `C4L_SNAPSHOT_ADDITIONS` in `../../c4k-seeds.ts`: the closed
@@ -128,10 +142,8 @@ export const ROOT_ENUM_PAYLOAD_SEEDS_MIRROR: ReadonlySet<string> = new Set(['DbR
 // terminal and that enum (oracle `converted/roots_side/insert_conflict_tests.rs`
 // pins the REAL-encoder bytes) — so no selection gate widens; the fixed-point
 // `sliceSelection` above already reproduces both committed rows.
-export const C4L_SNAPSHOT_ADDITIONS_MIRROR: ReadonlySet<string> = new Set([
-  'InsertConflict',
-  'ConflictAction',
-]);
+export const C4L_SLICE_ADDITIONS_MIRROR: ReadonlySet<string> = new Set(['ReplResponse', 'ReplRepoInfo', 'CreatePublicationOp', 'ReplScope']);
+
 
 /**
  * Mirror of the generator's `payloadEnumType` inner-type gate (round C4d):
@@ -207,6 +219,10 @@ export function sliceSelection(
     for (const name of Object.keys(input.types)) {
       const entry = input.types[name]!;
       if (slice.has(name)) continue;
+      if (name === 'ReplResponse') {
+        if (extEnumAdmissible(name, entry, slice)) { slice.add(name); changed = true; } // round C4l: the dedicated verdict bypass (mirrors `../generate-nested.ts`)
+        continue;
+      }
       const extCandidate =
         entry.kind === 'enum' && entry.impl === 'derived' && EXT_ENUM_ORACLE_SEEDS.has(name);
       if (entry.verdict !== 'indexed' && !extCandidate) continue;
@@ -424,6 +440,10 @@ const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // `07 81 01 81 00 81 00 09` = `AsOf{at: Version(9)}`, FULL_NAMED
   // `"temporal":{"kind":"as_of","at":{"version":9}}`).
   'Temporal',
+  // Round C4l mirror: the ReplResponse goldens (`repl_response_tests.rs` —
+  // Hello with nonempty publications, Pull and Error) pin the frames;
+  // admitted through the dedicated verdict bypass in `sliceSelection`.
+  'ReplResponse',
 ]);
 
 const C4C1_SLICE_ADDITIONS: ReadonlySet<string> = new Set([
@@ -483,6 +503,12 @@ const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // `QueryResult` rides the C4gh addition `DdlOpState` plus the exact
   // `Option<Vec<u64>>` versions form (query_result_tests.rs 44-279).
   'ReadQuery', 'QueryResult',
+  // Round C4l mirrors: `ReplRepoInfo` rides the exact `Option<[u8; 16]>`
+  // lineage-id member (repl_response_tests.rs Hello goldens); the five
+  // adapter-owned C4l types mirror the `../nested-seeds.ts` additions
+  // (`batch_response_tests.rs`, `schema_migration_*_tests.rs` literals).
+  'ReplRepoInfo',
+  'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp',
 ]);
 // Round C4f item 4 addition-gate mirror (of `C4F_SLICE_ADDITIONS` in
 // `../nested-seeds.ts`): a struct closing over `StatusRepository` OR the
