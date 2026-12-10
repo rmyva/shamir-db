@@ -323,13 +323,13 @@ async fn rv_client_6f13e5aa_expr_marker_in_set_stays_in_values() {
 #[tokio::test]
 async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
     let literal_ref = mpack!({ "$ref": [ "other" ] });
-    let harness = harness(&[("$ref", 2), ("other", 3)]).await;
-    let op = execute_and_capture(harness, literal_ref.clone()).await;
+    let literal_harness = harness(&[("$ref", 2), ("other", 3)]).await;
+    let op = execute_and_capture(literal_harness, literal_ref.clone()).await;
     assert_eq!(op.values, vec![literal_ref.clone()]);
     assert!(op.records_idmsgpack.is_empty());
 
     let row = mpack!({ "normalized": { "$fn": { "name": "strings/lower", "args": [ { "$ref": [ "email" ] } ] } } });
-    let harness = harness(&[
+    let fn_harness = harness(&[
         ("normalized", 1),
         ("$fn", 2),
         ("name", 3),
@@ -338,7 +338,7 @@ async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
         ("email", 6),
     ])
     .await;
-    let op = execute_and_capture(harness, row.clone()).await;
+    let op = execute_and_capture(fn_harness, row.clone()).await;
     assert_eq!(op.values, vec![row]);
     assert!(op.records_idmsgpack.is_empty());
 }
