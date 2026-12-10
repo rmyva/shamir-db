@@ -1,6 +1,0 @@
-[[edge]]
-paths = ["packaging/licenses/**", "crates/client/shamir-client-node/package.json", "crates/client/shamir-client-node/package-lock.json", ".github/workflows/package-artifacts.yml", ".github/workflows/release.yml", "deploy/Dockerfile"]
-crates = []
-propagate = "tests"
-flags = ["node", "ts"]
-reason = "license collector and packaging changes require Node binding and TypeScript checks"

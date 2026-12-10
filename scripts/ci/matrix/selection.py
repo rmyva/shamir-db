@@ -17,8 +17,7 @@ WORKSPACE = "--workspace"
 TS_DIR = "crates/client/shamir-client-ts"
 DEPENDENCY_INPUTS = {"Cargo.toml", "Cargo.lock", "deny.toml", "package.json", "package-lock.json"}
 DEPENDENCY_SCRIPTS = {"scripts/ci/gates/npm_licenses_check.py", "scripts/ci/gates/native_code_check.py",
-                     "scripts/ci/gates/dependency_admission_check.py"}
-LICENSE_INPUTS = {"deploy/Dockerfile", "deploy/README.md", ".github/workflows/package-artifacts.yml", ".github/workflows/release.yml"}
+                      "scripts/ci/gates/dependency_admission_check.py"}
 WASM_GUESTS = {"shamir-sdk", "shamir-query-builder", "shamir-query-types", "shamir-types"}
 
 
@@ -358,7 +357,7 @@ def nextest_overrides(before: str, after: str) -> tuple[bool, set[str]]:
 def _explicit_classification(path: str) -> str | None:
     """Return table row's classification; None means fail-safe all."""
     path = norm(path)
-    if path in {"Cargo.lock", "Cargo.toml", "deny.toml", "clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml", ".github/workflows/package-artifacts.yml", ".github/workflows/release.yml"}:
+    if path in {"Cargo.lock", "Cargo.toml", "deny.toml", "clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml"}:
         return "special"
     if path.startswith("rust-toolchain") or path.startswith(".cargo/") or path == "scripts/test.sh":
         return "all"
@@ -438,11 +437,6 @@ def select_matrix(changed: list[str], metadata: dict, root: str, content_provide
         matching = [edge for edge in edges if edge_matches(edge, path)]
         if (PurePosixPath(path).name in DEPENDENCY_INPUTS or path in DEPENDENCY_SCRIPTS):
             flags["deny"] = True
-        if any(path == prefix or path.startswith(prefix.rstrip("/") + "/") for prefix in LICENSE_INPUTS):
-            flags["node"] = True
-            flags["ts"] = True
-            if path == "deploy/Dockerfile":
-                continue
         for edge in matching:
             for flag in edge.get("flags", ()):
                 if flag not in flags:
@@ -496,10 +490,11 @@ def select_matrix(changed: list[str], metadata: dict, root: str, content_provide
             for name in sorted(members):
                 add(name, "check", "clippy.toml affects lint checks")
             continue
-        if path in {".github/workflows/package-artifacts.yml", ".github/workflows/release.yml"}:
+        if (path == ".github/workflows/ci.yml" or path.startswith(".github/actions/")
+                or (path.startswith("scripts/ci/") and not path.startswith("scripts/ci/tests/"))):
             flags["pipeline"] = True
             for name in edge_config.get("canary", ()):
-                add(name, "all_tests", "packaging workflow changed")
+                add(name, "all_tests", "CI pipeline canary")
             continue
         if pkg and path.endswith(".md"):
             if _markdown_is_production(pkg, path, root, content_provider, source_paths):

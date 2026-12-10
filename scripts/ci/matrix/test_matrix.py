@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "../../.."))
 OLD_PATH = os.path.join(HERE, "affected_crates.py")
 EDGE_PATH = os.path.join(HERE, "edges.toml")
-LICENSE_EDGE_PATH = os.path.join(HERE, "license_edges.toml")
+
 
 def _git(args: list[str], root: str = ROOT, binary: bool = False):
     proc = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
@@ -512,7 +512,7 @@ def build_parser():
     parser.add_argument("--after")
     parser.add_argument("--metadata")
     parser.add_argument("--changed")
-    parser.add_argument("--license-edge-config", default=LICENSE_EDGE_PATH)
+    parser.add_argument("--edge-config")
     parser.add_argument("--format", choices=("json", "github-output", "explain"), default="json")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--backtest")
@@ -538,9 +538,6 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.edge_config or EDGE_PATH, encoding="utf-8") as stream:
             edge_text = stream.read()
         edges = load_edges(edge_text)
-        with open(args.license_edge_config, encoding="utf-8") as stream:
-            extra_edges = load_edges(stream.read())
-        edges["edge"].extend(extra_edges.get("edge", ()))
         if args.check:
             problems = run_checks(ROOT, metadata, edge_text)
             if problems:

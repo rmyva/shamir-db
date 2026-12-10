@@ -16,7 +16,6 @@ on:
       - 'LICENSE-APACHE'
       - 'crates/client/shamir-client-node/**'
       - 'crates/client/shamir-client-ts/**'
-      - 'scripts/ci/matrix/license_edges.toml'
       - 'scripts/ci/matrix/selection.py'
       - 'scripts/ci/matrix/test_matrix.py'
       - '.github/workflows/ci.yml'
