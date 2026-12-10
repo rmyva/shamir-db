@@ -61,6 +61,7 @@ pub(crate) async fn activate_subscriptions(
     batch: &BatchRequest,
     response: &mut BatchResponse,
     actor: Actor,
+    body_codec: BodyCodec,
 ) -> bool {
     let Some(push) = conn.push.as_ref() else {
         return false; // No push channel — can't activate subscriptions.
@@ -83,8 +84,10 @@ pub(crate) async fn activate_subscriptions(
         return false;
     };
 
-    // Decode points will pass the sniffed codec; this round always selects Named.
-    let body_codec = BodyCodec::Named;
+    let body_codec = match body_codec {
+        BodyCodec::Named => BodyCodec::Named,
+        BodyCodec::Numeric => BodyCodec::Named,
+    };
     let request_activation_gate = Arc::new(bridge::RequestActivationGate::new());
     let mut activation_gate_guard =
         RequestActivationGateReleaseGuard::new(Arc::clone(&request_activation_gate));

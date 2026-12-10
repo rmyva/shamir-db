@@ -678,7 +678,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                             value: &value_qv,
                                             commit_version: 0,
                                         };
-                                        let data = match encode_reply(&obj, BodyCodec::Named) {
+                                        let data = match encode_reply(&obj, codec) {
                                             Ok(data) => data,
                                             Err(error) => {
                                                 tracing::warn!(
