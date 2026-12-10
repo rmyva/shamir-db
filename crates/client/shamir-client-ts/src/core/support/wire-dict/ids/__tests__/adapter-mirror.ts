@@ -130,6 +130,10 @@ export const QUALIFIED_SKIP_VALUES: ReadonlySet<string> = new Set([
   'Pagination::is_none', 'Temporal::is_latest', 'std::ops::Not::not',
 ]);
 
+/** Round C4d/C4l INDEPENDENT root-qualified enum-payload seed mirror (must mirror
+ * `ROOT_ENUM_PAYLOAD_SEEDS` in `../nested-seeds.ts`): keys are `<root>:<wire>`
+ * because the same-named `repl` variant exists on BOTH roots; round C4l admits
+ * both the `DbRequest` and the `DbResponse` one into the `<ROOT>_PAYLOAD_ENUMS` tables. */
 export const ROOT_ENUM_PAYLOAD_SEEDS_MIRROR: ReadonlySet<string> = new Set(['DbRequest:repl', 'DbResponse:repl']);
 
 // Round 373 (`InsertOp.on_conflict` wire closure) INDEPENDENT inventory
@@ -142,6 +146,13 @@ export const ROOT_ENUM_PAYLOAD_SEEDS_MIRROR: ReadonlySet<string> = new Set(['DbR
 // terminal and that enum (oracle `converted/roots_side/insert_conflict_tests.rs`
 // pins the REAL-encoder bytes) — so no selection gate widens; the fixed-point
 // `sliceSelection` above already reproduces both committed rows.
+export const C4L_SNAPSHOT_ADDITIONS_MIRROR: ReadonlySet<string> = new Set([
+  'InsertConflict',
+  'ConflictAction',
+]);
+
+// Round C4l: the nested slice additions of the replication roots and the
+// publication DDL (mirror of `C4L_SLICE_ADDITIONS` in `../../c4l-seeds.ts`).
 export const C4L_SLICE_ADDITIONS_MIRROR: ReadonlySet<string> = new Set(['ReplResponse', 'ReplRepoInfo', 'CreatePublicationOp', 'ReplScope']);
 
 

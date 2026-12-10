@@ -87,7 +87,7 @@ import {
   VEC_FIELD_PATH_MEMBER_SEEDS,
 } from './nested-seeds.js';
 import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../c4k-seeds.js';
-import { C4L_SLICE_ADDITIONS, C4L_ADAPTER_MODULE_NAMES, C4L_ADAPTER_ORACLE_SEEDS, C4L_ROOT_ENUM_ADAPTER_NAMES } from './c4l-seeds.js';
+import { C4L_SLICE_ADDITIONS, C4L_ADAPTER_MODULE_NAMES, C4L_ADAPTER_ORACLE_SEEDS, C4L_ROOT_ENUM_ADAPTER_NAMES } from '../c4l-seeds.js';
 import { C4J2_SLICE_ADDITIONS, PINNED_DESERIALIZE_WITH, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './pinned-member-facts.js';
 export { ROOT_ADAPTER_PAYLOAD_SEEDS }; // round C4j2: the closure-gate additions set lives in ./pinned-member-facts.js (C4J2_SLICE_ADDITIONS)
 export { ROOT_ENUM_PAYLOAD_SEEDS };

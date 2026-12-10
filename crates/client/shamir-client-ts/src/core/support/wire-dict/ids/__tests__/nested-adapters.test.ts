@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { generateNestedTables, memberTag } from '../generate-nested.js';
 import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../../c4k-seeds.js';
-import { C4L_SLICE_ADDITIONS } from '../c4l-seeds.js';
+import { C4L_SLICE_ADDITIONS } from '../../c4l-seeds.js';
 import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
 import {
   ADAPTER_ORACLE_SEEDS,
