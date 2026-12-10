@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use shamir_types::mpack;
 
@@ -19,7 +19,7 @@ fn ref_function() -> FilterValue {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename = "_ExtStruct")]
 struct ExtensionValue((i8, ByteBuf));
 

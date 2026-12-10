@@ -1,5 +1,3 @@
-use std::io::Cursor;
-
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -40,6 +38,11 @@ impl Serialize for OperandValue<'_> {
         match self.0 {
             Value::Map(map) => {
                 if let Some(operand) = executable_map(map).map_err(serde::ser::Error::custom)? {
+                    if !extension_tag_is_unique() {
+                        return Err(serde::ser::Error::custom(OperandCodecError::Encode(
+                            "operand extension tag collision".to_owned(),
+                        )));
+                    }
                     let payload = wire_encode(&operand).map_err(serde::ser::Error::custom)?;
                     return MessagePackExt((OPERAND_EXTENSION_TAG, ByteBuf::from(payload)))
                         .serialize(serializer);
@@ -84,7 +87,11 @@ fn executable_map(map: &TMap<String, QueryValue>) -> Result<Option<FilterValue>,
     if !map.keys().any(|key| RESERVED_KEYS.contains(&key.as_str())) {
         return Ok(None);
     }
-    if map.contains_key("$ref") && !map.keys().any(|key| EXECUTABLE_KEYS.contains(key)) {
+    if map.contains_key("$ref")
+        && !map
+            .keys()
+            .any(|key| EXECUTABLE_KEYS.contains(&key.as_str()))
+    {
         return Ok(None);
     }
     if map
@@ -170,6 +177,12 @@ fn decode_value(value: rmpv::Value) -> Result<QueryValue, String> {
             Ok(Value::Map(output))
         }
         rmpv::Value::Ext(tag, payload) => {
+            if !extension_tag_is_unique() {
+                return Err(OperandCodecError::Decode(
+                    "operand extension tag collision".to_owned(),
+                )
+                .to_string());
+            }
             if tag != OPERAND_EXTENSION_TAG {
                 return Err(OperandCodecError::WrongTag(tag).to_string());
             }
@@ -220,8 +233,11 @@ pub(super) fn deserialize_values<'de, D: serde::Deserializer<'de>>(
         .map(|values| values.into_iter().map(|value| value.0).collect())
 }
 
+/// Whole-extension encode/decode used by the oracles only.
+#[cfg(test)]
 pub(super) struct OperandCodec;
 
+#[cfg(test)]
 impl OperandCodec {
     pub(super) fn encode(operand: &FilterValue) -> Result<Vec<u8>, OperandCodecError> {
         if !extension_tag_is_unique() {
@@ -247,7 +263,7 @@ impl OperandCodec {
                 "operand extension tag collision".to_owned(),
             ));
         }
-        let mut deserializer = rmp_serde::Deserializer::new(Cursor::new(bytes));
+        let mut deserializer = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
         let MessagePackExt((tag, payload)) = MessagePackExt::deserialize(&mut deserializer)
             .map_err(|error| OperandCodecError::Decode(error.to_string()))?;
         if deserializer.position() != bytes.len() as u64 {
@@ -273,6 +289,3 @@ fn extension_tag_is_unique() -> bool {
         .enumerate()
         .any(|(index, tag)| REGISTERED_EXTENSION_TAGS[..index].contains(tag))
 }
-
-#[cfg(test)]
-mod tests;
