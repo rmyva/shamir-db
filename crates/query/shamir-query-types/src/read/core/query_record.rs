@@ -144,9 +144,7 @@ impl<'de> Visitor<'de> for QueryRecordVisitor {
         };
         match key {
             QueryRecordMapKey::Field(first_key) => direct_record_map(first_key, map),
-            QueryRecordMapKey::ReplyType(id)
-                if self.wire_mode && matches!(id, 3 | 4 | 5 | 6 | 7) =>
-            {
+            QueryRecordMapKey::ReplyType(id) if self.wire_mode && matches!(id, 3..=7) => {
                 typed_reply_record(id, map)
             }
             QueryRecordMapKey::ReplyType(_) => Err(de::Error::custom(

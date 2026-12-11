@@ -572,9 +572,7 @@ fn qv_has_operand_marker(v: &QueryValue) -> bool {
 
 fn contains_ref_marker(value: &QueryValue) -> bool {
     match value {
-        Value::Map(map) => {
-            map.contains_key("$ref") || map.values().any(contains_ref_marker)
-        }
+        Value::Map(map) => map.contains_key("$ref") || map.values().any(contains_ref_marker),
         Value::List(items) => items.iter().any(contains_ref_marker),
         Value::Set(items) => items.iter().any(contains_ref_marker),
         _ => false,

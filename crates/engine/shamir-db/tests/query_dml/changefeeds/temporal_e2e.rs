@@ -33,8 +33,8 @@ use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{insert, update};
 use shamir_query_builder::Query;
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 use shamir_query_types::admin::{PurgeScope, Retention};
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 use shamir_types::types::value::QueryValue;
 
 // ---------------------------------------------------------------------------

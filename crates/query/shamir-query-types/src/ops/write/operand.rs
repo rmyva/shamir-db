@@ -27,9 +27,7 @@ impl Serialize for OperandValue<'_> {
             Value::Map(map) => {
                 if let Some(operand) = executable_map(map).map_err(serde::ser::Error::custom)? {
                     if !extension_tag_is_unique() {
-                        return Err(serde::ser::Error::custom(
-                            "operand extension tag collision",
-                        ));
+                        return Err(serde::ser::Error::custom("operand extension tag collision"));
                     }
                     let payload = wire_encode(&operand).map_err(serde::ser::Error::custom)?;
                     return MessagePackExt((OPERAND_EXTENSION_TAG, ByteBuf::from(payload)))
