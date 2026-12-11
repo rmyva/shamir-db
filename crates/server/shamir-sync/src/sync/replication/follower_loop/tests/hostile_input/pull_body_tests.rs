@@ -560,8 +560,9 @@ async fn event_version_above_the_reported_head_is_rejected_before_apply() {
     assert_eq!(follower_bookmark(&empty_follower).await, 0);
 }
 
-/// Nesting far beyond any sane bound, built by repeating the producer's
-/// real fixarray header byte: the loop's own decode call must refuse it.
+/// Nesting far beyond any sane bound, built by repeating the fixarray(1)
+/// header byte after checking the producer body is an array: the loop's own
+/// decode call must refuse it.
 /// Runs on a 32 MiB worker thread because a recursive decode needs stack
 /// headroom; the watchdog CANNOT preempt it if it never returns.
 #[tokio::test(start_paused = true)]
@@ -571,10 +572,13 @@ async fn deeply_nested_pull_body_is_refused() {
     write_one_row(&leader, "k1").await;
     let seed_bytes = producer_pull_body(&leader).await;
     assert_eq!(
-        seed_bytes[0], 0x91,
+        seed_bytes[0] & 0xf0,
+        0x90,
         "producer body must start with a fixarray header"
     );
-    let mut deeply_nested = vec![seed_bytes[0]; NESTING_DEPTH];
+    // fixarray(1): every level holds exactly the next level, so the input is
+    // structurally valid down to the leaf and only the depth bound can refuse it.
+    let mut deeply_nested = vec![0x91_u8; NESTING_DEPTH];
     deeply_nested.push(0xc0);
     let worker_input = deeply_nested.clone();
     let refused = run_in_big_stack_thread("deeply_nested", &deeply_nested, move || {
