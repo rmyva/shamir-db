@@ -163,6 +163,9 @@ async fn run_inner(
         )));
     }
     let mut unsent_bytes = 0usize;
+    // Repositories whose buffer went from empty to non-empty since the last
+    // budget flush (may hold stale entries already emptied by a chunk send).
+    let mut nonempty: Vec<String> = Vec::new();
     let mut peak_unsent_bytes = 0u64;
     let mut failure: Option<LogicalImportError> = None;
     let mut queue_closed: Option<String> = None;
@@ -193,36 +196,36 @@ async fn run_inner(
             pending_bytes: 0,
         });
         let item_bytes = record_item_bytes(&item);
+        if slot.pending.is_empty() {
+            nonempty.push(repo.clone());
+        }
         slot.pending.push(item);
         slot.pending_bytes = slot.pending_bytes.saturating_add(item_bytes);
         unsent_bytes = unsent_bytes.saturating_add(item_bytes);
         peak_unsent_bytes = peak_unsent_bytes.max(u64::try_from(unsent_bytes).unwrap_or(u64::MAX));
-        let threshold_pending =
-            slot.pending.len() >= CHUNK_RECORDS || slot.pending_bytes >= CHUNK_BYTES;
-        let mut should_send_repo = threshold_pending;
-        while unsent_bytes > MAX_UNSENT_BYTES || should_send_repo {
-            let target = if unsent_bytes > MAX_UNSENT_BYTES {
-                channels
-                    .iter()
-                    .filter(|(_, slot)| !slot.pending.is_empty())
-                    .max_by_key(|(_, slot)| slot.pending_bytes)
-                    .map(|(name, _)| name.clone())
-            } else if should_send_repo {
-                should_send_repo = false;
-                Some(repo.clone())
-            } else {
-                None
-            };
-            let Some(target) = target else {
-                break;
-            };
-            let slot = channels
-                .get_mut(&target)
-                .expect("selected pending repository remains present");
-            if let Err(message) = send_pending(&target, slot, &worker_txs, &mut unsent_bytes).await
-            {
+        if slot.pending.len() >= CHUNK_RECORDS || slot.pending_bytes >= CHUNK_BYTES {
+            if let Err(message) = send_pending(&repo, slot, &worker_txs, &mut unsent_bytes).await {
                 queue_closed.get_or_insert(message);
-                break;
+            }
+        }
+        // Over the shared budget: flush every non-empty buffer once. Each
+        // listed repository became non-empty by receiving a record, so the
+        // flush work is amortized O(1) per record — never a rescan of all
+        // repositories seen so far.
+        if queue_closed.is_none() && unsent_bytes > MAX_UNSENT_BYTES {
+            for target in std::mem::take(&mut nonempty) {
+                let Some(slot) = channels.get_mut(&target) else {
+                    continue;
+                };
+                if slot.pending.is_empty() {
+                    continue;
+                }
+                if let Err(message) =
+                    send_pending(&target, slot, &worker_txs, &mut unsent_bytes).await
+                {
+                    queue_closed.get_or_insert(message);
+                    break;
+                }
             }
         }
         if queue_closed.is_some() {
