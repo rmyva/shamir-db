@@ -24,7 +24,7 @@ import {
   DB_REQUEST_IDS, DB_REQUEST_PAYLOAD_ENUMS,
   DB_REQUEST_PAYLOAD_FIELDS,
   DB_RESPONSE_COUNT,
-  DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_FIELDS,
+  DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_FIELDS,
 } from '../generated/ids.gen.js';
 import { SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
 
@@ -583,7 +583,7 @@ describe('wire dictionary id tables drift', () => {
     it(`the ${root} payload table covers exactly the C3 slice selection, in declaration order`, () => {
       expect(Object.keys(payload)).toEqual(selectedPayloadVariants(root));
       // The enum table is checked against the INDEPENDENT root-qualified selector; the seeded variant stays OUT of the member map.
-      const enums = root === 'DbRequest' ? DB_REQUEST_PAYLOAD_ENUMS : {};
+      const enums = root === 'DbRequest' ? DB_REQUEST_PAYLOAD_ENUMS : DB_RESPONSE_PAYLOAD_ENUMS;
       expect(Object.keys(enums)).toEqual(enumVariants);
       const memberVariants = selectedPayloadVariants(root);
       for (const wire of enumVariants) expect(memberVariants).not.toContain(wire);
@@ -593,7 +593,7 @@ describe('wire dictionary id tables drift', () => {
       for (const [wire, rows] of Object.entries(payload)) {
         const variant = variants.find((candidate) => candidate.wire === wire)!;
         expect(variant).toBeDefined();
-        // A newtype-over-slice-struct variant emits the INNER struct's member table; round C4d: the seeded NEWTYPE-over-slice-ENUM variant (`DbRequest:repl`) moved to `DB_REQUEST_PAYLOAD_ENUMS`, so no synthetic member row exists here.
+        // A newtype-over-slice-struct variant emits the INNER struct's member table; the root-qualified repl variants use payload-enum tables, so neither gets a synthetic member row here.
         const innerType = variant.shape === 'newtype' ? shortName(variant.fields![0]!.type) : undefined;
         const innerEntry = innerType === undefined ? undefined : snapshot.types[innerType];
         const fields =
@@ -690,8 +690,7 @@ describe('nested slice tables drift', () => {
           fact.value === undefined ? [fact.name] : [fact.name, fact.value],
         );
         expect(payloadRow.serde, `${name}[${index}].serde`).toEqual(expectedSerde);
-        // Round C4c-1/C4d: a fixed `[String; N]`/`[u8; N]` member pins `len`.
-        const fixedLen = /^\[(?:String|u8); (\d+)\]$/.exec(field.type);
+        const fixedLen = /^\[(?:String|u8); (\d+)\]$/.exec(/^Option<(.+)>$/.exec(field.type)?.[1] ?? field.type); // Option preserves the fixed-array length constraint.
         expect(payloadRow.len, `${name}[${index}].len`).toBe(
           fixedLen === null ? undefined : Number(fixedLen[1]),
         );
@@ -716,7 +715,6 @@ describe('nested slice tables drift', () => {
     let structs = 0;
     for (const name of SLICE) {
       const entry = snapshot.types[name]!;
-      // Round C4k: `FieldRuleDto` mirror checks moved to `./c4k-mirror.test.ts` (1000-line budget).
       if (name === 'ReplResponse') {
         expect(entry.kind, name).toBe('enum'); expect(entry.impl, name).toBe('derived'); enums += 1; continue; // round C4l: the ReplResponse goldens (repl_response_tests.rs) pin the frames
       }
@@ -728,6 +726,12 @@ describe('nested slice tables drift', () => {
         expect(entry.verdict, name).toBe('named');
         expect(entry.impl, name).toBe('hand_written');
         newtypes += 1;
+        continue;
+      }
+      if (entry.kind === 'enum' && (entry.variants ?? []).length > 0 && (entry.variants ?? []).every((variant) => variant.shape === 'unit')) {
+        expect(entry.verdict, name).toBe('indexed'); expect(entry.impl, name).toBe('derived');
+        expect(Object.hasOwn(SLICE_ENUMS, name), name).toBe(true);
+        enums += 1;
         continue;
       }
       if (
@@ -899,8 +903,7 @@ describe('externally tagged enum tables drift (round C4a)', () => {
             fact.value === undefined ? [fact.name] : [fact.name, fact.value],
           );
           expect(payloadRow.serde).toEqual(expectedSerde);
-          // Round C4c-1: a `[String; N]` member pins the fixed length `len`; a NEWTYPE-variant row carries exactly the one member with `newtype: true` (checked below).
-          const fixedLen = /^\[String; (\d+)\]$/.exec(field.type);
+          const fixedLen = /^\[(?:String|u8); (\d+)\]$/.exec(/^Option<(.+)>$/.exec(field.type)?.[1] ?? field.type); // Option preserves the fixed-array length constraint.
           expect(payloadRow.len).toBe(fixedLen === null ? undefined : Number(fixedLen[1]));
         });
       });

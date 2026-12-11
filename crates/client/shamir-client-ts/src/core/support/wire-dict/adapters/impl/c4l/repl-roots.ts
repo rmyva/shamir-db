@@ -15,7 +15,6 @@ import type { StrictReader } from '../../../primitives/reader.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { RootStructField } from '../../../root/common.js';
 import type { WireDictAdapter } from '../../adapter.js';
-import { sliceCodec } from '../../slice-codec.js';
 import { createRootEnumAdapter, type RootEnumAdapterSpec } from './root-enum.js';
 
 function field(
@@ -115,8 +114,8 @@ const REPL_RESPONSE_SPEC: RootEnumAdapterSpec = {
   ],
 };
 
-const REPL_REQUEST = createRootEnumAdapter(REPL_REQUEST_SPEC, sliceCodec());
-const REPL_RESPONSE = createRootEnumAdapter(REPL_RESPONSE_SPEC, sliceCodec());
+const REPL_REQUEST = createRootEnumAdapter(REPL_REQUEST_SPEC);
+const REPL_RESPONSE = createRootEnumAdapter(REPL_RESPONSE_SPEC);
 
 export const REPL_REQUEST_ADAPTER: WireDictAdapter = {
   typeName: REPL_REQUEST.typeName,

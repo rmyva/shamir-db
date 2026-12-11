@@ -142,7 +142,8 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     for (const name of Object.keys(snapshot.types)) {
       if (!SLICE.has(name)) continue;
       const entry = snapshot.types[name]!;
-      if (ADAPTER_ORACLE_SEEDS.has(name)) {
+      // Root-enum adapters also have generated enum slice tables.
+      if (ADAPTER_ORACLE_SEEDS.has(name) && C4L_ROOT_ENUM_ADAPTER_MIRROR[name] === undefined) {
         fail(`${name} must never be selected into the slice tables`);
       }
       if (entry.kind === 'enum') {
