@@ -6,16 +6,3 @@
 # fixes; `companion_of = "name@version"` marks a lockstep companion that the
 # primary requires. Each entry expires on the version's 3-day maturity date;
 # at maturity delete it in a reconciliation PR.
-
-[[exception]]
-package = "serde_json"
-version = "1.0.157"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
-published = "2026-12-07T03:08:15Z"
-expires = "2026-12-10"
-kind = "security"
-advisories = ["RUSTSEC-2026-0649", "RUSTSEC-2026-0650"]
-reason = "Security patch release fixing RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (serde_json below 1.0.157); owner instruction 2026-12-08 to raise it; admitted under DEC-3 Q4."
-approved_by = "PHPCraftdream"
-approved_on = "2026-12-08"
