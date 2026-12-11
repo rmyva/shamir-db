@@ -244,21 +244,24 @@ async fn closed_worker_queue_preserves_record_too_large_cause() {
     let artifact = write_records(
         root.path(),
         &repositories,
-        12 * 256,
-        1,
-        Some(LogicalValue::Bin(vec![0; 16 * 1024 * 1024])),
+        96,
+        0,
+        // Each record alone exceeds the 128 KiB transaction cap below, so the
+        // first chunk fails with RecordTooLarge while ~12 more chunks (more than
+        // the worker queue holds) are still being produced for the same worker.
+        Some(LogicalValue::Bin(vec![0; 512 * 1024])),
     );
     let error = run_inner_for_test(
         &home,
         "app",
         &artifact,
         &CancellationToken::new(),
-        32 * 1024 * 1024,
-        Some("main".into()),
+        128 * 1024,
+        None,
     )
     .await
     .err()
-    .expect("the injected worker failure must surface");
+    .expect("the worker's RecordTooLarge failure must surface");
     assert!(
         matches!(error, LogicalImportError::RecordTooLarge { .. }),
         "worker's typed failure must win over queue state, got {error:?}"
