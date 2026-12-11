@@ -10,8 +10,8 @@
 //! store/WAL/system catalogue with the ordinary file API (Windows: no
 //! renames under open handles), and writes a v2 online manifest (manifest
 //! last). No lock artifacts are synthesized in the happy-path copy — the
-//! restore/boot must recreate them; only the unresolved-token variant's
-//! inspected copy gets a system lock, released before hashing.
+//! restore/boot must recreate them; offline catalogue edits use a separate
+//! inspection copy so its Fjall lock artifact never enters the hashed tree.
 //!
 //! Negative variants mutate the finished snapshot and re-hash the
 //! manifest from the ordinary files on disk so `verify_manifest` still
@@ -106,6 +106,9 @@ pub struct Fixture {
 /// A finished online snapshot with its sealed read oracle.
 pub struct Snapshot {
     pub dir: PathBuf,
+    /// Isolated copy used for offline system-store edits; its live Fjall lock
+    /// never enters the snapshot tree being hashed.
+    inspection_dir: TempDir,
     /// The sorted probe rows of the SEALED source state (read at `V*`,
     /// before the post-seal write) — the restore's expected boot content.
     pub sealed_rows: Vec<String>,
@@ -222,7 +225,7 @@ impl Fixture {
 
         // Stage the store BEFORE the writer can commit again: the staged
         // copy is behind the seal point and truly needs WAL replay.
-        copy_tree(&captured_store, &repos_dir.join(REPO));
+        copy_fjall_store_tree(&captured_store, &repos_dir.join(REPO));
 
         // Deterministic writer commits between the store copy and the WAL
         // copy, bridged through the fixture runtime from this thread; the
@@ -295,7 +298,7 @@ impl Fixture {
                 }));
             // The copy may carry files + catalogue for the late repo; it is
             // still NOT in the captured set (captured at step A).
-            copy_tree(
+            copy_fjall_store_tree(
                 &self.workspace.join(format!("repos/{LATE_REPO}")),
                 &late_staged,
             );
@@ -306,7 +309,7 @@ impl Fixture {
         // every catalogue row committed before now, including the late
         // repo when registered.
         let system_version = port.capture_system_store().expect("system store capture");
-        copy_tree(
+        copy_fjall_store_tree(
             &self.workspace.join(SYSTEM_DIR),
             &snapshot_dir.join(SYSTEM_DIR),
         );
@@ -342,6 +345,7 @@ impl Fixture {
         );
         Snapshot {
             dir: snapshot_dir,
+            inspection_dir: tempfile::tempdir().expect("snapshot inspection dir"),
             sealed_rows,
         }
     }
@@ -456,7 +460,7 @@ impl Snapshot {
     pub fn stage_above_v_star_store(&self, fixture: &Fixture) {
         let staged = self.dir.join("repos").join(REPO);
         fs::remove_dir_all(&staged).expect("remove staged store");
-        copy_tree(&fixture.workspace.join(format!("repos/{REPO}")), &staged);
+        copy_fjall_store_tree(&fixture.workspace.join(format!("repos/{REPO}")), &staged);
         self.rewrite_manifest();
     }
 
@@ -469,32 +473,32 @@ impl Snapshot {
         self.rewrite_manifest();
     }
 
-    /// Open the snapshot's system catalogue offline (inspected copy; the
-    /// live engine is untouched). This variant may synthesize ONLY the
-    /// system `lock` for the inspected copy; the handle must be dropped
-    /// (fjall lock released) BEFORE the manifest is re-hashed — use
-    /// [`Snapshot::release_snapshot_system_lock_and_rehash`].
+    /// Open an isolated copy of the snapshot's system catalogue for offline
+    /// edits. The live Fjall lock is confined to `inspection_dir`; only the
+    /// quiescent store contents are copied back before hashing.
     fn open_snapshot_system_store(&self, fixture: &Fixture) -> SystemStore {
-        let system_dir = self.dir.join(SYSTEM_DIR);
-        let store_dir = system_dir.clone();
+        let system_dir = self.inspection_dir.path().join(SYSTEM_DIR);
+        if system_dir.exists() {
+            fs::remove_dir_all(&system_dir).expect("reset inspection copy");
+        }
+        copy_fjall_store_tree(&self.dir.join(SYSTEM_DIR), &system_dir);
         fs::File::create_new(system_dir.join("lock")).expect("inspected copy system lock");
         fixture
             .runtime
             .block_on(bounded("open snapshot system store", async {
-                SystemStore::init(SystemStoreConfig::Fjall(store_dir)).await
+                SystemStore::init(SystemStoreConfig::Fjall(system_dir.clone())).await
             }))
             .expect("open snapshot system store")
     }
 
-    /// Drop the system handle, wait for the OS fjall lock on the inspected
-    /// copy to be actually released (bounded probe loop), then re-hash the
-    /// manifest from the ordinary files on disk.
+    /// Drop the system handle, wait for the inspected copy to become
+    /// reopenable, then copy its contents back without the live lock file
+    /// and re-hash the manifest from the ordinary files on disk.
     fn release_snapshot_system_lock_and_rehash(&self, fixture: &Fixture) {
-        let system_dir = self.dir.join(SYSTEM_DIR);
-        // The fjall handle release is asynchronous relative to the OS lock;
-        // probe the lock from the fixture runtime in a bounded loop until
-        // the directory can actually be reopened, then re-hash whatever
-        // was written.
+        let system_dir = self.inspection_dir.path().join(SYSTEM_DIR);
+        // The Fjall handle release is asynchronous relative to the OS lock;
+        // probe the isolated copy in a bounded loop before transferring its
+        // quiescent contents to the hashed snapshot.
         let deadline = Instant::now() + BOUND;
         loop {
             let probe_dir = system_dir.clone();
@@ -505,6 +509,10 @@ impl Snapshot {
                 })) {
                 Ok(probe) => {
                     drop(probe);
+                    let snapshot_system_dir = self.dir.join(SYSTEM_DIR);
+                    fs::remove_dir_all(&snapshot_system_dir)
+                        .expect("replace snapshot system store");
+                    copy_fjall_store_tree(&system_dir, &snapshot_system_dir);
                     break;
                 }
                 Err(error) => {
@@ -676,20 +684,30 @@ fn build_wal_section(snapshot_dir: &Path) -> WalSection {
     }
 }
 
-/// Ordinary file-API recursive copy (Windows: never rename under open
-/// handles). Skips live fjall `lock` files and does NOT synthesize one —
-/// the restore and the restored boot must recreate locks themselves.
+/// Ordinary file-API recursive copy; it preserves every file, including
+/// files named `lock` in non-store trees such as WAL directories.
 fn copy_tree(source: &Path, target: &Path) {
+    copy_tree_inner(source, target, false);
+}
+
+/// Copy a Fjall store tree without its root-level runtime `lock` marker.
+/// Only Fjall store roots use this rule; nested and non-store files remain
+/// part of snapshot content and are hashed and validated normally.
+fn copy_fjall_store_tree(source: &Path, target: &Path) {
+    copy_tree_inner(source, target, true);
+}
+
+fn copy_tree_inner(source: &Path, target: &Path, exclude_root_lock: bool) {
     fs::create_dir_all(target).expect("create target dir");
-    for entry in fs::read_dir(source).expect("read source dir") {
-        let entry = entry.expect("source entry");
+    for entry in fs::read_dir(source).expect("source entry") {
+        let entry = entry.expect("dir entry");
         let name = entry.file_name();
-        if name == "lock" {
+        if exclude_root_lock && name == "lock" {
             continue;
         }
         let destination = target.join(&name);
         if entry.file_type().expect("entry type").is_dir() {
-            copy_tree(&entry.path(), &destination);
+            copy_tree_inner(&entry.path(), &destination, false);
         } else {
             fs::copy(entry.path(), destination).expect("copy file");
         }

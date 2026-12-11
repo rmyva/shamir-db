@@ -49,6 +49,7 @@ use shamir_db::engine::db_instance::replay_to::{ReplayScopeError, ReplayToError}
 use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::Query;
+use shamir_test_diag::FlakeGuard;
 
 use super::fixture::{on_big_stack, Fixture};
 use crate::sync::durability::backup::online::manifest;
@@ -417,11 +418,19 @@ fn captured_repo_without_catalogue_row_is_tolerated_inert_orphan() {
 #[test]
 fn captured_orphan_wal_is_replayed_strictly_on_tampered_point() {
     on_big_stack(|| {
+        let guard = FlakeGuard::new("captured_orphan_wal_is_replayed_strictly_on_tampered_point");
         let fixture = Fixture::new();
+        guard.mark("fixture-created");
+        guard.note("hash scope", "online snapshot tree");
+        guard.note("lock scope", "isolated inspection SystemStore copy");
         let snapshot = fixture.capture_snapshot(false);
+        guard.mark("snapshot-captured-and-hashed");
         snapshot.drop_captured_repo_row(&fixture);
+        guard.mark("snapshot-system-store-edited-and-rehashed");
         let _recorded_point = snapshot.decrement_captured_point();
+        guard.mark("manifest-point-decremented");
         snapshot.assert_verifies();
+        guard.mark("tampered-snapshot-verifies");
 
         match run_restore(&fixture) {
             Ok(report) => {
@@ -436,7 +445,9 @@ fn captured_orphan_wal_is_replayed_strictly_on_tampered_point() {
             }
             Err(other) => panic!("expected RestoreError::Replay, got: {other}"),
         }
+        guard.mark("restore-refused-at-expected-wal-point");
         assert_clean_refusal(&fixture);
+        guard.mark("refusal-cleanup-verified");
 
         drop(fixture);
     })
