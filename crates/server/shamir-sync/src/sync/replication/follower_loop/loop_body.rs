@@ -620,6 +620,15 @@ pub(super) async fn run_follower_loop_internal(
             }
         };
 
+        for event in &events {
+            if event.event.commit_version > current_version {
+                return Err(ReplError::EventAboveHead {
+                    event_version: event.event.commit_version,
+                    current_version,
+                });
+            }
+        }
+
         if events.is_empty() {
             if max_iterations.is_some_and(|cap| iter >= cap) {
                 return Ok(());

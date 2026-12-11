@@ -76,6 +76,16 @@ pub enum ReplError {
         from_version: u64,
     },
 
+    #[error(
+        "replicated event at leader version {event_version} exceeds reported head {current_version}; stopping the follower loop"
+    )]
+    EventAboveHead {
+        /// The first event version exceeding the Pull reply's reported head.
+        event_version: u64,
+        /// The Pull reply's reported latest-state head.
+        current_version: u64,
+    },
+
     /// Permanent follower incompatibility. Stop without advancing the
     /// bookmark; the supervisor marks the subscription resync_required.
     #[error("replicated event at leader version {leader_version} rejected: {reason:?}")]

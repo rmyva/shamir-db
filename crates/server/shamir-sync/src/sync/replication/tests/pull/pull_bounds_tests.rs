@@ -5,7 +5,9 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
 
-use crate::replication::in_process::{InProcessReplSource, PullRetryHook, PULL_RETRY_HOOK};
+use crate::replication::in_process::{
+    InProcessReplSource, PullRetryHook, FAIL_PULL_HEAD_READ, PULL_RETRY_HOOK,
+};
 use crate::replication::source::ReplSource;
 
 async fn quarantined_source() -> (ShamirDb, InProcessReplSource) {
@@ -60,6 +62,33 @@ async fn in_process_hello_refuses_quarantined_subscription_before_advertising_re
     assert!(matches!(
         source.hello("follower").await.unwrap(),
         ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+    ));
+}
+
+#[tokio::test]
+async fn in_process_pull_returns_read_error_when_head_read_fails() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    let owner = Actor::User(principal64([0xAB; 16]));
+    db.create_db_as("app", owner.clone())
+        .await
+        .expect("create_db");
+    db.add_repo_as(
+        "app",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()),
+        owner,
+    )
+    .await
+    .unwrap();
+    let source = InProcessReplSource::new(db);
+    let response = FAIL_PULL_HEAD_READ
+        .scope(true, async {
+            source.pull("app", "main", 0, 10, None).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        ReplResponse::Error { code, .. } if code == "replication_read_error"
     ));
 }
 

@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shamir_db::access::{principal64_from_username, Actor};
+use shamir_db::engine::meta::repl::bookmark_v3::load_bookmark_v3;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::tx::ReplicatedEvent;
@@ -29,6 +30,7 @@ use shamir_query_builder::write::insert;
 use shamir_query_types::wire::repl::ReplResponse;
 use tokio_util::sync::CancellationToken;
 
+use crate::replication::error::ReplError;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -58,7 +60,7 @@ async fn build_db(owner_label: &str) -> ShamirDb {
     shamir
 }
 
-async fn write_one_row(leader: &ShamirDb) {
+async fn write_one_row(leader: &ShamirDb, id: &str) {
     let owner = Actor::User(principal64_from_username("alice"));
     let mut batch = Batch::named("ins");
     batch.id("ins");
@@ -66,7 +68,7 @@ async fn write_one_row(leader: &ShamirDb) {
     batch.insert(
         "i",
         insert("items").rows([doc! {
-            "id" => "k0",
+            "id" => id,
             "v" => 0_i64,
         }]),
     );
@@ -93,6 +95,32 @@ async fn write_one_row(leader: &ShamirDb) {
     panic!("leader journal did not durable-land the event in time");
 }
 
+async fn run_versioned_body(
+    leader: &ShamirDb,
+    events: Vec<ReplicatedEvent>,
+    reported_head: u64,
+) -> (Result<(), ReplError>, u64, ShamirDb) {
+    let mutated = rmp_serde::to_vec_named(&events).expect("encode fixture events");
+    let source = Arc::new(MutatingSource {
+        inner: InProcessReplSource::new(leader.clone()),
+        events: mutated,
+        current_version: Some(reported_head),
+    });
+    let follower = build_db("follower").await;
+    let cfg = FollowerLoopConfig::new("head-bound", "app", "main")
+        .with_poll_wait_ms(1)
+        .with_max_iterations(1);
+    let result = run_follower_loop(
+        Arc::new(follower.clone()),
+        source,
+        cfg,
+        CancellationToken::new(),
+    )
+    .await;
+    let bookmark = follower_bookmark(&follower).await;
+    (result, bookmark, follower)
+}
+
 /// The validated producer: the real `InProcessReplSource::pull` reply body.
 async fn producer_pull_body(leader: &ShamirDb) -> Vec<u8> {
     let source = InProcessReplSource::new(leader.clone());
@@ -100,6 +128,11 @@ async fn producer_pull_body(leader: &ShamirDb) -> Vec<u8> {
         Ok(ReplResponse::Pull { events, .. }) => events,
         other => panic!("producer pull did not yield a Pull reply: {other:?}"),
     }
+}
+
+async fn pull_body_events(leader: &ShamirDb) -> Vec<ReplicatedEvent> {
+    let bytes = producer_pull_body(leader).await;
+    rmp_serde::from_slice(&bytes).expect("producer events decode")
 }
 
 async fn follower_bookmark(follower: &ShamirDb) -> u64 {
@@ -116,6 +149,7 @@ async fn follower_bookmark(follower: &ShamirDb) -> u64 {
 struct MutatingSource {
     inner: InProcessReplSource,
     events: Vec<u8>,
+    current_version: Option<u64>,
 }
 
 #[async_trait]
@@ -139,19 +173,26 @@ impl ReplSource for MutatingSource {
             .inner
             .pull(db, repo, from_version, limit, wait_ms)
             .await?;
-        if let ReplResponse::Pull { events, .. } = &mut resp {
+        if let ReplResponse::Pull {
+            events,
+            current_version,
+            ..
+        } = &mut resp
+        {
             *events = self.events.clone();
+            if let Some(version) = self.current_version {
+                *current_version = version;
+            }
         }
         Ok(resp)
     }
 }
 
-/// Drive one hostile body through the REAL follower loop and assert its
 /// outcome. `control = true` marks the accepted-seed control: the producer
 /// body must decode and APPLY (bookmark advances to `expected_bookmark`).
 /// Otherwise the case is classified with the loop's own decode call:
-/// a typed refusal must leave the bookmark at `expected_bookmark`, while a
-/// mutation that still decodes must decode to a different value (finding).
+/// malformed bodies leave the bookmark unchanged, over-head events return
+/// `EventAboveHead`, and other decodable mutations may apply or be rejected.
 async fn run_case(
     name: &str,
     mutated: Vec<u8>,
@@ -161,16 +202,22 @@ async fn run_case(
     control: bool,
 ) -> u64 {
     let follower = build_db("follower").await;
-    let classified_and_result = within_budget(name, &mutated, async {
+    let _ = expected_bookmark;
+    let reported_head = leader
+        .current_commit_version("app", "main")
+        .await
+        .expect("reported leader head");
+    let (classified, loop_result, bookmark) = within_budget(name, &mutated, async {
         let classified = rmp_serde::from_slice::<Vec<ReplicatedEvent>>(&mutated);
         let source = Arc::new(MutatingSource {
             inner: InProcessReplSource::new(leader.clone()),
             events: mutated.clone(),
+            current_version: None,
         });
         let cfg = FollowerLoopConfig::new("fuzz-follower", "app", "main")
             .with_poll_wait_ms(1)
             .with_max_iterations(1);
-        let result = run_follower_loop(
+        let loop_result = run_follower_loop(
             Arc::new(follower.clone()),
             source,
             cfg,
@@ -178,10 +225,9 @@ async fn run_case(
         )
         .await;
         let bookmark = follower_bookmark(&follower).await;
-        (classified, result, bookmark)
+        (classified, loop_result, bookmark)
     })
     .await;
-    let (classified, loop_result, bookmark) = classified_and_result;
     let hex = hex_head(&mutated);
     match classified {
         Err(decode_error) => {
@@ -217,15 +263,39 @@ async fn run_case(
                      (silent identity acceptance); input={hex}"
                 );
             }
-            assert!(
-                matches!(
-                    loop_result,
-                    Ok(()) | Err(crate::replication::error::ReplError::ApplyRejected { .. })
-                ),
-                "case {name}: decodable body must finish cleanly or be rejected at apply \
-                 with the typed ApplyRejected, got {loop_result:?}; input={hex}"
-            );
-            bookmark
+            if let Some(event_version) = decoded
+                .iter()
+                .map(|event| event.event.commit_version)
+                .find(|version| *version > reported_head)
+            {
+                assert!(
+                    matches!(
+                        loop_result,
+                        Err(ReplError::EventAboveHead {
+                            event_version: actual_event_version,
+                            current_version
+                        }) if actual_event_version == event_version
+                            && current_version == reported_head
+                    ),
+                    "case {name}: first over-head event must terminate with exact versions, \
+                     got {loop_result:?}; input={hex}"
+                );
+                assert_eq!(
+                    bookmark, expected_bookmark,
+                    "case {name}: over-head page must not advance bookmark; input={hex}"
+                );
+                expected_bookmark
+            } else {
+                assert!(
+                    matches!(
+                        loop_result,
+                        Ok(()) | Err(ReplError::ApplyRejected { .. })
+                    ),
+                    "case {name}: decodable in-head body must finish cleanly or be rejected at apply, \
+                     got {loop_result:?}; input={hex}"
+                );
+                bookmark
+            }
         }
     }
 }
@@ -259,18 +329,21 @@ fn inflate_declared_count(body: &[u8], count: u64) -> Vec<u8> {
 #[tokio::test(start_paused = true)]
 async fn hostile_pull_bodies_never_advance_the_bookmark() {
     let leader = build_db("alice").await;
-    write_one_row(&leader).await;
+    write_one_row(&leader, "k0").await;
+    write_one_row(&leader, "k1").await;
     let leader_version = leader
         .current_commit_version("app", "main")
         .await
         .expect("leader version");
+    let source_events = pull_body_events(&leader).await;
+    assert_eq!(source_events.len(), 2, "fixture needs a two-event page");
     let seed_bytes = producer_pull_body(&leader).await;
     let seed_events: Vec<ReplicatedEvent> =
         rmp_serde::from_slice(&seed_bytes).expect("producer seed decodes");
     let len = seed_bytes.len();
 
     // Accepted seed control verifies application; mutations below each get a new store.
-    let control_bookmark = run_case(
+    let bookmark = run_case(
         "accepted_seed_control",
         seed_bytes.clone(),
         &seed_events,
@@ -280,7 +353,7 @@ async fn hostile_pull_bodies_never_advance_the_bookmark() {
     )
     .await;
     assert_eq!(
-        control_bookmark, leader_version,
+        bookmark, leader_version,
         "control: bookmark must reach the leader version {leader_version}"
     );
     // Hostile mutations use a fresh store per run, independent of the control.
@@ -360,47 +433,131 @@ async fn hostile_pull_bodies_never_advance_the_bookmark() {
     }
 }
 
-/// CHARACTERIZATION (trust-boundary finding for the owner): the loop applies
-/// events whose `commit_version` is above the `current_version` the same Pull
-/// reply reports (`loop_body.rs` never compares them) and the durable bookmark
-/// follows the event version. The head CANNOT bound the page: the leader's own
-/// pull reports `current_version` with a read-error fallback
-/// (`transport/in_process.rs` `unwrap_or(from_version)`), so a legitimate
-/// backfill page can exceed the reported head — refusing on it would reject
-/// valid pages. The head is advisory (lag/stall telemetry only); the follower
-/// trusts the event versions. This test pins that behavior; if the protocol
-/// ever gains a hard page bound, the leader fallback must be fixed first and
-/// this oracle strengthened.
 #[tokio::test(start_paused = true)]
-async fn event_version_above_the_reported_head_is_applied() {
+async fn event_version_above_the_reported_head_is_rejected_before_apply() {
     let leader = build_db("alice").await;
-    write_one_row(&leader).await;
+    write_one_row(&leader, "k0").await;
+    write_one_row(&leader, "k1").await;
     let leader_version = leader
         .current_commit_version("app", "main")
         .await
         .expect("leader version");
-    let seed_bytes = producer_pull_body(&leader).await;
-    let seed_events: Vec<ReplicatedEvent> =
-        rmp_serde::from_slice(&seed_bytes).expect("producer seed decodes");
-    let mut future_events = seed_events.clone();
-    future_events[0].event.commit_version = leader_version + 100;
-    let mutated =
-        rmp_serde::to_vec_named(&future_events).expect("re-encode the seed with a future version");
-    let bookmark = run_case(
-        "event_version_above_head",
-        mutated,
-        &seed_events,
-        &leader,
-        0,
-        false,
-    )
-    .await;
+    let source_events = pull_body_events(&leader).await;
+    let mut events_after_good = source_events.clone();
+    events_after_good[0].event.commit_version = 1;
+    events_after_good[1].event.commit_version = leader_version + 100;
+    let (result, bookmark, follower) =
+        run_versioned_body(&leader, events_after_good, leader_version).await;
+    assert!(matches!(
+        result,
+        Err(ReplError::EventAboveHead {
+            event_version,
+            current_version
+        }) if event_version == leader_version + 100 && current_version == leader_version
+    ));
+    assert_eq!(bookmark, 0, "no event prefix may advance the bookmark");
     assert_eq!(
-        bookmark,
-        leader_version + 100,
-        "characterization: the bookmark follows the event version {bookmark}, \
-         past the advisory leader head {leader_version}"
+        follower
+            .get_db("app")
+            .unwrap()
+            .get_repo("main")
+            .unwrap()
+            .get_table("items")
+            .await
+            .unwrap()
+            .counter_for_test()
+            .get()
+            .await
+            .unwrap(),
+        0,
+        "no row from the valid prefix may be applied"
     );
+    assert_eq!(
+        follower_bookmark(&follower).await,
+        0,
+        "no bookmark write occurs for an inconsistent page"
+    );
+    assert_eq!(
+        follower
+            .get_db("app")
+            .unwrap()
+            .get_repo("main")
+            .unwrap()
+            .get_table("items")
+            .await
+            .unwrap()
+            .counter_for_test()
+            .get()
+            .await
+            .unwrap(),
+        0,
+        "the valid prefix must not apply before the later over-head event"
+    );
+    let info = follower
+        .get_db("app")
+        .unwrap()
+        .get_repo("main")
+        .unwrap()
+        .tx_info_store()
+        .await
+        .unwrap();
+    let bookmark_record = load_bookmark_v3(&info).await.unwrap();
+    assert_eq!(
+        bookmark_record.as_ref().map(|record| record.bookmark),
+        Some(0)
+    );
+    let receipt_key = shamir_db::storage::types::RecordKey::from_slice(
+        shamir_db::engine::meta::MetaKey::ReplicationReceipt
+            .as_record_id()
+            .as_bytes(),
+    );
+    assert!(
+        matches!(
+            info.get(receipt_key).await,
+            Err(shamir_db::storage::error::DbError::NotFound(_))
+        ),
+        "no receipt may be prepared for a rejected page"
+    );
+
+    let mut future_only = source_events.clone();
+    future_only[0].event.commit_version = leader_version + 100;
+    let (result, bookmark, _) = run_versioned_body(&leader, future_only, leader_version).await;
+    assert!(matches!(
+        result,
+        Err(ReplError::EventAboveHead {
+            event_version,
+            current_version
+        }) if event_version == leader_version + 100 && current_version == leader_version
+    ));
+    assert_eq!(bookmark, 0);
+
+    let events = pull_body_events(&leader).await;
+    let (result, bookmark, follower) = run_versioned_body(&leader, events, leader_version).await;
+    assert!(
+        result.is_ok(),
+        "one page ending at the leader head applies: {result:?}"
+    );
+    assert_eq!(bookmark, leader_version);
+    assert_eq!(
+        follower
+            .get_db("app")
+            .unwrap()
+            .get_repo("main")
+            .unwrap()
+            .get_table("items")
+            .await
+            .unwrap()
+            .counter_for_test()
+            .get()
+            .await
+            .unwrap(),
+        2
+    );
+
+    let (_, empty_bookmark, empty_follower) =
+        run_versioned_body(&leader, Vec::new(), leader_version).await;
+    assert_eq!(empty_bookmark, 0, "empty poll leaves progress unchanged");
+    assert_eq!(follower_bookmark(&empty_follower).await, 0);
 }
 
 /// Nesting far beyond any sane bound, built by repeating the producer's
@@ -410,7 +567,8 @@ async fn event_version_above_the_reported_head_is_applied() {
 #[tokio::test(start_paused = true)]
 async fn deeply_nested_pull_body_is_refused() {
     let leader = build_db("alice").await;
-    write_one_row(&leader).await;
+    write_one_row(&leader, "k0").await;
+    write_one_row(&leader, "k1").await;
     let seed_bytes = producer_pull_body(&leader).await;
     assert_eq!(
         seed_bytes[0], 0x91,

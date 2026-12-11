@@ -426,6 +426,11 @@ ReplHello    { proto_ver, node_id }
 ReplPull     { db, repo, from_version, limit, wait_ms? }
   → { leader_epoch, events: bytes /* msgpack Vec<ChangelogEvent> */,
       gap_at?, current_version }
+     // current_version — real latest-state head sampled after final page selection;
+     // every event in the page must have commit_version <= current_version.
+     // The follower refuses the whole page before apply if any event exceeds it.
+     // This consistency bound does not authenticate a dishonest leader's history.
+     // A head-read failure is an Error reply, never a Pull with a fallback head.
      // wait_ms — long-poll: если событий нет, подождать до wait_ms.
      // Базовый механизм R0/R1; работает и без hanging-состояния на лидере.
 

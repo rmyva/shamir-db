@@ -31,6 +31,7 @@ use shamir_query_types::wire::repl::{ReplRequest, ReplResponse, CURRENT_REPL_PRO
 use shamir_server_security::observability::StreamState;
 
 use crate::db_handler::handler::ShamirDbHandler;
+use crate::db_handler::handlers::repl_handler::FAIL_PULL_HEAD_READ;
 
 // ---------------------------------------------------------------------------
 // Session fixtures
@@ -293,6 +294,34 @@ async fn pull_returns_events_after_writes() {
     );
     // No gap on a fresh journal.
     assert!(gap_at.is_none(), "no gap expected: {gap_at:?}");
+}
+
+/// A failed latest-state read after page selection returns an Error, not Pull.
+#[tokio::test]
+async fn pull_returns_read_error_when_head_read_fails() {
+    let handler = build_handler().await;
+    write_rows(&handler, 1).await;
+    let response = FAIL_PULL_HEAD_READ
+        .scope(true, async {
+            handler
+                .handle_repl(
+                    &alice_replicator_session(),
+                    ReplRequest::Pull {
+                        db: "app".into(),
+                        repo: "main".into(),
+                        from_version: 0,
+                        limit: 10,
+                        wait_ms: None,
+                        capabilities: None,
+                    },
+                )
+                .await
+        })
+        .await;
+    assert!(matches!(
+        response,
+        ReplResponse::Error { code, .. } if code == "replication_read_error"
+    ));
 }
 
 /// 4. `Pull` deny without a grant — `carol` has the `replicator` role but

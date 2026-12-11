@@ -31,6 +31,11 @@ pub(crate) struct PullRetryHook {
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(crate) static FAIL_PULL_HEAD_READ: bool;
+}
+
+#[cfg(test)]
+tokio::task_local! {
     pub(crate) static PULL_RETRY_HOOK: Arc<PullRetryHook>;
 }
 
@@ -326,19 +331,24 @@ impl ReplSource for InProcessReplSource {
         let events_bytes = rmp_serde::to_vec_named(&jr.0)
             .map_err(|e| ReplError::Transport(format!("encode events: {e}")))?;
 
-        let current_version = self
-            .leader
-            .current_commit_version(db, repo)
-            .await
-            .unwrap_or(from_version);
-
         let metadata = async {
+            #[cfg(test)]
+            let current_version = if FAIL_PULL_HEAD_READ.try_with(|fail| *fail).unwrap_or(false) {
+                Err(shamir_db::DbError::Internal(
+                    "injected Pull head read failure".into(),
+                ))
+            } else {
+                instance.current_commit_version().await
+            };
+            #[cfg(not(test))]
+            let current_version = instance.current_commit_version().await;
+            let current_version = current_version?;
             let identity = instance.repo_identity().await?;
             let gap = instance.certified_gap_interval().await?;
-            Ok::<_, shamir_db::DbError>((identity, gap))
+            Ok::<_, shamir_db::DbError>((current_version, identity, gap))
         }
         .await;
-        let (identity, gap) = match metadata {
+        let (current_version, identity, gap) = match metadata {
             Ok(metadata) => metadata,
             Err(error) => {
                 return Ok(ReplResponse::Error {

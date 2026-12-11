@@ -459,6 +459,39 @@ impl SubscriptionSupervisor {
                     match loop_result {
                         Ok(()) => {}
                         Err(_) if admission.is_err() => {}
+                        Err(e @ ReplError::EventAboveHead { .. }) => {
+                            let (local_m, name_m, message) =
+                                (Arc::clone(&local), sub_name.clone(), e.to_string());
+                            terminal::mark_with_retry(
+                                &local,
+                                &sub_name,
+                                "resync_required (Pull event above head)",
+                                &tok_exit,
+                                generation,
+                                || {
+                                    let local = Arc::clone(&local_m);
+                                    let name = name_m.clone();
+                                    let message = message.clone();
+                                    async move {
+                                        local
+                                            .mark_subscription_terminal_generation(
+                                                &name,
+                                                "resync_required",
+                                                &message,
+                                                Some(generation),
+                                            )
+                                            .await
+                                    }
+                                },
+                            )
+                            .await;
+                            metrics::counter!("shamir_repl_resync_required_total").increment(1);
+                            warn!(
+                                subscription = %sub_name,
+                                error = %e,
+                                "Pull event exceeded reported head; subscription marked resync_required"
+                            );
+                        }
                         Err(e @ ReplError::JournalGap { gap_at, .. })
                         | Err(
                             e @ ReplError::ApplyRejected {
