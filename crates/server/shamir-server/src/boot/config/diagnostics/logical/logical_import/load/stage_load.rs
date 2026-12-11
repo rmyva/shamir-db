@@ -42,6 +42,8 @@ pub(crate) struct Loaded {
     pub(crate) tx_commits: u64,
     /// Highest staged bytes observed at any flush decision point.
     pub(crate) peak_staged_bytes: u64,
+    /// Peak of projected bytes held in producer-side repository buffers.
+    pub(crate) peak_unsent_bytes: u64,
 }
 
 /// The staged directory must look like a fresh server data dir: the same
@@ -116,7 +118,7 @@ pub(crate) async fn run(
         .as_ref()
         .filter(|boundary| boundary.is_armed())
         .map_or(record::RECORD_TX_MAX_BYTES, |boundary| boundary.cap_bytes());
-    let (records, interners, tx_commits, peak_staged_bytes) = load_records(
+    let (records, interners, tx_commits, peak_staged_bytes, peak_unsent_bytes) = load_records(
         &home,
         &db_name,
         artifact,
@@ -151,6 +153,7 @@ pub(crate) async fn run(
         records,
         tx_commits,
         peak_staged_bytes,
+        peak_unsent_bytes,
     })
 }
 
@@ -269,7 +272,7 @@ async fn load_records(
     boundary: Option<&CommitBoundary>,
     cap_bytes: u64,
     fault: Option<String>,
-) -> Result<(u64, BTreeMap<String, InternerManager>, u64, u64), LogicalImportError> {
+) -> Result<(u64, BTreeMap<String, InternerManager>, u64, u64, u64), LogicalImportError> {
     let started = Instant::now();
     let armed = boundary.is_some_and(|boundary| boundary.is_armed());
     let (result, serial_stats) = if armed {
@@ -282,12 +285,15 @@ async fn load_records(
                     interners,
                     context.stats.tx_commits,
                     context.stats.peak_staged_bytes,
+                    0,
                 )
             });
         let stats = (
             context.stats.records,
             context.stats.tx_commits,
             context.stats.peak_staged_bytes,
+            0,
+            0,
         );
         (result, stats)
     } else {
@@ -299,25 +305,37 @@ async fn load_records(
                     load.interners,
                     load.tx_commits,
                     load.peak_staged_bytes,
+                    load.peak_unsent_bytes,
                 )
             });
-        (result, (0, 0, 0))
+        (result, (0, 0, 0, 0, 0))
     };
-    let (outcome, records, commits, peak_bytes) = match &result {
-        Ok((records, _, commits, peak)) => ("ok", *records, *commits, *peak),
-        Err(LogicalImportError::Cancelled) => {
-            ("cancelled", serial_stats.0, serial_stats.1, serial_stats.2)
-        }
-        Err(_) => ("error", serial_stats.0, serial_stats.1, serial_stats.2),
+    let (outcome, records, commits, peak_bytes, peak_unsent_bytes) = match &result {
+        Ok((records, _, commits, peak, unsent)) => ("ok", *records, *commits, *peak, *unsent),
+        Err(LogicalImportError::Cancelled) => (
+            "cancelled",
+            serial_stats.0,
+            serial_stats.1,
+            serial_stats.2,
+            serial_stats.3,
+        ),
+        Err(_) => (
+            "error",
+            serial_stats.0,
+            serial_stats.1,
+            serial_stats.2,
+            serial_stats.3,
+        ),
     };
     phase(
         "record_load",
         started,
         &format!(
-            "records={} commits={} peak_bytes={} outcome={} mode={}",
+            "records={} commits={} peak_bytes={} peak_unsent_bytes={} outcome={} mode={}",
             records,
             commits,
             peak_bytes,
+            peak_unsent_bytes,
             outcome,
             if armed { "serial" } else { "parallel" }
         ),

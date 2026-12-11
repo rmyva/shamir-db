@@ -58,9 +58,11 @@ pub struct ImportReport {
     /// `commit_tx` batch commits issued by the record-load stage (0 for an
     /// idempotent retry, which does not load records).
     pub tx_commits: u64,
-    /// Highest staged bytes observed at any load flush decision point (0 for
+    /// Highest staged bytes observed at any flush decision point (0 for
     /// an idempotent retry).
     pub peak_staged_bytes: u64,
+    /// Peak projected bytes buffered before sending chunks to workers.
+    pub peak_unsent_bytes: u64,
 }
 
 /// Offline import. Not cancel-safe as a future: the caller must retain and
@@ -381,6 +383,7 @@ async fn import_into_stage(
         published: true,
         tx_commits: loaded.tx_commits,
         peak_staged_bytes: loaded.peak_staged_bytes,
+        peak_unsent_bytes: loaded.peak_unsent_bytes,
     })
 }
 
@@ -519,6 +522,7 @@ async fn retry_existing(
         published: false,
         tx_commits: 0,
         peak_staged_bytes: 0,
+        peak_unsent_bytes: 0,
     }))
 }
 
