@@ -71,7 +71,9 @@ def collect_archive(path: pathlib.Path, declared: str = "") -> tuple[dict, list[
                 declared_path = pathlib.PurePosixPath(declared.replace("\\", "/"))
                 if declared_path.is_absolute() or ".." in declared_path.parts:
                     raise CollectionError("declared registry license-file escapes package")
-            manifests = [item for item in members if pathlib.PurePosixPath(item.name).name == "Cargo.toml"]
+            # The package manifest is <name>-<version>/Cargo.toml; nested fixture manifests do not count.
+            manifests = [item for item in members
+                         if len(pathlib.PurePosixPath(item.name).parts) == 2 and pathlib.PurePosixPath(item.name).name == "Cargo.toml"]
             if len(manifests) != 1:
                 raise CollectionError("locked archive has an ambiguous manifest")
             manifest_stream = archive.extractfile(manifests[0])
@@ -266,8 +268,9 @@ def complete_text(term: str, body: bytes) -> bool:
         "cdlapermissive": ("community data license agreement", "permissive"),
         "openssl": ("openssl license", "permission to use"),
     }
-    if token.startswith("mit") and "the software is provided as is" in text:
-        return True
+    if token.startswith("mit0"):
+        # MIT-0 drops the notice-retention condition; the grant and the disclaimer are both required.
+        return "permission is hereby granted" in text and "provided as is" in text
     if token.startswith("llvmexception"):
         return "llvm exception" in text and len(body) > 64
     if token.startswith("classpathexception"):

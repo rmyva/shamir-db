@@ -339,6 +339,30 @@ class CollectorFixtures(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifier.verify_archive(archive, "tar", notice + b"x")
 
+    def test_mit_disclaimer_alone_is_not_a_complete_text(self) -> None:
+        disclaimer = b'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.'
+        self.assertTrue(collector.complete_text("MIT", MIT_ONE))
+        self.assertFalse(collector.complete_text("MIT", disclaimer))
+        with self.assertRaises(collector.CollectionError):
+            collector.checked_bodies("server", "cut-mit", "1.0.0", "registry", "checksum", "MIT",
+                                     [("LICENSE-MIT", disclaimer)])
+        self.assertFalse(collector.complete_text("MIT-0", disclaimer))
+
+    def test_crate_archive_uses_the_root_manifest_beside_nested_fixture_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            crate = root / "pkg-1.0.0"
+            (crate / "tests" / "fixtures" / "sample").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text('[package]\nname = "pkg"\nversion = "1.0.0"\nlicense = "MIT"\n', encoding="utf-8")
+            (crate / "tests" / "fixtures" / "sample" / "Cargo.toml").write_text('[package]\nname = "sample"\nversion = "0.0.1"\n', encoding="utf-8")
+            (crate / "LICENSE-MIT").write_bytes(MIT_ONE)
+            archive = root / "pkg-1.0.0.crate"
+            with tarfile.open(archive, "w:gz") as handle:
+                handle.add(crate, arcname="pkg-1.0.0")
+            package, files = collector.collect_archive(archive)
+            self.assertEqual((package["name"], package["version"]), ("pkg", "1.0.0"))
+            self.assertIn(("pkg-1.0.0/LICENSE-MIT", MIT_ONE), files)
+
 
 if __name__ == "__main__":
     unittest.main()
