@@ -348,6 +348,12 @@ class CollectorFixtures(unittest.TestCase):
                                      [("LICENSE-MIT", disclaimer)])
         self.assertFalse(collector.complete_text("MIT-0", disclaimer))
 
+    def test_mit_kept_as_a_source_comment_is_complete_but_still_needs_its_grant(self) -> None:
+        commented = b"".join(b"// " + line + b"\n" for line in MIT_ONE.splitlines())
+        self.assertTrue(collector.complete_text("MIT", commented))
+        disclaimer = b'// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.\n'
+        self.assertFalse(collector.complete_text("MIT", disclaimer))
+
     def test_crate_archive_uses_the_root_manifest_beside_nested_fixture_manifests(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

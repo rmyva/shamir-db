@@ -204,8 +204,10 @@ def evaluate_tree(node: tuple, find_term, find_exception) -> tuple[dict[str, lis
 
 def legal_text(body: bytes) -> str:
     """Casefolded text with quotes removed and whitespace collapsed, so hard-wrapped
-    or quoted ("AS IS") texts match the completeness markers."""
-    text = body.decode("utf-8", errors="ignore").casefold()
+    or quoted ("AS IS") texts match the completeness markers. A leading line-comment
+    marker (`//`, `#`, `;`, ` *`) is dropped, so a license kept as a source comment still matches."""
+    lines = body.decode("utf-8", errors="ignore").casefold().splitlines()
+    text = "\n".join(re.sub(r"^\s*(?:/{2,}|#+|;+|\*+(?!/))\s?", "", line) for line in lines)
     for quote in ('"', "“", "”", "'", "‘", "’"):
         text = text.replace(quote, "")
     return " ".join(text.split())
