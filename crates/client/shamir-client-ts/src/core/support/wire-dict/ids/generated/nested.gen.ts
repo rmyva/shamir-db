@@ -1229,22 +1229,6 @@ export const SLICE_STRUCTS = Object.freeze({
       Object.freeze({ index: 1, wire: 'target', type: 'SchemaMigrationTarget', option: false, serde: [] }),
     ]),
   }),
-  'SchemaMigrationMetadata': Object.freeze({
-    deny: true,
-    fields: Object.freeze([
-      Object.freeze({ index: 0, wire: 'id', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'ordinal', type: 'u64', option: false, serde: [] }),
-      Object.freeze({ index: 2, wire: 'display_name', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 3, wire: 'canonical_version', type: 'u16', option: false, serde: [] }),
-    ]),
-  }),
-  'SchemaMigrationFunctionDependencies': Object.freeze({
-    deny: true,
-    fields: Object.freeze([
-      Object.freeze({ index: 0, wire: 'function', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'depends_on', type: 'string-array', option: false, serde: [] }),
-    ]),
-  }),
   'CreateUserOp': Object.freeze({
     deny: true,
     fields: Object.freeze([

@@ -73,7 +73,7 @@ const OP_GOLDENS: readonly (readonly [string, Record<string, unknown>])[] = [
   ['810b8200a166' + '01a167', { operation: 'rename_function', payload: { rename_function: 'f', to: 'g' } }],
   ['810d8200a166' + '01a16e', { operation: 'alter_function', payload: { alter_function: 'f', optimize: 'n' } }],
   ['81108200a176' + '01a177', { operation: 'rename_validator', payload: { rename_validator: 'v', to: 'w' } }],
-  ['81128' + '400' + '0a17601a16402a17203a174', { operation: 'unbind_validator', payload: { unbind_validator: 'v', db: 'd', repo: 'r', table: 't' } }],
+  ['81128400a17601a16402a17203a174', { operation: 'unbind_validator', payload: { unbind_validator: 'v', db: 'd', repo: 'r', table: 't' } }],
 ];
 
 describe('SchemaMigration* adapters (round C4l)', () => {
@@ -89,7 +89,7 @@ describe('SchemaMigration* adapters (round C4l)', () => {
   it('pins the metadata map of the populated plan (ids 0..3, all required)', () => {
     // The golden metadata map inside PLAN_SUBMISSION_NUMERIC:
     // {0: "", 1: 0, 2: "", 3: 1}.
-    const metadata = { id: '', ordinal: 0n, display_name: '', canonical_version: 1 };
+    const metadata = { id: '', ordinal: 0, display_name: '', canonical_version: 1 };
     const hex = '8400a001000' + '2a00301';
     expect(encodeWith(SCHEMA_MIGRATION_METADATA_ADAPTER, metadata)).toBe(hex);
     expect(decodeWith(SCHEMA_MIGRATION_METADATA_ADAPTER, hex)).toEqual(metadata);
@@ -97,14 +97,14 @@ describe('SchemaMigration* adapters (round C4l)', () => {
     expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8300a001000' + '2a00301', 'decode');
     // deny_unknown_fields: unknown id 4 is the decode class.
     expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8500a001000' + '2a003010' + '4c0', 'decode');
-    // canonical_version above u16 is the decode class.
-    expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8400a001000' + '2acd0100', 'decode');
+    // canonical_version is u16; this is the shortest uint64 frame for 65536.
+    expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8400a001000' + '2a00cd0100', 'decode');
   });
 
   it('pins the 55-byte PLAN_SUBMISSION golden end to end', () => {
     expect(bytesOf(PLAN_SUBMISSION_NUMERIC).length).toBe(55);
     const submission = {
-      metadata: { id: '', ordinal: 0n, display_name: '', canonical_version: 1 },
+      metadata: { id: '', ordinal: 0, display_name: '', canonical_version: 1 },
       function_dependencies: [],
       operations: [{ operation: 'drop_function', payload: { drop_function: 'f', if_exists: false, hmac: null } }],
       checksum: new Uint8Array(32),

@@ -409,6 +409,7 @@ export function selectSliceTypes(snapshot: Snapshot): ReadonlySet<string> {
         }
         continue;
       }
+      if (C4L_ADAPTER_ORACLE_SEEDS.has(name)) continue;
       // Round C4a: an externally tagged enum whose enum-level metadata is only the
       // NAMED-form `tag` may be verdict `named`; its NUMERIC bytes come from the WireCodec
       // derive, so an oracle-seeded enum candidate bypasses the `indexed` gate.

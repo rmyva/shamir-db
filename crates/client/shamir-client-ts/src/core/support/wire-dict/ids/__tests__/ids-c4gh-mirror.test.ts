@@ -625,9 +625,11 @@ describe('round C4gh slice additions: mutated-snapshot drift controls', () => {
     // it is exactly those two keys (and never the unseeded BatchResponse).
     expect([...VEC_VEC_STRING_PAIR_SEEDS]).toEqual(['CreateIndexOp.fields', 'CreateIndexOp.include']);
     expect(VEC_VEC_STRING_PAIR_SEEDS.every((key) => riders.includes(key))).toBe(true);
-    // The unseeded rider stays OUT of every generated table (fail-closed).
+    // `BatchResponse` is adapter-owned and therefore intentionally absent
+    // from every generated struct table; its execution-plan rule is tested by
+    // its dedicated adapter oracle instead.
     expect(Object.hasOwn(SLICE_STRUCTS, 'BatchResponse')).toBe(false);
-    expect(committedNested.includes(`'BatchResponse'`)).toBe(false);
+    expect(committedNested.includes(`'BatchResponse': Object.freeze({`)).toBe(false);
     // The seeded members carry the exact generated rows: the string-array
     // tag with `vec: true` (an array of `FieldPath`-shaped string arrays),
     // `include` additionally with its pinned bare-Vec default `dv: []`.

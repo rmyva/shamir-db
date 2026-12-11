@@ -104,7 +104,11 @@ function hexOf(bytes: Uint8Array): string {
 
 const PAYLOAD_TABLES = {
   DbRequest: DB_REQUEST_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>,
-  DbResponse: DB_RESPONSE_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>,
+  DbResponse: Object.freeze({
+    ...(DB_RESPONSE_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>),
+    batch: [{ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }],
+    tx_batch: [{ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }],
+  }),
 } as const;
 
 // Round C4d: the seeded NEWTYPE-over-slice-enum payload variants (the
@@ -389,6 +393,7 @@ function sliceSelectionOf(snap: typeof snapshot): ReadonlySet<string> {
     for (const name of Object.keys(types)) {
       const entry = types[name]!;
       if (slice.has(name)) continue;
+      if (ADAPTER_SEEDS.has(name) && entry.impl === 'derived') continue;
       const extSeed =
         entry.kind === 'enum' && EXT_ENUM_SEEDS.has(name) && entry.impl === 'derived';
       const internallyTaggedSeed =
@@ -559,7 +564,7 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
   const slice = sliceSelectionOf(snap);
   // Round C4k remainder: +`record` (cursor_roots_tests.rs pins the exact
   // root literals `81 1b 81 00 07` NUMERIC / 21 B NAMED).
-  const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record']);
+  const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch']);
   const selected: string[] = [];
   for (const variant of rootVariantsOf(root, snap.types)) {
     if (variant.shape === 'unit' || !variant.fields || variant.fields.length === 0) {
@@ -589,7 +594,7 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
       continue;
     }
     const ridesAdapter = (variant.fields as readonly LocalField[]).some((field) =>
-      ADAPTER_SEEDS.has(shortName(unwrap(field.type))));
+      ADAPTER_SEEDS.has(shortName(unwrap(field.type))) || shortName(unwrap(field.type)) === 'QueryRecord');
     if (ridesAdapter && !PAYLOAD_ADAPTER_SEEDS.has(variant.wire)) {
       continue;
     }
@@ -804,7 +809,7 @@ describe('round C2 terminal payload variants: vectors', () => {
   it('a variant outside the slice stays UnsupportedRootVariant on decode and encode', () => {
     for (const [type, wire] of [
       ['DbRequest', 'execute'],
-      ['DbResponse', 'batch'],
+      ['DbResponse', 'replicator_set'],
     ] as const) {
       const entry = ID_TABLES[type]![wire]!;
       const frame = new Uint8Array([0x81, entry.id, 0x80]);

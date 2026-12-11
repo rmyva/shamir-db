@@ -12,6 +12,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
+import { normalizeInt } from '../../../root/common.js';
 import { type StrictReader } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
@@ -38,15 +39,11 @@ function requireString(value: unknown, wire: string): string {
   return value;
 }
 
-function requireU64(value: unknown, wire: string): number | bigint {
-  if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new TypeError(`SchemaMigrationMetadata member "${wire}" requires a non-negative safe integer or bigint`);
-    }
-    return value;
+function requireU64(value: unknown, wire: string): bigint {
+  if (typeof value !== 'bigint' || value < 0n || value > 0xffff_ffff_ffff_ffffn) {
+    throw new TypeError(`SchemaMigrationMetadata member "${wire}" requires an unsigned 64-bit bigint`);
   }
-  if (typeof value === 'bigint' && value >= 0n && value <= 0xffff_ffff_ffff_ffffn) return value;
-  throw new TypeError(`SchemaMigrationMetadata member "${wire}" must fit an unsigned 64-bit integer`);
+  return value;
 }
 
 function requireU16(value: unknown, wire: string): number {
@@ -74,10 +71,10 @@ export const SCHEMA_MIGRATION_METADATA_ADAPTER: WireDictAdapter = {
       if (seen.has(id)) throw decodeError(`duplicate member id ${id}`);
       seen.add(id);
       if (id === 1) {
-        values.set(id, reader.readU64());
+        values.set(id, normalizeInt(reader.readU64()));
       } else if (id === 3) {
         const value = reader.readU64();
-        if (value < 0n || value > 0xffffn) throw decodeError(`canonical_version ${value} out of range for u16`);
+        if (value > 0xffffn) throw decodeError(`canonical_version ${value} out of range for u16`);
         values.set(id, Number(value));
       } else {
         values.set(id, reader.readStr());
@@ -110,6 +107,10 @@ export const SCHEMA_MIGRATION_METADATA_ADAPTER: WireDictAdapter = {
     if (record['id'] === undefined || record['ordinal'] === undefined || record['display_name'] === undefined || record['canonical_version'] === undefined) {
       throw new TypeError('SchemaMigrationMetadata requires every member (id, ordinal, display_name, canonical_version)');
     }
+    const canonicalVersion = record['canonical_version'];
+    if (typeof canonicalVersion !== 'number' || !Number.isSafeInteger(canonicalVersion) || canonicalVersion < 0 || canonicalVersion > 0xffff) {
+      throw new TypeError('SchemaMigrationMetadata canonical_version requires an unsigned 16-bit integer');
+    }
     writer.writeMapHeader(MEMBER_COUNT);
     writer.writeUnsigned(0);
     writer.writeStr(requireString(record['id'], 'id'));
@@ -118,6 +119,6 @@ export const SCHEMA_MIGRATION_METADATA_ADAPTER: WireDictAdapter = {
     writer.writeUnsigned(2);
     writer.writeStr(requireString(record['display_name'], 'display_name'));
     writer.writeUnsigned(3);
-    writer.writeUnsigned(requireU16(record['canonical_version'], 'canonical_version'));
+    writer.writeUnsigned(requireU16(canonicalVersion, 'canonical_version'));
   },
 };

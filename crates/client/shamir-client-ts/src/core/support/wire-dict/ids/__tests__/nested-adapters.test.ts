@@ -40,9 +40,13 @@ describe('adapter-owned family drift (round C4c-2)', () => {
       C4L_ROOT_ENUM_ADAPTER_MIRROR[name] !== undefined;
     const expectedNames = Object.keys(snapshot.types).filter(isAdapterRow);
     expect(Object.keys(SLICE_ADAPTERS)).toEqual(expectedNames);
-    // Enum-owned adapter rows carry `members: 0` (no struct fields).
+    // Root-enum adapter tables must remain distinct from ordinary slice tables.
+    expect(C4L_ROOT_ENUM_ADAPTER_MIRROR['ReplResponse']).toBe('root-enum');
     expect(SLICE_ADAPTERS['ReplResponse']).toEqual({ adapter: 'root-enum', members: 0 });
     expect(SLICE_ADAPTERS['SchemaMigrationOp']).toEqual({ adapter: 'schema-migration-op', members: 0 });
+    expect(SLICE_ADAPTERS['SchemaMigrationMetadata']).toEqual({ adapter: 'schema-migration-metadata', members: 4 });
+    expect(SLICE_STRUCTS['SchemaMigrationMetadata']).toBeUndefined();
+    expect(SLICE.has('SchemaMigrationMetadata')).toBe(false);
   });
 
   it('DurabilityOverride is adapter-owned: its converted oracle pins exact golden literals', () => {
@@ -160,16 +164,9 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     expect(Object.keys(SLICE_EXT_ENUMS)).toEqual(extEnums);
     expect(Object.keys(SLICE_NEWTYPES)).toEqual(newtypes);
     expect(Object.keys(SLICE_STRUCTS)).toEqual(structs);
-    // Repo ops and the status helper: round C4hi seeded `CreateRepoOp`/
-    // `AlterRepoOp` IN; round C4f admitted the base58-`RecordId` riders
-    // `SchemaMigrationTarget`, `CorruptRecordRef` and `DdlOpStatus` through
-    // the closed `BASE58_MEMBER_STRUCT_SEEDS` gate (their members resolve
-    // through the `record-id-base58` member tag) and item 4 admitted
-    // `StatusRepository` through the seeded `ADAPTER_MEMBER_STRUCT_SEEDS`
-    // gate. The unseeded adapter-riding parents stay out.
-    for (const rider of ['Cond', 'FilterExpr']) {
-      expect(structs.includes(rider), rider).toBe(false);
-    }
+    expect(structs).not.toContain('SchemaMigrationMetadata');
+    expect(SLICE.has('SchemaMigrationMetadata')).toBe(false);
+    expect(generateNestedTables(snapshot)).toBe(committedNested);
   });
 
   it('admits an adapter member only if its enclosing struct is seeded', () => {

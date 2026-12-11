@@ -181,7 +181,7 @@ describe('root codec slice: accept vectors', () => {
       variant: string;
     }[] = [
       { encode: (value) => encodeDbRequest(value as { op: string }), root: 'DbRequest', variant: 'execute' },
-      { encode: (value) => encodeDbResponse(value as { kind: string }), root: 'DbResponse', variant: 'batch' },
+      { encode: (value) => encodeDbResponse(value as { kind: string }), root: 'DbResponse', variant: 'replicator_set' },
     ];
     for (const testCase of cases) {
       try {

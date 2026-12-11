@@ -69,6 +69,8 @@ export interface RootStructField {
   readonly double?: true;
   /** True for `Vec` of a nested slice type. */
   readonly vec?: true;
+  /** Normalize safe-range u64 values to numbers in the named form. */
+  readonly normalized?: true;
   /** Pinned Rust `default` value (the decode result when the member is absent). */
   readonly dv?: unknown;
   /** Serde facts as `[name]` or `[name, value]` pairs (e.g. `['with', 'serde_bytes']`). */
@@ -370,7 +372,7 @@ export function readTerminalValue(reader: StrictReader, field: RootStructField):
   if (value < min || value > max) {
     throw new WireStrictError('decode', `field "${field.wire}" value ${value} out of range for ${field.type}`);
   }
-  return normalizeInt(value);
+  return field.normalized === true ? normalizeInt(value) : value;
 }
 
 // A lone UTF-16 surrogate would be silently replaced by U+FFFD in the UTF-8

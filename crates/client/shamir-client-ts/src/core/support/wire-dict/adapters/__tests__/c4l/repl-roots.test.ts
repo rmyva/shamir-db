@@ -59,10 +59,10 @@ function expectRejected(hex: string, kind: WireStrictError['kind']): void {
 function pullNamed(events: Uint8Array, extra: Record<string, unknown>): Record<string, unknown> {
   return {
     variant: 'pull',
-    leader_epoch: 1n,
+    leader_epoch: 1,
     events,
     gap_at: null,
-    current_version: 3n,
+    current_version: 3,
     repo_lineage_id: null,
     history_epoch: null,
     gap_first: null,
@@ -80,7 +80,7 @@ const PULL_FULL = '8101' + '88' + '0001' + '01c4020102' + '0204' + '0305' + '050
 // lines 170-176: the lineage id is the dc 0010 array16 form of 16 bytes.
 const PULL_LINEAGE = '810184000101c40101030204dc001' + '0' + '0a'.repeat(16);
 // lines 204-206: the Error frame {2: {0: 1, 1: 'c', 2: 'm'}}.
-const ERROR_FRAME = '81028300010' + '1a' + '1630' + '2a16d';
+const ERROR_FRAME = '810283000101a16302a16d';
 
 describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
   it('both root enums are registered closed under their generated names', () => {
@@ -93,19 +93,20 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
   it('pins the Pull-absent numeric golden and re-encodes it byte for byte', () => {
     const decoded = decodeResponse(PULL_ABSENT);
     const events = new Uint8Array([0x01, 0x02]);
-    // serde_bytes bin form decodes to Uint8Array; the absent options are null.
+    // serde_bytes bin form decodes to Uint8Array; absent u64 options normalize to numbers.
     expect(decoded).toEqual(pullNamed(events, {}));
     expect(encodeResponse(decoded)).toBe(PULL_ABSENT);
   });
 
   it('pins the Pull-full numeric golden (ids 2..8, the id-4 hole)', () => {
     const decoded = decodeResponse(PULL_FULL) as Record<string, unknown>;
-    expect(decoded['gap_at']).toBe(4n);
-    expect(decoded['current_version']).toBe(5n);
+    expect(decoded['leader_epoch']).toBe(1);
+    expect(decoded['gap_at']).toBe(4);
+    expect(decoded['current_version']).toBe(5);
     expect(decoded['repo_lineage_id']).toBeNull();
-    expect(decoded['history_epoch']).toBe(6n);
-    expect(decoded['gap_first']).toBe(7n);
-    expect(decoded['gap_through']).toBe(8n);
+    expect(decoded['history_epoch']).toBe(6);
+    expect(decoded['gap_first']).toBe(7);
+    expect(decoded['gap_through']).toBe(8);
     expect(decoded['schema_digest']).toBe('s');
     expect(encodeResponse(decoded)).toBe(PULL_FULL);
   });
@@ -118,7 +119,7 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
   });
 
   it('pins the Error numeric golden and its named object', () => {
-    const error = { variant: 'error', leader_epoch: 1n, code: 'c', message: 'm' };
+    const error = { variant: 'error', leader_epoch: 1, code: 'c', message: 'm' };
     expect(encodeResponse(error)).toBe(ERROR_FRAME);
     expect(decodeResponse(ERROR_FRAME)).toEqual(error);
   });
@@ -134,8 +135,8 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     const repo = {
       db: 'd',
       repo: 'r',
-      current_version: 5n,
-      journal_floor: 1n,
+      current_version: 5,
+      journal_floor: 1,
       repo_lineage_id: null,
       history_epoch: null,
       gap_first: null,
@@ -144,7 +145,7 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
       settled_version: null,
       publications: [publication],
     };
-    const hello = { variant: 'hello', leader_epoch: 7n, repos: [repo] };
+    const hello = { variant: 'hello', leader_epoch: 7, repos: [repo] };
     // Scope: 83 00 a1"d" 01 c0 02 c0 (8 bytes); publication: 82 00 a1"p"
     // 01 91 <scope> (6); repo: 8b + 11 pairs (25); hello payload: 82 (37);
     // frame: 81 00 + payload = 46 bytes.
@@ -154,15 +155,18 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
       '00a164' + '01a172' + '0205' + '0301' +
       '04c0' + '05c0' + '06c0' + '07c0' + '08c0' + '09c0' +
       '0a91' +
-      '820' + '0a170' + '0191' +
+      '820a170' + '0191' +
       '8300a16401c002c0';
-    expect(bytesOf(expected).length).toBe(46);
+    expect(bytesOf(expected).length).toBe(44);
     const encoded = encodeResponse(hello);
     expect(encoded).toBe(expected);
     const decoded = decodeResponse(expected) as Record<string, unknown>;
     expect(decoded['variant']).toBe('hello');
     const repos = decoded['repos'] as Record<string, unknown>[];
     expect(repos.length).toBe(1);
+    // Repo struct versions use the same number-or-bigint normalization as generated slice structs.
+    expect((repos[0]!['current_version'])).toBe(5);
+    expect((repos[0]!['journal_floor'])).toBe(1);
     expect((repos[0]!['publications'] as Record<string, unknown>[])[0]!['create_publication']).toBe('p');
   });
 
@@ -188,9 +192,9 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     expectRejected('a178', 'invalid-shape');
     expectRejected('90', 'invalid-shape');
     // A two-entry error map is multiple-entries (lines 270-276).
-    expectRejected('82028300010' + '1a' + '1630' + '2a16d' + '02c0', 'multiple-entries');
+    expectRejected('820283000101a16302a16d02c0', 'multiple-entries');
     // A wrong first payload member type is decode (lines 277-281).
-    expectRejected('810' + '1a178', 'decode');
+    expectRejected('8101a178', 'decode');
     // Trailing bytes after the payload are the caller's finish() duty.
     const reader = new StrictReader(bytesOf(ERROR_FRAME + 'ff'));
     REPL_RESPONSE_ADAPTER.read(reader, 6);

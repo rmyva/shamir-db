@@ -234,6 +234,7 @@ export function sliceSelection(
         if (extEnumAdmissible(name, entry, slice)) { slice.add(name); changed = true; } // round C4l: the dedicated verdict bypass (mirrors `../generate-nested.ts`)
         continue;
       }
+      if (ADAPTER_ORACLE_SEEDS_C4L.has(name)) continue;
       const extCandidate =
         entry.kind === 'enum' && entry.impl === 'derived' && EXT_ENUM_ORACLE_SEEDS.has(name);
       if (entry.verdict !== 'indexed' && !extCandidate) continue;

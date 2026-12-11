@@ -14,10 +14,11 @@
  * types — the adapter owns ONLY the two root enum envelopes.
  */
 
-import { WireStrictError } from '../../../primitives/errors.js';
+import { WireStrictError, UnsupportedRootVariantError } from '../../../primitives/errors.js';
 import { readExternalEnum, type ExternalEnumVariant, type StrictReader } from '../../../primitives/reader.js';
 import { WireWriter } from '../../../primitives/writer.js';
 import { readFieldValue, readStructPayload, writeStructPayload, type SliceCodec } from '../../../root/payload.js';
+import { normalizeInt } from '../../../root/common.js';
 import type { RootStructField } from '../../../root/common.js';
 import { sliceCodec } from '../../slice-codec.js';
 
@@ -52,7 +53,8 @@ export function createRootEnumAdapter(spec: RootEnumAdapterSpec, _codec?: SliceC
             id: variant.index,
             unit: false,
             readPayload: (payloadReader: StrictReader) => {
-              const value = readFieldValue(payloadReader, field, sliceCodec(), budget - 1);
+              const decoded = readFieldValue(payloadReader, field, sliceCodec(), budget - 1);
+              const value = field.normalized === true && typeof decoded === 'bigint' ? normalizeInt(decoded) : decoded;
               return { [field.wire]: value };
             },
           };
@@ -60,8 +62,14 @@ export function createRootEnumAdapter(spec: RootEnumAdapterSpec, _codec?: SliceC
         return {
           id: variant.index,
           unit: false,
-          readPayload: (payloadReader: StrictReader) =>
-            readStructPayload(payloadReader, variant.fields, sliceCodec(), budget - 1, spec.deny, spec.typeName),
+          readPayload: (payloadReader: StrictReader) => {
+            const payload = readStructPayload(payloadReader, variant.fields, sliceCodec(), budget - 1, spec.deny, spec.typeName);
+            for (const field of variant.fields) {
+              const raw = payload[field.wire];
+              if (field.normalized === true && typeof raw === 'bigint') payload[field.wire] = normalizeInt(raw);
+            }
+            return payload;
+          },
         };
       });
       const decoded = readExternalEnum(reader, variants, spec.typeName, spec.plain === true ? { unknownUnsignedIdentifier: 'decode' } : undefined);
@@ -89,36 +97,33 @@ export function createRootEnumAdapter(spec: RootEnumAdapterSpec, _codec?: SliceC
         throw new TypeError(`${spec.typeName} requires a unit variant wire name or a "variant"-discriminated object`);
       }
       const record = value as Record<string, unknown>;
-      const variantName = record['variant'];
-      if (typeof variantName !== 'string') {
+      if (typeof record['variant'] !== 'string') {
         throw new TypeError(`${spec.typeName} value must carry the "variant" discriminator as a string`);
       }
+      const variantName = record['variant'];
       const row = spec.variants.find((candidate) => !candidate.unit && candidate.wire === variantName);
       if (row === undefined) {
-        throw new TypeError(`${spec.typeName} requires the "variant" discriminator to name a struct variant`);
+        throw new UnsupportedRootVariantError(spec.typeName === 'ReplResponse' ? 'DbResponse' : 'DbRequest', variantName);
       }
       const payload: Record<string, unknown> = { ...record };
       delete payload['variant'];
-      writer.writeMapHeader(1);
-      writer.writeUnsigned(row.index);
+      const declaredFields = new Set(row.fields.map((field) => field.wire));
+      for (const key of Object.keys(payload)) {
+        if (!declaredFields.has(key)) {
+          throw new TypeError(`${spec.typeName} variant "${row.wire}" has undeclared field "${key}"`);
+        }
+      }
       if (row.newtype) {
         const field = row.fields[0]!;
-        for (const key of Object.keys(payload)) {
-          if (key !== field.wire) {
-            throw new WireStrictError('invalid-shape', `named-form value has undeclared struct field "${key}"`);
-          }
-        }
         const raw = payload[field.wire];
-        if (field.option && (raw === null || raw === undefined)) {
-          writer.writeNil();
-          return;
-        }
         if (raw === undefined) {
           throw new TypeError(`${spec.typeName} variant "${row.wire}" requires the member "${field.wire}"`);
         }
         sliceCodec().write(writer, field.type, raw, budget - 1);
         return;
       }
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(row.index);
       writeStructPayload(writer, row.fields, payload, sliceCodec(), budget - 1);
     },
   };

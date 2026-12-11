@@ -14,6 +14,7 @@
 import type { StrictReader } from '../../../primitives/reader.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { RootStructField } from '../../../root/common.js';
+import { normalizeInt } from '../../../root/common.js';
 import type { WireDictAdapter } from '../../adapter.js';
 import { createRootEnumAdapter, type RootEnumAdapterSpec } from './root-enum.js';
 
@@ -21,15 +22,16 @@ function field(
   index: number,
   wire: string,
   type: string,
-  extra?: { readonly option?: boolean; readonly vec?: true; readonly len?: number; readonly dv?: unknown; readonly serde?: readonly (readonly [string] | readonly [string, string])[] },
+  extra?: { readonly option?: boolean; readonly vec?: true; readonly len?: number; readonly normalized?: true; readonly dv?: unknown; readonly serde?: readonly (readonly [string] | readonly [string, string])[] },
 ): RootStructField {
   return {
     index,
     wire,
     type,
-    option: extra?.option === true,
+    ...(extra?.option === true ? { option: true } : {}),
     ...(extra?.vec === true ? { vec: true as const } : {}),
     ...(extra?.len !== undefined ? { len: extra.len } : {}),
+    ...(extra?.normalized === true ? { normalized: true as const } : {}),
     ...(extra?.dv !== undefined ? { dv: extra.dv } : {}),
     serde: extra?.serde ?? [],
   };
@@ -60,7 +62,7 @@ const REPL_REQUEST_SPEC: RootEnumAdapterSpec = {
       fields: [
         field(0, 'db', 'string'),
         field(1, 'repo', 'string'),
-        field(2, 'from_version', 'u64'),
+        field(2, 'from_version', 'u64', { normalized: true }),
         field(3, 'limit', 'u32'),
         field(4, 'wait_ms', 'u32', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
         field(5, 'capabilities', 'string-array', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
@@ -79,7 +81,7 @@ const REPL_RESPONSE_SPEC: RootEnumAdapterSpec = {
       unit: false,
       newtype: false,
       fields: [
-        field(0, 'leader_epoch', 'u64'),
+        field(0, 'leader_epoch', 'u64', { normalized: true }),
         field(1, 'repos', 'ReplRepoInfo', { vec: true }),
       ],
     },
@@ -89,14 +91,14 @@ const REPL_RESPONSE_SPEC: RootEnumAdapterSpec = {
       unit: false,
       newtype: false,
       fields: [
-        field(0, 'leader_epoch', 'u64'),
+        field(0, 'leader_epoch', 'u64', { normalized: true }),
         field(1, 'events', 'bytes', { serde: [['with', 'serde_bytes']] }),
-        field(2, 'gap_at', 'u64', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
-        field(3, 'current_version', 'u64'),
+        field(2, 'gap_at', 'u64', { option: true, normalized: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
+        field(3, 'current_version', 'u64', { normalized: true }),
         field(4, 'repo_lineage_id', 'byte-array', { len: 16, option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
-        field(5, 'history_epoch', 'u64', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
-        field(6, 'gap_first', 'u64', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
-        field(7, 'gap_through', 'u64', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
+        field(5, 'history_epoch', 'u64', { option: true, normalized: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
+        field(6, 'gap_first', 'u64', { option: true, normalized: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
+        field(7, 'gap_through', 'u64', { option: true, normalized: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
         field(8, 'schema_digest', 'string', { option: true, dv: null, serde: [['default'], ...OPTION_SKIP] }),
       ],
     },
@@ -106,7 +108,7 @@ const REPL_RESPONSE_SPEC: RootEnumAdapterSpec = {
       unit: false,
       newtype: false,
       fields: [
-        field(0, 'leader_epoch', 'u64'),
+        field(0, 'leader_epoch', 'u64', { normalized: true }),
         field(1, 'code', 'string'),
         field(2, 'message', 'string'),
       ],
