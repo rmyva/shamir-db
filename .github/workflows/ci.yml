@@ -1520,8 +1520,8 @@ jobs:
           set -euo pipefail
           tarball="$RUNNER_TEMP/shamir-client-0.1.0.tgz"
           npm pack --pack-destination "$RUNNER_TEMP"
-          python3 -I packaging/licenses/collect.py --profile binding --output THIRD-PARTY-LICENSES
-          python3 -I packaging/licenses/verify_package.py npm "$tarball" THIRD-PARTY-LICENSES
+          python3 -I "$GITHUB_WORKSPACE/packaging/licenses/collect.py" --profile binding --output THIRD-PARTY-LICENSES
+          python3 -I "$GITHUB_WORKSPACE/packaging/licenses/verify_package.py" npm "$tarball" THIRD-PARTY-LICENSES
       # Consume the packed tarball exactly like an external user:
       # directory, plain `npm install <tarball>`, then require the package.
       # typescript + @types/node are installed INTO THE CONSUMER DIRECTORY
