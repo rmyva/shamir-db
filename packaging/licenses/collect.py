@@ -726,9 +726,23 @@ def reject_leaks(data: bytes, label: str = "generated legal text") -> None:
     findings = leak_findings(text)
     if findings:
         raise CollectionError(f"{label}: generated legal text contains {findings[0]}")
-    for key in ("HOME", "USERPROFILE", "RUNNER_TEMP", "GITHUB_WORKSPACE", "TMP", "TEMP", "USERNAME", "USER", "HOSTNAME", "COMPUTERNAME"):
+    for key in ("HOME", "USERPROFILE", "RUNNER_TEMP", "GITHUB_WORKSPACE", "TMP", "TEMP"):
         value = os.environ.get(key, "")
         if value and len(value) > 2 and value.casefold() in text.casefold():
+            raise CollectionError(f"{label}: generated legal text contains the value of {key}")
+    # A bare user or host name is ordinary prose or a source path of the licensed project
+    # (for example `ssl/test/runner/`); only a home-directory form or a whole-word host name leaks.
+    for key in ("USERNAME", "USER"):
+        value = os.environ.get(key, "")
+        if value and len(value) > 2 and re.search(
+            r"(?:/home/|/users/|\\users\\)" + re.escape(value) + r"(?![\w-])", text, re.IGNORECASE
+        ):
+            raise CollectionError(f"{label}: generated legal text contains a home directory of {key}")
+    for key in ("HOSTNAME", "COMPUTERNAME"):
+        value = os.environ.get(key, "")
+        if value and len(value) > 3 and re.search(
+            r"(?<![\w.-])" + re.escape(value) + r"(?![\w.-])", text, re.IGNORECASE
+        ):
             raise CollectionError(f"{label}: generated legal text contains the value of {key}")
 
 

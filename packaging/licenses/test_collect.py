@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 SOURCE = pathlib.Path(__file__).with_name("collect.py")
 SPEC = importlib.util.spec_from_file_location("license_collector", SOURCE)
@@ -299,6 +301,21 @@ class CollectorFixtures(unittest.TestCase):
             self.assertEqual(item["sha256"], sha256(text), item["name"])
             self.assertTrue(collector.complete_text(item["term"], text), item["name"])
             self.assertTrue(item["provenance"], item["name"])
+
+
+    def test_user_name_inside_a_licensed_source_path_is_not_a_leak(self) -> None:
+        text = b"Code in ssl/test/runner/ is derived from the Go standard library.\n"
+        with mock.patch.dict(os.environ, {"USER": "runner", "USERNAME": "runner"}):
+            collector.reject_leaks(text, "aws-lc-sys 0.45.0")
+
+    def test_user_home_directory_forms_are_still_leaks_naming_the_package(self) -> None:
+        samples = (b"see /home/runner/work/x\n", b"see /Users/runner/x\n", rb"see C:\Users\runner\x" + b"\n")
+        for sample in samples:
+            with self.subTest(sample=sample):
+                with mock.patch.dict(os.environ, {"USER": "runner"}):
+                    with self.assertRaises(collector.CollectionError) as raised:
+                        collector.reject_leaks(sample, "pkg 1.0.0")
+                self.assertIn("pkg 1.0.0", str(raised.exception))
 
 
 if __name__ == "__main__":
