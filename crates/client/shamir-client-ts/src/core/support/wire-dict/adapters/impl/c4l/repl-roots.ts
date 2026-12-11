@@ -14,7 +14,6 @@
 import type { StrictReader } from '../../../primitives/reader.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { RootStructField } from '../../../root/common.js';
-import { normalizeInt } from '../../../root/common.js';
 import type { WireDictAdapter } from '../../adapter.js';
 import { createRootEnumAdapter, type RootEnumAdapterSpec } from './root-enum.js';
 
@@ -28,7 +27,7 @@ function field(
     index,
     wire,
     type,
-    ...(extra?.option === true ? { option: true } : {}),
+    option: extra?.option === true,
     ...(extra?.vec === true ? { vec: true as const } : {}),
     ...(extra?.len !== undefined ? { len: extra.len } : {}),
     ...(extra?.normalized === true ? { normalized: true as const } : {}),
