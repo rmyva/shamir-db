@@ -29,7 +29,8 @@ on:
         default: dry-run
 
 env:
-  PACKAGE_TAG: ${{ inputs.release-tag || github.ref_name || 'dry-run' }}
+  # A pull request ref name is `<n>/merge`: the slash would split every archive name into a directory.
+  PACKAGE_TAG: ${{ inputs.release-tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || github.ref_name || 'dry-run' }}
 
 permissions:
   contents: read
