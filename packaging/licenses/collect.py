@@ -51,6 +51,9 @@ def collect_directory(root: pathlib.Path, declared: str = "") -> list[tuple[str,
     for path in sorted(root.rglob("*"), key=lambda item: item.as_posix().casefold()):
         if not path.is_file() or path.is_symlink():
             continue
+        # A nested package is its own evidence owner: its legal files never count for this one.
+        if "node_modules" in path.relative_to(root).parts:
+            continue
         relative = path.relative_to(root).as_posix()
         if is_legal_name(relative) or declared_path and relative == declared_path.as_posix():
             try:
@@ -160,12 +163,15 @@ def evaluate_tree(node: tuple, find_term, find_exception) -> tuple[dict[str, lis
     if kind == "with":
         satisfied: dict[str, list[bytes]] = {}
         missing: list[str] = []
-        bodies = find_term(node[1])
+        if node[1][0] != "term":
+            raise CollectionError("invalid license expression: WITH needs a plain license id")
+        base = node[1][1]
+        bodies = find_term(base)
         exception = find_exception(node[2])
         if bodies:
-            satisfied[node[1]] = bodies
+            satisfied[base] = bodies
         else:
-            missing.append(node[1])
+            missing.append(base)
         if exception:
             satisfied[node[2]] = exception
         else:
@@ -383,7 +389,7 @@ def checked_bodies(profile: str, name: str, version: str, source: str, checksum:
     satisfied, missing = evaluate_tree(tree, find_term, find_exception)
     bodies = [body for texts in satisfied.values() for body in texts]
     if missing:
-        present = sorted({pathlib.PurePosixPath(path).name.casefold() for path, _ in normalized_files})
+        present = sorted({pathlib.PurePosixPath(path).name for path, _ in normalized_files}, key=str.casefold)
         raise CollectionError(f"{label}: license {expression} is not satisfied; "
                               f"missing complete text for {', '.join(missing)}; "
                               f"legal files present: {', '.join(present) if present else 'none'}")
@@ -394,10 +400,11 @@ def checked_bodies(profile: str, name: str, version: str, source: str, checksum:
                 raise CollectionError(f"{label}: empty notice")
             bodies.append(body)
         elif filename.startswith(("license", "licence")) and "apache" in filename and not complete_text("Apache-2.0", body):
-            if name == "hnsw_rs" and source == "path-vendor":
-                bodies.append(body)
-            else:
-                raise CollectionError(f"{label}: incomplete Apache notice")
+            # A short Apache header (copyright line plus pointer) is attribution only: a needed
+            # Apache text was already required by the expression tree above.
+            if not body.strip():
+                raise CollectionError(f"{label}: empty Apache notice")
+            bodies.append(body)
     if not bodies:
         raise CollectionError(f"{label}: no legal bodies")
     return list(dict.fromkeys(bodies))

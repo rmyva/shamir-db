@@ -21,7 +21,7 @@ SHORT_APACHE = b"Copyright vendor\nLicensed under the Apache License, Version 2.
 NOTICE = b"Copyright 2025 bundled component\n"
 EXCEPTION = b"Classpath exception 2.0: permission to link this library with independent modules.\n"
 ISC = b"ISC License\nCopyright 2025 npm author\n\nPermission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.\n\nTHE SOFTWARE IS PROVIDED AS IS AND THE AUTHOR DISCLAIMS ALL WARRANTIES.\n"
-CC0 = (b"CC0 1.0 Universal\n\nLegal Code\n\nThe person who associated a work with this deed has dedicated the\n"
+CC0 = (b"CC0 1.0 Universal\n\nLegal Code\n\n2. Waiver.\n\nThe person who associated a work with this deed has dedicated the\n"
        b"work to the public domain and waives all of his or her rights to the work worldwide\n"
        b"under copyright law.\n")
 ZLIB = (b"Copyright (C) 2022 fixture author\n\nThis software is provided 'as-is', without any express or implied\n"
@@ -267,6 +267,38 @@ class CollectorFixtures(unittest.TestCase):
         self.assertEqual(collector.normalize(MIT_ONE.replace(b"\n", b"\r\n"), "fixture"), MIT_ONE)
         with self.assertRaises(collector.CollectionError):
             collector.reject_leaks(first + b"\n/tmp/path-canary")
+
+    def test_nested_npm_package_license_is_not_evidence_for_its_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            parent = root / "node_modules" / "parent"
+            nested = parent / "node_modules" / "inner"
+            nested.mkdir(parents=True)
+            (parent / "package.json").write_text(json.dumps({"name": "parent", "version": "1.0.0", "license": "MIT"}), encoding="utf-8")
+            (nested / "LICENSE").write_bytes(MIT_ONE)
+            self.assertEqual(collector.collect_directory(parent), [])
+            self.assertEqual(collector.collect_directory(nested), [("LICENSE", MIT_ONE)])
+            (root / "package.json").write_text(json.dumps({"dependencies": {"parent": "1.0.0"}}), encoding="utf-8")
+            lock = {"": {"dependencies": {"parent": "1.0.0"}},
+                    "node_modules/parent": {"name": "parent", "version": "1.0.0", "integrity": "sha512-locked"}}
+            (root / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": lock}), encoding="utf-8")
+            with self.assertRaises(collector.CollectionError):
+                collector.npm_rows(root, "ts")
+
+    def test_short_apache_header_of_an_unselected_alternative_is_kept_as_attribution(self) -> None:
+        bodies = collector.checked_bodies("server", "dual", "1.0.0", "registry", "checksum", "MIT OR Apache-2.0",
+                                          [("LICENSE-MIT", MIT_ONE), ("LICENSE-APACHE", SHORT_APACHE)])
+        self.assertIn(MIT_ONE, bodies)
+        self.assertIn(SHORT_APACHE, bodies)
+
+    def test_reviewed_evidence_digests_match_their_text(self) -> None:
+        reviewed = [item for item in collector.evidence_rows() if not str(item.get("checksum", "")).startswith("EXACT")]
+        self.assertTrue(any(item["name"] == "napi" for item in reviewed))
+        for item in reviewed:
+            text = collector.normalize(item["text"].encode("utf-8"), item["name"])
+            self.assertEqual(item["sha256"], sha256(text), item["name"])
+            self.assertTrue(collector.complete_text(item["term"], text), item["name"])
+            self.assertTrue(item["provenance"], item["name"])
 
 
 if __name__ == "__main__":
