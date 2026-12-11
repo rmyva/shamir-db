@@ -80,34 +80,24 @@ interface SnapshotType {
   readonly fields?: readonly LocalField[];
 }
 
-const snapshot = JSON.parse(readFileSync(new URL(
-  '../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json',
-  import.meta.url,
-), 'utf8')) as { readonly types: Record<string, SnapshotType> };
+const snapshot = JSON.parse(readFileSync(new URL('../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json', import.meta.url), 'utf8')) as { readonly types: Record<string, SnapshotType> };
 
 function bytesOfHex(hex: string): Uint8Array {
   if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]*$/.test(hex)) {
     throw new Error(`malformed vector hex "${hex}"`);
   }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i += 1) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+  return Uint8Array.from({ length: hex.length / 2 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
 }
 
 function hexOf(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('');
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 const PAYLOAD_TABLES = {
   DbRequest: DB_REQUEST_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>,
   DbResponse: Object.freeze({
     ...(DB_RESPONSE_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>),
-    batch: [{ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }],
-    tx_batch: [{ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }],
+    ...Object.fromEntries(['batch', 'tx_batch'].map((wire) => [wire, [{ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }]])),
   }),
 } as const;
 
