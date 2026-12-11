@@ -278,6 +278,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: cranelift/assembler-x64/meta); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -509,6 +510,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: cranelift/assembler-x64); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -740,6 +742,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: cranelift/bitset); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -971,6 +974,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: cranelift/isle/isle); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -1202,6 +1206,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: cranelift/srcgen); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -1433,6 +1438,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: pulley); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -1664,6 +1670,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: pulley/macros); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -1895,6 +1902,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/component-macro); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -2126,6 +2134,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/component-util); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -2357,6 +2366,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/core); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -2588,6 +2598,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/jit-debug); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -2819,6 +2830,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/jit-icache-coherence); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -3050,6 +3062,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/versioned-export-macros); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -3281,6 +3294,7 @@ term = "LLVM-exception"
 provenance = "Root LICENSE of the upstream repository bytecodealliance/wasmtime at commit 4a166e807614dfd4fd21a7deff9b53983e1b7651, the commit recorded in the locked archive (path in repository: crates/wit-bindgen); the archive ships no legal file and declares Apache-2.0 WITH LLVM-exception."
 sha256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
 text = '''
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
