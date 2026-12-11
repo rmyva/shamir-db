@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +17,10 @@ SPEC = importlib.util.spec_from_file_location("license_collector", SOURCE)
 collector = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(collector)
+VERIFY_SPEC = importlib.util.spec_from_file_location("license_verifier", pathlib.Path(__file__).with_name("verify_package.py"))
+verifier = importlib.util.module_from_spec(VERIFY_SPEC)
+assert VERIFY_SPEC.loader is not None
+VERIFY_SPEC.loader.exec_module(verifier)
 
 MIT_ONE = b"Copyright 2024 Author One\n\nPermission is hereby granted, free of charge, to any person obtaining a copy.\n\nThe above copyright notice and this permission notice shall be included in all copies.\n\nTHE SOFTWARE IS PROVIDED AS IS, WITHOUT WARRANTY OF ANY KIND.\n"
 MIT_TWO = MIT_ONE.replace(b"Author One", b"Author Two")
@@ -316,6 +321,23 @@ class CollectorFixtures(unittest.TestCase):
                     with self.assertRaises(collector.CollectionError) as raised:
                         collector.reject_leaks(sample, "pkg 1.0.0")
                 self.assertIn("pkg 1.0.0", str(raised.exception))
+
+    def test_verifier_accepts_the_dot_slash_member_names_of_tar_dot(self) -> None:
+        notice = b"PACKAGE sample 1.0.0 and its terms"
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            for name, data in (("THIRD-PARTY-LICENSES", notice), ("LICENSE-MIT", b"mit"), ("LICENSE-APACHE", b"apache")):
+                (stage / name).write_bytes(data)
+            archive = root / "release.tar.gz"
+            with tarfile.open(archive, "w:gz") as handle:
+                handle.add(stage, arcname=".")
+            names = [name for name, _ in verifier.archive_members(archive, "tar")]
+            self.assertIn("THIRD-PARTY-LICENSES", names)
+            verifier.verify_archive(archive, "tar", notice)
+            with self.assertRaises(ValueError):
+                verifier.verify_archive(archive, "tar", notice + b"x")
 
 
 if __name__ == "__main__":

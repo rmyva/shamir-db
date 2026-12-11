@@ -13,7 +13,8 @@ NOTICE = "THIRD-PARTY-LICENSES"
 def archive_members(path: pathlib.Path, mode: str) -> list[tuple[str, bytes]]:
     if mode == "tar":
         with tarfile.open(path, "r:gz") as archive:
-            return [(member.name, archive.extractfile(member).read()) for member in archive.getmembers()
+            # `tar -C dir -czf x .` names every member `./<path>`: compare the path without that prefix.
+            return [(member.name.removeprefix("./"), archive.extractfile(member).read()) for member in archive.getmembers()
                     if member.isfile() and archive.extractfile(member) is not None]
     with zipfile.ZipFile(path) as archive:
         return [(item.filename, archive.read(item)) for item in archive.infolist() if not item.is_dir()]
