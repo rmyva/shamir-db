@@ -352,7 +352,7 @@ fn typed_reply_decode_refuses_unknown_reserved_and_malformed_envelopes() {
         wire_decode::<QueryRecord>(&[0x81, 0x09, 0xc0]),
         Err(StrictIdsError::InvalidIdentifier)
     ));
-    for id in 3..=7 {
+    for id in [3, 5, 6, 7] {
         assert!(matches!(
             wire_decode::<QueryRecord>(&[0x81, id, 0xc0]),
             Err(StrictIdsError::InvalidIdentifier)

@@ -12,6 +12,10 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+fn key_value_from_storage_bytes(bytes: &[u8]) -> QueryValue {
+    QueryValue::Str(hex_encode(bytes))
+}
+
 #[derive(Serialize)]
 struct EventData<'a> {
     table: &'a str,
@@ -32,8 +36,8 @@ pub fn make_event_data(
         ChangeOp::Put => "put",
         ChangeOp::Delete => "delete",
     };
-    let key_value = rmp_serde::from_slice::<QueryValue>(&change.key)
-        .unwrap_or_else(|_| QueryValue::Str(hex_encode(&change.key)));
+    let key_value = QueryValue::Str(hex_encode(&change.key));
+
     let payload = EventData {
         table: &change.table,
         op: op_str,
@@ -63,8 +67,8 @@ pub fn make_keys_data(
         ChangeOp::Put => "put",
         ChangeOp::Delete => "delete",
     };
-    let key_value = rmp_serde::from_slice::<QueryValue>(key)
-        .unwrap_or_else(|_| QueryValue::Str(hex_encode(key)));
+    let key_value = QueryValue::Str(hex_encode(key));
+
     let payload = KeysData {
         table,
         op: op_str,

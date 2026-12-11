@@ -26,6 +26,7 @@ use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::BodyCodec;
 
 use crate::subscriptions::bridge::bridge_task;
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
 #[derive(Debug, serde::Deserialize)]
@@ -38,10 +39,12 @@ struct SnapshotRow {
 }
 
 fn decode_snapshot(bytes: &[u8], codec: BodyCodec) -> SnapshotRow {
-    match codec {
+    let mut row: SnapshotRow = match codec {
         BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
         BodyCodec::Numeric => wire_decode(bytes).unwrap(),
-    }
+    };
+    row.key = decode_storage_key(bytes, &row.key);
+    row
 }
 
 fn decode_payload(bytes: &[u8], codec: BodyCodec) -> QueryValue {
@@ -49,6 +52,16 @@ fn decode_payload(bytes: &[u8], codec: BodyCodec) -> QueryValue {
         BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
         BodyCodec::Numeric => wire_decode(bytes).unwrap(),
     }
+}
+
+fn decode_storage_key(bytes: &[u8], parsed: &QueryValue) -> QueryValue {
+    if !matches!(parsed, QueryValue::Bin(_)) {
+        return parsed.clone();
+    }
+    let QueryValue::Map(fields) = rmp_serde::from_slice(bytes).unwrap() else {
+        panic!("record payload must be a map");
+    };
+    fields.get("key").cloned().unwrap_or_else(|| parsed.clone())
 }
 
 struct AcceptingSink(mpsc::Sender<PushEnvelope>);

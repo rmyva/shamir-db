@@ -550,42 +550,35 @@ fn has_executable_operand_key(map: &shamir_types::types::common::TMap<String, Qu
     })
 }
 
-/// Executable markers are all server-resolved keys except contextual `$ref`.
-fn contains_ref_in_function_argument(value: &QueryValue, in_args: bool) -> bool {
-    match value {
+/// `$ref` is retained for table-layer resolution only within `$fn.args`;
+/// elsewhere it remains a literal map key and must not force name-keyed rows.
+fn qv_has_operand_marker(v: &QueryValue) -> bool {
+    match v {
         Value::Map(map) => {
-            if in_args && map.contains_key("$ref") {
+            let function_args = map.contains_key("$fn");
+            if has_executable_operand_key(map) {
                 return true;
             }
-            let function_args = map.contains_key("$fn");
             map.iter().any(|(key, child)| {
-                contains_ref_in_function_argument(
-                    child,
-                    in_args || (function_args && key == "args"),
-                )
+                (function_args && key == "args" && contains_ref_marker(child))
+                    || qv_has_operand_marker(child)
             })
         }
-        Value::List(items) => items
-            .iter()
-            .any(|item| contains_ref_in_function_argument(item, in_args)),
-        Value::Set(items) => items
-            .iter()
-            .any(|item| contains_ref_in_function_argument(item, in_args)),
+        Value::List(items) => items.iter().any(qv_has_operand_marker),
+        Value::Set(items) => items.iter().any(qv_has_operand_marker),
         _ => false,
     }
 }
 
-/// `$ref` is kept on the literal path unless its marker map sits in `$fn.args`.
-fn qv_has_operand_marker(v: &QueryValue) -> bool {
-    contains_ref_in_function_argument(v, false)
-        || match v {
-            Value::Map(map) => {
-                has_executable_operand_key(map) || map.values().any(qv_has_operand_marker)
-            }
-            Value::List(items) => items.iter().any(qv_has_operand_marker),
-            Value::Set(items) => items.iter().any(qv_has_operand_marker),
-            _ => false,
+fn contains_ref_marker(value: &QueryValue) -> bool {
+    match value {
+        Value::Map(map) => {
+            map.contains_key("$ref") || map.values().any(contains_ref_marker)
         }
+        Value::List(items) => items.iter().any(contains_ref_marker),
+        Value::Set(items) => items.iter().any(contains_ref_marker),
+        _ => false,
+    }
 }
 
 /// Finding 1.4: returns `true` if the batch carries any cross-query reference

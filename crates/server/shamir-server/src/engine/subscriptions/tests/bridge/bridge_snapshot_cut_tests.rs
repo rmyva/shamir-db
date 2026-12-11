@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, Notify};
 use crate::db_handler::subscribe_handler::activate_subscriptions;
 use crate::subscriptions::bridge::bridge_task;
 use crate::subscriptions::deliver_cache::{deliver_cache_evict_up_to, deliver_cache_get};
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
 pub(crate) struct Hook {
@@ -94,33 +95,48 @@ struct KeysRow {
     commit_version: u64,
 }
 
+fn decode_storage_key(bytes: &[u8], parsed: &QueryValue) -> QueryValue {
+    if !matches!(parsed, QueryValue::Bin(_)) {
+        return parsed.clone();
+    }
+    let QueryValue::Map(fields) = rmp_serde::from_slice(bytes).unwrap() else {
+        panic!("record payload must be a map");
+    };
+    fields.get("key").cloned().unwrap_or_else(|| parsed.clone())
+}
+
 fn row(frame: &PushEnvelope) -> Row {
     assert_eq!(frame.push, PushKind::Event);
-    rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap()
+    let bytes = frame.data.as_deref().unwrap();
+    let mut row: Row = rmp_serde::from_slice(bytes).unwrap();
+    row.key = decode_storage_key(bytes, &row.key);
+    row
 }
 
 fn assert_payload(frame: &PushEnvelope, codec: BodyCodec, deliver: &DeliverMode, version: u64) {
     match deliver {
         DeliverMode::Records => {
-            let row: Row = match codec {
+            let mut row: Row = match codec {
                 BodyCodec::Named => rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap(),
                 BodyCodec::Numeric => wire_decode(frame.data.as_deref().unwrap()).unwrap(),
             };
+            row.key = decode_storage_key(frame.data.as_deref().unwrap(), &row.key);
             assert_eq!(row.table, "users");
             assert_eq!(row.commit_version, version);
             assert_eq!(
                 row.value.unwrap().get("_id"),
-                Some(&QueryValue::Str("seed".into()))
+                Some(&QueryValue::Str(hex_encode(&vec![0; 16])))
             );
         }
         DeliverMode::Keys => {
-            let row: KeysRow = match codec {
+            let mut row: KeysRow = match codec {
                 BodyCodec::Named => rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap(),
                 BodyCodec::Numeric => wire_decode(frame.data.as_deref().unwrap()).unwrap(),
             };
+            row.key = decode_storage_key(frame.data.as_deref().unwrap(), &row.key);
             assert_eq!(row.table, "users");
             assert_eq!(row.op, "put");
-            assert_eq!(row.key, QueryValue::Str("seed".into()));
+            assert_eq!(row.key, QueryValue::Bin(vec![0; 16]));
             assert_eq!(row.commit_version, version);
         }
         _ => panic!("cache codec test only exercises Records and Keys"),
@@ -370,7 +386,7 @@ async fn interleaving(stage: u8, resume: bool) {
             let Some(QueryValue::Str(key)) = value.get("_id") else {
                 panic!("row must contain its string _id");
             };
-            assert_eq!(payload.key, QueryValue::Str(key.clone()));
+            assert_eq!(payload.key, QueryValue::Str(hex_encode(key.as_bytes())));
             (payload.table, key.clone(), payload.commit_version)
         })
         .collect();

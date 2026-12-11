@@ -12,19 +12,7 @@ const REGISTERED_EXTENSION_TAGS: [i8; 1] = [OPERAND_EXTENSION_TAG];
 const EXECUTABLE_KEYS: [&str; 5] = ["$fn", "$param", "$query", "$cond", "$expr"];
 const RESERVED_KEYS: [&str; 6] = ["$ref", "$fn", "$param", "$query", "$cond", "$expr"];
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum OperandCodecError {
-    #[error("operand extension encode failed: {0}")]
-    Encode(String),
-    #[error("operand extension decode failed: {0}")]
-    Decode(String),
-    #[error("unexpected operand extension tag {0}")]
-    WrongTag(i8),
-    #[error("operand node is not valid in this write-slot context")]
-    WrongPosition,
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename = "_ExtStruct")]
 struct MessagePackExt((i8, ByteBuf));
 
@@ -39,9 +27,9 @@ impl Serialize for OperandValue<'_> {
             Value::Map(map) => {
                 if let Some(operand) = executable_map(map).map_err(serde::ser::Error::custom)? {
                     if !extension_tag_is_unique() {
-                        return Err(serde::ser::Error::custom(OperandCodecError::Encode(
-                            "operand extension tag collision".to_owned(),
-                        )));
+                        return Err(serde::ser::Error::custom(
+                            "operand extension tag collision",
+                        ));
                     }
                     let payload = wire_encode(&operand).map_err(serde::ser::Error::custom)?;
                     return MessagePackExt((OPERAND_EXTENSION_TAG, ByteBuf::from(payload)))
@@ -105,7 +93,7 @@ fn executable_map(map: &TMap<String, QueryValue>) -> Result<Option<FilterValue>,
     let operand = FilterValue::try_from_query_value_ref(&Value::Map(map.clone()))
         .map_err(|error| error.to_string())?;
     if !valid_write_operand(&operand, false) {
-        return Err(OperandCodecError::WrongPosition.to_string());
+        return Err("operand node is not valid in this write-slot context".to_owned());
     }
     Ok(Some(operand))
 }
@@ -178,17 +166,14 @@ fn decode_value(value: rmpv::Value) -> Result<QueryValue, String> {
         }
         rmpv::Value::Ext(tag, payload) => {
             if !extension_tag_is_unique() {
-                return Err(OperandCodecError::Decode(
-                    "operand extension tag collision".to_owned(),
-                )
-                .to_string());
+                return Err("operand extension tag collision".to_owned());
             }
             if tag != OPERAND_EXTENSION_TAG {
-                return Err(OperandCodecError::WrongTag(tag).to_string());
+                return Err(format!("unexpected operand extension tag {tag}"));
             }
             let operand: FilterValue = wire_decode(&payload).map_err(|error| error.to_string())?;
             if !valid_write_operand(&operand, false) {
-                return Err(OperandCodecError::WrongPosition.to_string());
+                return Err("operand node is not valid in this write-slot context".to_owned());
             }
             let named = rmp_serde::to_vec_named(&operand).map_err(|error| error.to_string())?;
             rmp_serde::from_slice(&named).map_err(|error| error.to_string())
@@ -231,56 +216,6 @@ pub(super) fn deserialize_values<'de, D: serde::Deserializer<'de>>(
     }
     Vec::<DecodedValue>::deserialize(deserializer)
         .map(|values| values.into_iter().map(|value| value.0).collect())
-}
-
-/// Whole-extension encode/decode used by the oracles only.
-#[cfg(test)]
-pub(super) struct OperandCodec;
-
-#[cfg(test)]
-impl OperandCodec {
-    pub(super) fn encode(operand: &FilterValue) -> Result<Vec<u8>, OperandCodecError> {
-        if !extension_tag_is_unique() {
-            return Err(OperandCodecError::Encode(
-                "operand extension tag collision".to_owned(),
-            ));
-        }
-        if !valid_write_operand(operand, false) {
-            return Err(OperandCodecError::WrongPosition);
-        }
-        let payload =
-            wire_encode(operand).map_err(|error| OperandCodecError::Encode(error.to_string()))?;
-        rmp_serde::to_vec(&MessagePackExt((
-            OPERAND_EXTENSION_TAG,
-            ByteBuf::from(payload),
-        )))
-        .map_err(|error| OperandCodecError::Encode(error.to_string()))
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> Result<FilterValue, OperandCodecError> {
-        if !extension_tag_is_unique() {
-            return Err(OperandCodecError::Decode(
-                "operand extension tag collision".to_owned(),
-            ));
-        }
-        let mut deserializer = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
-        let MessagePackExt((tag, payload)) = MessagePackExt::deserialize(&mut deserializer)
-            .map_err(|error| OperandCodecError::Decode(error.to_string()))?;
-        if deserializer.position() != bytes.len() as u64 {
-            return Err(OperandCodecError::Decode(
-                "trailing bytes after operand extension".to_owned(),
-            ));
-        }
-        if tag != OPERAND_EXTENSION_TAG {
-            return Err(OperandCodecError::WrongTag(tag));
-        }
-        let operand: FilterValue = wire_decode(payload.as_ref())
-            .map_err(|error| OperandCodecError::Decode(error.to_string()))?;
-        if !valid_write_operand(&operand, false) {
-            return Err(OperandCodecError::WrongPosition);
-        }
-        Ok(operand)
-    }
 }
 
 fn extension_tag_is_unique() -> bool {

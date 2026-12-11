@@ -35,22 +35,11 @@ use crate::ops::write::InsertedRecord;
 /// returns its grammar variant (`FilterValue::Param`) — the marker becomes
 /// grammar, not data.
 ///
-/// NOTE (public type-contract mismatch, precise phrasing for the
-/// runtime-registry round): the SDK write ComputedExpr PUBLIC TS TYPE
-/// (`crates/client/shamir-client-ts/src/core/types/write/write.ts:59`)
-/// admits SIX expression forms, including the standalone `$ref` object; the
-/// engine's `RESERVED_MARKER_KEYS`
-/// (`crates/engine/shamir-engine/src/query/batch/runner/param_subst.rs:88`)
-/// recognizes only FIVE marker keys, and the SDK runtime marker registries
-/// (`qvHasOperandMarker` / `OPERAND_MARKERS`,
-/// `crates/client/shamir-client-ts/src/core/support/interner-ops.ts:220`)
-/// also list only five. This is a PUBLIC TYPE-CONTRACT MISMATCH — the type
-/// advertises a standalone `$ref` form that BOTH runtime marker registries
-/// omit — NOT a six-versus-five SDK-diversion mismatch, and NOT a broken
-/// runtime `FnCall+$ref` behavior: the `$fn`-with-nested-`$ref` composite
-/// is handled separately by the table layer
-/// (`write_helpers::resolve_computed_record`). Resolving the type-vs-registry
-/// gap stays for the runtime-registry round.
+/// NOTE (O8 eligibility): standalone `$ref` is literal user data, while a
+/// `$ref` inside the args of a `$fn` is retained by the client and resolved
+/// against the source record by the table layer. The write-slot numeric codec
+/// represents that contextual composite as grammar, but ordinary DTO fields
+/// remain literal `QueryValue`s.
 #[test]
 fn literal_and_executable_slots_decode_same_marker_through_real_dtos() {
     assert_eq!(

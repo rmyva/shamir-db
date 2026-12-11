@@ -144,7 +144,11 @@ impl<'de> Visitor<'de> for QueryRecordVisitor {
         };
         match key {
             QueryRecordMapKey::Field(first_key) => direct_record_map(first_key, map),
-            QueryRecordMapKey::ReplyType(id) if self.wire_mode => typed_reply_record(id, map),
+            QueryRecordMapKey::ReplyType(id)
+                if self.wire_mode && matches!(id, 3 | 4 | 5 | 6 | 7) =>
+            {
+                typed_reply_record(id, map)
+            }
             QueryRecordMapKey::ReplyType(_) => Err(de::Error::custom(
                 crate::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_IDENTIFIER,
             )),

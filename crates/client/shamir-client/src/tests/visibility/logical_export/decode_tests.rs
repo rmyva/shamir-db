@@ -18,12 +18,13 @@ use shamir_query_builder::ddl::migration;
 use shamir_query_types::admin::ExportPhase;
 use shamir_query_types::batch::{BatchOp, BatchResponse, QueryEntry};
 use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_types::types::value::QueryValue;
 
 use crate::error::ClientError;
 use crate::tests::schema_migration::harness::{
-    admin_batch_response, client_on, read_request, respond, respond_admin_payload, respond_db_error,
+    admin_batch_response, client_on, read_request, respond_admin_payload, respond_db_error,
 };
 
 /// The node-local envelope placeholder database the client methods are
@@ -577,7 +578,8 @@ async fn numeric_export_refuses_a_named_direct_receipt_map() {
         let (rid, request) = bound(read_request(&mut reader))
             .await
             .expect("read numeric status request");
-        let (_, alias, op) = export_op(&request);
+        let (envelope_db, alias, op) = export_op(&request);
+        assert_eq!(envelope_db, ENVELOPE_DB);
         assert_eq!(alias, "export_status");
         assert!(matches!(op, BatchOp::ExportStatus(_)));
         respond_admin_payload(&mut writer, rid, &alias, valid_done_status_payload()).await;

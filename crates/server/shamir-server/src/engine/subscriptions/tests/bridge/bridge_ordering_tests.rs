@@ -27,6 +27,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use crate::subscriptions::bridge::bridge_task;
 use crate::subscriptions::journal_drain::JournalDrain;
 use crate::subscriptions::journal_source::JournalSource;
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::push::try_push_event;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
@@ -404,10 +405,22 @@ struct RecordsEvent {
 }
 
 fn decode_records(bytes: &[u8], codec: BodyCodec) -> RecordsEvent {
-    match codec {
+    let mut row: RecordsEvent = match codec {
         BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
         BodyCodec::Numeric => wire_decode(bytes).unwrap(),
+    };
+    row.key = decode_storage_key(bytes, &row.key);
+    row
+}
+
+fn decode_storage_key(bytes: &[u8], parsed: &QueryValue) -> QueryValue {
+    if !matches!(parsed, QueryValue::Bin(_)) {
+        return parsed.clone();
     }
+    let QueryValue::Map(fields) = rmp_serde::from_slice(bytes).unwrap() else {
+        panic!("record payload must be a map");
+    };
+    fields.get("key").cloned().unwrap_or_else(|| parsed.clone())
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -420,10 +433,12 @@ struct KeysEvent {
 
 fn decode_keys(frame: &PushEnvelope, codec: BodyCodec) -> KeysEvent {
     let bytes = frame.data.as_deref().unwrap();
-    match codec {
+    let mut row: KeysEvent = match codec {
         BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
         BodyCodec::Numeric => wire_decode(bytes).unwrap(),
-    }
+    };
+    row.key = decode_storage_key(bytes, &row.key);
+    row
 }
 
 struct SnapshotSink {
@@ -516,7 +531,7 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
                 if frame.push == PushKind::Event {
                     let snapshot_keys = decode_keys(&frame, BodyCodec::Numeric);
                     assert_eq!(snapshot_keys.table, "users");
-                    assert_eq!(snapshot_keys.key, QueryValue::Str("seed".into()));
+                    assert_eq!(snapshot_keys.key, QueryValue::Str(hex_encode(&vec![0; 16])));
                     assert_eq!(snapshot_keys.commit_version, 0);
                     continue;
                 }
@@ -567,7 +582,7 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     let numeric_live_keys = decode_keys(&numeric_live, BodyCodec::Numeric);
     assert_eq!(numeric_live_keys.table, "users");
     assert_eq!(numeric_live_keys.op, "put");
-    assert_eq!(numeric_live_keys.key, QueryValue::Str("later".into()));
+    assert_eq!(numeric_live_keys.key, QueryValue::Str(hex_encode(b"later")));
     assert!(numeric_live_keys.commit_version > cut);
 
     let named_record = decode_records(snapshot.data.as_deref().unwrap(), BodyCodec::Named);
@@ -575,14 +590,14 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     assert_eq!(named_record.table, "users");
     assert_eq!(named_record.op, "put");
     assert_eq!(named_record.commit_version, 0);
-    assert_eq!(named_record.key, QueryValue::Str("seed".into()));
+    assert_eq!(named_record.key, QueryValue::Str(hex_encode(&vec![0; 16])));
     assert_eq!(
         named_record.value.unwrap().get("_id"),
         Some(&QueryValue::Str("seed".into()))
     );
     assert_eq!(named_live_record.table, "users");
     assert_eq!(named_live_record.op, "put");
-    assert_eq!(named_live_record.key, QueryValue::Str("later".into()));
+    assert_eq!(named_live_record.key, QueryValue::Str(hex_encode(b"later")));
     assert!(named_live_record.commit_version > cut);
     assert_eq!((snapshot.seq, named_ready.seq, live.seq), (0, 1, 2));
     assert_eq!((records_ready.seq, numeric_live.seq), (1, 2));

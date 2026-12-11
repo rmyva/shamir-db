@@ -326,7 +326,14 @@ async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
     let literal_harness = harness(&[("$ref", 2), ("other", 3)]).await;
     let op = execute_and_capture(literal_harness, literal_ref.clone()).await;
     assert_eq!(op.values, vec![literal_ref.clone()]);
-    assert!(op.records_idmsgpack.is_empty());
+    assert_eq!(op.records_idmsgpack.len(), 1);
+    let literal_record = RecordView::new(op.records_idmsgpack[0].as_ref()).expect("literal ref record");
+    let literal_ref_field = literal_record.get_by_id(2).expect("literal $ref key");
+    let literal_ref_map = match literal_ref_field {
+        shamir_types::record_view::RecordValue::Map(map) => map,
+        other => panic!("literal $ref remains a map value, got {other:?}"),
+    };
+    assert!(literal_ref_map.get_by_id(3).is_some(), "literal nested key remains data");
 
     let row = mpack!({ "normalized": { "$fn": { "name": "strings/lower", "args": [ { "$ref": [ "email" ] } ] } } });
     let fn_harness = harness(&[
