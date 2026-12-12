@@ -445,209 +445,11 @@ jobs:
   # zip per the brief.
 
   build:
-    name: build (${{ matrix.target }})
+    name: package release archives, image, and notice artifacts
     needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
-      - name: Build release binary
-        run: cargo build --release --locked -p shamir-server --target ${{ matrix.target }}
-      - name: Stage binary
-        # Copy the built binary into a clean staging dir so the archive
-        # contains only the staged binary + the release docs staged below (not
-        # the whole target/ tree). Git Bash on Windows provides `cp`;
-        # RUNNER_OS distinguishes the .exe.
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p stage
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/shamir-server.exe" stage/shamir-server.exe
-          else
-            cp "target/${{ matrix.target }}/release/shamir-server" stage/shamir-server
-          fi
-      - name: Stage release docs
-        # Make the archive self-contained for an operator unpacking it on a host
-        # without the repo: the binary + the two license texts, a deploy/operator
-        # quickstart, a safe starting config, and short checksum-verification
-        # instructions. Flat layout — every file lands at the archive root next
-        # to the binary (the packaging steps below archive the whole stage/ dir).
-        # deploy/README.md (the self-contained systemd/Docker/config runbook) is
-        # staged as README.md: a better fit for a release archive than the
-        # dev-oriented root README.md (workspace layout, contributing, cargo
-        # commands). THIRD_PARTY_LICENSES is intentionally NOT staged here: no
-        # license-text generation tool (cargo-about or similar) exists in this
-        # workspace's CI today — adding one is a separate follow-up task.
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp LICENSE-MIT stage/LICENSE-MIT
-          cp LICENSE-APACHE stage/LICENSE-APACHE
-          cp deploy/README.md stage/README.md
-          cp deploy/server.example.ktav stage/server.example.ktav
-          cp deploy/VERIFY.md stage/VERIFY.md
-      - name: Package (tar.gz) + checksum
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCHIVE="shamir-server-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
-          # Archive the whole flat stage/ dir (binary + LICENSE/README/config/VERIFY docs).
-          tar -C stage -czf "${ARCHIVE}" .
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-      - name: Package (zip)
-        # Windows: Compress-Archive (PowerShell) — Git Bash's `zip` is not
-        # guaranteed on windows-latest, and bsdtar-vs-GNU-tar ambiguity makes
-        # `tar -a -cf x.zip` unreliable across shells. Compress-Archive is the
-        # deterministic native option. `stage/*` glob = the whole flat stage
-        # dir (binary + LICENSE/README/config/VERIFY docs).
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = "shamir-server-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          Compress-Archive -Path stage/* -DestinationPath $archive
-      - name: Checksum (zip)
-        # sha256sum ships with Git for Windows (Git Bash), so the checksum
-        # step is uniform across all three OSes.
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCHIVE="shamir-server-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-      - name: Upload archive artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: binary-${{ matrix.target }}
-          path: |
-            shamir-server-${{ github.ref_name }}-${{ matrix.target }}.*
-          if-no-files-found: error
-
-  # --------------------------------------------------------------------------
-  # 3. DOCKER IMAGE BUILD + SMOKE TEST
-  # --------------------------------------------------------------------------
-  #
-  # Closes the P0#2 Docker-smoke gap. Builds the multi-stage image from
-  # deploy/Dockerfile (rust:1.95-bookworm builder → debian:bookworm-slim
-  # runtime, RI-2 fixes already in tree), boots a container with a minimal
-  # generated config, polls /healthz to 200, then gracefully stops and
-  # asserts the container exited cleanly (ExitCode 0) — proving the SIGTERM
-  # graceful-shutdown path (shamir-server's foreground_shutdown() handler)
-  # ran, not a forced SIGKILL (which would show ExitCode 137).
-  #
-  # Runs on ubuntu-latest where Docker is native. The minimal config uses the
-  # KDF floors (spec §3.7.2), a single loopback tls_exporter listener, and
-  # loopback observability on 9090. The TLS cert/key files need not exist —
-  # the boot path generates a self-signed pair on first start (see
-  # TlsConfig doc comment in config.rs). /healthz is polled via `docker exec`
-  # from INSIDE the container at 127.0.0.1:9090 — the exact same endpoint and
-  # topology as the Dockerfile's own HEALTHCHECK — so no public-metrics opt-in
-  # is required.
-
-  docker:
-    name: docker build + smoke test
-    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Build image
-        run: docker build -f deploy/Dockerfile -t shamir-db:${{ github.ref_name }} .
-      - name: Generate minimal smoke-test config
-        run: |
-          mkdir -p smoke
-          cat > smoke/server.ktav <<'KTAV'
-          data_dir: /var/lib/shamir-db
-
-          kdf_defaults: {
-              memory_kb: 19456
-              time: 2
-              parallelism: 1
-              argon2_version: 19
-          }
-
-          listeners: [
-              {
-                  kind: tcp
-                  addr: 127.0.0.1:7331
-                  profile: tls_exporter
-              }
-          ]
-
-          tls: {
-              cert_path: /var/lib/shamir-db/cert.pem
-              key_path:  /var/lib/shamir-db/key.pem
-          }
-
-          observability: {
-              addr: 127.0.0.1:9090
-          }
-          KTAV
-      - name: Run container + poll /healthz + graceful stop
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # Boot detached with a scratch named volume for the data dir and
-          # the generated config bind-mounted read-only at the path the
-          # Dockerfile's CMD expects.
-          docker run -d \
-            --name shamir-smoke \
-            -v shamir-smoke-data:/var/lib/shamir-db \
-            -v "$(pwd)/smoke/server.ktav:/etc/shamir/server.ktav:ro" \
-            shamir-db:${{ github.ref_name }} >/dev/null
-
-          # Poll /healthz (same endpoint as the Dockerfile HEALTHCHECK) until
-          # 200 or a 30s timeout. `docker exec` runs curl inside the
-          # container (curl + ca-certificates are installed by the Dockerfile).
-          ok=0
-          for i in $(seq 1 30); do
-            if docker exec shamir-smoke curl -fsS http://127.0.0.1:9090/healthz >/tmp/healthz.out 2>/dev/null; then
-              echo "/healthz -> 200: $(cat /tmp/healthz.out)"
-              ok=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$ok" != "1" ]; then
-            echo "::error::/healthz did not return 200 within 30s"
-            docker logs shamir-smoke || true
-            docker stop -t 5 shamir-smoke >/dev/null 2>&1 || true
-            docker rm -f shamir-smoke >/dev/null 2>&1 || true
-            exit 1
-          fi
-
-          # Graceful stop: `docker stop -t 30` sends SIGTERM and allows up to
-          # 30s for the server's graceful-shutdown path before SIGKILL. The
-          # container's real ExitCode (inspected below) is the signal: 0 =
-          # clean SIGTERM shutdown, 137 = SIGKILLed (graceful path failed).
-          docker stop -t 30 shamir-smoke >/dev/null
-          EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' shamir-smoke)"
-
-          echo "--- container logs (tail) ---"
-          docker logs shamir-smoke --tail 50 || true
-          echo "container ExitCode=${EXIT_CODE}"
-
-          docker rm -f shamir-smoke >/dev/null 2>&1 || true
-
-          if [ "${EXIT_CODE}" != "0" ]; then
-            echo "::error::container did not shut down cleanly (ExitCode=${EXIT_CODE}, expected 0)"
-            exit 1
-          fi
+    uses: ./.github/workflows/package-artifacts.yml
+    with:
+      release-tag: ${{ github.ref_name }}
 
   # --------------------------------------------------------------------------
   # 4. SBOM (CycloneDX) — mirrors supply-chain.yml's `sbom` job recipe.
@@ -754,33 +556,13 @@ jobs:
   # 6. GITHUB RELEASE
   # --------------------------------------------------------------------------
   #
-  # Final job: downloads every artifact (archives, checksums, SBOM,
-  # signatures), extracts this tag's notes from CHANGELOG.md (heading-grep
-  # with an honest "see CHANGELOG.md" fallback — no fragile parser; the only
-  # section today is [Unreleased], so the first alpha release will use the
-  # fallback), and creates a GitHub Release for the tag marked PRERELEASE.
-
   github-release:
     name: create GitHub Release
     # Needs the full gate (fmt+clippy+test+integration+ts-unit+ts-e2e+
-    # version-consistency) explicitly AND build/docker/sbom/sign. The gate is
-    # also transitively required via the other four, but the brief specifies
-    # the final job `needs:` the gate directly — listing it makes a red
-    # gate's "block the whole release" semantics explicit, not implicit.
+    # version-consistency) explicitly AND the reusable packaging workflow,
+    # SBOM and signing.
     needs:
-      [
-        fmt,
-        clippy,
-        test,
-        integration,
-        ts-unit,
-        ts-e2e,
-        version-consistency,
-        build,
-        docker,
-        sbom,
-        sign,
-      ]
+      [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency, build, sbom, sign]
     runs-on: ubuntu-latest
     permissions:
       contents: write   # required to create a release on the pushed tag

@@ -1,0 +1,202 @@
+name: package check
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**/Cargo.toml'
+      - 'vendor/**'
+      - 'packaging/licenses/**'
+      - 'deploy/Dockerfile'
+      - 'deploy/README.md'
+      - 'LICENSE-MIT'
+      - 'LICENSE-APACHE'
+      - 'crates/client/shamir-client-node/**'
+      - 'crates/client/shamir-client-ts/**'
+      - 'scripts/ci/matrix/selection.py'
+      - 'scripts/ci/matrix/test_matrix.py'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/package-artifacts.yml'
+      - '.github/workflows/release.yml'
+  workflow_call:
+    inputs:
+      release-tag:
+        required: false
+        type: string
+        default: dry-run
+
+env:
+  # A pull request ref name is `<n>/merge`: the slash would split every archive name into a directory.
+  PACKAGE_TAG: ${{ inputs.release-tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || github.ref_name || 'dry-run' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      - name: Generate validated target notice
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          python3 -I packaging/licenses/collect.py --profile server --target '${{ matrix.target }}' --output stage/THIRD-PARTY-LICENSES
+          cp stage/THIRD-PARTY-LICENSES "NOTICE-${{ matrix.target }}"
+      - name: Build release binary
+        run: cargo build --release --locked -p shamir-server --target ${{ matrix.target }}
+      - name: Stage release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ '${{ runner.os }}' = Windows ]; then
+            cp 'target/${{ matrix.target }}/release/shamir-server.exe' stage/shamir-server.exe
+          else
+            cp 'target/${{ matrix.target }}/release/shamir-server' stage/shamir-server
+          fi
+          cp LICENSE-MIT LICENSE-APACHE deploy/README.md stage/
+          cp deploy/server.example.ktav stage/server.example.ktav
+          cp deploy/VERIFY.md stage/VERIFY.md
+      - name: Package and validate tar.gz
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive='shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.tar.gz'
+          tar -C stage -czf "$archive" .
+          python3 -I packaging/licenses/verify_package.py tar "$archive" stage/THIRD-PARTY-LICENSES
+          sha256sum "$archive" > "$archive.sha256"
+      - name: Package and validate zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $archive = 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip'
+          Compress-Archive -Path stage/* -DestinationPath $archive
+          python -I packaging/licenses/verify_package.py zip $archive stage/THIRD-PARTY-LICENSES
+      - name: Checksum (zip)
+        if: matrix.archive == 'zip'
+        shell: bash
+        run: sha256sum 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip' > 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip.sha256'
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.*
+          if-no-files-found: error
+      - name: Upload validated target notice
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: notice-${{ matrix.target }}
+          path: NOTICE-${{ matrix.target }}
+          if-no-files-found: error
+
+  linux-notice:
+    name: transfer validated Linux notice
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: notice-x86_64-unknown-linux-gnu
+      - name: Take validated Linux notice
+        run: cp NOTICE-x86_64-unknown-linux-gnu THIRD-PARTY-LICENSES
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: validated-linux-notice
+          path: THIRD-PARTY-LICENSES
+          if-no-files-found: error
+
+  docker:
+    name: Docker image notice and health smoke
+    needs: [build, linux-notice]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: validated-linux-notice
+      - name: Build image
+        run: docker build -f deploy/Dockerfile -t shamir-db:${{ env.PACKAGE_TAG }} .
+      - name: Validate final-image notice
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --user 1000 --entrypoint cat shamir-db:${{ env.PACKAGE_TAG }} /usr/share/doc/shamir-server/THIRD-PARTY-LICENSES > image-notice
+          cmp image-notice THIRD-PARTY-LICENSES
+          docker run --rm --user 1000 --entrypoint sh shamir-db:${{ env.PACKAGE_TAG }} -c 'test -r /usr/share/doc/shamir-server/LICENSE-MIT && test -r /usr/share/doc/shamir-server/LICENSE-APACHE && find /usr/share/doc -name copyright -type f -exec test -r {} \;'
+      - name: Generate minimal smoke-test config
+        run: |
+          mkdir -p smoke
+          cat > smoke/server.ktav <<'KTAV'
+          data_dir: /var/lib/shamir-db
+          kdf_defaults: { memory_kb: 19456, time: 2, parallelism: 1, argon2_version: 19 }
+          listeners: [{ kind: tcp, addr: 127.0.0.1:7331, profile: tls_exporter }]
+          tls: { cert_path: /var/lib/shamir-db/cert.pem, key_path: /var/lib/shamir-db/key.pem }
+          observability: { addr: 127.0.0.1:9090 }
+          KTAV
+      - name: Run container + poll health + graceful stop
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name shamir-smoke -v shamir-smoke-data:/var/lib/shamir-db -v "$(pwd)/smoke/server.ktav:/etc/shamir/server.ktav:ro" shamir-db:${{ env.PACKAGE_TAG }} >/dev/null
+          ok=0
+          for i in $(seq 1 30); do
+            if docker exec shamir-smoke curl -fsS http://127.0.0.1:9090/healthz >/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          test "$ok" = 1
+          docker stop -t 30 shamir-smoke >/dev/null
+          test "$(docker inspect --format '{{.State.ExitCode}}' shamir-smoke)" = 0
+
+  package-check:
+    name: pull request packaging proof
+    if: github.event_name == 'pull_request'
+    needs: [build, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: notice-*
+          merge-multiple: true
+      - name: Validate every finished archive against its notice output
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in *.tar.gz; do
+            target="${archive#shamir-server-${{ env.PACKAGE_TAG }}-}"
+            target="${target%.tar.gz}"
+            python3 -I packaging/licenses/verify_package.py tar "$archive" "NOTICE-${target}"
+          done
+          for archive in *.zip; do
+            target="${archive#shamir-server-${{ env.PACKAGE_TAG }}-}"
+            target="${target%.zip}"
+            python3 -I packaging/licenses/verify_package.py zip "$archive" "NOTICE-${target}"
+          done

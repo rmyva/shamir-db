@@ -13,6 +13,9 @@
 #             shamir-db:dev
 
 FROM rust:1.95-bookworm AS builder
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 # Copy the workspace metadata first so layer caching kicks in even when
 # only crate sources change (not Cargo.lock / Cargo.toml).
@@ -21,23 +24,40 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY crates ./crates
-RUN cargo build --release -p shamir-server
+COPY vendor ./vendor
+COPY packaging/licenses ./packaging/licenses
+COPY LICENSE-MIT LICENSE-APACHE ./
+RUN cargo build --release --locked -p shamir-server \
+ && python3 -I packaging/licenses/collect.py --profile server --target x86_64-unknown-linux-gnu --output THIRD-PARTY-LICENSES
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
-# Non-root user matching the systemd unit's `User=shamir`.
 RUN useradd --system --no-create-home --uid 1000 --user-group shamir
+RUN mkdir -p /usr/share/doc/shamir-server \
+ && cp /usr/share/doc/ca-certificates/copyright /usr/share/doc/shamir-server/ca-certificates-copyright \
+ && cp /usr/share/doc/curl/copyright /usr/share/doc/shamir-server/curl-copyright \
+ && dpkg-query -W -f='${binary:Package}\n' | while read -r pkg; do \
+      doc="/usr/share/doc/${pkg}/copyright"; \
+      if [ -f "$doc" ]; then test -s "$doc"; fi; \
+    done
 
 # Pre-create the dirs the server expects (config + data).
 RUN mkdir -p /etc/shamir /var/lib/shamir-db /var/log/shamir-db \
  && chown -R shamir:shamir /var/lib/shamir-db /var/log/shamir-db
 
 COPY --from=builder /build/target/release/shamir-server /usr/local/bin/shamir-server
+COPY --from=builder /build/THIRD-PARTY-LICENSES /usr/share/doc/shamir-server/THIRD-PARTY-LICENSES
+COPY --from=builder /build/LICENSE-MIT /usr/share/doc/shamir-server/LICENSE-MIT
+COPY --from=builder /build/LICENSE-APACHE /usr/share/doc/shamir-server/LICENSE-APACHE
 
 USER shamir
+RUN test -r /usr/share/doc/shamir-server/THIRD-PARTY-LICENSES \
+ && test -r /usr/share/doc/shamir-server/LICENSE-MIT \
+ && test -r /usr/share/doc/shamir-server/LICENSE-APACHE \
+ && find /usr/share/doc -name copyright -type f -exec test -r {} \;
 
 # Convention ports — operator can remap with `-p`. 7331 = TCP+TLS,
 # 7332 = WSS native, 7333 = WSS browser, 9090 = observability HTTP.

@@ -199,10 +199,8 @@ jobs:
         run: |
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
-      # Layout limits (CLAUDE.md): <=7 direct entries per folder, <=1000
-      # physical lines per source file, ratcheted against the committed
-      # scripts/ci/layout_baseline.txt. Instant, stdlib-only; runs
-      # unconditionally, including docs-only diffs (which skip clippy/tests).
+      - name: Run fixture collector tests
+        run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
       - name: layout check
         run: python3 -I scripts/ci/check_layout.py
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
@@ -279,6 +277,8 @@ jobs:
         run: |
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
+      - name: Run fixture collector tests
+        run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
       # FULL-tier layout check (same as the fast tier's; together the two
       # cover every PR and every master push).
       - name: layout check
@@ -872,9 +872,18 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: crates/client/shamir-client-ts/package-lock.json
-      - run: npm ci && npm run typecheck && npm test
+      - name: npm ci (TypeScript)
         if: needs.affected.outputs.run_ts == 'true'
         working-directory: crates/client/shamir-client-ts
+        run: npm ci
+      - name: Validate private TS dependency notice
+        if: needs.affected.outputs.run_ts == 'true'
+        working-directory: crates/client/shamir-client-ts
+        run: python3 -I ../../../packaging/licenses/collect.py --profile ts --output THIRD-PARTY-LICENSES
+      - name: TS typecheck and unit tests
+        if: needs.affected.outputs.run_ts == 'true'
+        working-directory: crates/client/shamir-client-ts
+        run: npm run typecheck && npm test
       - name: ts scope notice
         if: needs.affected.outputs.run_ts != 'true'
         shell: bash
@@ -1473,10 +1482,18 @@ jobs:
         if: needs.affected.outputs.run_node == 'true'
         working-directory: crates/client/shamir-client-node
         run: npm ci
+      - name: Snapshot Cargo lock before native build
+        if: needs.affected.outputs.run_node == 'true'
+        shell: bash
+        run: git hash-object Cargo.lock > "$RUNNER_TEMP/cargo-lock-before"
       - name: napi build (debug)
         if: needs.affected.outputs.run_node == 'true'
         working-directory: crates/client/shamir-client-node
         run: npm run build:debug
+      - name: require Cargo lock unchanged
+        if: needs.affected.outputs.run_node == 'true'
+        shell: bash
+        run: test "$(git hash-object Cargo.lock)" = "$(cat "$RUNNER_TEMP/cargo-lock-before")"
       - name: generated-file drift check
         if: needs.affected.outputs.run_node == 'true'
         id: napi-drift
@@ -1495,12 +1512,17 @@ jobs:
             crates/client/shamir-client-node/native/index.d.ts
           if-no-files-found: error
           retention-days: 7
-      - name: npm pack (tarball into runner temp)
+      - name: npm pack and validate packed binding notice
         if: needs.affected.outputs.run_node == 'true'
         working-directory: crates/client/shamir-client-node
         shell: bash
-        run: npm pack --pack-destination "$RUNNER_TEMP"
-      # Consume the packed tarball exactly like an external user: fresh
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/shamir-client-0.1.0.tgz"
+          npm pack --pack-destination "$RUNNER_TEMP"
+          python3 -I "$GITHUB_WORKSPACE/packaging/licenses/collect.py" --profile binding --output THIRD-PARTY-LICENSES
+          python3 -I "$GITHUB_WORKSPACE/packaging/licenses/verify_package.py" npm "$tarball" THIRD-PARTY-LICENSES
+      # Consume the packed tarball exactly like an external user:
       # directory, plain `npm install <tarball>`, then require the package.
       # typescript + @types/node are installed INTO THE CONSUMER DIRECTORY
       # (pinned, like the binding's own devDeps): a tarball consumer never

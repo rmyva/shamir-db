@@ -361,7 +361,7 @@ def _explicit_classification(path: str) -> str | None:
         return "special"
     if path.startswith("rust-toolchain") or path.startswith(".cargo/") or path == "scripts/test.sh":
         return "all"
-    if path.startswith((".github/", "scripts/", ".rust-guard/", "tools/rust-guard/", ".githooks/", ".claude/", ".crush/", "docs/")) or path in {"bench-iters.txt", ".gitignore", ".gitattributes", ".git-blame-ignore-revs"} or path.startswith("LICENSE") or path.endswith(".md"):
+    if path.startswith((".github/", "scripts/", ".rust-guard/", "tools/rust-guard/", ".githooks/", ".claude/", ".crush/", "docs/", "packaging/licenses/")) or path in {"bench-iters.txt", ".gitignore", ".gitattributes", ".git-blame-ignore-revs"} or path.startswith("LICENSE") or path.endswith(".md"):
         return "none"
     if path.startswith(TS_DIR + "/"):
         return "ts"
