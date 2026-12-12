@@ -21,6 +21,7 @@ import {
   DB_REQUEST_PAYLOAD_ENUMS,
   DB_REQUEST_PAYLOAD_FIELDS,
   DB_RESPONSE_IDS,
+  DB_RESPONSE_PAYLOAD_ENUMS,
   DB_RESPONSE_PAYLOAD_FIELDS,
 } from '../../ids/generated/ids.gen.js';
 import { decodeDbRequest, encodeDbRequest } from '../request.js';

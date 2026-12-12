@@ -677,6 +677,7 @@ describe('round C2 terminal payload variants: vectors', () => {
       }
     }
 
+    const failures: string[] = []; let checked = 0;
     for (const [type, table] of Object.entries(PAYLOAD_TABLES)) {
       for (const [wire, fields] of Object.entries(table)) {
         const optionFields = fields.filter((field) => field.option);
