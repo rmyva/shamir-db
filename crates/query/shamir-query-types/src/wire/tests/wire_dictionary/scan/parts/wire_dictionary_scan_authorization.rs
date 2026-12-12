@@ -231,6 +231,12 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "capped_string_vec_opt",
         "BatchRequest",
     ),
+    ("ops::write", "serialize_values", "InsertOp"),
+    ("ops::write", "deserialize_values", "InsertOp"),
+    ("ops::write", "serialize_value", "UpdateOp"),
+    ("ops::write", "deserialize_value", "UpdateOp"),
+    ("ops::write", "serialize_value", "SetOp"),
+    ("ops::write", "deserialize_value", "SetOp"),
 ];
 
 pub(in crate::wire::tests::wire_dictionary) fn snapshot_file() -> Result<PathBuf, String> {

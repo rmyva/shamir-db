@@ -3,9 +3,10 @@ use shamir_db::access::Actor;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{
-    BatchLimits, BatchOp, BatchRequest, QueryEntry, ResultEncoding, SubBatchOp,
+    BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding, SubBatchOp,
 };
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::QueryResult;
 use shamir_query_types::wire::preflight::{encode_reply, BodyCodec};
 use shamir_tx::ChangeOp;
 
@@ -87,7 +88,39 @@ pub(crate) async fn execute_reactive_batch(
     };
 
     match db.execute_as(actor.clone(), db_name, &wrapper).await {
-        Ok(response) => encode_reply(&response, codec).unwrap_or_default(),
+        Ok(response) => {
+            // The subscriber's payload must carry the SUB-BATCH's own
+            // response (its aliases, e.g. `r`), not the internal `_sub`
+            // wrapper: the nested body's result map is delivered under the
+            // wrapper result's `value`.
+            let nested = response
+                .results
+                .get("_sub")
+                .and_then(|result| result.value.clone());
+            let payload = match nested {
+                Some(nested @ QueryValue::Map(_)) => {
+                    match rmp_serde::to_vec_named(&nested)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| {
+                            rmp_serde::from_slice::<TMap<String, QueryResult>>(&bytes)
+                                .map_err(|error| error.to_string())
+                        }) {
+                        Ok(results) => BatchResponse {
+                            id: response.id,
+                            results,
+                            execution_plan: response.execution_plan,
+                            edge_provenance: response.edge_provenance,
+                            execution_time_us: response.execution_time_us,
+                            transaction: response.transaction,
+                            interner_delta: response.interner_delta,
+                        },
+                        Err(_) => response,
+                    }
+                }
+                _ => response,
+            };
+            encode_reply(&payload, codec).unwrap_or_default()
+        }
         Err(e) => {
             let mut m = TMap::default();
             m.insert("error".to_string(), QueryValue::Str(e.to_string()));

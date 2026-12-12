@@ -671,14 +671,44 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                             value: &'x QueryValue,
                                             commit_version: u64,
                                         }
-                                        let obj = SnapshotEvent {
-                                            table: target_table,
-                                            op: "put",
-                                            key: &key_qv,
-                                            value: &value_qv,
-                                            commit_version: 0,
+                                        // Keys-mode snapshots carry the same
+                                        // field set as the live Keys payload
+                                        // (`KeysData`): a numeric subscriber
+                                        // decodes snapshot frames with the
+                                        // SAME declared field order, so a
+                                        // Records-shaped frame (with `value`
+                                        // before `commit_version`) would
+                                        // decode as garbage.
+                                        #[derive(serde::Serialize)]
+                                        struct SnapshotKeys<'x> {
+                                            table: &'x str,
+                                            op: &'x str,
+                                            key: &'x QueryValue,
+                                            commit_version: u64,
+                                        }
+                                        let encoded = if matches!(deliver, DeliverMode::Keys) {
+                                            encode_reply(
+                                                &SnapshotKeys {
+                                                    table: target_table,
+                                                    op: "put",
+                                                    key: &key_qv,
+                                                    commit_version: 0,
+                                                },
+                                                codec,
+                                            )
+                                        } else {
+                                            encode_reply(
+                                                &SnapshotEvent {
+                                                    table: target_table,
+                                                    op: "put",
+                                                    key: &key_qv,
+                                                    value: &value_qv,
+                                                    commit_version: 0,
+                                                },
+                                                codec,
+                                            )
                                         };
-                                        let data = match encode_reply(&obj, codec) {
+                                        let data = match encoded {
                                             Ok(data) => data,
                                             Err(error) => {
                                                 tracing::warn!(

@@ -234,11 +234,21 @@ async fn reactive_batch_failure_is_visible_and_per_codec() {
             Actor::System,
             Arc::new(AcceptingSink(frames)),
             None,
-            false,
+            // The initial snapshot + Ready give the test a deterministic
+            // attachment point: without them the live write can commit before
+            // the bridge attaches its journal receivers and the change is
+            // silently lost (live-only bridges have no replay cursor).
+            true,
             BatchLimits::default(),
             registry.clone(),
             codec,
         ));
+        let ready = tokio::select! {
+            biased;
+            () = &mut bridge => panic!("reactive bridge terminated before ready"),
+            frame = wait_ready(&mut observed, codec) => frame,
+        };
+        assert_eq!(ready.push, PushKind::Ready);
         let mut live = Batch::new();
         live.insert("live", insert("users").row(doc! { "_id" => "live" }));
         db.execute_as(Actor::System, "test_db", &live.build())
@@ -323,10 +333,17 @@ async fn denied_and_oversize_acks_close_and_release_per_codec() {
             let mut seqs = Vec::new();
             loop {
                 let frame = tokio::select! {
-                    biased;
-                    () = &mut bridge => panic!("bridge exited without terminal acks"),
                     frame = tokio::time::timeout(Duration::from_secs(10), observed.recv()) => {
                         frame.expect("terminal ack deadline").expect("terminal ack")
+                    }
+                    () = &mut bridge => {
+                        // The bridge pushes Closed BEFORE completing, so the
+                        // terminal frame is already queued when the task ends;
+                        // never let the completed-task arm shadow it.
+                        tokio::time::timeout(Duration::from_secs(10), observed.recv())
+                            .await
+                            .expect("terminal ack deadline")
+                            .expect("terminal ack")
                     }
                 };
                 let done = frame.push == PushKind::Closed;

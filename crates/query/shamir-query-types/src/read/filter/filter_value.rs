@@ -220,7 +220,10 @@ impl FilterValue {
         if let Some(literal) = query_value_to_filter_value(value) {
             return Ok(literal);
         }
-        Self::deserialize(buffered_value::BufferedValue(value))
+        // Marker maps (`$fn`/`$ref`/...) are always named-shape data, even when
+        // this runs inside a wire-mode encode/decode (write-slot operand
+        // conversion); the wire decoder would reject the named markers.
+        decoder::deserialize_named(buffered_value::BufferedValue(value))
             .map_err(|error| FilterValueConversionError::Decode(error.to_string()))
     }
 

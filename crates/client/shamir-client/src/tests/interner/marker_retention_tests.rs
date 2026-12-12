@@ -318,26 +318,38 @@ async fn rv_client_6f13e5aa_expr_marker_in_set_stays_in_values() {
     assert_eq!(op.values[0], expected);
 }
 
-/// A standalone `$ref` map is ordinary data, while `$ref` nested in a `$fn`
-/// argument is retained for the table-layer source-record resolver.
+/// A standalone `$ref` map is ordinary literal data (diverted to
+/// `records_idmsgpack` like any literal row), while `$ref` nested in a `$fn`
+/// argument is retained on `values` for the table-layer source-record
+/// resolver.
 #[tokio::test]
 async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
     let literal_ref = mpack!({ "$ref": [ "other" ] });
     let literal_harness = harness(&[("$ref", 2), ("other", 3)]).await;
     let op = execute_and_capture(literal_harness, literal_ref.clone()).await;
-    assert_eq!(op.values, vec![literal_ref.clone()]);
+    assert!(
+        op.values.is_empty(),
+        "standalone $ref row is literal and is diverted off values"
+    );
     assert_eq!(op.records_idmsgpack.len(), 1);
     let literal_record =
         RecordView::new(op.records_idmsgpack[0].as_ref()).expect("literal ref record");
     let literal_ref_field = literal_record.get_by_id(2).expect("literal $ref key");
-    let literal_ref_map = match literal_ref_field {
-        shamir_types::record_view::RecordValue::Map(map) => map,
-        other => panic!("literal $ref remains a map value, got {other:?}"),
+    let literal_ref_items = match literal_ref_field {
+        shamir_types::record_view::RecordValue::Arr(seq) => seq,
+        other => panic!("literal $ref stays a list value, got {other:?}"),
     };
-    assert!(
-        literal_ref_map.get_by_id(3).is_some(),
-        "literal nested key remains data"
+    assert_eq!(
+        literal_ref_items.len(),
+        1,
+        "literal $ref stays ordinary data"
     );
+    match literal_ref_items.iter().next() {
+        Some(shamir_types::record_view::RecordValue::Str(name)) => {
+            assert_eq!(name.as_ref(), "other", "literal element remains data")
+        }
+        other => panic!("literal $ref element stays a string, got {other:?}"),
+    }
 
     let row = mpack!({ "normalized": { "$fn": { "name": "strings/lower", "args": [ { "$ref": [ "email" ] } ] } } });
     let fn_harness = harness(&[

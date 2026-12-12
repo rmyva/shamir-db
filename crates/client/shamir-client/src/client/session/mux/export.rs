@@ -86,10 +86,10 @@ impl Client {
         db: &str,
         start: shamir_query_builder::ddl::migration::StartExport,
     ) -> Result<ExportStartReceipt, ClientError> {
-        let (response, codec) = self
+        let (response, _) = self
             .execute_export_op(db, START_EXPORT_ALIAS, start.build())
             .await?;
-        export_receipt(&response, START_EXPORT_ALIAS, codec)
+        export_receipt(&response, START_EXPORT_ALIAS, self.body_codec)
     }
 
     /// Query the status of this session's logical-export job (read-only;
@@ -103,10 +103,10 @@ impl Client {
     /// sanctioned resolution path for an uncertain
     /// [`Client::start_export`] — see its lost-response contract.
     pub async fn export_status(&self, db: &str) -> Result<ExportStatusReceipt, ClientError> {
-        let (response, codec) = self
+        let (response, _) = self
             .execute_export_op(db, EXPORT_STATUS_ALIAS, export_status_op())
             .await?;
-        export_receipt(&response, EXPORT_STATUS_ALIAS, codec)
+        export_receipt(&response, EXPORT_STATUS_ALIAS, self.body_codec)
     }
 
     /// Cancel this session's logical-export job.
@@ -127,10 +127,10 @@ impl Client {
     /// resolve the session-bound job at all (no later session can observe
     /// it).
     pub async fn cancel_export(&self, db: &str) -> Result<ExportCancelReceipt, ClientError> {
-        let (response, codec) = self
+        let (response, _) = self
             .execute_export_op(db, CANCEL_EXPORT_ALIAS, cancel_export_op())
             .await?;
-        export_receipt(&response, CANCEL_EXPORT_ALIAS, codec)
+        export_receipt(&response, CANCEL_EXPORT_ALIAS, self.body_codec)
     }
 
     async fn execute_export_op(

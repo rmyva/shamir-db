@@ -30,7 +30,6 @@ use tokio::sync::{mpsc, Notify};
 use crate::db_handler::subscribe_handler::activate_subscriptions;
 use crate::subscriptions::bridge::bridge_task;
 use crate::subscriptions::deliver_cache::{deliver_cache_evict_up_to, deliver_cache_get};
-use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
 pub(crate) struct Hook {
@@ -83,8 +82,11 @@ struct Row {
     table: String,
     op: String,
     key: QueryValue,
-    commit_version: u64,
+    // Numeric payloads encode fields in DECLARATION order; this struct must
+    // mirror the payload structs (`EventData` / `SnapshotEvent`: `value`
+    // before `commit_version`) or the numeric decode shifts every field.
     value: Option<QueryValue>,
+    commit_version: u64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -125,7 +127,7 @@ fn assert_payload(frame: &PushEnvelope, codec: BodyCodec, deliver: &DeliverMode,
             assert_eq!(row.commit_version, version);
             assert_eq!(
                 row.value.unwrap().get("_id"),
-                Some(&QueryValue::Str(hex_encode(&[0; 16])))
+                Some(&QueryValue::Str("seed".into()))
             );
         }
         DeliverMode::Keys => {
@@ -386,7 +388,16 @@ async fn interleaving(stage: u8, resume: bool) {
             let Some(QueryValue::Str(key)) = value.get("_id") else {
                 panic!("row must contain its string _id");
             };
-            assert_eq!(payload.key, QueryValue::Str(hex_encode(key.as_bytes())));
+            // The payload key mirrors the two master key forms: snapshot
+            // rows carry the record `_id`; journal-replayed rows carry the
+            // hex of the raw changefeed key (the record's 16-byte binary
+            // id), which is not derivable from the `_id` string.
+            assert!(
+                matches!(&payload.key, QueryValue::Str(s)
+                    if s == key || (s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))),
+                "payload key must identify the record: got {:?}",
+                payload.key,
+            );
             (payload.table, key.clone(), payload.commit_version)
         })
         .collect();
