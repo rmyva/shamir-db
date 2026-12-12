@@ -121,8 +121,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: notice-x86_64-unknown-linux-gnu
-      - name: Extract validated Linux notice
-        run: tar -xOzf "shamir-server-${{ env.PACKAGE_TAG }}-x86_64-unknown-linux-gnu.tar.gz" THIRD-PARTY-LICENSES > THIRD-PARTY-LICENSES
+      - name: Take validated Linux notice
+        run: cp NOTICE-x86_64-unknown-linux-gnu THIRD-PARTY-LICENSES
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: validated-linux-notice
