@@ -148,11 +148,11 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     const hello = { variant: 'hello', leader_epoch: 7, repos: [repo] };
     // Options with skip_serializing_if are OMITTED (never nil), so the scope
     // is 81 00 a1"d" (4 bytes); publication: 82 00 a1"p" 01 91 <scope> (6);
-    // repo: 8b + the four required pairs + 0a 91 <pub> (16); hello: 81 00 +
+    // repo: 85 (five pairs: the four required + publications) + 0a 91 <pub> (16); hello: 81 00 +
     // payload map2 + fixarray1; frame = 2+4+1+1+10+2+6+4 = 30 bytes.
     const expected =
       '8100' + '82' + '0007' + '0191' +
-      '8b' +
+      '85' +
       '00a164' + '01a172' + '0205' + '0301' +
       '0a91' +
       '8200a170' + '0191' +
