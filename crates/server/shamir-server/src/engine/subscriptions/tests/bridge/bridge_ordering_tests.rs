@@ -18,6 +18,7 @@ use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::insert;
 use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::read::QueryRecord;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::BodyCodec;
@@ -27,6 +28,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use crate::subscriptions::bridge::bridge_task;
 use crate::subscriptions::journal_drain::JournalDrain;
 use crate::subscriptions::journal_source::JournalSource;
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::push::try_push_event;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
@@ -549,9 +551,19 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     // advances past its retry deadline. The snapshot has already been read.
     let mut write = Batch::new();
     write.insert("later", insert("users").row(doc! { "_id" => "later" }));
-    db.execute_as(Actor::System, "test_db", &write.build())
+    let write_response = db
+        .execute_as(Actor::System, "test_db", &write.build())
         .await
         .unwrap();
+    // The journal payload key is the hex of the record's 16-byte RecordId,
+    // captured from the write response the test itself performed.
+    let later_hex = match write_response.results["later"].records.first() {
+        Some(QueryRecord::Inserted(record)) => {
+            let id = record.id.as_ref().expect("inserted row carries its id");
+            hex_encode(id.as_bytes())
+        }
+        other => panic!("later insert returned no inserted record: {other:?}"),
+    };
     named_snapshot_sink.released.store(true, Ordering::Release);
     let snapshot = tokio::select! {
         biased;
@@ -582,14 +594,9 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     let numeric_live_keys = decode_keys(&numeric_live, BodyCodec::Numeric);
     assert_eq!(numeric_live_keys.table, "users");
     assert_eq!(numeric_live_keys.op, "put");
-    // Journal rows carry the hex of the raw changefeed key (the record's
-    // 16-byte binary id) — not derivable from the `_id` string.
-    assert!(
-        matches!(&numeric_live_keys.key, QueryValue::Str(s)
-            if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-        "journal keys carry the hex of the raw storage key: {:?}",
-        numeric_live_keys.key,
-    );
+    // Journal rows carry the exact hex of the record's RecordId (captured
+    // from the write response above).
+    assert_eq!(numeric_live_keys.key, QueryValue::Str(later_hex.clone()));
     assert!(numeric_live_keys.commit_version > cut);
 
     let named_record = decode_records(snapshot.data.as_deref().unwrap(), BodyCodec::Named);
@@ -605,14 +612,8 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     );
     assert_eq!(named_live_record.table, "users");
     assert_eq!(named_live_record.op, "put");
-    // Journal rows carry the hex of the raw changefeed key (the record's
-    // 16-byte binary id) — not derivable from the `_id` string.
-    assert!(
-        matches!(&named_live_record.key, QueryValue::Str(s)
-            if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-        "journal keys carry the hex of the raw storage key: {:?}",
-        named_live_record.key,
-    );
+    // Journal rows carry the exact hex of the record's RecordId.
+    assert_eq!(named_live_record.key, QueryValue::Str(later_hex));
     assert!(named_live_record.commit_version > cut);
     assert_eq!((snapshot.seq, named_ready.seq, live.seq), (0, 1, 2));
     assert_eq!((records_ready.seq, numeric_live.seq), (1, 2));

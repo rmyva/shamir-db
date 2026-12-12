@@ -21,7 +21,7 @@ use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::insert;
 use shamir_query_types::batch::{BatchLimits, BatchOp, BatchRequest, BatchResponse};
-use shamir_query_types::read::QueryResult;
+use shamir_query_types::read::{QueryRecord, QueryResult};
 use shamir_query_types::subscribe::DeliverMode;
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::BodyCodec;
@@ -30,7 +30,21 @@ use tokio::sync::{mpsc, Notify};
 use crate::db_handler::subscribe_handler::activate_subscriptions;
 use crate::subscriptions::bridge::bridge_task;
 use crate::subscriptions::deliver_cache::{deliver_cache_evict_up_to, deliver_cache_get};
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::registry::SubscriptionRegistry;
+
+/// (table, hex of the record's 16-byte RecordId) for every row a helper
+/// write committed — the journal payload key form for that record.
+type WrittenKeys = std::collections::BTreeMap<(String, String), String>;
+
+/// Record id of the alias's inserted row (`"user"` → table `"users"`).
+fn table_of_alias(alias: &str) -> &'static str {
+    match alias {
+        "user" => "users",
+        "other" => "other",
+        _ => panic!("unknown write alias {alias}"),
+    }
+}
 
 pub(crate) struct Hook {
     pub(crate) stage: u8,
@@ -115,7 +129,13 @@ fn row(frame: &PushEnvelope) -> Row {
     row
 }
 
-fn assert_payload(frame: &PushEnvelope, codec: BodyCodec, deliver: &DeliverMode, version: u64) {
+fn assert_payload(
+    frame: &PushEnvelope,
+    codec: BodyCodec,
+    deliver: &DeliverMode,
+    version: u64,
+    expected_key: &str,
+) {
     match deliver {
         DeliverMode::Records => {
             let mut row: Row = match codec {
@@ -125,6 +145,10 @@ fn assert_payload(frame: &PushEnvelope, codec: BodyCodec, deliver: &DeliverMode,
             row.key = decode_storage_key(frame.data.as_deref().unwrap(), &row.key);
             assert_eq!(row.table, "users");
             assert_eq!(row.commit_version, version);
+            // The history frame replays the seed journal change: the key is
+            // the hex of that record's 16-byte RecordId, captured from the
+            // write response the test itself performed.
+            assert_eq!(row.key, QueryValue::Str(expected_key.to_owned()));
             assert_eq!(
                 row.value.unwrap().get("_id"),
                 Some(&QueryValue::Str("seed".into()))
@@ -138,7 +162,8 @@ fn assert_payload(frame: &PushEnvelope, codec: BodyCodec, deliver: &DeliverMode,
             row.key = decode_storage_key(frame.data.as_deref().unwrap(), &row.key);
             assert_eq!(row.table, "users");
             assert_eq!(row.op, "put");
-            assert_eq!(row.key, QueryValue::Bin(vec![0; 16]));
+            // Same journal-key form: exact hex of the seed record's id.
+            assert_eq!(row.key, QueryValue::Str(expected_key.to_owned()));
             assert_eq!(row.commit_version, version);
         }
         _ => panic!("cache codec test only exercises Records and Keys"),
@@ -191,7 +216,7 @@ async fn database() -> Arc<ShamirDb> {
     db
 }
 
-async fn write_to(db: &ShamirDb, db_name: &str, key: &str, both: bool) {
+async fn write_to(db: &ShamirDb, db_name: &str, key: &str, both: bool) -> WrittenKeys {
     let mut batch = Batch::new();
     batch.transactional();
     batch.insert(
@@ -209,9 +234,32 @@ async fn write_to(db: &ShamirDb, db_name: &str, key: &str, both: bool) {
             }),
         );
     }
-    db.execute_as(Actor::System, db_name, &batch.build())
+    let response = db
+        .execute_as(Actor::System, db_name, &batch.build())
         .await
         .unwrap();
+    written_keys(&response, key)
+}
+
+/// Collect (table, hex RecordId) for every inserted row in a write response.
+fn written_keys(response: &BatchResponse, key: &str) -> WrittenKeys {
+    let mut out = WrittenKeys::new();
+    for alias in ["user", "other"] {
+        let Some(result) = response.results.get(alias) else {
+            continue;
+        };
+        let Some(QueryRecord::Inserted(record)) = result.records.first() else {
+            continue;
+        };
+        let Some(id) = &record.id else {
+            continue;
+        };
+        out.insert(
+            (table_of_alias(alias).to_owned(), key.to_owned()),
+            hex_encode(id.as_bytes()),
+        );
+    }
+    out
 }
 
 fn make_subscribe_batch(deliver: DeliverMode, initial: bool) -> BatchRequest {
@@ -230,7 +278,7 @@ fn make_subscribe_batch(deliver: DeliverMode, initial: bool) -> BatchRequest {
     request
 }
 
-async fn write(db: Arc<ShamirDb>, key: &str, both: bool) {
+async fn write(db: Arc<ShamirDb>, key: &str, both: bool) -> WrittenKeys {
     let mut batch = Batch::new();
     batch.transactional();
     batch.insert(
@@ -248,9 +296,11 @@ async fn write(db: Arc<ShamirDb>, key: &str, both: bool) {
             }),
         );
     }
-    db.execute_as(Actor::System, "test_db", &batch.build())
+    let response = db
+        .execute_as(Actor::System, "test_db", &batch.build())
         .await
         .unwrap();
+    written_keys(&response, key)
 }
 
 // stage 0 commits after activation W but before S: old code replays the row.
@@ -258,7 +308,7 @@ async fn write(db: Arc<ShamirDb>, key: &str, both: bool) {
 // stage 2 commits between targets: old code sees the new row in only target two.
 async fn interleaving(stage: u8, resume: bool) {
     let db = database().await;
-    write(db.clone(), "seed", true).await;
+    let mut written: WrittenKeys = write(db.clone(), "seed", true).await;
     let old = db.changelog_visible_floor("test_db", "main").await.unwrap();
     let gate = db
         .get_db("test_db")
@@ -312,7 +362,7 @@ async fn interleaving(stage: u8, resume: bool) {
     // Spawn rather than awaiting a committer inline while a lower version may park.
     let writer_db = db.clone();
     let writer = tokio::spawn(async move { write(writer_db, "during", true).await });
-    writer.await.unwrap();
+    written.extend(writer.await.unwrap());
     let during = db.changelog_visible_floor("test_db", "main").await.unwrap();
     assert!(during > old);
     hook.release.notify_one();
@@ -343,7 +393,7 @@ async fn interleaving(stage: u8, resume: bool) {
         }
     }
     // An observable later transaction fences off any replay of <= S.
-    write(db.clone(), "fence", false).await;
+    written.extend(write(db.clone(), "fence", false).await);
     all.push(tokio::select! {
         biased;
         frame = observed.recv() => frame.unwrap(),
@@ -388,16 +438,20 @@ async fn interleaving(stage: u8, resume: bool) {
             let Some(QueryValue::Str(key)) = value.get("_id") else {
                 panic!("row must contain its string _id");
             };
-            // The payload key mirrors the two master key forms: snapshot
-            // rows carry the record `_id`; journal-replayed rows carry the
-            // hex of the raw changefeed key (the record's 16-byte binary
-            // id), which is not derivable from the `_id` string.
-            assert!(
-                matches!(&payload.key, QueryValue::Str(s)
-                    if s == key || (s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))),
-                "payload key must identify the record: got {:?}",
-                payload.key,
-            );
+            // Snapshot rows (commit_version 0) carry the record `_id`;
+            // journal rows carry the exact hex of that record's 16-byte
+            // RecordId, captured from the write responses above.
+            let expected_key = if payload.commit_version == 0 {
+                QueryValue::Str(key.clone())
+            } else {
+                let hex = written
+                    .get(&(payload.table.clone(), key.clone()))
+                    .unwrap_or_else(|| {
+                        panic!("journal row for a record the test did not write: {key:?}")
+                    });
+                QueryValue::Str(hex.clone())
+            };
+            assert_eq!(payload.key, expected_key);
             (payload.table, key.clone(), payload.commit_version)
         })
         .collect();
@@ -513,7 +567,11 @@ async fn snapshot_failure_closes_without_ready_and_releases_pin() {
 // production still gates to Named until numeric push is opted in).
 async fn bridge_codec_pair(fill_numeric_first: bool, deliver: DeliverMode, db_name: &str) {
     let db = database_named(db_name).await;
-    write_to(&db, db_name, "seed", false).await;
+    let written = write_to(&db, db_name, "seed", false).await;
+    let seed_hex = written
+        .get(&("users".to_owned(), "seed".to_owned()))
+        .expect("seed insert returned its record id")
+        .clone();
     let version = db.changelog_visible_floor(db_name, "main").await.unwrap();
     let db_id = Arc::as_ptr(&db) as u64;
     let mut hasher = THasher::default().build_hasher();
@@ -552,7 +610,7 @@ async fn bridge_codec_pair(fill_numeric_first: bool, deliver: DeliverMode, db_na
         assert_eq!(event.push, PushKind::Event);
         assert_eq!(event.sub, id);
         assert_eq!(event.seq, 0);
-        assert_payload(&event, codec, &deliver, version);
+        assert_payload(&event, codec, &deliver, version, &seed_hex);
         let mode = if matches!(deliver, DeliverMode::Records) {
             0
         } else {

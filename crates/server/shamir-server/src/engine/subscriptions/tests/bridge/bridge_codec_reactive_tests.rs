@@ -379,7 +379,12 @@ async fn denied_and_oversize_acks_close_and_release_per_codec() {
                 Some(&(PushKind::Closed, 1)),
                 "an activated bridge must close after a denied ack: {seqs:?}"
             );
-            bridge.await;
+            // The fused loop above may already have driven the bridge future
+            // to completion (a completed async fn panics if polled again);
+            // only await it when the loop never observed completion.
+            if !bridge_done {
+                bridge.await;
+            }
             let mut released = false;
             for _ in 0..10_000 {
                 if registry.count() == 0 {

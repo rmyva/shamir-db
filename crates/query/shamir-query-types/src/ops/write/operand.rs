@@ -173,7 +173,13 @@ fn decode_value(value: rmpv::Value) -> Result<QueryValue, String> {
             if !valid_write_operand(&operand, false) {
                 return Err("operand node is not valid in this write-slot context".to_owned());
             }
-            let named = rmp_serde::to_vec_named(&operand).map_err(|error| error.to_string())?;
+            // The FilterValue → QueryValue conversion must use the NAMED
+            // serde form: this runs inside the outer wire-mode decode, so an
+            // unguarded `to_vec_named` would emit FilterValue's numeric
+            // (integer-keyed) form and the QueryValue reader would reject
+            // the numeric variant id as a map key.
+            let named = crate::wire::codec::with_named_mode(|| rmp_serde::to_vec_named(&operand))
+                .map_err(|error| error.to_string())?;
             rmp_serde::from_slice(&named).map_err(|error| error.to_string())
         }
     }
