@@ -331,19 +331,31 @@ async fn denied_and_oversize_acks_close_and_release_per_codec() {
                 codec,
             ));
             let mut seqs = Vec::new();
+            // Fuse: once the bridge future has completed it must never be
+            // polled again (a completed async fn panics on resume), so the
+            // loop switches to plain awaited receives after the first
+            // completion observation.
+            let mut bridge_done = false;
             loop {
-                let frame = tokio::select! {
-                    frame = tokio::time::timeout(Duration::from_secs(10), observed.recv()) => {
-                        frame.expect("terminal ack deadline").expect("terminal ack")
-                    }
-                    () = &mut bridge => {
-                        // The bridge pushes Closed BEFORE completing, so the
-                        // terminal frame is already queued when the task ends;
-                        // never let the completed-task arm shadow it.
-                        tokio::time::timeout(Duration::from_secs(10), observed.recv())
-                            .await
-                            .expect("terminal ack deadline")
-                            .expect("terminal ack")
+                let frame = if bridge_done {
+                    tokio::time::timeout(Duration::from_secs(10), observed.recv())
+                        .await
+                        .expect("terminal ack deadline")
+                        .expect("terminal ack")
+                } else {
+                    tokio::select! {
+                        frame = tokio::time::timeout(Duration::from_secs(10), observed.recv()) => {
+                            frame.expect("terminal ack deadline").expect("terminal ack")
+                        }
+                        () = &mut bridge => {
+                            bridge_done = true;
+                            // The bridge pushes Closed BEFORE completing, so
+                            // the terminal frame is already queued here.
+                            tokio::time::timeout(Duration::from_secs(10), observed.recv())
+                                .await
+                                .expect("terminal ack deadline")
+                                .expect("terminal ack")
+                        }
                     }
                 };
                 let done = frame.push == PushKind::Closed;

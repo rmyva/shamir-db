@@ -605,8 +605,10 @@ async fn bridge_codec_pair(fill_numeric_first: bool, deliver: DeliverMode, db_na
         "watch".to_owned(),
         QueryResult::with_value(QueryValue::Map(new_map())),
     );
+    // `activate_subscriptions` returns a FAILURE flag (true = failed) — the
+    // same bool `repo_admin/execute.rs` consumes; success must return false.
     assert!(
-        activate_subscriptions(
+        !activate_subscriptions(
             &conn,
             &db,
             db_name,
