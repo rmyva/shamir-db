@@ -107,7 +107,7 @@ describe('BatchResponse adapter (round C4l)', () => {
       results: {},
       execution_plan: [],
       edge_provenance: {},
-      execution_time_us: 5n,
+      execution_time_us: 5,
       transaction: null,
       interner_delta: {},
     };

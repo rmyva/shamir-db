@@ -73,7 +73,7 @@ function pullNamed(events: Uint8Array, extra: Record<string, unknown>): Record<s
 }
 
 // repl_response_tests.rs lines 104-105: {1: {0: 1, 1: bin[01 02], 3: 3}}.
-const PULL_ABSENT = '810' + '183000101' + '01c40201020303';
+const PULL_ABSENT = '8101' + '83' + '000101c40201020303';
 // lines 136-141: eight members — ids 4 (lineage) stays ABSENT while 5..8
 // carry 6/7/8/'s'.
 const PULL_FULL = '8101' + '88' + '0001' + '01c4020102' + '0204' + '0305' + '0506' + '0607' + '0708' + '08a173';
@@ -147,9 +147,9 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     };
     const hello = { variant: 'hello', leader_epoch: 7, repos: [repo] };
     // Options with skip_serializing_if are OMITTED (never nil), so the scope
-    // is 81 00 a1"d" (4 bytes); publication: 82 00 a1"p" 01 91 <scope> (10);
-    // repo: 8b + the four required pairs + 0a 91 <pub> (23); hello payload
-    // map2 + fixarray1; frame = 2+1+2+2+1+10+2+10 = 28 bytes.
+    // is 81 00 a1"d" (4 bytes); publication: 82 00 a1"p" 01 91 <scope> (6);
+    // repo: 8b + the four required pairs + 0a 91 <pub> (16); hello: 81 00 +
+    // payload map2 + fixarray1; frame = 2+4+1+1+10+2+6+4 = 30 bytes.
     const expected =
       '8100' + '82' + '0007' + '0191' +
       '8b' +
@@ -157,7 +157,7 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
       '0a91' +
       '8200a170' + '0191' +
       '8100a164';
-    expect(bytesOf(expected).length).toBe(28);
+    expect(bytesOf(expected).length).toBe(30);
     const encoded = encodeResponse(hello);
     expect(encoded).toBe(expected);
     const decoded = decodeResponse(expected) as Record<string, unknown>;

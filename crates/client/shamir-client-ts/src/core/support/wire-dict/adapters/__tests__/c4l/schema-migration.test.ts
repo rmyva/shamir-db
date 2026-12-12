@@ -97,8 +97,10 @@ describe('SchemaMigration* adapters (round C4l)', () => {
     expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8300a001000' + '2a00301', 'decode');
     // deny_unknown_fields: unknown id 4 is the decode class.
     expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8500a001000' + '2a003010' + '4c0', 'decode');
-    // canonical_version is u16; this is the shortest uint64 frame for 65536.
-    expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8400a001000' + '2a00cd0100', 'decode');
+    // canonical_version is u16; the shortest frame for 65536 (u16-max + 1,
+    // one past `0xffff`) is `ce 00 01 00 00`. (`cd 01 00` is uint16 256 —
+    // VALID, in range — the old literal did not test the overflow at all.)
+    expectRejected(SCHEMA_MIGRATION_METADATA_ADAPTER, '8400a001000' + '2a003ce010000', 'decode');
   });
 
   it('pins the 55-byte PLAN_SUBMISSION golden end to end', () => {

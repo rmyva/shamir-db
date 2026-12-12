@@ -201,6 +201,8 @@ function terminal(base: string): boolean {
     base === 'String' ||
     base === 'Vec<u8>' ||
     base === 'Vec<String>' ||
+    // Round C4d/C4l: a fixed `[u8; N]` member is a MEMBER-grammar terminal (mirror of `ids-drift.test.ts` `baseIsTerminal`).
+    /^\[u8; \d+\]$/.test(base) ||
     /^[ui](8|16|32|64)$/.test(base)
   );
 }
@@ -550,11 +552,7 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
   const slice = sliceSelectionOf(snap);
   // Round C4k remainder: +`record` (cursor_roots_tests.rs pins the exact
   // root literals `81 1b 81 00 07` NUMERIC / 21 B NAMED).
-  // Round C4l: +`batch`/+`tx_batch` — the `DbResponse::Batch`/`TxBatch`
-  // payloads ride the adapter-owned `BatchResponse` (the generated payload
-  // rows in `ids.gen.ts`; the exact frames are
-  // `response_tests.rs` `DB_RESPONSE_BATCH_NUMERIC`/`DB_RESPONSE_TX_BATCH_
-  // NUMERIC`, 64 bytes each, ids 3 and 16).
+  // Round C4l: +`batch`/+`tx_batch` (the `Batch`/`TxBatch` payloads ride the adapter-owned `BatchResponse`; `response_tests.rs` BATCH/TX_BATCH_NUMERIC, 64 B at ids 3/16).
   const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch']);
   const selected: string[] = [];
   for (const variant of rootVariantsOf(root, snap.types)) {
@@ -798,10 +796,7 @@ describe('round C2 terminal payload variants: vectors', () => {
     expect(hexOf(undefinedOption)).toBe('810b8300a3626f6201c302c0');
   });
 
-  // Round C4l: `batch`/`tx_batch`/`repl` gained payload readers, so DbResponse
-  // has NO unsupported payload variant left; `execute` (DbRequest id 2) stays
-  // the only one, per `root.test.ts` `dbrequest-execute-frame-a` (the shared
-  // vector's reject oracle) and the master unsupported list.
+  // Round C4l: `batch`/`tx_batch`/`repl` gained readers; `execute` stays the only unsupported variant.
   it('a variant outside the slice stays UnsupportedRootVariant on decode and encode', () => {
     for (const [type, wire] of [
       ['DbRequest', 'execute'],

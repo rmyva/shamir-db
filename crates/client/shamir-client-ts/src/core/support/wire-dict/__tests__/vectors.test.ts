@@ -330,7 +330,7 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'repl-request-pull-capabilities',
       'repl-request-pull-integer-boundaries',
       'repl-request-pull-minimal',
-      'repl-request-pull-proto-ver-max',
+      'repl-request-hello-proto-ver-max',
       'repl-request-pull-wait-ms',
       'schema-migration-metadata-canonical',
     ].sort());

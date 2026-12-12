@@ -75,7 +75,7 @@ const C4GH_STRUCT_SEEDS = [
  * independent literal, not an import): keys are `<root>:<wire>` because the
  * same-named `repl` variant exists on BOTH roots; only the `DbRequest` one
  * joins the generated payload-enum table. */
-const ROOT_ENUM_PAYLOAD_SEEDS = ['DbRequest:repl'] as const;
+const ROOT_ENUM_PAYLOAD_SEEDS = ['DbRequest:repl', 'DbResponse:repl'] as const;
 
 /** Round C4hi MEMBER-LEVEL `Vec<FieldPath>` pair seeds (independent
  * restatement, not an import): the CLOSED set of exact
@@ -622,10 +622,11 @@ describe('round C4gh slice additions: mutated-snapshot drift controls', () => {
     // it is exactly those two keys (and never the unseeded BatchResponse).
     expect([...VEC_VEC_STRING_PAIR_SEEDS]).toEqual(['CreateIndexOp.fields', 'CreateIndexOp.include']);
     expect(VEC_VEC_STRING_PAIR_SEEDS.every((key) => riders.includes(key))).toBe(true);
-    // `BatchResponse` is adapter-owned and intentionally absent from generated
-    // struct tables; this test independently pins the C4j2 pair-seed list.
+    // `BatchResponse` stays OUT of the struct tables (adapter-owned), but the
+    // committed module carries its `SLICE_ADAPTERS` row — the `.freeze({`
+    // text therefore IS present (round C4l; `members: 7`).
     expect(Object.hasOwn(SLICE_STRUCTS, 'BatchResponse')).toBe(false);
-    expect(committedNested.includes(`'BatchResponse': Object.freeze({`)).toBe(false);
+    expect(committedNested.includes(`'BatchResponse': Object.freeze({`)).toBe(true);
     // The seeded members carry the exact generated rows: the string-array
     // tag with `vec: true` (an array of `FieldPath`-shaped string arrays),
     // `include` additionally with its pinned bare-Vec default `dv: []`.
