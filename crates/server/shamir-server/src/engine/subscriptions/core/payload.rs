@@ -36,7 +36,7 @@ pub fn make_event_data(
         ChangeOp::Put => "put",
         ChangeOp::Delete => "delete",
     };
-    let key_value = QueryValue::Str(hex_encode(&change.key));
+    let key_value = key_value_from_storage_bytes(&change.key);
 
     let payload = EventData {
         table: &change.table,
@@ -67,7 +67,7 @@ pub fn make_keys_data(
         ChangeOp::Put => "put",
         ChangeOp::Delete => "delete",
     };
-    let key_value = QueryValue::Str(hex_encode(key));
+    let key_value = key_value_from_storage_bytes(key);
 
     let payload = KeysData {
         table,
