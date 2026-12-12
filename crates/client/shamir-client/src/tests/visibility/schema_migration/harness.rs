@@ -20,7 +20,7 @@ use shamir_query_types::admin::types::schema_migration::{
 use shamir_query_types::batch::{BatchOp, BatchResponse, QueryEntry};
 use shamir_query_types::read::{QueryRecord, QueryResult};
 use shamir_query_types::wire::preflight::decode_db_request;
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_transport_tcp::framing::write_frame;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;

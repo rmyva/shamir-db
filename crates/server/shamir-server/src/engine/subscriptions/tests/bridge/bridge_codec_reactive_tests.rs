@@ -26,7 +26,6 @@ use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::BodyCodec;
 
 use crate::subscriptions::bridge::bridge_task;
-use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
 #[derive(Debug, serde::Deserialize)]

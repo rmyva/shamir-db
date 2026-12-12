@@ -531,7 +531,7 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
                 if frame.push == PushKind::Event {
                     let snapshot_keys = decode_keys(&frame, BodyCodec::Numeric);
                     assert_eq!(snapshot_keys.table, "users");
-                    assert_eq!(snapshot_keys.key, QueryValue::Str(hex_encode(&vec![0; 16])));
+                    assert_eq!(snapshot_keys.key, QueryValue::Str(hex_encode(&[0; 16])));
                     assert_eq!(snapshot_keys.commit_version, 0);
                     continue;
                 }
@@ -590,7 +590,7 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     assert_eq!(named_record.table, "users");
     assert_eq!(named_record.op, "put");
     assert_eq!(named_record.commit_version, 0);
-    assert_eq!(named_record.key, QueryValue::Str(hex_encode(&vec![0; 16])));
+    assert_eq!(named_record.key, QueryValue::Str(hex_encode(&[0; 16])));
     assert_eq!(
         named_record.value.unwrap().get("_id"),
         Some(&QueryValue::Str("seed".into()))

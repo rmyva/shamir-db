@@ -18,13 +18,12 @@ use shamir_query_builder::ddl::migration;
 use shamir_query_types::admin::ExportPhase;
 use shamir_query_types::batch::{BatchOp, BatchResponse, QueryEntry};
 use shamir_query_types::read::{QueryRecord, QueryResult};
-use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_types::types::value::QueryValue;
 
 use crate::error::ClientError;
 use crate::tests::schema_migration::harness::{
-    admin_batch_response, client_on, read_request, respond_admin_payload, respond_db_error,
+    admin_batch_response, client_on, read_request, respond, respond_admin_payload, respond_db_error,
 };
 
 /// The node-local envelope placeholder database the client methods are

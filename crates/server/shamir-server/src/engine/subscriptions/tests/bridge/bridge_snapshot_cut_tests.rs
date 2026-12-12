@@ -125,7 +125,7 @@ fn assert_payload(frame: &PushEnvelope, codec: BodyCodec, deliver: &DeliverMode,
             assert_eq!(row.commit_version, version);
             assert_eq!(
                 row.value.unwrap().get("_id"),
-                Some(&QueryValue::Str(hex_encode(&vec![0; 16])))
+                Some(&QueryValue::Str(hex_encode(&[0; 16])))
             );
         }
         DeliverMode::Keys => {
