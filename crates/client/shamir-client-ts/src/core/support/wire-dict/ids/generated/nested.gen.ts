@@ -554,7 +554,7 @@ export const SLICE_STRUCTS = Object.freeze({
     deny: true,
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'insert_into', type: 'TableRef', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'values', type: 'QueryValue', option: false, vec: true, serde: [] }),
+      Object.freeze({ index: 1, wire: 'values', type: 'QueryValue', option: false, vec: true, serde: [['serialize_with', 'serialize_values'], ['deserialize_with', 'deserialize_values']] }),
       Object.freeze({ index: 2, wire: 'records_idmsgpack', type: 'ByteBuf', option: false, vec: true, dv: [], serde: [['default'], ['skip_serializing_if', 'Vec::is_empty']] }),
       Object.freeze({ index: 3, wire: 'select', type: 'InsertSelect', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
       Object.freeze({ index: 4, wire: 'on_conflict', type: 'InsertConflict', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
@@ -565,7 +565,7 @@ export const SLICE_STRUCTS = Object.freeze({
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'update', type: 'TableRef', option: false, serde: [] }),
       Object.freeze({ index: 1, wire: 'where', type: 'Filter', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none'], ['rename', 'where']] }),
-      Object.freeze({ index: 2, wire: 'set', type: 'QueryValue', option: false, serde: [] }),
+      Object.freeze({ index: 2, wire: 'set', type: 'QueryValue', option: false, serde: [['serialize_with', 'serialize_value'], ['deserialize_with', 'deserialize_value']] }),
       Object.freeze({ index: 3, wire: 'select', type: 'UpdateSelect', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
       Object.freeze({ index: 4, wire: 'expected_version', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
     ]),
@@ -574,8 +574,8 @@ export const SLICE_STRUCTS = Object.freeze({
     deny: true,
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'set', type: 'TableRef', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'key', type: 'QueryValue', option: false, serde: [] }),
-      Object.freeze({ index: 2, wire: 'value', type: 'QueryValue', option: false, serde: [] }),
+      Object.freeze({ index: 1, wire: 'key', type: 'QueryValue', option: false, serde: [['serialize_with', 'serialize_value'], ['deserialize_with', 'deserialize_value']] }),
+      Object.freeze({ index: 2, wire: 'value', type: 'QueryValue', option: false, serde: [['serialize_with', 'serialize_value'], ['deserialize_with', 'deserialize_value']] }),
     ]),
   }),
   'DeleteOp': Object.freeze({ deny: true, fields: Object.freeze([Object.freeze({ index: 0, wire: 'delete_from', type: 'TableRef', option: false, serde: [] }), Object.freeze({ index: 1, wire: 'where', type: 'Filter', option: false, serde: [['rename', 'where']] }), Object.freeze({ index: 2, wire: 'select', type: 'DeleteSelect', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }), Object.freeze({ index: 3, wire: 'expected_version', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] })]) }),

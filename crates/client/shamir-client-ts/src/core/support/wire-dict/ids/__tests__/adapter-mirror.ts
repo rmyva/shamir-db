@@ -119,6 +119,17 @@ export const PINNED_DESERIALIZE_WITH: Readonly<Record<string, string>> = {
   deserialize_aggregate_input: 'Option<FilterValue>', deserialize_fts_tokenizer: 'Option<String>',
   deserialize_vector_metric: 'Option<String>', deserialize_vector_quantization: 'Option<String>',
 };
+// Round batch-l O8 mirror (of `PINNED_WRITE_SLOT_OPERAND_HELPERS` in
+// `../pinned-member-facts.ts`): the CLOSED write-slot operand helper pairs
+// (`types.rs` 102-103/146-147/186-194; operand.rs 23 + the literal
+// fall-through: literal bytes = the plain member form), keyed exact
+// `Type.member`, value = `[raw type, serialize fn, deserialize fn]`.
+export const PINNED_WRITE_SLOT_OPERAND_HELPERS: Readonly<Record<string, readonly [string, string, string]>> = {
+  'InsertOp.values': ['Vec<QueryValue>', 'serialize_values', 'deserialize_values'],
+  'UpdateOp.set': ['QueryValue', 'serialize_value', 'deserialize_value'],
+  'SetOp.key': ['QueryValue', 'serialize_value', 'deserialize_value'],
+  'SetOp.value': ['QueryValue', 'serialize_value', 'deserialize_value'],
+};
 export const QUALIFIED_SKIP_VALUES: ReadonlySet<string> = new Set([
   'crate::admin::types::schema_ops::is_false',
   // Round C4k remainder mirror: the three read-chain predicates pinned by the
@@ -273,11 +284,16 @@ export function sliceSelection(
                 // its OWN value — no unpinned extra deserializer rides a
                 // pinned double-option fact. Round C4j2: the closed
                 // decode-only validators are pinned byte rules on their
-                // exact member types.
+                // exact member types. Round batch-l O8: the closed
+                // write-slot operand helper pairs on their exact
+                // `Type.member` keys.
                 (fact.name !== 'deserialize_with' ||
                   fact.value === 'deserialize_tx_isolation' ||
                   (fact.value === 'deserialize_double_option' && field.type === 'Option<Option<u64>>') ||
-                  PINNED_DESERIALIZE_WITH[fact.value ?? ''] === field.type) &&
+                  PINNED_DESERIALIZE_WITH[fact.value ?? ''] === field.type ||
+                  (PINNED_WRITE_SLOT_OPERAND_HELPERS[`${name}.${field.wire}`] !== undefined &&
+                    PINNED_WRITE_SLOT_OPERAND_HELPERS[`${name}.${field.wire}`]![0] === field.type &&
+                    PINNED_WRITE_SLOT_OPERAND_HELPERS[`${name}.${field.wire}`]![2] === fact.value)) &&
                 (fact.name !== 'with' || (fact.value === 'serde_bytes' && field.type === 'Vec<u8>') ||
                   // Round C4f: the closed base58 `RecordId` member forms are
                   // pinned byte rules (scalars/record_id_string.rs and the

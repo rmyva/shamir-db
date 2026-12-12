@@ -88,7 +88,7 @@ import {
 } from './nested-seeds.js';
 import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../c4k-seeds.js';
 import { C4L_SLICE_ADDITIONS, C4L_ADAPTER_MODULE_NAMES, C4L_ADAPTER_ORACLE_SEEDS, C4L_ROOT_ENUM_ADAPTER_NAMES } from '../c4l-seeds.js';
-import { C4J2_SLICE_ADDITIONS, PINNED_DESERIALIZE_WITH, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './pinned-member-facts.js';
+import { C4J2_SLICE_ADDITIONS, PINNED_DESERIALIZE_WITH, PINNED_WRITE_SLOT_OPERAND_HELPERS, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './pinned-member-facts.js';
 export { ROOT_ADAPTER_PAYLOAD_SEEDS }; // round C4j2: the closure-gate additions set lives in ./pinned-member-facts.js (C4J2_SLICE_ADDITIONS)
 export { ROOT_ENUM_PAYLOAD_SEEDS };
 /** The EXTENDED closed adapter-owned set for member resolution: the C4k
@@ -454,7 +454,9 @@ export function selectSliceTypes(snapshot: Snapshot): ReadonlySet<string> {
             if (fact.name === 'deserialize_with') {
               const pinnedDoubleOption =
                 fact.value === 'deserialize_double_option' && field.type === DOUBLE_OPTION_TYPE;
-              if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type) ok = false; // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
+              // round batch-l O8: the closed write-slot operand helper pairs (see `PINNED_WRITE_SLOT_OPERAND_HELPERS` in `./pinned-member-facts.ts`) are pinned byte rules on their exact `Type.member` keys (operand.rs 23 + the literal fall-through: literal bytes = the plain member form)
+              const writeSlotHelpers = PINNED_WRITE_SLOT_OPERAND_HELPERS[`${name}.${field.wire}`];
+              if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type && !(writeSlotHelpers !== undefined && writeSlotHelpers[0] === field.type && writeSlotHelpers[2] === fact.value)) ok = false; // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
             }
             // Round C4f: the closed base58 `RecordId` member forms (see the
             // seed doc) are pinned byte rules too.
@@ -662,7 +664,7 @@ export function defaultLiteral(field: SnapshotField): string | undefined {
  * tag, or a slice type name; every `skip_serializing_if` / `with` /
  * `deserialize_with` fact must be one of the pinned byte rules.
  */
-export function memberTag(field: SnapshotField, slice: ReadonlySet<string>): { option: boolean; vec: boolean; tag: string; len?: number; double?: true } {
+export function memberTag(field: SnapshotField, slice: ReadonlySet<string>, memberKey?: string): { option: boolean; vec: boolean; tag: string; len?: number; double?: true } {
   for (const fact of field.serde ?? []) {
     if (fact.name === 'skip_serializing_if' && (fact.value === undefined || !SKIP_VALUES.has(fact.value))) {
       fail(`unpinnable skip_serializing_if on field "${field.wire}"`);
@@ -671,7 +673,9 @@ export function memberTag(field: SnapshotField, slice: ReadonlySet<string>): { o
     // on the exact `Option<Option<u64>>`) is a pinned byte rule.
     const pinnedDoubleOption =
       fact.value === 'deserialize_double_option' && field.type === DOUBLE_OPTION_TYPE;
-    if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type) { // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
+    // round batch-l O8: the closed write-slot operand helper pairs are pinned byte rules on their exact `Type.member` keys (see `./pinned-member-facts.ts`)
+    const writeSlotHelpers = PINNED_WRITE_SLOT_OPERAND_HELPERS[memberKey ?? ''];
+    if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type && !(writeSlotHelpers !== undefined && writeSlotHelpers[0] === field.type && writeSlotHelpers[2] === fact.value)) { // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
       fail(`deserialize_with on nested field "${field.wire}"`);
     }
     if (fact.name === 'with' &&
@@ -923,7 +927,7 @@ export function generateNestedTables(snapshot: unknown): string {
     const entry = types[name]!;
     const deny = (entry.serde ?? []).some((fact) => fact.name === 'deny_unknown_fields');
     const structRows = (entry.fields ?? []).map((field, index) => {
-      const { option, vec, tag, len, double } = memberTag(field, slice);
+      const { option, vec, tag, len, double } = memberTag(field, slice, `${name}.${field.wire}`);
       return memberRowText(index, field, tag, option, vec, len, double);
     });
     if (C4GH_COMPACT_NAMES.has(name)) {
