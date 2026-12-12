@@ -54,10 +54,13 @@ async fn invalid_create_and_explicit_check_share_plan_and_apply_preflight_withou
         assert_eq!(history(&db, target).await, pristine);
         assert!(db.schema_migration_gate_generation(DB).is_none());
         for name in ["valid_first", "broken"] {
-            assert!(bounded(db.system_store().load_function(name))
-                .await
-                .unwrap()
-                .is_none());
+            assert!(bounded(
+                "check registration absent after preflight refusal",
+                db.system_store().load_function(name)
+            )
+            .await
+            .unwrap()
+            .is_none());
         }
     }
 }
@@ -68,14 +71,20 @@ async fn hmac_gated_drops_and_replacements_are_refused_before_intent() {
     let target = identity(&db).await;
     run_op(&db, create_function("greeter")).await.unwrap();
     run_op(&db, create_validator("row_guard")).await.unwrap();
-    let function = bounded(db.system_store().load_function("greeter"))
-        .await
-        .unwrap()
-        .unwrap();
-    let validator = bounded(db.system_store().load_validator("row_guard"))
-        .await
-        .unwrap()
-        .unwrap();
+    let function = bounded(
+        "read pre-migration function row",
+        db.system_store().load_function("greeter"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let validator = bounded(
+        "read validator before HMAC rejection",
+        db.system_store().load_validator("row_guard"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let pristine = history(&db, target).await;
     // Inner tags cannot authorize an operation covered by the outer migration.
     let tag = "00".repeat(32);
@@ -109,17 +118,23 @@ async fn hmac_gated_drops_and_replacements_are_refused_before_intent() {
         assert_eq!(history(&db, target).await, pristine);
         assert!(db.schema_migration_gate_generation(DB).is_none());
         assert_eq!(
-            bounded(db.system_store().load_function("greeter"))
-                .await
-                .unwrap()
-                .as_ref(),
+            bounded(
+                "check function unchanged after HMAC refusal",
+                db.system_store().load_function("greeter")
+            )
+            .await
+            .unwrap()
+            .as_ref(),
             Some(&function)
         );
         assert_eq!(
-            bounded(db.system_store().load_validator("row_guard"))
-                .await
-                .unwrap()
-                .as_ref(),
+            bounded(
+                "check validator unchanged after HMAC refusal",
+                db.system_store().load_validator("row_guard")
+            )
+            .await
+            .unwrap()
+            .as_ref(),
             Some(&validator)
         );
     }
@@ -140,10 +155,13 @@ async fn plan_shows_declared_dependents_and_apply_refuses_unresolved_endpoint() 
         .unwrap()
         .build()
         .unwrap();
-    let original = bounded(db.system_store().load_function("greeter"))
-        .await
-        .unwrap()
-        .unwrap();
+    let original = bounded(
+        "read pre-migration function row",
+        db.system_store().load_function("greeter"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let plan = run_plan(&db, target, &migration).await.unwrap();
     let summary = plan["recovery_summary"].as_str().unwrap();
     let QueryValue::List(operations) = &plan["operations"] else {
@@ -171,9 +189,12 @@ async fn plan_shows_declared_dependents_and_apply_refuses_unresolved_endpoint() 
     assert_eq!(history(&db, target).await, pristine);
     assert!(db.schema_migration_gate_generation(DB).is_none());
     assert_eq!(
-        bounded(db.system_store().load_function("greeter"))
-            .await
-            .unwrap(),
+        bounded(
+            "verify pre-migration function row retained",
+            db.system_store().load_function("greeter")
+        )
+        .await
+        .unwrap(),
         Some(original)
     );
 }
@@ -186,7 +207,9 @@ async fn bind_on_a_populated_table_is_deferred_without_binding_or_history_change
         .await
         .unwrap();
     run_op(&db, create_validator("row_guard")).await.unwrap();
-    bounded(db.check_seed_catalogue()).await.unwrap();
+    bounded("check seed catalogue", db.check_seed_catalogue())
+        .await
+        .unwrap();
     let mut row = new_map();
     row.insert("_id".into(), QueryValue::Str(RecordId::new().to_string()));
     row.insert("amount".into(), QueryValue::Int(-1));
@@ -197,10 +220,13 @@ async fn bind_on_a_populated_table_is_deferred_without_binding_or_history_change
     );
     let inserted = run_batch(&db, batch).await.unwrap();
     assert_eq!(inserted.results["seed"].records.len(), 1);
-    assert!(bounded(db.list_validator_bindings(DB, REPO, "items"))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(bounded(
+        "verify validator bindings remain absent",
+        db.list_validator_bindings(DB, REPO, "items")
+    )
+    .await
+    .unwrap()
+    .is_empty());
     let pristine = history(&db, target).await;
 
     // The gate doesn't drain writes staged before it was acquired, so even
@@ -226,10 +252,13 @@ async fn bind_on_a_populated_table_is_deferred_without_binding_or_history_change
         message(&error).contains("'row_guard' to table 'testdb.main.items'"),
         "{error}"
     );
-    assert!(bounded(db.list_validator_bindings(DB, REPO, "items"))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(bounded(
+        "verify validator bindings remain absent",
+        db.list_validator_bindings(DB, REPO, "items")
+    )
+    .await
+    .unwrap()
+    .is_empty());
     assert_eq!(history(&db, target).await, pristine);
     assert!(db.schema_migration_gate_generation(DB).is_none());
 }
