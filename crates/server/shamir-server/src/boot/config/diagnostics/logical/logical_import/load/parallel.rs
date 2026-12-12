@@ -9,11 +9,10 @@
 //! order. Each worker runs the exact serial per-repo path
 //! ([`super::record::load_record`] plus the tail commit) over per-repo
 //! `LoadCaches`, so the transaction, interner and duplicate/order invariants
-//! of one repository are unchanged; the parallelism spans repositories, whose
-//! engines, write domains and interners are independent. Memory is bounded:
-//! a repository may run ahead of its worker by at most [`CHUNKS_IN_FLIGHT`]
-//! chunks of at most [`CHUNK_RECORDS`] records / [`CHUNK_BYTES`] each, and
-//! any worker failure (or the injected test fault) stops the demultiplexer,
+//! of one repository are unchanged. Each repository may run ahead by at most
+//! [`CHUNKS_IN_FLIGHT`] chunks of [`CHUNK_RECORDS`] records / [`CHUNK_BYTES`];
+//! aggregate producer buffers are bounded by [`MAX_UNSENT_BYTES`]. Any worker
+//! failure (or the injected test fault) stops the demultiplexer,
 //! joins every worker and fails the whole import — nothing is published, the
 //! driver discards the stage.
 
@@ -39,6 +38,10 @@ const CHUNK_RECORDS: usize = 256;
 /// Projected byte budget per channel chunk (keys + value sizes).
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+/// Four chunk-equivalents bound the aggregate unsent producer buffers while
+/// leaving slack to batch remainders from the fixed worker pool.
+const MAX_UNSENT_BYTES: usize = 4 * CHUNK_BYTES;
+
 /// Channel chunks a repository may run ahead of its worker (bounded
 /// run-ahead).
 const CHUNKS_IN_FLIGHT: usize = 2;
@@ -63,6 +66,7 @@ pub(super) struct ParallelLoad {
     pub(super) interners: BTreeMap<String, InternerManager>,
     pub(super) tx_commits: u64,
     pub(super) peak_staged_bytes: u64,
+    pub(super) peak_unsent_bytes: u64,
 }
 
 /// One worker-bound chunk of a single repository's record stream.
@@ -107,6 +111,23 @@ pub(super) async fn run(
     result
 }
 
+#[cfg(test)]
+pub(super) async fn run_inner_for_test(
+    home: &ShamirDb,
+    db_name: &str,
+    artifact: &Path,
+    cancel: &CancellationToken,
+    cap_bytes: u64,
+    fault: Option<String>,
+) -> Result<ParallelLoad, LogicalImportError> {
+    run_inner(home, db_name, artifact, cancel, cap_bytes, fault).await
+}
+
+#[cfg(test)]
+pub(super) const fn max_unsent_bytes_for_test() -> usize {
+    MAX_UNSENT_BYTES
+}
+
 async fn run_inner(
     home: &ShamirDb,
     db_name: &str,
@@ -126,6 +147,7 @@ async fn run_inner(
         .map_err(|e| record::artifact_err(e, cancel))?;
     // The fixed pool: spawned up front, joined before this function returns
     // on every path, so no loader outlives the attempt.
+    let mut channels: BTreeMap<String, RepoChannel> = BTreeMap::new();
     let mut worker_txs = Vec::new();
     let mut handles: Vec<JoinHandle<Result<BTreeMap<String, RepoLoad>, LogicalImportError>>> =
         Vec::new();
@@ -140,8 +162,13 @@ async fn run_inner(
             fault.clone(),
         )));
     }
-    let mut channels: BTreeMap<String, RepoChannel> = BTreeMap::new();
+    let mut unsent_bytes = 0usize;
+    // Repositories whose buffer went from empty to non-empty since the last
+    // budget flush (may hold stale entries already emptied by a chunk send).
+    let mut nonempty: Vec<String> = Vec::new();
+    let mut peak_unsent_bytes = 0u64;
     let mut failure: Option<LogicalImportError> = None;
+    let mut queue_closed: Option<String> = None;
     loop {
         let item = match reader
             .next_item()
@@ -153,66 +180,73 @@ async fn run_inner(
                 break;
             }
         };
-        match item {
-            Some(PortableItem::Record(item)) => {
-                let repo = item.repository.clone();
-                let worker = channels.len() % MAX_LOADER_WORKERS;
-                let slot = channels.entry(repo.clone()).or_insert_with(|| RepoChannel {
-                    // Deterministic distribution over the fixed pool; the
-                    // modulo of the insertion ordinal never changes after a
-                    // repo's first chunk, so one repo stays on one worker.
-                    worker,
-                    pending: Vec::new(),
-                    pending_bytes: 0,
-                });
-                slot.pending_bytes += logical_value_bytes(&item.value);
-                slot.pending.push(item);
-                if slot.pending.len() >= CHUNK_RECORDS || slot.pending_bytes >= CHUNK_BYTES {
-                    let chunk = std::mem::take(&mut slot.pending);
-                    slot.pending_bytes = 0;
-                    // A full worker queue only backpressures the demultiplexer
-                    // — the worker keeps draining its own queue, so this
-                    // await cannot deadlock.
-                    if worker_txs[slot.worker]
-                        .send(Chunk {
-                            repository: repo.clone(),
-                            items: chunk,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        failure.get_or_insert(record::load(format!(
-                            "record loader for '{repo}' stopped accepting chunks"
-                        )));
-                        break;
-                    }
+        let Some(item) = item else {
+            break;
+        };
+        let PortableItem::Record(item) = item else {
+            continue;
+        };
+        let repo = item.repository.clone();
+        let worker = channels
+            .get(&repo)
+            .map_or(channels.len() % MAX_LOADER_WORKERS, |slot| slot.worker);
+        let slot = channels.entry(repo.clone()).or_insert_with(|| RepoChannel {
+            worker,
+            pending: Vec::new(),
+            pending_bytes: 0,
+        });
+        let item_bytes = record_item_bytes(&item);
+        if slot.pending.is_empty() {
+            nonempty.push(repo.clone());
+        }
+        slot.pending.push(item);
+        slot.pending_bytes = slot.pending_bytes.saturating_add(item_bytes);
+        unsent_bytes = unsent_bytes.saturating_add(item_bytes);
+        peak_unsent_bytes = peak_unsent_bytes.max(u64::try_from(unsent_bytes).unwrap_or(u64::MAX));
+        if slot.pending.len() >= CHUNK_RECORDS || slot.pending_bytes >= CHUNK_BYTES {
+            if let Err(message) = send_pending(&repo, slot, &worker_txs, &mut unsent_bytes).await {
+                queue_closed.get_or_insert(message);
+            }
+        }
+        // Over the shared budget: flush every non-empty buffer once. Each
+        // listed repository became non-empty by receiving a record, so the
+        // flush work is amortized O(1) per record — never a rescan of all
+        // repositories seen so far.
+        if queue_closed.is_none() && unsent_bytes > MAX_UNSENT_BYTES {
+            for target in std::mem::take(&mut nonempty) {
+                let Some(slot) = channels.get_mut(&target) else {
+                    continue;
+                };
+                if slot.pending.is_empty() {
+                    continue;
+                }
+                if let Err(message) =
+                    send_pending(&target, slot, &worker_txs, &mut unsent_bytes).await
+                {
+                    queue_closed.get_or_insert(message);
+                    break;
                 }
             }
-            Some(_) => continue,
-            None => break,
+        }
+        if queue_closed.is_some() {
+            break;
         }
     }
     // Flush every repository's final (sub-threshold) chunk, then close the
     // worker queues (the workers finish their tails) and join all of them so
     // no loader outlives the attempt even on the failure path.
-    if failure.is_none() {
-        for (repo, slot) in channels.iter_mut() {
-            if slot.pending.is_empty() {
-                continue;
-            }
-            let chunk = std::mem::take(&mut slot.pending);
-            slot.pending_bytes = 0;
-            if worker_txs[slot.worker]
-                .send(Chunk {
-                    repository: repo.clone(),
-                    items: chunk,
-                })
-                .await
-                .is_err()
-            {
-                failure.get_or_insert(record::load(format!(
-                    "record loader for '{repo}' stopped accepting chunks"
-                )));
+    if failure.is_none() && queue_closed.is_none() {
+        let pending_repositories: Vec<String> = channels
+            .iter()
+            .filter(|(_, slot)| !slot.pending.is_empty())
+            .map(|(repo, _)| repo.clone())
+            .collect();
+        for repo in pending_repositories {
+            let slot = channels
+                .get_mut(&repo)
+                .expect("pending repository remains present");
+            if let Err(message) = send_pending(&repo, slot, &worker_txs, &mut unsent_bytes).await {
+                queue_closed.get_or_insert(message);
                 break;
             }
         }
@@ -220,6 +254,7 @@ async fn run_inner(
     drop(channels);
     drop(worker_txs);
     let mut totals = Totals::default();
+    let mut worker_failure: Option<LogicalImportError> = None;
     for handle in handles {
         match handle.await {
             Ok(Ok(loads)) => {
@@ -228,12 +263,15 @@ async fn run_inner(
                 }
             }
             Ok(Err(error)) => {
-                failure.get_or_insert(error);
+                worker_failure.get_or_insert(error);
             }
             Err(join) => {
-                failure.get_or_insert(record::load(format!("loader task failed: {join}")));
+                worker_failure.get_or_insert(record::load(format!("loader task failed: {join}")));
             }
         }
+    }
+    if failure.is_none() {
+        failure = worker_failure.or_else(|| queue_closed.map(record::load));
     }
     if let Some(error) = failure {
         return Err(error);
@@ -243,7 +281,30 @@ async fn run_inner(
         interners: totals.interners,
         tx_commits: totals.tx_commits,
         peak_staged_bytes: totals.peak_staged_bytes,
+        peak_unsent_bytes,
     })
+}
+
+async fn send_pending(
+    repository: &str,
+    slot: &mut RepoChannel,
+    worker_txs: &[mpsc::Sender<Chunk>],
+    unsent_bytes: &mut usize,
+) -> Result<(), String> {
+    let chunk_bytes = slot.pending_bytes;
+    let chunk = std::mem::take(&mut slot.pending);
+    slot.pending_bytes = 0;
+    // A full worker queue only backpressures the demultiplexer — the worker
+    // keeps draining its own queue, so this await cannot deadlock.
+    worker_txs[slot.worker]
+        .send(Chunk {
+            repository: repository.to_owned(),
+            items: chunk,
+        })
+        .await
+        .map_err(|_| format!("record loader for '{repository}' stopped accepting chunks"))?;
+    *unsent_bytes = unsent_bytes.saturating_sub(chunk_bytes);
+    Ok(())
 }
 
 /// One repository's completed load: its interner (final persist runs in the
@@ -255,21 +316,52 @@ struct RepoLoad {
     peak_staged_bytes: u64,
 }
 
-/// Rough byte size of a record value, used only to bound a channel chunk's
-/// memory before the worker's decode.
+/// Projected bytes occupied by a record before its worker receives the
+/// chunk, including key, repository/table names and fixed record overhead.
+fn record_item_bytes(item: &RecordItem) -> usize {
+    64usize
+        .saturating_add(item.raw_key.len())
+        .saturating_add(item.repository.len())
+        .saturating_add(item.table.len())
+        .saturating_add(logical_value_bytes(&item.value))
+}
+
+/// Rough byte size of a logical value, including nested container lengths.
 fn logical_value_bytes(value: &LogicalValue) -> usize {
+    const VALUE_OVERHEAD: usize = 16;
     match value {
-        LogicalValue::Null | LogicalValue::Bool(_) => 1,
-        LogicalValue::Int(_) | LogicalValue::F64(_) => 8,
-        LogicalValue::Str(text) => text.len(),
-        LogicalValue::Bin(bytes) => bytes.len(),
-        LogicalValue::List(items) => items.iter().map(logical_value_bytes).sum(),
-        LogicalValue::Map(fields) => fields
-            .iter()
-            .map(|(key, value)| key.len() + logical_value_bytes(value))
-            .sum(),
-        _ => 16,
+        LogicalValue::Null => VALUE_OVERHEAD,
+        LogicalValue::Bool(_) => VALUE_OVERHEAD.saturating_add(1),
+        LogicalValue::Int(_) | LogicalValue::F64(_) => VALUE_OVERHEAD.saturating_add(8),
+        LogicalValue::Decimal { .. } => VALUE_OVERHEAD.saturating_add(17),
+        LogicalValue::Big(text) | LogicalValue::Str(text) => {
+            VALUE_OVERHEAD.saturating_add(text.len())
+        }
+        LogicalValue::Bin(bytes) => VALUE_OVERHEAD.saturating_add(bytes.len()),
+        LogicalValue::List(items) | LogicalValue::Set(items) => items.iter().fold(
+            VALUE_OVERHEAD.saturating_add(std::mem::size_of::<usize>().saturating_mul(items.len())),
+            |size, item| size.saturating_add(logical_value_bytes(item)),
+        ),
+        LogicalValue::Map(fields) => fields.iter().fold(
+            VALUE_OVERHEAD.saturating_add(
+                std::mem::size_of::<(String, LogicalValue)>().saturating_mul(fields.len()),
+            ),
+            |size, (key, value)| {
+                size.saturating_add(key.len())
+                    .saturating_add(logical_value_bytes(value))
+            },
+        ),
     }
+}
+
+#[cfg(test)]
+pub(super) fn logical_value_bytes_for_test(value: &LogicalValue) -> usize {
+    logical_value_bytes(value)
+}
+
+#[cfg(test)]
+pub(super) fn record_item_bytes_for_test(item: &RecordItem) -> usize {
+    record_item_bytes(item)
 }
 
 #[derive(Default)]
@@ -289,15 +381,6 @@ impl Totals {
     }
 }
 
-/// One pool worker: consumes its chunk queue FIFO and loads every chunk's
-/// repository through the exact serial record-load path. `LoadCaches` is
-/// keyed by repository, so one worker owning several repositories keeps
-/// their order/duplicate state and transactions independent; because a
-/// repository is never split across workers, its chunks still arrive — and
-/// are applied — strictly in dump order. On queue close the worker commits
-/// each repository it owns (the tail commit) and reports per-repo results.
-/// `fault` is the doc(hidden) test seam that injects a chunk failure after
-/// the stream is consumed.
 async fn loader_worker(
     mut rx: mpsc::Receiver<Chunk>,
     db: DbInstance,
@@ -307,8 +390,6 @@ async fn loader_worker(
 ) -> Result<BTreeMap<String, RepoLoad>, LogicalImportError> {
     let mut caches = record::LoadCaches::default();
     let mut context = record::LoadContext::new(None, cap_bytes);
-    // Per-repo counters, attributed while the chunks are applied (the
-    // context's own stats are cumulative across the worker's repositories).
     let mut repos: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     while let Some(chunk) = rx.recv().await {
         let before_records = context.stats.records;

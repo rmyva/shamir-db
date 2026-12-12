@@ -1,3 +1,4 @@
+mod cleanup;
 mod hostile_receipt;
 mod prepare_tests;
 mod publish_tests;
