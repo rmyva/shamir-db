@@ -65,6 +65,8 @@ Filter.variant.VectorSimilarity.field.field	deserialize_with
 FilterValue	manual_deserialize
 FilterValue	manual_serialize
 FilterValue.variant.Binary.field.0	serialize_with
+InsertOp.field.values	deserialize_with
+InsertOp.field.values	serialize_with
 InsertedRecord	manual_deserialize
 InsertedRecord	manual_serialize
 ListActivityReq	manual_deserialize
@@ -83,7 +85,13 @@ ResetShapeStatsReq	manual_serialize
 SchemaMigrationTarget.field.database_identity	with
 SelectItem.variant.Aggregate.field.input	deserialize_with
 SelectItem.variant.AggregateFn.field.input	deserialize_with
+SetOp.field.key	deserialize_with
+SetOp.field.key	serialize_with
+SetOp.field.value	deserialize_with
+SetOp.field.value	serialize_with
 TableRef	manual_deserialize
 TableRef	manual_serialize
 TransactionInfo	manual_deserialize
 TransactionInfo	manual_serialize
+UpdateOp.field.set	deserialize_with
+UpdateOp.field.set	serialize_with

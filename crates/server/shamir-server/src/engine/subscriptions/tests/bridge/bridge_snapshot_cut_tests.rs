@@ -690,9 +690,21 @@ async fn bridge_codec_pair(fill_numeric_first: bool, deliver: DeliverMode, db_na
     assert_eq!(registry.count(), 1);
     let mut live_row = Batch::new();
     live_row.insert("reactive", insert("users").row(doc! { "_id" => "live" }));
-    db.execute_as(Actor::System, db_name, &live_row.build())
+    let live_response = db
+        .execute_as(Actor::System, db_name, &live_row.build())
         .await
         .unwrap();
+    // The journal key of a live row is the hex of its 16-byte `RecordId`.
+    let live_key_hex = match live_response.results["reactive"].records.first() {
+        Some(QueryRecord::Inserted(record)) => hex_encode(
+            record
+                .id
+                .as_ref()
+                .expect("the live insert reports its record id")
+                .as_bytes(),
+        ),
+        other => panic!("the live insert must report an inserted record: {other:?}"),
+    };
     let event = tokio::time::timeout(Duration::from_secs(5), observed.recv())
         .await
         .expect("live delivery deadline")
@@ -712,7 +724,7 @@ async fn bridge_codec_pair(fill_numeric_first: bool, deliver: DeliverMode, db_na
         DeliverMode::Keys => {
             let live: KeysRow = rmp_serde::from_slice(event.data.as_deref().unwrap()).unwrap();
             assert_eq!(live.table, "users");
-            assert_eq!(live.key, QueryValue::Str("live".into()));
+            assert_eq!(live.key, QueryValue::Str(live_key_hex));
             assert!(live.commit_version > version);
         }
         _ => panic!("activation oracle only exercises Records and Keys"),
