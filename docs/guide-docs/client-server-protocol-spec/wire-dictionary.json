@@ -6472,7 +6472,16 @@
      "name": "values",
      "wire": "values",
      "type": "Vec<QueryValue>",
-     "serde": []
+     "serde": [
+      {
+       "name": "serialize_with",
+       "value": "serialize_values"
+      },
+      {
+       "name": "deserialize_with",
+       "value": "deserialize_values"
+      }
+     ]
     },
     {
      "name": "records_idmsgpack",
@@ -6559,7 +6568,16 @@
      "name": "set",
      "wire": "set",
      "type": "QueryValue",
-     "serde": []
+     "serde": [
+      {
+       "name": "serialize_with",
+       "value": "serialize_value"
+      },
+      {
+       "name": "deserialize_with",
+       "value": "deserialize_value"
+      }
+     ]
     },
     {
      "name": "select",
@@ -6614,13 +6632,31 @@
      "name": "key",
      "wire": "key",
      "type": "QueryValue",
-     "serde": []
+     "serde": [
+      {
+       "name": "serialize_with",
+       "value": "serialize_value"
+      },
+      {
+       "name": "deserialize_with",
+       "value": "deserialize_value"
+      }
+     ]
     },
     {
      "name": "value",
      "wire": "value",
      "type": "QueryValue",
-     "serde": []
+     "serde": [
+      {
+       "name": "serialize_with",
+       "value": "serialize_value"
+      },
+      {
+       "name": "deserialize_with",
+       "value": "deserialize_value"
+      }
+     ]
     }
    ]
   },
@@ -14654,8 +14690,7 @@
       }
      ]
     }
-   ],
-   "unreachable_reason": "unvisited: response-only payload; no reachable field type names it"
+   ]
   },
   "ChangesSinceEvent": {
    "crate": "shamir-query-types",
@@ -14717,8 +14752,7 @@
      "type": "Vec<ChangesSinceRecordChange>",
      "serde": []
     }
-   ],
-   "unreachable_reason": "unvisited: response-only payload (changes-since journal read); no reachable field type names it"
+   ]
   },
   "ChangesSinceRecordChange": {
    "crate": "shamir-query-types",
@@ -14763,8 +14797,7 @@
       }
      ]
     }
-   ],
-   "unreachable_reason": "unvisited: response-only payload nested in ChangesSinceEvent; no reachable field type names it"
+   ]
   },
   "ChangeOpKind": {
    "crate": "shamir-query-types",
@@ -14787,8 +14820,7 @@
      "shape": "unit",
      "serde": []
     }
-   ],
-   "unreachable_reason": "unvisited: op-only payload of a change feed producer; no reachable field type names it"
+   ]
   },
   "SchemaMigrationAdminOp": {
    "crate": "shamir-query-types",
@@ -16614,8 +16646,7 @@
      ]
     }
    ],
-   "note": "external-crate type: LISTED in the dictionary but its internal shape is NOT machine-verified — the scanner sees only shamir-query-types source",
-   "unreachable_reason": "unvisited by traversal: not a field/variant payload type of any DbRequest/DbResponse-reachable type (internal access-control identity, not carried on the query wire)"
+   "note": "external-crate type: LISTED in the dictionary but its internal shape is NOT machine-verified — the scanner sees only shamir-query-types source"
   },
   "ApiTokenMode": {
    "crate": "shamir-query-types",
