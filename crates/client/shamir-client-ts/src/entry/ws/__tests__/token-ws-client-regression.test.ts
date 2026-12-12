@@ -117,6 +117,28 @@ describe('token websocket client regressions', () => {
     await client.close();
   });
 
+  it('accepts on_conflict inserts inside interactive transactions and rejects malformed ones before sending', async () => {
+    const socket = new TestSocket();
+    const client = await createTokenWsClient({ auth: 'token', channel: 'ws', token, url: 'wss://example.test' } as never, () => ({ runtime: 'node', requestHttp: async () => { throw new Error('unused'); }, openTokenSocket: async () => socket, close: async () => {} }), async () => { socket.receive({ ok: true, sid: new Uint8Array(32).fill(1), expires_at_ns: 1n }); return socket; });
+    const opening = client.txBegin('db', 'main');
+    socket.receive({ rid: 1, res: encodeTokenPayload({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 1n, isolation: 'snapshot' }) });
+    const opened = await opening;
+    const op = { insert_into: 'tags', values: [{ name: 'gold' }], on_conflict: { target: ['name'], action: 'select' } };
+    socket.onSend = (frame) => { const outer = decodeTokenFrame(frame); socket.receive({ rid: outer.rid, res: encodeTokenPayload({ kind: 'tx_batch', response: { id: 1, results: {}, execution_plan: [], execution_time_us: 1 } }) }); };
+    // Same validateBatch gate as the HTTP path (txExecute → validateBatch).
+    await expect(client.txExecute('db', opened.tx_handle, Batch.create().add('_', op as never).build())).resolves.toBeDefined();
+    const wire = decodeTokenPayload(decodeTokenFrame(socket.frames.at(-1)!).req as Uint8Array) as { op: string; batch?: { queries: Record<string, unknown> } };
+    expect(wire.op).toBe('tx_execute');
+    expect(wire.batch?.queries._).toEqual(op);
+    const framesBefore = socket.frames.length;
+    await expect(client.txExecute('db', opened.tx_handle, Batch.create().add('bad', { update: 'tags', set: { name: 'x' }, on_conflict: { target: ['name'], action: 'select' } } as never).build())).rejects.toMatchObject({ code: 'token_request_denied' });
+    await expect(client.txExecute('db', opened.tx_handle, Batch.create().add('bad', { insert_into: 'tags', values: [{ name: 'x' }], on_conflict: { target: [], action: 'select' } } as never).build())).rejects.toMatchObject({ code: 'token_request_denied' });
+    expect(socket.frames).toHaveLength(framesBefore);
+    socket.onSend = (frame) => { const outer = decodeTokenFrame(frame); socket.receive({ rid: outer.rid, res: encodeTokenPayload({ kind: 'tx_rolled_back' }) }); };
+    await client.txRollback('db', opened.tx_handle);
+    await client.close();
+  });
+
   it('cleans transactions, subscriptions and cursors on remote terminal close', async () => {
     const socket = new TestSocket();
     const client = await createTokenWsClient({ auth: 'token', channel: 'ws', token, url: 'wss://example.test' } as never, () => ({ runtime: 'node', requestHttp: async () => { throw new Error('unused'); }, openTokenSocket: async () => socket, close: async () => {} }), async () => {

@@ -184,6 +184,37 @@ const request = () => Batch.create().add('read', Query.from('items')).build();
     const wire = requests[0]?.body as Record<string, { queries: Record<string, Record<string, unknown>> }>;
     expect(wire.batch.queries.change?.where).toBeDefined();
   });
+  it('accepts a valid on_conflict insert and posts it on the wire exactly', async () => {
+    const { client, requests } = harness();
+    const op = { insert_into: 'tags', values: [{ name: 'gold' }], on_conflict: { target: ['name'], action: 'select' } } as unknown as BatchOpInput;
+    await client.execute('db', Batch.create().add('_', op).build());
+    const wire = requests[0]?.body as Record<string, { queries: Record<string, unknown> }>;
+    expect(wire.batch.queries._).toEqual(op);
+    expect(wire.batch.queries._).not.toHaveProperty('records_idmsgpack');
+  });
+  it('accepts a plain insert unchanged (no on_conflict rewrite)', async () => {
+    const { client, requests } = harness();
+    const op = { insert_into: 'tags', values: [{ name: 'gold' }] };
+    await client.execute('db', Batch.create().add('_', op).build());
+    const wire = requests[0]?.body as Record<string, { queries: Record<string, unknown> }>;
+    expect(wire.batch.queries._).toEqual(op);
+  });
+  it('rejects malformed on_conflict shapes and non-insert targets before sending', async () => {
+    const { client, requests } = harness();
+    const denied = (op: BatchOpInput) => expect(client.execute('db', Batch.create().add('bad', op).build())).rejects.toMatchObject({ code: 'token_request_denied' });
+    // on_conflict is only allowed on inserts.
+    await denied({ update: 'tags', set: { name: 'x' }, on_conflict: { target: ['name'], action: 'select' } } as unknown as BatchOpInput);
+    // Shape violations.
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: 'select' } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: ['name'] } } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: ['name'], action: 'update' } } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: [], action: 'select' } } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: ['name', 'name'], action: 'select' } } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: [42], action: 'select' } } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: [''], action: 'select' } } as unknown as BatchOpInput);
+    await denied({ insert_into: 'tags', values: [{}], on_conflict: { target: ['name'], action: 'select', extra: 1 } } as unknown as BatchOpInput);
+    expect(requests).toHaveLength(0);
+  });
   it('rejects malformed batch and visibility protocol responses', async () => {
     const { client } = harness([{ kind: 'batch', response: { id: 1 } }, { kind: 'visibility_observed', version: 3n, visibility: 'bad' }]);
     await expect(client.execute('db', request())).rejects.toMatchObject({ code: 'protocol_error' });

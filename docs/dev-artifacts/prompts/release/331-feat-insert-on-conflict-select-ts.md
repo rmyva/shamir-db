@@ -1,0 +1,28 @@
+# 331 - GET-OR-CREATE-2 (task #2197): TypeScript builder and protocol spec for `insert` with `on_conflict: select`
+
+Strategy: one rush executor, own worktree and branch `feat-onconflict-ts-2197`, based on `master` (ffceb826a). The sibling lane `feat-onconflict-2196` (brief 330, read it: `git show feat-onconflict-2196:docs/dev-artifacts/prompts/release/330-feat-insert-on-conflict-select.md`) implements the server side and the Rust builder. This lane: the TypeScript client builder, its unit tests, and the documentation. Scope (only these paths): `crates/client/shamir-client-ts/src/` (the insert builder and its tests), `docs/guide-docs/client-server-protocol-spec/` and the user guide page that documents writes (find it with `git grep -n -l "upsert" -- docs/guide-docs`). No Rust file.
+
+## The wire shape (fixed, shared with brief 330; do not rename anything)
+
+`InsertOp` gains one optional field: `"on_conflict": {"target": ["name"], "action": "select"}`. Absent = today's insert, byte-for-byte. `action` has one value today, `"select"`. Semantics (write them in the spec exactly like this): `target` must be exactly the field set of a unique index or unique schema field of the table, every record must carry the target fields; a record whose target already exists returns the EXISTING row and writes nothing (no data, no index, no WAL); otherwise the record is inserted as by a plain insert; duplicates of one target inside one op resolve to the first record's row; `affected` counts only inserted rows; returned rows keep input order; in a non-interactive (implicit) execution a concurrent insert of the same new target is closed by a bounded server-side retry, so every caller gets the same id; inside an explicit interactive transaction a concurrent winner makes this transaction's commit fail with `unique_violation`; `on_conflict` with pass-through `records_idmsgpack` is rejected. The same retry also makes a concurrent `upsert` of one new key on a unique index succeed for every caller.
+
+## What to build
+
+1. TypeScript builder: read how `write.insert(table, records)` is built (find it with `git grep -n "export function insert" -- crates/client/shamir-client-ts/src`) and add `.onConflictSelect(target: string[])` (or the builder's existing chaining style; read it and follow it exactly). If the TS client routes literal records into a pass-through channel like the Rust client does (`records_idmsgpack`), an insert with `on_conflict` must stay on the `values` channel; read the TS insert encoding and say what you found.
+2. Tests (unit only, no server): the encoded op carries exactly the shape above; without the call the bytes are identical to today's; empty target and duplicate target names are rejected by the builder with the builder's typed error if the builder validates arguments elsewhere (follow its convention, do not invent a new error type). If the package has a drift test that compares TS DTO shapes with Rust (search `__tests__` for `drift`), say whether the new field needs an entry and add it only if the test reads a file that exists on master.
+3. Docs: a section "Get-or-create: insert with on_conflict select" in the protocol spec (the write-ops page or `IMPLEMENTATION_GUIDE.md`, whichever documents `InsertOp`; read them), with the wire shape, the semantics above and a short comparison with `upsert` (`DO UPDATE` versus `DO SELECT`), and the same in the user guide with a TypeScript and a Rust builder example (Rust: `write::insert("tags").values(...).on_conflict_select(["name"])`, the exact method name is fixed by brief 330). Builder-only examples: never raw JSON outside the wire-format spec.
+4. Read every new and edited file once more after your last edit as the TypeScript compiler would (strict mode, unused imports, implicit any; read the package `tsconfig.json`).
+
+## Rules (verbatim from the repository policy, binding)
+
+**Compile / build / test policy.** Compilation, builds and tests run on GitHub CI, not on this machine. NEVER run `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo t` / `cargo tl`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, any `npm` / `tsc` / `vitest` build or test, WASM builds, e2e or integration harnesses, python unit tests of the CI helpers. A worker that ran a build or a test had its result rejected. Allowed locally: `python -I scripts/ci/check_layout.py`. In THIS lane no cargo command is needed at all; the TypeScript typecheck and tests run only in CI (the orchestrator pushes with the full-tier marker and sends you the log). Every child you start carries this policy verbatim.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits.
+
+HARD RULES: NEVER run `rm`, `rmdir`, `del`, `mv` or any command that deletes or moves files, in the worktree or anywhere else; NEVER write, create or delete anything outside the worktree. If a file must disappear, overwrite it with the corrected content or name it in the report. A Python or shell edit run in a background command can fail silently: verify each edit by reading the file afterwards.
+
+At most 1000 lines per source file, at most 7 entries per folder (count the direct entries of every folder you touch yourself). No machine path, drive letter, user name or temp folder in any repository file.
+
+## Report (twelve lines at most)
+
+What changed (files), the exact builder method and wire bytes, the tests and what each proves, the `check_layout.py` exit code after your last edit, and what is NOT done. Every claim that depends on a run says "not observed".

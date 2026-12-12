@@ -24,13 +24,29 @@ export interface TokenHttpClient {
 export type TokenPlatformFactory<T extends TokenHttpConnectOptions = TokenHttpConnectOptions> = (options: T) => TokenPlatform;
 function isRecord(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array); }
 function deny(code: 'token_request_denied' | 'not_supported_over_rest'): never { throw new TokenTransportError(code, 'Token operation denied'); }
+/**
+ * Validate the `on_conflict` field of an insert op (task #2197). Allowed only
+ * on inserts; must be a plain record with exactly `target` + `action` keys,
+ * `target` a non-empty array of distinct non-empty strings and `action`
+ * exactly `"select"`. Anything else is denied before the batch is sent.
+ */
+function validateOnConflict(op: Record<string, unknown>): void {
+  const value = op['on_conflict'];
+  if (!isRecord(value)) deny('token_request_denied');
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !keys.includes('target') || !keys.includes('action')) deny('token_request_denied');
+  if (value['action'] !== 'select') deny('token_request_denied');
+  const target = value['target'];
+  if (!Array.isArray(target) || target.length === 0 || new Set(target).size !== target.length) deny('token_request_denied');
+  for (const item of target) if (typeof item !== 'string' || item.length === 0) deny('token_request_denied');
+}
 const ALLOWED = new Set(['from','insert_into','update','set','delete_from','call','batch','for_each','list','access_tree','describe_table','get_table_schema','subscribe','unsubscribe']);
 const UNSUPPORTED = new Set(['create_cursor','fetch_next','cancel_cursor','tx_begin','tx_execute','tx_commit','tx_rollback']);
 const DENIED = new Set(['create_db','drop_db','create_repo','drop_repo','rename_repo','alter_repo','rename_db','create_table','drop_table','rename_table','create_index','drop_index','rename_index','set_buffer_config','get_buffer_config','alter_buffer_config','start_migration','commit_migration','rollback_migration','migration_status','create_user','drop_user','grant_role','revoke_role','chmod','chown','chgrp','create_group','drop_group','rename_group','add_group_member','remove_group_member','create_function','drop_function','rename_function','describe_function','export_function','check_function','alter_function','create_validator','drop_validator','rename_validator','bind_validator','unbind_validator','list_validators','set_table_schema','add_schema_rule','remove_schema_rule','describe_repo','create_function_folder','rename_function_folder','interner_dump','interner_touch','purge_history','set_retention','changes_since','create_replication_profile','drop_replication_profile','create_publication','drop_publication','create_subscription','drop_subscription','alter_subscription','list_publications','list_subscriptions','replication_status','admin','admin_op']);
 const INTRO = new Set(['list','access_tree','describe_table','get_table_schema']);
 const FIELDS: Record<string, string[]> = {
   from: ['from','select','where','group_by','order_by','pagination','count_total','temporal','with_version','explain'],
-  insert_into: ['insert_into','values','select'], update: ['update','set','where','select','expected_version'],
+  insert_into: ['insert_into','values','select','on_conflict'], update: ['update','set','where','select','expected_version'],
   set: ['set','key','value'], delete_from: ['delete_from','where','select','expected_version'],
   call: ['call','params','repo'], batch: ['batch','bind'], for_each: ['for_each','over','bind_row'],
   list: ['list','repo','table','folder','parent'], access_tree: ['access_tree','depth','db'],
@@ -56,6 +72,7 @@ function classify(op: Record<string, unknown>, allowSubscriptions: boolean): str
   const kind = matches.length === 1 ? matches[0]! : deny('token_request_denied');
   if ((kind === 'subscribe' || kind === 'unsubscribe') && !allowSubscriptions) deny('not_supported_over_rest');
   if (!FIELDS[kind] || allKeys.some((key) => !metadata.has(key) && !FIELDS[kind]!.includes(key))) deny('token_request_denied');
+  if (Object.prototype.hasOwnProperty.call(op, 'on_conflict')) { if (kind !== 'insert_into') deny('token_request_denied'); validateOnConflict(op); }
   return kind;
 }
 export function validateBatch(batch: unknown, allowSubscriptions: boolean): asserts batch is BatchRequest {
