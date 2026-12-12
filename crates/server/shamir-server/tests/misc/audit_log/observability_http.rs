@@ -15,6 +15,7 @@ use shamir_server::config::{
     ProfileKind, TlsConfig,
 };
 use shamir_server::server::{BootError, BootstrapMode, ServerHandle, ServerLauncher};
+use shamir_test_diag::FlakeGuard;
 
 fn fast_kdf() -> KdfConfig {
     KdfConfig {
@@ -90,12 +91,14 @@ const PORT_RETRIES: usize = 10;
 /// launcher binds it; that bind error retries with a fresh port and data
 /// dir. Returns the handle, the bound port and the data dir.
 async fn launch_on_free_port(
+    guard: &FlakeGuard,
     host: &str,
     allow_public_metrics: bool,
 ) -> (ServerHandle, u16, TempDir) {
-    for _ in 0..PORT_RETRIES {
+    for attempt in 0..PORT_RETRIES {
         let temp = TempDir::new().unwrap();
         let port = pick_free_port().await.port();
+        guard.mark(format!("launch attempt {attempt} port {port}"));
         let cfg =
             make_config_with_public_metrics(&temp, &format!("{host}:{port}"), allow_public_metrics);
         let launcher = ServerLauncher {
@@ -107,8 +110,14 @@ async fn launch_on_free_port(
             },
         };
         match launcher.launch().await {
-            Ok(handle) => return (handle, port, temp),
-            Err(BootError::Bind(msg)) if is_addr_in_use(&msg) => continue,
+            Ok(handle) => {
+                guard.mark(format!("launch attempt {attempt} ok"));
+                return (handle, port, temp);
+            }
+            Err(BootError::Bind(msg)) if is_addr_in_use(&msg) => {
+                guard.note(format!("launch attempt {attempt} bind error"), msg);
+                continue;
+            }
             Err(e) => panic!("launcher (allow_public_metrics={allow_public_metrics}): {e}"),
         }
     }
@@ -157,18 +166,42 @@ async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Records the request's status and, on a non-200 answer, the first 200
+/// bytes of the body as a guard note (so a failure names which 503 branch
+/// fired — e.g. `metrics recorder not installed` vs `not ready`).
+async fn guarded_get(
+    guard: &FlakeGuard,
+    label: &str,
+    addr: SocketAddr,
+    path: &str,
+) -> (u16, String) {
+    let (status, body) = http_get(addr, path).await;
+    guard.mark(format!("{label} status {status}"));
+    if status != 200 {
+        guard.note(
+            format!("{label} non-200 body"),
+            body.chars().take(200).collect::<String>(),
+        );
+    }
+    (status, body)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endpoints_return_expected_codes_and_content() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let guard = FlakeGuard::with_watchdog(
+        "observability_http::endpoints_return_expected_codes_and_content",
+        Duration::from_secs(120),
+    );
 
-    let (handle, port, _temp) = launch_on_free_port("127.0.0.1", false).await;
+    let (handle, port, _temp) = launch_on_free_port(&guard, "127.0.0.1", false).await;
     let obs_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
     // Give the HTTP server a moment to actually start serving.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // /healthz — always 200.
-    let (status, body) = http_get(obs_addr, "/healthz").await;
+    let (status, body) = guarded_get(&guard, "healthz", obs_addr, "/healthz").await;
     assert_eq!(status, 200, "healthz status");
     assert!(
         body.contains("ok"),
@@ -178,14 +211,14 @@ async fn endpoints_return_expected_codes_and_content() {
 
     // /readyz — should be 200 because the launcher marked ready before
     // returning.
-    let (status, _body) = http_get(obs_addr, "/readyz").await;
+    let (status, _body) = guarded_get(&guard, "readyz", obs_addr, "/readyz").await;
     assert_eq!(status, 200, "readyz status after boot");
 
     // /metrics — Prometheus text. Should include the standard process_*
     // series from metrics-process, AND the application metrics
     // pre-registered by `observability::spawn` (so dashboards can
     // discover the names even before the first event).
-    let (status, body) = http_get(obs_addr, "/metrics").await;
+    let (status, body) = guarded_get(&guard, "metrics", obs_addr, "/metrics").await;
     assert_eq!(status, 200, "metrics status");
     assert!(
         body.contains("process_"),
@@ -202,7 +235,9 @@ async fn endpoints_return_expected_codes_and_content() {
     );
 
     // /info — msgpack-encoded server info.
+    // Binary msgpack body: fetch the raw bytes, never a lossy string.
     let (status, body) = http_get_raw(obs_addr, "/info").await;
+    guard.mark(format!("info status {status}"));
     assert_eq!(status, 200, "info status");
     #[derive(serde::Deserialize)]
     struct InfoBody {
@@ -216,6 +251,7 @@ async fn endpoints_return_expected_codes_and_content() {
     // it's a reasonable value (server just booted).
     assert!(info.uptime_seconds < 60, "uptime sanity");
 
+    guard.mark("shutdown requested");
     handle.shutdown().await;
 }
 
@@ -269,7 +305,10 @@ async fn boot_path_allows_non_loopback_bind_when_config_opts_in() {
     // address. If the config field weren't wired through,
     // `server_launcher/launch.rs` would still pass the old hardcoded
     // `false` and this bind would be rejected before any socket opens.
-    let (handle, port, _temp) = launch_on_free_port("0.0.0.0", true).await;
+    let guard = FlakeGuard::new(
+        "observability_http::boot_path_allows_non_loopback_bind_when_config_opts_in",
+    );
+    let (handle, port, _temp) = launch_on_free_port(&guard, "0.0.0.0", true).await;
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -278,7 +317,7 @@ async fn boot_path_allows_non_loopback_bind_when_config_opts_in() {
     // really listening on the wildcard bind the config asked for (not
     // silently falling back to loopback-only).
     let loopback_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (status, body) = http_get(loopback_addr, "/healthz").await;
+    let (status, body) = guarded_get(&guard, "healthz", loopback_addr, "/healthz").await;
     assert_eq!(status, 200, "healthz status on the opted-in wildcard bind");
     assert!(body.contains("ok"), "healthz body should say ok");
 
@@ -296,6 +335,8 @@ async fn boot_path_still_rejects_non_loopback_bind_by_default() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let temp = TempDir::new().unwrap();
+    let guard =
+        FlakeGuard::new("observability_http::boot_path_still_rejects_non_loopback_bind_by_default");
     let cfg = make_config_with_public_metrics(&temp, "0.0.0.0:0", false);
     let launcher = ServerLauncher {
         config: cfg,
@@ -317,6 +358,7 @@ async fn boot_path_still_rejects_non_loopback_bind_by_default() {
         ),
     };
     let msg = err.to_string();
+    guard.note("boot error", msg.clone());
     assert!(
         msg.contains("observability"),
         "error should mention the observability bind rejection, got: {msg}"
@@ -340,6 +382,7 @@ async fn metrics_exposes_finite_byte_budget_gauges() {
 
     let state = ObservabilityState::new();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let guard = FlakeGuard::new("observability_http::metrics_exposes_finite_byte_budget_gauges");
     let cap_bytes = 256 * 1024 * 1024_usize;
     // The Prometheus recorder is global per-process, and nextest can run
     // every `#[tokio::test]` in this binary concurrently — whichever gets
@@ -358,22 +401,28 @@ async fn metrics_exposes_finite_byte_budget_gauges() {
     )
     .await
     {
-        Ok(h) => h,
-        Err(ObservabilityError::RecorderInstall(_)) => spawn_with_byte_budget(
-            addr,
-            state,
-            false,
-            None,
-            Some(ByteBudget::new(Some(cap_bytes))),
-            None,
-            false,
-        )
-        .await
-        .expect("spawn_with_byte_budget (recorder already installed)"),
+        Ok(h) => {
+            guard.mark("spawn with recorder install ok");
+            h
+        }
+        Err(ObservabilityError::RecorderInstall(_)) => {
+            guard.mark("recorder install lost race; fallback without install");
+            spawn_with_byte_budget(
+                addr,
+                state,
+                false,
+                None,
+                Some(ByteBudget::new(Some(cap_bytes))),
+                None,
+                false,
+            )
+            .await
+            .expect("spawn_with_byte_budget (recorder already installed)")
+        }
         Err(e) => panic!("spawn_with_byte_budget: {e}"),
     };
 
-    let (status, body) = http_get(handle.bound_addr, "/metrics").await;
+    let (status, body) = guarded_get(&guard, "metrics", handle.bound_addr, "/metrics").await;
     assert_eq!(status, 200, "metrics status");
     assert!(
         body.contains("shamir_inflight_response_bytes_used"),
@@ -436,6 +485,9 @@ async fn metrics_exposes_unbounded_sentinel_when_no_byte_budget() {
 
     let state = ObservabilityState::new();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let guard = FlakeGuard::new(
+        "observability_http::metrics_exposes_unbounded_sentinel_when_no_byte_budget",
+    );
     // Same try-then-fallback recorder-install race as
     // `metrics_exposes_finite_byte_budget_gauges` above — the global
     // Prometheus recorder can only be installed once per process, and
@@ -443,8 +495,12 @@ async fn metrics_exposes_unbounded_sentinel_when_no_byte_budget() {
     // binary already installed it.
     let handle =
         match spawn_with_byte_budget(addr, state.clone(), true, None, None, None, false).await {
-            Ok(h) => h,
+            Ok(h) => {
+                guard.mark("spawn with recorder install ok");
+                h
+            }
             Err(ObservabilityError::RecorderInstall(_)) => {
+                guard.mark("recorder install lost race; fallback without install");
                 spawn_with_byte_budget(addr, state, false, None, None, None, false)
                     .await
                     .expect("spawn_with_byte_budget (recorder already installed)")
@@ -452,7 +508,7 @@ async fn metrics_exposes_unbounded_sentinel_when_no_byte_budget() {
             Err(e) => panic!("spawn_with_byte_budget: {e}"),
         };
 
-    let (status, body) = http_get(handle.bound_addr, "/metrics").await;
+    let (status, body) = guarded_get(&guard, "metrics", handle.bound_addr, "/metrics").await;
     assert_eq!(status, 200, "metrics status");
     assert!(
         body.contains("shamir_inflight_response_bytes_cap -1"),
@@ -477,10 +533,16 @@ async fn metrics_exposes_degraded_indexes_gauge_at_zero() {
 
     let state = ObservabilityState::new();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let guard =
+        FlakeGuard::new("observability_http::metrics_exposes_degraded_indexes_gauge_at_zero");
     let handle =
         match spawn_with_byte_budget(addr, state.clone(), true, None, None, None, false).await {
-            Ok(h) => h,
+            Ok(h) => {
+                guard.mark("spawn with recorder install ok");
+                h
+            }
             Err(ObservabilityError::RecorderInstall(_)) => {
+                guard.mark("recorder install lost race; fallback without install");
                 spawn_with_byte_budget(addr, state, false, None, None, None, false)
                     .await
                     .expect("spawn_with_byte_budget (recorder already installed)")
@@ -488,7 +550,7 @@ async fn metrics_exposes_degraded_indexes_gauge_at_zero() {
             Err(e) => panic!("spawn_with_byte_budget: {e}"),
         };
 
-    let (status, body) = http_get(handle.bound_addr, "/metrics").await;
+    let (status, body) = guarded_get(&guard, "metrics", handle.bound_addr, "/metrics").await;
     assert_eq!(status, 200, "metrics status");
     assert!(
         body.contains("shamir_degraded_indexes_total"),
