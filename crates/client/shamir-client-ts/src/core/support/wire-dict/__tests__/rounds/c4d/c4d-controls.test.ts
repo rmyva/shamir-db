@@ -163,7 +163,9 @@ describe('round C4d: the SchemaMigrationPredecessor byte-array member rules', ()
   it('the predecessor family is a generated struct row, not an adapter', () => {
     expect(isSliceStruct('SchemaMigrationPredecessor')).toBe(true);
     expect(isSliceAdapter('SchemaMigrationPredecessor')).toBe(false);
-    expect(isSliceAdapter('ReplRequest')).toBe(false);
+    // Round C4l: `ReplRequest` gained a `root-enum` SLICE_ADAPTERS row while
+    // REMAINING a generated ext-enum table (`nested.gen.ts` carries both).
+    expect(isSliceAdapter('ReplRequest')).toBe(true);
     expect(isSliceExtEnum('ReplRequest')).toBe(true);
   });
 });

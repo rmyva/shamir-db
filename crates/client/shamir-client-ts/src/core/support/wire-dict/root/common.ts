@@ -494,14 +494,18 @@ export function decodeRootValue(
     idToWire.set(entry.id, wire);
     if (entry.unit) {
       variants.push({ id: entry.id, unit: true });
-    } else {
-      const payload = payloadReaders[wire];
+      continue;
+    }
+    const payload = payloadReaders[wire];
+    if (payload === undefined) {
       variants.push({
         id: entry.id,
         unit: false,
-        readPayload: payload === undefined ? (reader) => unsupportedPayload(reader, wire) : payload,
+        readPayload: (reader) => unsupportedPayload(reader, wire),
       });
+      continue;
     }
+    variants.push({ id: entry.id, unit: false, readPayload: payload });
   }
   const reader = new StrictReader(bytes);
   const decoded = readExternalEnum(reader, variants, root);

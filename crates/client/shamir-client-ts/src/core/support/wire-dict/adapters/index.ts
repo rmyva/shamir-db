@@ -27,3 +27,12 @@ export { QUERY_VALUE_ADAPTER } from './impl/c4j/query-value.js';
 // passthrough record terminal (exact literals: query_record_tests.rs).
 export { FIELD_RULE_DTO_ADAPTER } from './impl/c4k/field-rule-dto.js';
 export { QUERY_RECORD_ADAPTER } from './impl/c4k/query-record.js';
+// Round C4l: the replication ROOT enum adapters (ReplRequest/ReplResponse).
+export { REPL_REQUEST_ADAPTER, REPL_RESPONSE_ADAPTER } from './impl/c4l/repl-roots.js';
+// Round C4l: the five adapter-owned structs (BatchResponse and the
+// SchemaMigration* family).
+export { BATCH_RESPONSE_ADAPTER } from './impl/c4l/batch-response.js';
+export { SCHEMA_MIGRATION_SUBMISSION_ADAPTER } from './impl/c4l/schema-migration-submission.js';
+export { SCHEMA_MIGRATION_METADATA_ADAPTER } from './impl/c4l/schema-migration-metadata.js';
+export { SCHEMA_MIGRATION_FUNCTION_DEPENDENCIES_ADAPTER } from './impl/c4l/schema-migration-function-dependencies.js';
+export { SCHEMA_MIGRATION_OP_ADAPTER } from './impl/c4l/schema-migration-op.js';

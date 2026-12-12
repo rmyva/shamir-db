@@ -34,6 +34,15 @@ import { QUERY_VALUE_ADAPTER } from './impl/c4j/query-value.js';
 // (cursor_roots_tests.rs RECORD_NUMERIC pins its exact bytes).
 import { FIELD_RULE_DTO_ADAPTER } from './impl/c4k/field-rule-dto.js';
 import { QUERY_RECORD_ADAPTER } from './impl/c4k/query-record.js';
+// Round C4l: the replication ROOT enum adapters (ReplRequest/ReplResponse)
+// and the five adapter-owned structs (BatchResponse and the four
+// SchemaMigration* members; their modules live in `impl/c4l/`).
+import { BATCH_RESPONSE_ADAPTER } from './impl/c4l/batch-response.js';
+import { SCHEMA_MIGRATION_FUNCTION_DEPENDENCIES_ADAPTER } from './impl/c4l/schema-migration-function-dependencies.js';
+import { SCHEMA_MIGRATION_METADATA_ADAPTER } from './impl/c4l/schema-migration-metadata.js';
+import { SCHEMA_MIGRATION_OP_ADAPTER } from './impl/c4l/schema-migration-op.js';
+import { SCHEMA_MIGRATION_SUBMISSION_ADAPTER } from './impl/c4l/schema-migration-submission.js';
+import { REPL_REQUEST_ADAPTER, REPL_RESPONSE_ADAPTER } from './impl/c4l/repl-roots.js';
 
 const REGISTERED: Readonly<Record<string, WireDictAdapter>> = {
   [DURABILITY_OVERRIDE_ADAPTER.typeName]: DURABILITY_OVERRIDE_ADAPTER,
@@ -58,6 +67,15 @@ const REGISTERED: Readonly<Record<string, WireDictAdapter>> = {
   // `QueryRecord` passthrough record terminal.
   [FIELD_RULE_DTO_ADAPTER.typeName]: FIELD_RULE_DTO_ADAPTER,
   [QUERY_RECORD_ADAPTER.typeName]: QUERY_RECORD_ADAPTER,
+  // Round C4l: the replication ROOT enum adapters and the five
+  // adapter-owned structs (BatchResponse + the SchemaMigration* family).
+  [REPL_REQUEST_ADAPTER.typeName]: REPL_REQUEST_ADAPTER,
+  [REPL_RESPONSE_ADAPTER.typeName]: REPL_RESPONSE_ADAPTER,
+  [BATCH_RESPONSE_ADAPTER.typeName]: BATCH_RESPONSE_ADAPTER,
+  [SCHEMA_MIGRATION_SUBMISSION_ADAPTER.typeName]: SCHEMA_MIGRATION_SUBMISSION_ADAPTER,
+  [SCHEMA_MIGRATION_METADATA_ADAPTER.typeName]: SCHEMA_MIGRATION_METADATA_ADAPTER,
+  [SCHEMA_MIGRATION_FUNCTION_DEPENDENCIES_ADAPTER.typeName]: SCHEMA_MIGRATION_FUNCTION_DEPENDENCIES_ADAPTER,
+  [SCHEMA_MIGRATION_OP_ADAPTER.typeName]: SCHEMA_MIGRATION_OP_ADAPTER,
 };
 
 /**

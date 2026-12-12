@@ -183,6 +183,9 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 3, wire: 'visible_through', type: 'u64', option: false, serde: [] }),
     Object.freeze({ index: 4, wire: 'blocking_version', type: 'u64', option: false, serde: [] }),
   ]),
+  'batch': Object.freeze([
+    Object.freeze({ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }),
+  ]),
   'user_created': Object.freeze([
     Object.freeze({ index: 0, wire: 'name', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 1, wire: 'user_id', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
@@ -227,6 +230,9 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'snapshot_version', type: 'u64', option: false, serde: [] }),
     Object.freeze({ index: 2, wire: 'isolation', type: 'string', option: false, serde: [] }),
   ]),
+  'tx_batch': Object.freeze([
+    Object.freeze({ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }),
+  ]),
   'tx_committed': Object.freeze([
     Object.freeze({ index: 0, wire: 'transaction', type: 'TransactionInfo', option: false, serde: [] }),
   ]),
@@ -265,4 +271,8 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
 
 export const DB_REQUEST_PAYLOAD_ENUMS = Object.freeze({
   'repl': 'ReplRequest',
+});
+
+export const DB_RESPONSE_PAYLOAD_ENUMS = Object.freeze({
+  'repl': 'ReplResponse',
 });
