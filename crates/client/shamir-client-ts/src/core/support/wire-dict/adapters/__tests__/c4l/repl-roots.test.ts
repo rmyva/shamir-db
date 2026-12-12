@@ -146,18 +146,18 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
       publications: [publication],
     };
     const hello = { variant: 'hello', leader_epoch: 7, repos: [repo] };
-    // Scope: 83 00 a1"d" 01 c0 02 c0 (8 bytes); publication: 82 00 a1"p"
-    // 01 91 <scope> (6); repo: 8b + 11 pairs (25); hello payload: 82 (37);
-    // frame: 81 00 + payload = 46 bytes.
+    // Options with skip_serializing_if are OMITTED (never nil), so the scope
+    // is 81 00 a1"d" (4 bytes); publication: 82 00 a1"p" 01 91 <scope> (10);
+    // repo: 8b + the four required pairs + 0a 91 <pub> (23); hello payload
+    // map2 + fixarray1; frame = 2+1+2+2+1+10+2+10 = 28 bytes.
     const expected =
       '8100' + '82' + '0007' + '0191' +
       '8b' +
       '00a164' + '01a172' + '0205' + '0301' +
-      '04c0' + '05c0' + '06c0' + '07c0' + '08c0' + '09c0' +
       '0a91' +
-      '820a170' + '0191' +
-      '8300a16401c002c0';
-    expect(bytesOf(expected).length).toBe(44);
+      '8200a170' + '0191' +
+      '8100a164';
+    expect(bytesOf(expected).length).toBe(28);
     const encoded = encodeResponse(hello);
     expect(encoded).toBe(expected);
     const decoded = decodeResponse(expected) as Record<string, unknown>;
@@ -180,7 +180,12 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     const writer = new WireWriter();
     REPL_REQUEST_ADAPTER.write(writer, hello, 6);
     expect(hexOf(writer.finish())).toBe(helloHex);
-    expect(REPL_REQUEST_ADAPTER.read(new StrictReader(bytesOf(helloHex)), 6)).toEqual(hello);
+    expect(REPL_REQUEST_ADAPTER.read(new StrictReader(bytesOf(helloHex)), 6)).toEqual({
+      variant: 'hello',
+      proto_ver: 1,
+      node_id: 'n',
+      capabilities: null,
+    });
   });
 
   it('rejects the typed-error matrix of repl_response_tests.rs 250-295', () => {

@@ -69,8 +69,6 @@ export interface RootStructField {
   readonly double?: true;
   /** True for `Vec` of a nested slice type. */
   readonly vec?: true;
-  /** Normalize safe-range u64 values to numbers in the named form. */
-  readonly normalized?: true;
   /** Pinned Rust `default` value (the decode result when the member is absent). */
   readonly dv?: unknown;
   /** Serde facts as `[name]` or `[name, value]` pairs (e.g. `['with', 'serde_bytes']`). */
@@ -372,7 +370,7 @@ export function readTerminalValue(reader: StrictReader, field: RootStructField):
   if (value < min || value > max) {
     throw new WireStrictError('decode', `field "${field.wire}" value ${value} out of range for ${field.type}`);
   }
-  return field.normalized === true ? normalizeInt(value) : value;
+  return normalizeInt(value);
 }
 
 // A lone UTF-16 surrogate would be silently replaced by U+FFFD in the UTF-8
@@ -496,14 +494,18 @@ export function decodeRootValue(
     idToWire.set(entry.id, wire);
     if (entry.unit) {
       variants.push({ id: entry.id, unit: true });
-    } else {
-      const payload = payloadReaders[wire];
+      continue;
+    }
+    const payload = payloadReaders[wire];
+    if (payload === undefined) {
       variants.push({
         id: entry.id,
         unit: false,
-        readPayload: payload === undefined ? (reader) => unsupportedPayload(reader, wire) : payload,
+        readPayload: (reader) => unsupportedPayload(reader, wire),
       });
+      continue;
     }
+    variants.push({ id: entry.id, unit: false, readPayload: payload });
   }
   const reader = new StrictReader(bytes);
   const decoded = readExternalEnum(reader, variants, root);

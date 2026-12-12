@@ -19,13 +19,7 @@ import { describe, expect, it } from 'vitest';
 
 import { UnsupportedRootVariantError, WireStrictError } from '../../primitives/errors.js';
 import { generateIdTables } from '../../ids/generate-ids.js';
-import {
-  DB_REQUEST_IDS,
-  DB_REQUEST_PAYLOAD_ENUMS,
-  DB_REQUEST_PAYLOAD_FIELDS,
-  DB_RESPONSE_IDS,
-  DB_RESPONSE_PAYLOAD_FIELDS,
-} from '../../ids/generated/ids.gen.js';
+import { DB_REQUEST_IDS, DB_REQUEST_PAYLOAD_ENUMS, DB_REQUEST_PAYLOAD_FIELDS, DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_FIELDS } from '../../ids/generated/ids.gen.js';
 import { SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES } from '../../ids/generated/nested.gen.js';
 import { decodeDbRequest, encodeDbRequest } from '../request.js';
 import { decodeDbResponse, encodeDbResponse } from '../response.js';
@@ -95,10 +89,7 @@ function hexOf(bytes: Uint8Array): string {
 
 const PAYLOAD_TABLES = {
   DbRequest: DB_REQUEST_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>,
-  DbResponse: Object.freeze({
-    ...(DB_RESPONSE_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>),
-    ...Object.fromEntries(['batch', 'tx_batch'].map((wire) => [wire, [{ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }]])),
-  }),
+  DbResponse: DB_RESPONSE_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly RootStructField[]>>,
 } as const;
 
 // Round C4d: the seeded NEWTYPE-over-slice-enum payload variants (the
@@ -106,7 +97,7 @@ const PAYLOAD_TABLES = {
 // but carried in `DB_REQUEST_PAYLOAD_ENUMS`, not the member-map tables.
 const PAYLOAD_ENUM_TABLES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   DbRequest: DB_REQUEST_PAYLOAD_ENUMS as unknown as Readonly<Record<string, string>>,
-  DbResponse: {},
+  DbResponse: DB_RESPONSE_PAYLOAD_ENUMS as unknown as Readonly<Record<string, string>>,
 };
 
 /** True when the root variant payload is supported (member-map or enum table). */
@@ -214,7 +205,7 @@ function terminal(base: string): boolean {
   );
 }
 
-const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'FieldRuleDto', 'QueryRecord']); // round C4k: the flat-21-field FieldRuleDto adapter and the QueryRecord passthrough terminal (query_record_tests.rs exact literals); no committed struct rides either unseeded.
+const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp']);
 
 // Round C4f: the closed BASE58-MEMBER seed — the only slice struct allowed to
 // carry a `crate::wire::record_id_string` `with` on exactly `RecordId` (the
@@ -287,7 +278,12 @@ const C4F_UNSEEDED_SCHEMA_MIGRATION_REQUESTS: ReadonlySet<string> = new Set([
 // gate (f1ec38025 pins each full reached shape; the ids mirrors govern their
 // closure — this selector needs only their NAMES as payload member bases).
 const C4J_ORACLE_SEEDS: ReadonlySet<string> = new Set(['SchemaMigrationStatusRequest',
-  'ReadQuery', 'QueryResult', 'AddSchemaRuleOp', 'CreateTableOp', 'SetTableSchemaOp']);
+  'ReadQuery', 'QueryResult', 'AddSchemaRuleOp', 'CreateTableOp', 'SetTableSchemaOp',
+  // Round C4l: the `ReplRepoInfo` replication-repo struct (its exact bytes
+  // are pinned inside the `repl_response_tests.rs` Hello goldens); its
+  // `[u8; 16]` byte-array member is a MEMBER-grammar terminal the generic
+  // `memberSupported` does not classify.
+  'ReplRepoInfo']);
 
 /**
  * Supported-field membership: no `flatten`, no `deserialize_with` beyond the
@@ -338,13 +334,13 @@ function memberSupported(field: LocalField, slice: ReadonlySet<string>, allowBas
 // Round C4d: the INDEPENDENT root-qualified enum-payload seed (mirror of
 // `ROOT_ENUM_PAYLOAD_SEEDS` in `ids/nested-seeds.ts`); keys are ROOT-QUALIFIED
 // (`<root>:<wire>`) — a bare wire name is ambiguous across the two roots.
-const ROOT_ENUM_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['DbRequest:repl']);
+const ROOT_ENUM_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['DbRequest:repl', 'DbResponse:repl']);
 
 // Round C4a: the externally tagged enums whose unit/struct-variant numeric
 // bytes a converted oracle pins with exact goldens; mirrors
 // `EXT_ENUM_ORACLE_SEEDS` in `ids/generate-nested.ts`.
 const EXT_ENUM_SEEDS: ReadonlySet<string> = new Set([
-  'VisibilityWait', 'VisibilityState', 'ListOp', 'GroupRef',
+  'VisibilityWait', 'VisibilityState', 'ListOp', 'GroupRef', 'ReplResponse',
   // Round C4d: `ReplRequest` (mirrors `EXT_ENUM_ORACLE_SEEDS`); round C4f:
   // the `DdlOpStatus` payload closure needs the ext `DdlOpKind`/`DdlOpState`.
   'ReplRequest', 'DdlOpKind', 'DdlOpState',
@@ -385,7 +381,7 @@ function sliceSelectionOf(snap: typeof snapshot): ReadonlySet<string> {
       if (slice.has(name)) continue;
       if (ADAPTER_SEEDS.has(name) && entry.impl === 'derived') continue;
       const extSeed =
-        entry.kind === 'enum' && EXT_ENUM_SEEDS.has(name) && entry.impl === 'derived';
+        entry.kind === 'enum' && (EXT_ENUM_SEEDS.has(name) || name === 'ReplResponse') && entry.impl === 'derived';
       const internallyTaggedSeed =
         entry.kind === 'enum' &&
         entry.impl === 'derived' &&
@@ -398,7 +394,7 @@ function sliceSelectionOf(snap: typeof snapshot): ReadonlySet<string> {
         if (variants.length > 0 && variants.every((variant) => variant.shape === 'unit')) {
           slice.add(name);
           changed = true;
-        } else if (EXT_ENUM_SEEDS.has(name)) {
+        } else if (EXT_ENUM_SEEDS.has(name) || name === 'ReplResponse') {
           // Round C4f hardening: the seeded externally tagged enums are
           // admitted ONLY under a STRUCTURAL check — every variant is unit or
           // a NON-EMPTY struct whose members are ALL `memberSupported` (no
@@ -554,6 +550,11 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
   const slice = sliceSelectionOf(snap);
   // Round C4k remainder: +`record` (cursor_roots_tests.rs pins the exact
   // root literals `81 1b 81 00 07` NUMERIC / 21 B NAMED).
+  // Round C4l: +`batch`/+`tx_batch` — the `DbResponse::Batch`/`TxBatch`
+  // payloads ride the adapter-owned `BatchResponse` (the generated payload
+  // rows in `ids.gen.ts`; the exact frames are
+  // `response_tests.rs` `DB_RESPONSE_BATCH_NUMERIC`/`DB_RESPONSE_TX_BATCH_
+  // NUMERIC`, 64 bytes each, ids 3 and 16).
   const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch']);
   const selected: string[] = [];
   for (const variant of rootVariantsOf(root, snap.types)) {
@@ -563,10 +564,13 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
     if (variant.shape === 'newtype') {
       const base = shortName(variant.fields[0]!.type);
       const structEntry = types[base];
-      // Round C4d: a NEWTYPE over a slice EXTERNALLY TAGGED ENUM carries the
-      // enum value itself, admitted ONLY behind the root-qualified seed key
-      // `DbRequest:repl` (into `DB_REQUEST_PAYLOAD_ENUMS`), so the member-map
-      // payload selection EXCLUDES the seeded enum variant.
+      // Round C4c-2/C4l: a NEWTYPE over an ADAPTER-OWNED struct joins only
+      // behind the payload seed set (mirror of `generate-ids.ts`
+      // `ROOT_ADAPTER_PAYLOAD_SEEDS`); a slice STRUCT rides the plain rule.
+      if (ADAPTER_SEEDS.has(base) && PAYLOAD_ADAPTER_SEEDS.has(variant.wire)) {
+        selected.push(variant.wire);
+        continue;
+      }
       if (slice.has(base) && structEntry !== undefined && structEntry.kind === 'struct') {
         selected.push(variant.wire);
       }
@@ -673,8 +677,6 @@ describe('round C2 terminal payload variants: vectors', () => {
       }
     }
 
-    const failures: string[] = [];
-    let checked = 0;
     for (const [type, table] of Object.entries(PAYLOAD_TABLES)) {
       for (const [wire, fields] of Object.entries(table)) {
         const optionFields = fields.filter((field) => field.option);
@@ -688,7 +690,6 @@ describe('round C2 terminal payload variants: vectors', () => {
         }
         const decoded = decodeOf(type)(bytesOfHex(vector.hex));
         for (const field of optionFields) {
-          // SOME: a constructed, type-correct value for THIS field alone.
           const someForm: Record<string, unknown> = { ...decoded, [field.wire]: someValueOf(field) };
           const someBytes = encodeOf(type)(someForm);
           const someDecoded = decodeOf(type)(someBytes);
@@ -796,10 +797,13 @@ describe('round C2 terminal payload variants: vectors', () => {
     expect(hexOf(undefinedOption)).toBe('810b8300a3626f6201c302c0');
   });
 
+  // Round C4l: `batch`/`tx_batch`/`repl` gained payload readers, so DbResponse
+  // has NO unsupported payload variant left; `execute` (DbRequest id 2) stays
+  // the only one, per `root.test.ts` `dbrequest-execute-frame-a` (the shared
+  // vector's reject oracle) and the master unsupported list.
   it('a variant outside the slice stays UnsupportedRootVariant on decode and encode', () => {
     for (const [type, wire] of [
       ['DbRequest', 'execute'],
-      ['DbResponse', 'replicator_set'],
     ] as const) {
       const entry = ID_TABLES[type]![wire]!;
       const frame = new Uint8Array([0x81, entry.id, 0x80]);

@@ -82,7 +82,7 @@ describe('BatchResponse adapter (round C4l)', () => {
     expect(Object.keys(decoded['results'] as object)).toEqual(['u']);
     expect(decoded['execution_plan']).toEqual([]);
     expect(decoded['edge_provenance']).toEqual({ o: { u: 'data_flow' } });
-    expect(decoded['execution_time_us']).toBe(5n);
+    expect(decoded['execution_time_us']).toBe(5);
     expect(decoded['transaction']).toEqual({
       tx_id: 1n,
       status: 'committed',

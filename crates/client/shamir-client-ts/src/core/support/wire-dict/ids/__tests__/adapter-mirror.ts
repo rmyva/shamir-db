@@ -60,7 +60,6 @@ export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
   // Round C4k: adapters selected from its independent seed module.
   FieldRuleDto: 'field-rule-dto',
   QueryRecord: 'query-record',
-  // Round C4l: external enum adapters for replication request and response.
   ReplRequest: 'root-enum',
   ReplResponse: 'root-enum',
   BatchResponse: 'batch-response',
@@ -70,9 +69,6 @@ export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
   SchemaMigrationOp: 'schema-migration-op',
 };
 export const ADAPTER_ORACLE_SEEDS: ReadonlySet<string> = new Set(Object.keys(ADAPTER_MODULE_NAMES));
-export const ADAPTER_ORACLE_SEEDS_C4L: ReadonlySet<string> = new Set([
-  'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp',
-]);
 export const C4L_ROOT_ENUM_ADAPTER_MIRROR: Readonly<Record<string, string>> = {
   ReplRequest: 'root-enum',
   ReplResponse: 'root-enum',
@@ -84,6 +80,7 @@ export const C4L_ADAPTER_MODULES: Readonly<Record<string, string>> = {
   SchemaMigrationFunctionDependencies: 'schema-migration-function-dependencies',
   SchemaMigrationOp: 'schema-migration-op',
 };
+export const ADAPTER_ORACLE_SEEDS_C4L: ReadonlySet<string> = new Set(Object.keys(C4L_ADAPTER_MODULES));
 // Round C4f item 4: the FIRST adapter-membership parent seed (mirror of
 // `ADAPTER_MEMBER_STRUCT_SEEDS` in `../nested-seeds.ts`; the pinning
 // composition and the root-oracle sample are cited there). Round C4hi adds
@@ -230,8 +227,11 @@ export function sliceSelection(
     for (const name of Object.keys(input.types)) {
       const entry = input.types[name]!;
       if (slice.has(name)) continue;
-      if (name === 'ReplResponse') {
-        if (extEnumAdmissible(name, entry, slice)) { slice.add(name); changed = true; } // round C4l: the dedicated verdict bypass (mirrors `../generate-nested.ts`)
+      if (name === 'ReplRequest' || name === 'ReplResponse') {
+        // Round C4l: both replication ROOT enums ride the dedicated verdict
+        // bypass (mirrors `../generate-nested.ts`): their ext-enum bytes are
+        // pinned by `repl_request_tests.rs` / `repl_response_tests.rs`.
+        if (extEnumAdmissible(name, entry, slice)) { slice.add(name); changed = true; }
         continue;
       }
       if (ADAPTER_ORACLE_SEEDS_C4L.has(name)) continue;

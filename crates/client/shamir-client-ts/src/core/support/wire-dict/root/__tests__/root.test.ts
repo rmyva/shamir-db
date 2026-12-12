@@ -175,13 +175,15 @@ describe('root codec slice: accept vectors', () => {
   });
 
   it('encoding an unsupported known payload variant throws UnsupportedRootVariant', () => {
+    // Round C4l: `batch`/`tx_batch`/`repl` gained payload readers, so
+    // DbResponse has no unsupported payload variant; `execute` (the shared
+    // vector `dbrequest-execute-frame-a` reject oracle) stays the only case.
     const cases: readonly {
       encode: (value: object) => Uint8Array;
       root: 'DbRequest' | 'DbResponse';
       variant: string;
     }[] = [
       { encode: (value) => encodeDbRequest(value as { op: string }), root: 'DbRequest', variant: 'execute' },
-      { encode: (value) => encodeDbResponse(value as { kind: string }), root: 'DbResponse', variant: 'replicator_set' },
     ];
     for (const testCase of cases) {
       try {

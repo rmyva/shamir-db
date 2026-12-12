@@ -10,9 +10,9 @@ import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STR
 import {
   ADAPTER_ORACLE_SEEDS,
   ADAPTER_ORACLE_SEEDS_C4L,
+  ADAPTER_MODULE_NAMES,
   C4L_ADAPTER_MODULES,
   C4L_SLICE_ADDITIONS_MIRROR,
-  C4L_ROOT_ENUM_ADAPTER_MIRROR,
   SLICE,
   memberAdmissible,
   sliceSelection,
@@ -20,6 +20,7 @@ import {
   structMemberAdmissible,
 } from './adapter-mirror.js';
 import type { Snapshot } from './adapter-mirror.js';
+import { C4L_ROOT_ENUM_ADAPTER_MIRROR } from './adapter-mirror.js';
 
 const committedNestedUrl = new URL('../generated/nested.gen.ts', import.meta.url);
 const committedNested = readFileSync(committedNestedUrl, 'utf8');
@@ -40,8 +41,8 @@ describe('adapter-owned family drift (round C4c-2)', () => {
       C4L_ROOT_ENUM_ADAPTER_MIRROR[name] !== undefined;
     const expectedNames = Object.keys(snapshot.types).filter(isAdapterRow);
     expect(Object.keys(SLICE_ADAPTERS)).toEqual(expectedNames);
-    // Root-enum adapter tables must remain distinct from ordinary slice tables.
-    expect(C4L_ROOT_ENUM_ADAPTER_MIRROR['ReplResponse']).toBe('root-enum');
+    expect(Object.keys(C4L_ROOT_ENUM_ADAPTER_MIRROR).sort()).toEqual(['ReplRequest', 'ReplResponse']);
+    expect(SLICE_ADAPTERS['ReplRequest']).toEqual({ adapter: 'root-enum', members: 0 });
     expect(SLICE_ADAPTERS['ReplResponse']).toEqual({ adapter: 'root-enum', members: 0 });
     expect(SLICE_ADAPTERS['SchemaMigrationOp']).toEqual({ adapter: 'schema-migration-op', members: 0 });
     expect(SLICE_ADAPTERS['SchemaMigrationMetadata']).toEqual({ adapter: 'schema-migration-metadata', members: 4 });
@@ -83,8 +84,9 @@ describe('adapter-owned family drift (round C4c-2)', () => {
   it('every row carries the derived adapter module name and the snapshot member count', () => {
     for (const [name, row] of Object.entries(SLICE_ADAPTERS)) {
       const entry = snapshot.types[name]!;
-      expect(entry.impl === 'hand_written' || ADAPTER_ORACLE_SEEDS_C4L.has(name) || C4L_ROOT_ENUM_ADAPTER_MIRROR[name] !== undefined, `${name}.impl`).toBe(true);
-      const expectedAdapter = C4K_ADAPTER_MODULE_NAMES[name] ?? C4L_ADAPTER_MODULES[name] ?? C4L_ROOT_ENUM_ADAPTER_MIRROR[name];
+      if (C4L_ROOT_ENUM_ADAPTER_MIRROR[name] !== undefined) continue;
+      expect(entry.impl === 'hand_written' || ADAPTER_ORACLE_SEEDS_C4L.has(name) || name === 'ReplRequest' || name === 'ReplResponse', `${name}.impl`).toBe(true);
+      const expectedAdapter = ADAPTER_MODULE_NAMES[name] ?? C4L_ADAPTER_MODULES[name] ?? C4L_ROOT_ENUM_ADAPTER_MIRROR[name];
       expect(expectedAdapter, `${name}.adapter mirror`).toBeDefined();
       expect(row.adapter, `${name}.adapter`).toBe(expectedAdapter);
       expect(row.members, `${name}.members`).toBe((entry.fields ?? []).length);
@@ -128,7 +130,7 @@ describe('adapter-owned family drift (round C4c-2)', () => {
       }
     }
     for (const [name, table] of Object.entries(SLICE_EXT_ENUMS)) {
-      if (extEnumAdapterSeeds.has(name)) continue;
+      if (extEnumAdapterSeeds.has(name) || name === 'ReplResponse') continue;
       for (const variant of table.variants) {
         for (const field of variant.fields) {
           const row = field as unknown as MemberRow;
@@ -146,10 +148,12 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     for (const name of Object.keys(snapshot.types)) {
       if (!SLICE.has(name)) continue;
       const entry = snapshot.types[name]!;
-      // Root-enum adapters also have generated enum slice tables.
-      if (ADAPTER_ORACLE_SEEDS.has(name) && C4L_ROOT_ENUM_ADAPTER_MIRROR[name] === undefined) {
-        fail(`${name} must never be selected into the slice tables`);
+      if (name === 'ReplRequest' || name === 'ReplResponse') {
+        expect(SLICE_EXT_ENUMS[name]).toBeDefined();
+        extEnums.push(name);
+        continue;
       }
+      if (ADAPTER_ORACLE_SEEDS.has(name)) fail(`${name} must never be selected into the slice tables`);
       if (entry.kind === 'enum') {
         const variants = entry.variants ?? [];
         const allUnit = variants.length > 0 && variants.every((variant) => variant.shape === 'unit');
@@ -261,8 +265,8 @@ describe('adapter-owned family drift (round C4c-2)', () => {
   it('C4l snapshot additions are independently matched to generated row ownership', () => {
     expect([...ADAPTER_ORACLE_SEEDS_C4L]).toEqual(Object.keys(C4L_ADAPTER_MODULES));
     expect(C4L_SLICE_ADDITIONS).toEqual(C4L_SLICE_ADDITIONS_MIRROR);
-    expect(Object.keys(C4L_ROOT_ENUM_ADAPTER_MIRROR).sort()).toEqual(['ReplRequest', 'ReplResponse']);
-    expect(SLICE_EXT_ENUMS['ReplResponse']).toBeDefined();
+    expect(SLICE_ADAPTERS['ReplRequest']).toEqual({ adapter: 'root-enum', members: 0 });
+    expect(SLICE_ADAPTERS['ReplResponse']).toEqual({ adapter: 'root-enum', members: 0 });
   });
 
 

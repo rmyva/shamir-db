@@ -161,9 +161,7 @@ export function validateTransactionInfo(value: TransactionInfoValue): void {
 /** Named-form u64 check shared by read-time and write-time callers. */
 function checkU64(raw: unknown, name: string): bigint {
   if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw) || raw < 0) {
-      throw new TypeError(`TransactionInfo ${name} requires a non-negative safe integer or bigint`);
-    }
+    if (!Number.isSafeInteger(raw) || raw < 0) throw new TypeError(`TransactionInfo ${name} requires a non-negative safe integer or bigint`);
     return BigInt(raw);
   }
   if (typeof raw === 'bigint') {

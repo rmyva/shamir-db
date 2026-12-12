@@ -40,6 +40,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
+import { normalizeInt } from '../../../root/common.js';
 import { MAX_SKIP_DEPTH, type StrictReader } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { sliceCodec } from '../../slice-codec.js';
@@ -75,7 +76,7 @@ function checkU64(raw: unknown, name: string): number | bigint {
     if (!Number.isSafeInteger(raw) || raw < 0) {
       throw new TypeError(`BatchResponse ${name} requires a non-negative safe integer or bigint`);
     }
-    return raw;
+    return BigInt(raw);
   }
   if (typeof raw === 'bigint') {
     if (raw < 0n || raw > U64_MAX) {
@@ -167,7 +168,7 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
       results: values.get(1) ?? {},
       execution_plan: values.get(2) ?? [],
       edge_provenance: values.get(3) ?? {},
-      execution_time_us: values.get(4),
+      execution_time_us: normalizeInt(values.get(4) as bigint),
       transaction: values.get(5) ?? null,
       interner_delta: values.get(6) ?? {},
     };

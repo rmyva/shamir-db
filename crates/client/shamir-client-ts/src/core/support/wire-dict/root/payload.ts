@@ -10,6 +10,7 @@
 import { WireStrictError } from '../primitives/errors.js';
 import { MAX_SKIP_DEPTH, SLICE_DEPTH_BUDGET, type StrictReader } from '../primitives/reader.js';
 import { type WireWriter } from '../primitives/writer.js';
+import { normalizeInt } from './common.js';
 import {
   NIL,
   type RootPayloadFieldTables,
@@ -174,6 +175,9 @@ export function readFieldValue(reader: StrictReader, field: RootStructField, cod
     return null;
   }
   const value = readBaseValue(reader, field, codec, depth);
+  // The shared reader narrows every safe-range terminal integer exactly like
+  // `readTerminalValue` (`normalizeInt`, `root/common.ts`); larger values stay `bigint`.
+  if ((field.type === 'u64' || field.type === 'i64') && typeof value === 'bigint') return normalizeInt(value);
   // Round C4j2 decode-time parity: the pinned decode-only VALUE validators
   // (`deserialize_fts_tokenizer` — `create_index_op_rejects_unknown_tokenizer`,
   // oracle lines 269-282, `valid_fts_tokenizer` index_ops.rs 98-146;

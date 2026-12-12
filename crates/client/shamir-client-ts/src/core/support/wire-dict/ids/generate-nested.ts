@@ -955,8 +955,12 @@ export function generateNestedTables(snapshot: unknown): string {
   for (const name of C4L_SLICE_ADDITIONS) {
     if (!Object.hasOwn(types, name)) fail(`C4l selected type ${name} is missing from the snapshot`);
   }
+  for (const [name, moduleName] of Object.entries(C4L_ROOT_ENUM_ADAPTER_NAMES)) {
+    if (!Object.hasOwn(types, name)) fail(`C4l root enum ${name} is missing from the snapshot`);
+    out.push(`  '${name}': Object.freeze({ adapter: '${moduleName}', members: 0 }),\n`);
+  }
   for (const name of Object.keys(types)) {
-    if (!C4K_ADAPTER_ORACLE_SEEDS.has(name) && !C4L_ADAPTER_ORACLE_SEEDS.has(name) && !Object.hasOwn(C4L_ROOT_ENUM_ADAPTER_NAMES, name)) continue;
+    if (!C4K_ADAPTER_ORACLE_SEEDS.has(name) && !C4L_ADAPTER_ORACLE_SEEDS.has(name)) continue;
     const entry = types[name]!;
     const members = (entry.fields ?? []).length;
     const isC4k = C4K_ADAPTER_ORACLE_SEEDS.has(name);

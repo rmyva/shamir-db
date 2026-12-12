@@ -40,10 +40,15 @@ function requireString(value: unknown, wire: string): string {
 }
 
 function requireU64(value: unknown, wire: string): bigint {
-  if (typeof value !== 'bigint' || value < 0n || value > 0xffff_ffff_ffff_ffffn) {
-    throw new TypeError(`SchemaMigrationMetadata member "${wire}" requires an unsigned 64-bit bigint`);
+  if (typeof value === 'number' && (!Number.isSafeInteger(value) || value < 0)) {
+    throw new TypeError(`SchemaMigrationMetadata member "${wire}" requires a non-negative safe integer or bigint`);
   }
-  return value;
+  if (typeof value !== 'number' && typeof value !== 'bigint') {
+    throw new TypeError(`SchemaMigrationMetadata member "${wire}" requires a non-negative safe integer or bigint`);
+  }
+  const raw = typeof value === 'number' ? BigInt(value) : value;
+  if (raw > 0xffff_ffff_ffff_ffffn) throw new TypeError(`SchemaMigrationMetadata member "${wire}" must fit an unsigned 64-bit integer`);
+  return raw;
 }
 
 function requireU16(value: unknown, wire: string): number {

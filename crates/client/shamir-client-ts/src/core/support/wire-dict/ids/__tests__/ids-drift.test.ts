@@ -155,9 +155,10 @@ function sliceSelection(input: Snapshot = snapshot): ReadonlySet<string> {
       if (slice.has(name)) continue;
       const entry = input.types[name]!;
       if (name === 'ReplResponse') {
-        if (extEnumAdmissible(name, slice, input)) { slice.add(name); changed = true; } // round C4l: the dedicated verdict bypass (mirrors `../generate-nested.ts`)
+        if (extEnumAdmissible(name, slice, input)) { slice.add(name); changed = true; }
         continue;
       }
+      if (ADAPTER_SEEDS.has(name) && entry.impl === 'derived') continue;
       const extCandidate = entry.kind === 'enum' && entry.impl === 'derived' && EXT_ENUM_ORACLE_SEEDS.has(name);
       if (entry.verdict !== 'indexed' && !extCandidate) continue;
       if (entry.kind === 'enum') {
@@ -218,13 +219,11 @@ function sliceSelection(input: Snapshot = snapshot): ReadonlySet<string> {
   return slice;
 }
 
-/**
- * The CLOSED seed of externally tagged enums whose numeric bytes a converted
+/** The CLOSED seed of externally tagged enums whose numeric bytes a converted
  * oracle pins (round C4a). Must mirror `EXT_ENUM_ORACLE_SEEDS` in
  * `../generate-nested.ts`. DECLARED BEFORE `sliceSelection()` is CALLED:
  * import-time evaluation order matters (TDZ — `sliceSelection()` reads this
- * const through `extEnumAdmissible`).
- */
+ * const through `extEnumAdmissible`). */
 const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'VisibilityWait',
   'VisibilityState',
@@ -337,9 +336,9 @@ const PINNED_SKIP_VALUES: ReadonlySet<string> = new Set(['Option::is_none', 'is_
 
 // Mirrors of the closed C4c-2 seeds of `generate-nested.ts`; item 4 adds the
 // `tx_committed` payload seed.
-const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'Filter', 'FilterValue', 'ListActivityReq', 'ListShapeStatsReq', 'ResetShapeStatsReq', 'ByteBuf', 'InsertedRecord', 'QueryValue', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp']); // round C4l: +the five adapter-owned structs (mirror of the `../c4l-seeds.js` C4L_ADAPTER_ORACLE_SEEDS additions to `ADAPTER_ORACLE_SEEDS` in `../nested-seeds.ts`)
+const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'Filter', 'FilterValue', 'ListActivityReq', 'ListShapeStatsReq', 'ResetShapeStatsReq', 'ByteBuf', 'InsertedRecord', 'QueryValue', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp']);
 const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set(['StatusRepository', 'DeleteOp', 'CallOp', 'SubscriptionSource', 'GroupBy', 'CreateRepoOp', 'AlterRepoOp', 'SetOp', 'UpdateOp', 'InsertOp', 'ConstraintsDto', 'CreateIndexOp', 'ReadQuery', 'QueryResult', 'AddSchemaRuleOp', 'CreateTableOp', 'SetTableSchemaOp']); const C4F_SLICE_ADDITIONS: ReadonlySet<string> = new Set(['StatusRepository', 'SchemaMigrationTarget']); const C4J2_SLICE_ADDITIONS: ReadonlySet<string> = new Set(['Pagination', 'SelectItem']); // round C4j2 mirrors + the audit fix: the base58 addition `SchemaMigrationTarget` enters the addition gate; round C4j admits `SchemaMigrationStatusRequest` (STATUS_NUMERIC payload pins its bytes) Round C4hi: the six seeded adapter-riding structs (mirror of `ADAPTER_MEMBER_STRUCT_SEEDS` in `../nested-seeds.ts`); round C4j: +SetOp/+UpdateOp/+InsertOp; round C4j2: the round's own additions gate (mirror of `C4J2_SLICE_ADDITIONS` in `../pinned-member-facts.ts`); round C4k remainder: +ReadQuery/+QueryResult/+AddSchemaRuleOp/+CreateTableOp/+SetTableSchemaOp (the five adapter-riding read/DDL structs; read_query_tests.rs 21-432, query_result_tests.rs 44-279, ddl_ops_side/*_op_tests.rs).
-const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch']); const EXT_ENUM_VARIANT_FORM_SEEDS: ReadonlySet<string> = new Set(['SelectExpr::add', 'SelectExpr::sub', 'SelectExpr::mul', 'SelectExpr::div', 'Pagination::After']); // round C4k remainder: +`record` — the `DbResponse::Record` root is now pinned byte for byte by the exact literals of `converted/roots_side/cursor_roots_tests.rs` (NUMERIC `81 1b 81 00 07` / NAMED); `create_cursor`/`cursor_page` carry slice-STRUCT payloads and close WITHOUT a seed; round C4l: +`batch`/+`tx_batch` (the `DbResponse::Batch`/`TxBatch` roots ride the adapter-owned `BatchResponse`; `batch_response_tests.rs` / `execute_oracle_tests.rs` pin the bytes) // Round grammar fail-closed enum gate seeds (independent mirror of `EXT_ENUM_VARIANT_FORM_SEEDS` in `../nested-seeds.ts`; exact `Enum::variant` keys whose variant members ride a widened member form) — the recursive `Box<SelectExpr>` rider is now keyed by the EXACT enum+variant+field+type map below (audit hardening).
+const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch']); // round C4l: +`batch`/+`tx_batch` (the `DbResponse::Batch`/`TxBatch` newtype payloads ride the adapter-owned `BatchResponse`; `response_tests.rs` `DB_RESPONSE_BATCH_NUMERIC`/`DB_RESPONSE_TX_BATCH_NUMERIC`, 64 B each at ids 3/16, pin the frames)
 const EXT_ENUM_BOX_MEMBER_SEEDS: Readonly<Record<string, Readonly<Record<string, string>>>> = { 'SelectExpr::add': { left: 'Box<SelectExpr>', right: 'Box<SelectExpr>' }, 'SelectExpr::sub': { left: 'Box<SelectExpr>', right: 'Box<SelectExpr>' }, 'SelectExpr::mul': { left: 'Box<SelectExpr>', right: 'Box<SelectExpr>' }, 'SelectExpr::div': { left: 'Box<SelectExpr>', right: 'Box<SelectExpr>' } }; // mirror of `EXT_ENUM_BOX_MEMBER_SEEDS` in `../nested-seeds.ts` (one line: 1000-line budget)
 const ROOT_ENUM_PAYLOAD_SEEDS_MIRROR: ReadonlySet<string> = new Set(['DbRequest:repl', 'DbResponse:repl']); const VEC_FIELD_PATH_MEMBER_SEEDS: ReadonlySet<string> = new Set(['GroupBy.fields']); // Round C4d INDEPENDENT root-qualified enum-payload seed mirror of `ROOT_ENUM_PAYLOAD_SEEDS` in `../nested-seeds.ts`: keys are `<root>:<wire>`; round C4l: +`DbResponse:repl` (the ReplResponse goldens). round C4hi MEMBER-LEVEL pair-gate mirror of `VEC_FIELD_PATH_MEMBER_SEEDS` in `../nested-seeds.ts`: exact `${typeName}.${field.wire}` keys whose membership rides the exact `Vec<FieldPath>` widening (`group_by_tests.rs` 17, 21, 26-29, 94-96), conjoined with STRUCT_ORACLE_SEEDS and ADAPTER_MEMBER_STRUCT_SEEDS; the SAME set also gates the ext-enum variant-member pair gate via `${enumName}::${variant.wire}.${field.wire}` keys — none exist today, so the enum gate admits nothing (fail closed).
 function selectedEnumPayloadVariants(root: string): readonly string[] {
@@ -435,6 +434,8 @@ function selectedPayloadVariants(root: string): readonly string[] {
       const base = shortName(variant.fields[0]!.type);
       // Round C4d: a NEWTYPE over a slice EXTERNALLY TAGGED ENUM carries the enum value itself into `DB_REQUEST_PAYLOAD_ENUMS` (NOT the member-map payload table), admitted ONLY behind the root-qualified seed key `DbRequest:repl` (the mirror of `ROOT_ENUM_PAYLOAD_SEEDS` in `../nested-seeds.ts`).
       const entry = snapshot.types[base];
+      // Round C4c-2/C4l: a NEWTYPE over an ADAPTER-OWNED struct joins only behind the payload seed set (mirror of `generate-ids.ts` `ROOT_ADAPTER_PAYLOAD_SEEDS`).
+      if (ADAPTER_SEEDS.has(base) && PAYLOAD_ADAPTER_SEEDS.has(variant.wire)) { selected.push(variant.wire); continue; }
       if (SLICE.has(base) && entry !== undefined && entry.kind === 'struct') selected.push(variant.wire);
       continue;
     }
