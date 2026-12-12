@@ -321,9 +321,7 @@ function payloadEnumType(
   if (variant.shape !== 'newtype' || variant.fields.length !== 1) return undefined;
   const inner = variant.fields[0]!.type;
   const base = inner.includes('::') ? inner.slice(inner.lastIndexOf('::') + 2) : inner;
-  // Round C4d: the ROOT-QUALIFIED seed key (`DbRequest:repl`) — a variant
-  // wire name alone is ambiguous across the two roots (root variant ids are
-  // per-root declarations).
+  // Root-qualified selection is separate for the request and response roots.
   if (!sliceTypes.has(base) || !ROOT_ENUM_PAYLOAD_SEEDS.has(`${root}:${variant.wire}`)) return undefined;
   const entry = snapshotTypes[base];
   if (entry === undefined || entry.kind !== 'enum') return undefined;

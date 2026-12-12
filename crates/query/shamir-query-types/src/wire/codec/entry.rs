@@ -33,8 +33,36 @@ impl Drop for WireModeGuard {
     }
 }
 
+struct NamedModeGuard {
+    previous: bool,
+}
+
+impl NamedModeGuard {
+    fn install() -> Self {
+        let previous = WIRE_MODE.with(|mode| mode.replace(false));
+        Self { previous }
+    }
+}
+
+impl Drop for NamedModeGuard {
+    fn drop(&mut self) {
+        WIRE_MODE.with(|mode| mode.set(self.previous));
+    }
+}
+
 pub fn is_wire_mode() -> bool {
     WIRE_MODE.with(Cell::get)
+}
+
+/// Run `f` with the wire-mode flag OFF, restoring the previous value after.
+///
+/// Marker-map conversions (`$fn`/`$expr`/`$cond` write-slot operands) take
+/// NAMED-shape data even when they run inside a wire-mode encode/decode;
+/// this is the sanctioned way to decode such a tree consistently named
+/// without leaking the mode change to the caller's own serialization.
+pub fn with_named_mode<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = NamedModeGuard::install();
+    f()
 }
 
 pub fn wire_encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {

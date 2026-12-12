@@ -19,6 +19,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 use shamir_types::types::value::QueryValue;
 
 /// Standard in-memory test fixture: database `testdb`, repo `main`, table
@@ -67,12 +68,14 @@ async fn run_changes_since(shamir: &ShamirDb, cursor: u64) -> QueryValue {
         )
         .await
         .expect("ChangesSince execute");
-    resp.results["cs"].records[0].as_value().into_owned()
+    let QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(response)) =
+        &resp.results["cs"].records[0]
+    else {
+        panic!("ChangesSince result is a typed response record");
+    };
+    let bytes = rmp_serde::to_vec_named(response).expect("ChangesSince response encoding");
+    rmp_serde::from_slice(&bytes).expect("ChangesSince named response value")
 }
-
-// ---------------------------------------------------------------------------
-// Test 1: changes_since: 0 returns the committed events, ascending
-// ---------------------------------------------------------------------------
 
 /// After three transactional inserts, `ChangesSince { changes_since: 0 }`
 /// returns at least three events whose `commit_version`s strictly ascend.

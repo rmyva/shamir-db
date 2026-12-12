@@ -21,7 +21,7 @@ use crate::builder::write::Insert;
 use crate::client::{await_pending_response, Lifecycle};
 use crate::interner_cache::InternerCacheRegistry;
 use crate::receipts::{changes_since_via, execute_with_receipts_via, wait_for_visibility_via};
-use crate::{ChangesSinceResponse, ClientError, DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use crate::{ClientError, DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
 const BIG: u64 = 9_007_199_254_740_993; // 2^53 + 1
 
@@ -78,13 +78,26 @@ fn db_response_bytes(response: &DbResponse) -> Vec<u8> {
 fn logging_send(
     log: Arc<Mutex<Vec<Vec<u8>>>>,
     response: DbResponse,
-) -> impl FnOnce(DbRequest) -> std::future::Ready<Result<DbResponse, ClientError>> {
+) -> impl FnOnce(
+    DbRequest,
+) -> std::future::Ready<
+    Result<(DbResponse, shamir_query_types::wire::preflight::BodyCodec), ClientError>,
+> {
     move |req: DbRequest| {
         log.lock()
             .unwrap()
             .push(rmp_serde::to_vec_named(&req).unwrap());
         let bytes = db_response_bytes(&response);
-        std::future::ready(rmp_serde::from_slice(&bytes).map_err(ClientError::from))
+        std::future::ready(
+            rmp_serde::from_slice(&bytes)
+                .map(|decoded| {
+                    (
+                        decoded,
+                        shamir_query_types::wire::preflight::BodyCodec::Named,
+                    )
+                })
+                .map_err(ClientError::from),
+        )
     }
 }
 
@@ -219,25 +232,29 @@ async fn transport_timeout_sends_exactly_once_and_never_replays() {
 async fn changes_since_sends_the_built_execute_request_and_decodes() {
     let log: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let capture = log.clone();
-    let mut payload = TMap::default();
-    payload.insert("changes_since".to_string(), QueryValue::Int(41));
-    payload.insert("events".to_string(), QueryValue::List(Vec::new()));
-    payload.insert("gap_at".to_string(), QueryValue::Null);
-    payload.insert("visible_through".to_string(), QueryValue::Int(40));
-    let mut results = TMap::default();
-    results.insert(
-        "changes_since".to_string(),
-        shamir_query_types::read::QueryResult {
-            records: vec![shamir_query_types::read::QueryRecord::Direct(
-                QueryValue::Map(payload),
-            )],
-            ..Default::default()
-        },
-    );
     let response = DbResponse::Batch {
         response: BatchResponse {
             id: QueryValue::Null,
-            results,
+            results: {
+                let mut results = TMap::default();
+                results.insert(
+                    "changes_since".to_string(),
+                    shamir_query_types::read::QueryResult {
+                        records: vec![shamir_query_types::read::QueryRecord::TypedReply(
+                            shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(
+                                crate::ChangesSinceResponse {
+                                    changes_since: 41,
+                                    events: Vec::new(),
+                                    gap_at: None,
+                                    visible_through: Some(40),
+                                },
+                            ),
+                        )],
+                        ..Default::default()
+                    },
+                );
+                results
+            },
             execution_plan: Vec::new(),
             edge_provenance: TMap::default(),
             execution_time_us: 0,
@@ -282,7 +299,7 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
     );
     assert_eq!(
         decoded,
-        ChangesSinceResponse {
+        crate::ChangesSinceResponse {
             changes_since: 41,
             events: Vec::new(),
             gap_at: None,

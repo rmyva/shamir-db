@@ -6,10 +6,13 @@ use serde_bytes::ByteBuf;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::write::{doc, insert};
 use shamir_query_builder::Query;
+use shamir_query_types::admin::types::{
+    ChangeOpKind, ChangesSinceEvent, ChangesSinceRecordChange, ChangesSinceResponse,
+};
 use shamir_query_types::batch::{BatchLimits, BatchRequest, ExecPolicy, LimitKind};
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::{
-    CorruptRecordRef, DdlOpState, ExplainPlan, PaginationInfo, PlanType, QueryStats,
+    CorruptRecordRef, DdlOpState, ExplainPlan, PaginationInfo, PlanType, QueryStats, TypedReplyDto,
 };
 use shamir_query_types::write::InsertedRecord;
 use shamir_query_types::CallOp;
@@ -19,6 +22,7 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
 use crate::query::batch::batch_execute::execute_batch_impl;
+use crate::query::batch::exec_scope::ScopeRowMeter;
 use crate::query::batch::result_size::ResultSize;
 use crate::query::batch::{
     execute_batch, Authorized, BatchError, BatchResolver, ExecScope, FunctionInvoker, TableResolver,
@@ -78,6 +82,29 @@ fn estimator_exact_scalars_containers_and_binary_records() {
     ]);
     assert_eq!(ResultSize::result(&result), 219);
     assert_eq!(ResultSize::result(&QueryResult::default()), 80);
+    let large_typed =
+        QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
+            changes_since: u64::MAX,
+            events: vec![ChangesSinceEvent {
+                repo: "r".repeat(2048),
+                commit_version: u64::MAX,
+                tx_id: u64::MAX,
+                actor: Actor::Admin(u64::MAX),
+                timestamp_ns: u64::MAX,
+                changes: vec![ChangesSinceRecordChange {
+                    table: "t".repeat(2048),
+                    key: vec![1; 4096],
+                    op: ChangeOpKind::Put,
+                    value: Some(vec![2; 16_384]),
+                }],
+            }],
+            gap_at: Some(u64::MAX),
+            visible_through: Some(u64::MAX),
+        }));
+    let typed_result = QueryResult::records_only(vec![large_typed.clone()]);
+    let encoded_size = rmp_serde::to_vec_named(&large_typed).unwrap().len() as u64;
+    assert!(ResultSize::result(&typed_result) >= encoded_size);
+    assert!(ScopeRowMeter::record_size(&large_typed) > 512);
 }
 
 #[test]

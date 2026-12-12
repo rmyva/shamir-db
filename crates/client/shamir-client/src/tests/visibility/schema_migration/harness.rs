@@ -19,6 +19,7 @@ use shamir_query_types::admin::types::schema_migration::{
 };
 use shamir_query_types::batch::{BatchOp, BatchResponse, QueryEntry};
 use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_transport_tcp::framing::write_frame;
 use shamir_types::types::record_id::RecordId;
@@ -66,7 +67,9 @@ pub(crate) async fn read_request<R: AsyncReadExt + Unpin>(
         .await
         .expect("request frame body");
     let envelope = RequestEnvelope::from_msgpack(&frame).expect("request envelope");
-    let request: DbRequest = rmp_serde::from_slice(&envelope.req).expect("typed DbRequest");
+    let request = decode_db_request(&envelope.req)
+        .map(|decoded| decoded.request)
+        .expect("typed DbRequest");
     Some((envelope.request_id, request))
 }
 

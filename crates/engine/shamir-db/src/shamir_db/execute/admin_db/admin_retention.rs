@@ -2,12 +2,15 @@
 
 use crate::access::{Action, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
-use crate::query::read::QueryResult;
+use crate::query::read::{QueryRecord, QueryResult};
 use crate::types::value::QueryValue;
+use shamir_query_types::admin::types::ChangeOpKind;
+use shamir_query_types::admin::ChangesSinceResponse;
+use shamir_tx::changefeed::{ChangeOp, ChangelogEvent, RecordChange};
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, apply_table_retention, resolve_table_mvcc, to_qv};
+use super::helpers::{admin_result, apply_table_retention, resolve_table_mvcc};
 
 impl ShamirAdminExecutor {
     // T3: change a live table's history-retention policy on the fly.
@@ -235,35 +238,44 @@ impl ShamirAdminExecutor {
                 )))
             }
         };
-        // Serialize the events via msgpack round-trip (ChangelogEvent is Serialize).
-        // gap_at is surfaced verbatim (null when no gap).
-        // NOTE (task #2072): every position below is projected through the
-        // LOSSY `u64 as i64` cast (`gap_at`/`changes_since`/
-        // `visible_through`) — values above i64::MAX wrap negative and the
-        // typed client decode refuses them. A lossless source-u64 → DTO
-        // mapping exists but is cfg(test)-only inside the DTO family, visible
-        // solely to that family's tests
-        // (changes_since_response/tests/mapping_tests.rs) — it is not
-        // reachable from production code; switching this live path to a
-        // production mapping is a later lane.
-        let events_qv: Vec<QueryValue> = jr.events.iter().map(to_qv).collect::<Result<_, _>>()?;
-        let gap_at_qv = match jr.gap_at {
-            Some(v) => QueryValue::Int(v as i64),
-            None => QueryValue::Null,
+        let response = ChangesSinceResponse {
+            changes_since: op.changes_since,
+            events: jr.events.iter().map(changes_event_from_source).collect(),
+            gap_at: jr.gap_at,
+            visible_through,
         };
-        let payload = match visible_through {
-            Some(w) => mpack!({
-                "changes_since": @(QueryValue::Int(op.changes_since as i64)),
-                "events": @(QueryValue::List(events_qv)),
-                "gap_at": @(gap_at_qv),
-                "visible_through": @(QueryValue::Int(w as i64)),
-            }),
-            None => mpack!({
-                "changes_since": @(QueryValue::Int(op.changes_since as i64)),
-                "events": @(QueryValue::List(events_qv)),
-                "gap_at": @(gap_at_qv),
-            }),
-        };
-        Ok(admin_result(payload))
+        Ok(QueryResult {
+            records: vec![QueryRecord::TypedReply(
+                shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(response),
+            )],
+            ..QueryResult::default()
+        })
+    }
+}
+
+fn changes_event_from_source(
+    event: &ChangelogEvent,
+) -> shamir_query_types::admin::ChangesSinceEvent {
+    shamir_query_types::admin::ChangesSinceEvent {
+        repo: event.repo.clone(),
+        commit_version: event.commit_version,
+        tx_id: event.tx_id,
+        actor: event.actor.clone(),
+        timestamp_ns: event.timestamp_ns,
+        changes: event.changes.iter().map(change_from_source).collect(),
+    }
+}
+
+fn change_from_source(
+    change: &RecordChange,
+) -> shamir_query_types::admin::ChangesSinceRecordChange {
+    shamir_query_types::admin::ChangesSinceRecordChange {
+        table: change.table.clone(),
+        key: change.key.to_vec(),
+        op: match change.op {
+            ChangeOp::Put => ChangeOpKind::Put,
+            ChangeOp::Delete => ChangeOpKind::Delete,
+        },
+        value: change.value.as_ref().map(|value| value.to_vec()),
     }
 }

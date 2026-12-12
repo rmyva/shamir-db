@@ -2,6 +2,7 @@
 
 pub mod insert_conflict;
 pub mod inserted_record;
+pub mod operand;
 pub mod types;
 pub mod write_result;
 

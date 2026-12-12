@@ -10,6 +10,7 @@ use shamir_db::access::Actor;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::BoundedJournalRead;
+use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_builder::batch::Batch;
@@ -17,7 +18,9 @@ use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::insert;
 use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::read::QueryRecord;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
+use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_tx::{ChangelogEvent, JournalRead};
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -25,6 +28,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use crate::subscriptions::bridge::bridge_task;
 use crate::subscriptions::journal_drain::JournalDrain;
 use crate::subscriptions::journal_source::JournalSource;
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::push::try_push_event;
 use crate::subscriptions::registry::SubscriptionRegistry;
 
@@ -392,6 +396,52 @@ async fn clean_idle_repo_does_not_read_or_wait_for_progress_again() {
     assert_eq!(source.waits.load(Ordering::Relaxed), 0);
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct RecordsEvent {
+    table: String,
+    op: String,
+    key: QueryValue,
+    value: Option<QueryValue>,
+    commit_version: u64,
+}
+
+fn decode_records(bytes: &[u8], codec: BodyCodec) -> RecordsEvent {
+    let mut row: RecordsEvent = match codec {
+        BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
+        BodyCodec::Numeric => wire_decode(bytes).unwrap(),
+    };
+    row.key = decode_storage_key(bytes, &row.key);
+    row
+}
+
+fn decode_storage_key(bytes: &[u8], parsed: &QueryValue) -> QueryValue {
+    if !matches!(parsed, QueryValue::Bin(_)) {
+        return parsed.clone();
+    }
+    let QueryValue::Map(fields) = rmp_serde::from_slice(bytes).unwrap() else {
+        panic!("record payload must be a map");
+    };
+    fields.get("key").cloned().unwrap_or_else(|| parsed.clone())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct KeysEvent {
+    table: String,
+    op: String,
+    key: QueryValue,
+    commit_version: u64,
+}
+
+fn decode_keys(frame: &PushEnvelope, codec: BodyCodec) -> KeysEvent {
+    let bytes = frame.data.as_deref().unwrap();
+    let mut row: KeysEvent = match codec {
+        BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
+        BodyCodec::Numeric => wire_decode(bytes).unwrap(),
+    };
+    row.key = decode_storage_key(bytes, &row.key);
+    row
+}
+
 struct SnapshotSink {
     entered: Notify,
     released: AtomicBool,
@@ -410,9 +460,10 @@ impl PushSink for SnapshotSink {
     }
 }
 
-// Red with post-snapshot last_committed seeding: the insert below is absent
-// from the already-read snapshot and gets dropped from the live stream.
-#[tokio::test(start_paused = true)]
+// The numeric subscriber's snapshot pin is released up front; the named one
+// parks its snapshot delivery until the test releases it, proving the shared
+// changefeed cannot reorder one subscriber's snapshot ahead of its Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     let db = Arc::new(ShamirDb::init_memory().await.unwrap());
     db.create_db("test_db").await.expect("create_db");
@@ -425,78 +476,152 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
         .await
         .unwrap();
     let cut = db.changelog_visible_floor("test_db", "main").await.unwrap();
-    let registry = Arc::new(SubscriptionRegistry::new());
+    let registry = Arc::new(SubscriptionRegistry::with_cap(4));
     registry.try_reserve().unwrap();
     registry.reserve_pending(1);
-    let (frames, mut observed) = mpsc::channel(16);
-    let sink = Arc::new(SnapshotSink {
+    registry.try_reserve().unwrap();
+    registry.reserve_pending(2);
+    let (named_frames, mut named_events) = mpsc::channel(16);
+    let (numeric_frames, mut numeric_events) = mpsc::channel(16);
+    let named_snapshot_sink = Arc::new(SnapshotSink {
         entered: Notify::new(),
         released: AtomicBool::new(false),
-        frames,
+        frames: named_frames,
     });
-    let push: Arc<dyn PushSink> = sink.clone();
-    let mut bridge = Box::pin(bridge_task(
+    let mut named = Box::pin(bridge_task(
         1,
         db.clone(),
         "test_db".to_owned(),
         vec![SourceBuilder::table("users").build()],
-        DeliverMode::Keys,
+        DeliverMode::Records,
         Actor::System,
-        push,
+        named_snapshot_sink.clone(),
         None,
         true,
         BatchLimits::default(),
         registry.clone(),
         BodyCodec::Named,
     ));
+    let numeric_snapshot_sink = Arc::new(SnapshotSink {
+        entered: Notify::new(),
+        released: AtomicBool::new(true),
+        frames: numeric_frames,
+    });
+    let mut records = Box::pin(bridge_task(
+        2,
+        db.clone(),
+        "test_db".to_owned(),
+        vec![SourceBuilder::table("users").build()],
+        DeliverMode::Keys,
+        Actor::System,
+        numeric_snapshot_sink.clone(),
+        None,
+        true,
+        BatchLimits::default(),
+        registry.clone(),
+        BodyCodec::Numeric,
+    ));
+    // Ordering guard: the numeric bridge starts with `initial`, so its snapshot
+    // event precedes Ready on the same channel; never read past it blindly.
+    let records_ready = tokio::select! {
+        biased;
+        () = &mut records => panic!("numeric bridge terminated before ready"),
+        frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = numeric_events.recv().await.expect("numeric stream");
+                if frame.push == PushKind::Event {
+                    let snapshot_keys = decode_keys(&frame, BodyCodec::Numeric);
+                    assert_eq!(snapshot_keys.table, "users");
+                    // Snapshot rows carry the record `_id` as the key.
+                    assert_eq!(snapshot_keys.key, QueryValue::Str("seed".into()));
+                    assert_eq!(snapshot_keys.commit_version, 0);
+                    continue;
+                }
+                break frame;
+            }
+        }) => frame.expect("numeric ready deadline"),
+    };
+    assert_eq!(records_ready.push, PushKind::Ready);
     tokio::select! {
         biased;
-        () = &mut bridge => panic!("bridge terminated before snapshot rejection"),
-        () = sink.entered.notified() => {}
+        () = &mut named => panic!("named bridge terminated before snapshot rejection"),
+        () = named_snapshot_sink.entered.notified() => {}
     }
     // The bridge future is not polled during this write, even if paused time
     // advances past its retry deadline. The snapshot has already been read.
     let mut write = Batch::new();
     write.insert("later", insert("users").row(doc! { "_id" => "later" }));
-    db.execute_as(Actor::System, "test_db", &write.build())
+    let write_response = db
+        .execute_as(Actor::System, "test_db", &write.build())
         .await
         .unwrap();
-    sink.released.store(true, Ordering::Release);
+    // The journal payload key is the hex of the record's 16-byte RecordId,
+    // captured from the write response the test itself performed.
+    let later_hex = match write_response.results["later"].records.first() {
+        Some(QueryRecord::Inserted(record)) => {
+            let id = record.id.as_ref().expect("inserted row carries its id");
+            hex_encode(id.as_bytes())
+        }
+        other => panic!("later insert returned no inserted record: {other:?}"),
+    };
+    named_snapshot_sink.released.store(true, Ordering::Release);
     let snapshot = tokio::select! {
         biased;
-        () = &mut bridge => panic!("bridge terminated before snapshot delivery"),
-        frame = observed.recv() => frame.expect("snapshot frame"),
+        () = &mut named => panic!("named bridge terminated before snapshot retry"),
+        frame = named_events.recv() => frame.expect("named snapshot event"),
     };
     assert_eq!(snapshot.push, PushKind::Event);
-    let ready = tokio::select! {
+    let named_ready = tokio::select! {
         biased;
-        () = &mut bridge => panic!("bridge terminated before ready delivery"),
-        frame = observed.recv() => frame.expect("ready frame"),
+        () = &mut named => panic!("named bridge terminated before ready delivery"),
+        frame = named_events.recv() => frame.expect("named ready frame"),
     };
-    assert_eq!(ready.push, PushKind::Ready);
+    assert_eq!(named_ready.push, PushKind::Ready);
+    assert_eq!(named_ready.sub, 1);
+    assert_eq!(named_ready.seq, 1);
     let live = tokio::select! {
         biased;
-        () = &mut bridge => panic!("bridge terminated before live delivery"),
-        frame = observed.recv() => frame.expect("live frame"),
+        () = &mut named => panic!("named bridge terminated before live delivery"),
+        frame = named_events.recv() => frame.expect("named live frame"),
     };
     assert_eq!(live.push, PushKind::Event);
-    #[derive(serde::Deserialize)]
-    struct Version {
-        commit_version: u64,
-    }
-    let version: Version = rmp_serde::from_slice(live.data.as_deref().unwrap()).unwrap();
-    assert!(version.commit_version > cut);
-    let snapshot_version: Version =
-        rmp_serde::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
-    assert_eq!(snapshot_version.commit_version, 0);
-    assert_eq!((snapshot.seq, ready.seq, live.seq), (0, 1, 2));
-    // Drop the owning pinned future, not just a borrowed Pin: the bridge's
-    // registry guard must run synchronously on cancellation.
-    drop(bridge);
+    let numeric_live = tokio::select! {
+        biased;
+        () = &mut records => panic!("numeric bridge terminated before live event"),
+        frame = numeric_events.recv() => frame.expect("numeric live"),
+    };
+    assert_eq!(numeric_live.push, PushKind::Event);
+    let numeric_live_keys = decode_keys(&numeric_live, BodyCodec::Numeric);
+    assert_eq!(numeric_live_keys.table, "users");
+    assert_eq!(numeric_live_keys.op, "put");
+    // Journal rows carry the exact hex of the record's RecordId (captured
+    // from the write response above).
+    assert_eq!(numeric_live_keys.key, QueryValue::Str(later_hex.clone()));
+    assert!(numeric_live_keys.commit_version > cut);
+
+    let named_record = decode_records(snapshot.data.as_deref().unwrap(), BodyCodec::Named);
+    let named_live_record = decode_records(live.data.as_deref().unwrap(), BodyCodec::Named);
+    assert_eq!(named_record.table, "users");
+    assert_eq!(named_record.op, "put");
+    assert_eq!(named_record.commit_version, 0);
+    // Snapshot rows carry the record `_id` as the key.
+    assert_eq!(named_record.key, QueryValue::Str("seed".into()));
+    assert_eq!(
+        named_record.value.unwrap().get("_id"),
+        Some(&QueryValue::Str("seed".into()))
+    );
+    assert_eq!(named_live_record.table, "users");
+    assert_eq!(named_live_record.op, "put");
+    // Journal rows carry the exact hex of the record's RecordId.
+    assert_eq!(named_live_record.key, QueryValue::Str(later_hex));
+    assert!(named_live_record.commit_version > cut);
+    assert_eq!((snapshot.seq, named_ready.seq, live.seq), (0, 1, 2));
+    assert_eq!((records_ready.seq, numeric_live.seq), (1, 2));
+    drop(named);
+    drop(records);
     assert_eq!(registry.count(), 0);
 }
 
-// One subscriber blocked in required-frame retry must not stall another drain.
 #[tokio::test(start_paused = true)]
 async fn subscribers_with_distinct_cursors_are_isolated_from_rejected_sink() {
     let slow_source = Source::new(vec![(10, page(&[10], 11, 11, true))]);

@@ -154,6 +154,32 @@ test('documented actual TS builder executes through the Node wrapper', async () 
   assert.notEqual(requestBytes.indexOf(Buffer.from('cf0000000100000000', 'hex')), -1);
 });
 
+test('execute preserves the captured named FFI response Buffer and request shape', async () => {
+  const client = new wrapper.ShamirClient();
+  const capturedNamedResponse = Buffer.from(
+    '84a26964a171a7726573756c747381a4726f777381a77265636f7264739182a2696429a56c6162656ca66c6567616379ae657865637574696f6e5f706c616e9191a4726f7773d911657865637574696f6e5f74696d655f757307',
+    'hex',
+  );
+  response = capturedNamedResponse;
+  decodedInputs = [];
+  const batch = { id: 'q', queries: { rows: { from: 'items' } } };
+  const decoded = await client.execute('db', batch);
+  assert.ok(Buffer.isBuffer(requestBytes), 'execute crosses the native boundary as a Buffer');
+  assert.deepEqual(codec.decode(requestBytes), batch, 'the FFI Buffer retains named request fields');
+  assert.equal(
+    decodedInputs.at(-1),
+    capturedNamedResponse,
+    'execute decodes the same named reply Buffer',
+  );
+  assert.deepEqual(decoded, {
+    id: 'q',
+    results: { rows: { records: [{ id: 41, label: 'legacy' }] } },
+    execution_plan: [['rows']],
+    execution_time_us: 7,
+  });
+  assert.strictEqual(response, capturedNamedResponse, 'named legacy response bytes are unchanged');
+});
+
 test('execute decodes typed errors and ordinary success', async () => {
   const client = new wrapper.ShamirClient();
   response = Buffer.from(encode({ result: 3 }));

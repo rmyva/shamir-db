@@ -977,6 +977,10 @@ fn shell_transport_scripted_interactive() {
         "interactive stderr must contain the ping success table"
     );
     assert!(
+        human.contains("ping\nfield  value\nok     true\n"),
+        "named-server Ping keeps the legacy human table bytes"
+    );
+    assert!(
         human.contains("index list"),
         "stderr must contain the index list table"
     );

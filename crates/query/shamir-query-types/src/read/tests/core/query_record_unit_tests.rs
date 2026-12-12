@@ -6,6 +6,9 @@ use shamir_types::types::common::new_map_wc;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
+use crate::admin::types::changes_since_response::{
+    ChangeOpKind, ChangesSinceEvent, ChangesSinceRecordChange, ChangesSinceResponse,
+};
 use crate::admin::types::migration_ops::{
     ExportCancelReceipt, ExportFailure, ExportPhase, ExportStartReceipt, ExportStatusReceipt,
 };
@@ -219,12 +222,57 @@ fn typed_export_records_use_numeric_golden_envelopes_and_roundtrip() {
             })),
             vec![0x81, 0x02, 0x81, 0x00, 0xc3],
         ),
+        (
+            QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
+                changes_since: 7,
+                events: Vec::new(),
+                gap_at: None,
+                visible_through: Some(8),
+            })),
+            vec![
+                0x81, 0x04, 0x84, 0x00, 0x07, 0x01, 0x90, 0x02, 0xc0, 0x03, 0x08,
+            ],
+        ),
     ];
     for (record, expected) in records {
         let encoded = wire_encode(&record).unwrap();
         assert_eq!(encoded, expected);
         assert_eq!(wire_decode::<QueryRecord>(&encoded).unwrap(), record);
     }
+}
+
+#[test]
+fn typed_changes_since_reply_roundtrips_u64_max_and_binary_changes() {
+    let value = ChangesSinceResponse {
+        changes_since: u64::MAX,
+        events: vec![ChangesSinceEvent {
+            repo: "repo".to_string(),
+            commit_version: u64::MAX,
+            tx_id: u64::MAX - 1,
+            actor: shamir_types::access::Actor::Admin(u64::MAX),
+            timestamp_ns: u64::MAX - 2,
+            changes: vec![
+                ChangesSinceRecordChange {
+                    table: "items".to_string(),
+                    key: vec![0, 1, 2, 255],
+                    op: ChangeOpKind::Put,
+                    value: Some(vec![9, 0, 8, 255]),
+                },
+                ChangesSinceRecordChange {
+                    table: "items".to_string(),
+                    key: vec![4, 5],
+                    op: ChangeOpKind::Delete,
+                    value: None,
+                },
+            ],
+        }],
+        gap_at: Some(u64::MAX - 3),
+        visible_through: Some(u64::MAX - 4),
+    };
+    let record = QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(value));
+    let bytes = wire_encode(&record).unwrap();
+    assert_eq!(&bytes[..2], &[0x81, 0x04]);
+    assert_eq!(wire_decode::<QueryRecord>(&bytes).unwrap(), record);
 }
 
 #[test]
@@ -304,7 +352,7 @@ fn typed_reply_decode_refuses_unknown_reserved_and_malformed_envelopes() {
         wire_decode::<QueryRecord>(&[0x81, 0x09, 0xc0]),
         Err(StrictIdsError::InvalidIdentifier)
     ));
-    for id in 3..=7 {
+    for id in [3, 5, 6, 7] {
         assert!(matches!(
             wire_decode::<QueryRecord>(&[0x81, id, 0xc0]),
             Err(StrictIdsError::InvalidIdentifier)
@@ -333,6 +381,14 @@ fn typed_reply_decode_refuses_unknown_reserved_and_malformed_envelopes() {
     assert!(matches!(
         wire_decode::<QueryRecord>(&[0x81, 0xd0, 0x00, 0xc0]),
         Err(StrictIdsError::InvalidIdentifier)
+    ));
+    assert!(matches!(
+        wire_decode::<QueryRecord>(&[0x81, 0x04, 0xc0]),
+        Err(StrictIdsError::Decode(_))
+    ));
+    assert!(matches!(
+        wire_decode::<QueryRecord>(&[0x81, 0x04, 0x80]),
+        Err(StrictIdsError::Decode(_))
     ));
 }
 

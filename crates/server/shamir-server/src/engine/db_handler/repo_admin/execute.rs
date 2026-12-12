@@ -625,6 +625,7 @@ impl ShamirDbHandler {
                                 &batch,
                                 &mut response,
                                 actor.clone(),
+                                codec,
                             )
                             .await;
 

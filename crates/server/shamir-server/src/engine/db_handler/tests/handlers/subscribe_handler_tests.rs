@@ -124,6 +124,15 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
         QueryResult::with_value(QueryValue::Map(initial_value)),
     );
 
+    let response_codec = shamir_query_types::wire::preflight::BodyCodec::Numeric;
+    let activation_codec = match response_codec {
+        shamir_query_types::wire::preflight::BodyCodec::Named => {
+            shamir_query_types::wire::preflight::BodyCodec::Named
+        }
+        shamir_query_types::wire::preflight::BodyCodec::Numeric => {
+            shamir_query_types::wire::preflight::BodyCodec::Named
+        }
+    };
     crate::db_handler::subscribe_handler::activate_subscriptions(
         &conn,
         &db,
@@ -131,6 +140,7 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
         &batch,
         &mut response,
         Actor::System,
+        activation_codec,
     )
     .await;
 
@@ -245,6 +255,7 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
         &batch,
         &mut response,
         Actor::System,
+        shamir_query_types::wire::preflight::BodyCodec::Named,
     )
     .await;
 
@@ -357,6 +368,7 @@ async fn bridge_self_exit_releases_registry_slot() {
         &batch,
         &mut response,
         Actor::System,
+        shamir_query_types::wire::preflight::BodyCodec::Named,
     )
     .await;
 

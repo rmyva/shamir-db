@@ -61,7 +61,10 @@ impl ResultSize {
                     }
                     size
                 }
-                QueryRecord::TypedReply(_) => 512,
+                QueryRecord::TypedReply(reply) => ValueBytes::row_bytes(
+                    &crate::query::batch::query_value_serializer::to_query_value(reply)
+                        .unwrap_or(QueryValue::Null),
+                ),
             });
         }
         if let Some(value) = value {

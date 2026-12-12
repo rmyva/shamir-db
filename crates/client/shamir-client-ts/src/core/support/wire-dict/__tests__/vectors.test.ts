@@ -322,6 +322,17 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'queryrecord-inserted-id-map-b-seven',
       'queryrecord-inserted-map-b-seven',
       'queryrecord-bin-idbytes',
+      // Round C4l: shared ReplRequest and SchemaMigrationMetadata accept vectors
+      // are adapter-owned and round-trip through the registered codecs.
+      'repl-request-hello',
+      'repl-request-hello-capabilities',
+      'repl-request-pull-both-optionals',
+      'repl-request-pull-capabilities',
+      'repl-request-pull-integer-boundaries',
+      'repl-request-pull-minimal',
+      'repl-request-hello-proto-ver-max',
+      'repl-request-pull-wait-ms',
+      'schema-migration-metadata-canonical',
     ].sort());
     const failures: string[] = [];
     const budget = sliceDepthBudget();

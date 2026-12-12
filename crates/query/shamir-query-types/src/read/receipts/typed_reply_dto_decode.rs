@@ -41,8 +41,10 @@ impl<'de> Visitor<'de> for TypedReplyDtoVisitor {
             ReplyTypeId::ExportCancelReceipt => {
                 TypedReplyDto::ExportCancelReceipt(map.next_value()?)
             }
+            ReplyTypeId::ChangesSinceResponseDeferred => {
+                TypedReplyDto::ChangesSinceResponse(map.next_value()?)
+            }
             ReplyTypeId::SeedRepositoryStatusReserved
-            | ReplyTypeId::ChangesSinceResponseDeferred
             | ReplyTypeId::SchemaMigrationApplyResultDeferred
             | ReplyTypeId::SchemaMigrationPlanResultDeferred
             | ReplyTypeId::SchemaMigrationStatusResultDeferred => {

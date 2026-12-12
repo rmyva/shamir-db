@@ -262,25 +262,42 @@ function u32beAt(bytes: Uint8Array, pos: number, what: string): number {
 
 // ── qvHasOperandMarker ──────────────────────────────────────────────────────
 
-/** Executable operand markers the server resolves on the `values` path. */
-const OPERAND_MARKERS: readonly string[] = ['$fn', '$param', '$query', '$cond', '$expr'];
+function hasExecutableOperandKey(obj: Record<string, WireValue>): boolean {
+  return ['$fn', '$param', '$query', '$cond', '$expr'].some((marker) => marker in obj);
+}
+
+function containsRefInFunctionArgument(v: WireValue, inArgs: boolean): boolean {
+  if (v === null || v === undefined) return false;
+  if (Array.isArray(v)) {
+    return v.some((item) => containsRefInFunctionArgument(item, inArgs));
+  }
+  if (typeof v === 'object') {
+    const obj = v as Record<string, WireValue>;
+    if (inArgs && '$ref' in obj) return true;
+    const functionArgs = '$fn' in obj;
+    return Object.entries(obj).some(([key, child]) =>
+      containsRefInFunctionArgument(child, inArgs || (functionArgs && key === 'args')),
+    );
+  }
+  return false;
+}
 
 /**
- * Returns `true` if `v` contains a map with any executable operand marker key
- * (`$fn`, `$param`, `$query`, `$cond`, `$expr`) anywhere in the value tree.
- * Records containing a marker rely on server-side resolution and MUST NOT be
- * encoded as id-keyed storage bytes.
+ * Returns `true` if `v` contains a server-resolved marker or a `$ref` nested
+ * in supported `$fn.args`, anywhere in the value tree. A standalone `$ref`
+ * remains ordinary data.
  *
  * Mirrors the Rust `qv_has_operand_marker`.
  */
 export function qvHasOperandMarker(v: WireValue): boolean {
+  if (containsRefInFunctionArgument(v, false)) return true;
   if (v === null || v === undefined) return false;
   if (Array.isArray(v)) {
     return v.some((item) => qvHasOperandMarker(item));
   }
   if (typeof v === 'object') {
     const obj = v as Record<string, WireValue>;
-    if (OPERAND_MARKERS.some((marker) => marker in obj)) return true;
+    if (hasExecutableOperandKey(obj)) return true;
     return Object.values(obj).some((child) => qvHasOperandMarker(child));
   }
   return false;
@@ -342,6 +359,7 @@ function collectMapKeys(v: WireValue, out: string[]): void {
   }
   if (typeof v === 'object') {
     const obj = v as Record<string, WireValue>;
+    if (hasExecutableOperandKey(obj)) return;
     for (const [key, child] of Object.entries(obj)) {
       out.push(key);
       collectMapKeys(child, out);

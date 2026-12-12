@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use shamir_query_types::admin::ChangesSinceResponse;
 use shamir_query_types::batch::{BatchRequest, BatchResponse, VisibilityState, VisibilityWait};
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
 use super::alias_receipt::AliasReceipt;
@@ -66,7 +67,7 @@ impl Client {
         limit: Option<u64>,
     ) -> Result<ChangesSinceResponse, ClientError> {
         changes_since_via(
-            |req| async move { self.roundtrip(&req).await },
+            |req| async move { self.roundtrip_with_codec(&req).await },
             db,
             repo,
             cursor,
@@ -147,7 +148,7 @@ pub(crate) async fn changes_since_via<F, Fut>(
 ) -> Result<ChangesSinceResponse, ClientError>
 where
     F: FnOnce(DbRequest) -> Fut,
-    Fut: Future<Output = Result<DbResponse, ClientError>>,
+    Fut: Future<Output = Result<(DbResponse, BodyCodec), ClientError>>,
 {
     let op = crate::builder::ddl::changes_since(cursor).repo(repo);
     let op = match limit {
@@ -158,14 +159,14 @@ where
     batch
         .id(CHANGES_SINCE_ALIAS)
         .changes_since(CHANGES_SINCE_ALIAS, op);
-    let response = send(DbRequest::Execute {
+    let (response, codec) = send(DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: db.to_string(),
         batch: batch.try_build().map_err(client_batch_error)?,
     })
     .await?;
     match response {
-        DbResponse::Batch { response } => decode_changes_since(&response),
+        DbResponse::Batch { response } => decode_changes_since(&response, codec),
         other => Err(ClientError::Protocol(format!(
             "expected Batch, got {other:?}"
         ))),
@@ -198,13 +199,24 @@ where
 /// Decode the admin payload out of the response's single result record.
 pub(crate) fn decode_changes_since(
     response: &BatchResponse,
+    codec: BodyCodec,
 ) -> Result<ChangesSinceResponse, ClientError> {
     let result = response.results.get(CHANGES_SINCE_ALIAS).ok_or_else(|| {
         ClientError::Protocol("changes_since result missing from batch response".into())
     })?;
-    let record = result.records.first().ok_or_else(|| {
-        ClientError::Protocol("changes_since result carries no payload record".into())
-    })?;
+    let [record] = result.records.as_slice() else {
+        return Err(ClientError::Protocol(
+            "changes_since result carries no payload record".into(),
+        ));
+    };
+    if let QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(value)) = record {
+        return Ok(value.clone());
+    }
+    if codec == BodyCodec::Numeric {
+        return Err(ClientError::Protocol(
+            "changes_since numeric payload is not the expected typed reply record".into(),
+        ));
+    }
     let QueryRecord::Direct(payload) = record else {
         return Err(ClientError::Protocol(
             "changes_since payload is not a direct record".into(),

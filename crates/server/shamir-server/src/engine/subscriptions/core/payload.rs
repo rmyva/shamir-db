@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shamir_db::types::value::QueryValue;
 use shamir_query_types::wire::preflight::{encode_reply, BodyCodec};
 use shamir_tx::ChangeOp;
@@ -10,6 +10,22 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         write!(s, "{b:02x}").expect("write to String is infallible");
     }
     s
+}
+
+fn key_value_from_storage_bytes(bytes: &[u8]) -> QueryValue {
+    // Master-parity decode: a key whose bytes are exactly ONE MessagePack
+    // value keeps its decoded form (string table keys stay strings — the
+    // named payload parity oracle pins this). Anything else falls back to
+    // the stable hex form of the raw bytes: raw binary record ids must not
+    // truncate to their first byte's value the way an unguarded
+    // `from_slice` would (it ignores trailing bytes).
+    let mut deserializer = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+    if let Ok(value) = QueryValue::deserialize(&mut deserializer) {
+        if deserializer.position() == bytes.len() as u64 {
+            return value;
+        }
+    }
+    QueryValue::Str(hex_encode(bytes))
 }
 
 #[derive(Serialize)]
@@ -32,8 +48,8 @@ pub fn make_event_data(
         ChangeOp::Put => "put",
         ChangeOp::Delete => "delete",
     };
-    let key_value = rmp_serde::from_slice::<QueryValue>(&change.key)
-        .unwrap_or_else(|_| QueryValue::Str(hex_encode(&change.key)));
+    let key_value = key_value_from_storage_bytes(&change.key);
+
     let payload = EventData {
         table: &change.table,
         op: op_str,
@@ -63,8 +79,8 @@ pub fn make_keys_data(
         ChangeOp::Put => "put",
         ChangeOp::Delete => "delete",
     };
-    let key_value = rmp_serde::from_slice::<QueryValue>(key)
-        .unwrap_or_else(|_| QueryValue::Str(hex_encode(key)));
+    let key_value = key_value_from_storage_bytes(key);
+
     let payload = KeysData {
         table,
         op: op_str,

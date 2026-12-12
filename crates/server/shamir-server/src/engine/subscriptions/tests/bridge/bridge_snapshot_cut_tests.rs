@@ -1,14 +1,18 @@
 //! Exact snapshot/journal cut regressions; all interleavings use an explicit hook.
 
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
+use shamir_collections::THasher;
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
 use shamir_db::access::{Actor, ResourceMeta, ResourcePath};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
+use shamir_db::types::common::new_map;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
@@ -16,13 +20,31 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::insert;
-use shamir_query_types::batch::BatchLimits;
-use shamir_query_types::subscribe::deliver_mode::DeliverMode;
+use shamir_query_types::batch::{BatchLimits, BatchOp, BatchRequest, BatchResponse};
+use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::subscribe::DeliverMode;
+use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::BodyCodec;
 use tokio::sync::{mpsc, Notify};
 
+use crate::db_handler::subscribe_handler::activate_subscriptions;
 use crate::subscriptions::bridge::bridge_task;
+use crate::subscriptions::deliver_cache::{deliver_cache_evict_up_to, deliver_cache_get};
+use crate::subscriptions::payload::hex_encode;
 use crate::subscriptions::registry::SubscriptionRegistry;
+
+/// (table, hex of the record's 16-byte RecordId) for every row a helper
+/// write committed — the journal payload key form for that record.
+type WrittenKeys = std::collections::BTreeMap<(String, String), String>;
+
+/// Record id of the alias's inserted row (`"user"` → table `"users"`).
+fn table_of_alias(alias: &str) -> &'static str {
+    match alias {
+        "user" => "users",
+        "other" => "other",
+        _ => panic!("unknown write alias {alias}"),
+    }
+}
 
 pub(crate) struct Hook {
     pub(crate) stage: u8,
@@ -72,13 +94,100 @@ impl PushSink for Sink {
 #[derive(Debug, serde::Deserialize)]
 struct Row {
     table: String,
-    commit_version: u64,
+    op: String,
+    key: QueryValue,
+    // Numeric payloads encode fields in DECLARATION order; this struct must
+    // mirror the payload structs (`EventData` / `SnapshotEvent`: `value`
+    // before `commit_version`) or the numeric decode shifts every field.
     value: Option<QueryValue>,
+    commit_version: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct KeysRow {
+    table: String,
+    op: String,
+    key: QueryValue,
+    commit_version: u64,
+}
+
+fn decode_storage_key(bytes: &[u8], parsed: &QueryValue) -> QueryValue {
+    if !matches!(parsed, QueryValue::Bin(_)) {
+        return parsed.clone();
+    }
+    let QueryValue::Map(fields) = rmp_serde::from_slice(bytes).unwrap() else {
+        panic!("record payload must be a map");
+    };
+    fields.get("key").cloned().unwrap_or_else(|| parsed.clone())
 }
 
 fn row(frame: &PushEnvelope) -> Row {
     assert_eq!(frame.push, PushKind::Event);
-    rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap()
+    let bytes = frame.data.as_deref().unwrap();
+    let mut row: Row = rmp_serde::from_slice(bytes).unwrap();
+    row.key = decode_storage_key(bytes, &row.key);
+    row
+}
+
+fn assert_payload(
+    frame: &PushEnvelope,
+    codec: BodyCodec,
+    deliver: &DeliverMode,
+    version: u64,
+    expected_key: &str,
+) {
+    match deliver {
+        DeliverMode::Records => {
+            let mut row: Row = match codec {
+                BodyCodec::Named => rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap(),
+                BodyCodec::Numeric => wire_decode(frame.data.as_deref().unwrap()).unwrap(),
+            };
+            row.key = decode_storage_key(frame.data.as_deref().unwrap(), &row.key);
+            assert_eq!(row.table, "users");
+            assert_eq!(row.commit_version, version);
+            // The history frame replays the seed journal change: the key is
+            // the hex of that record's 16-byte RecordId, captured from the
+            // write response the test itself performed.
+            assert_eq!(row.key, QueryValue::Str(expected_key.to_owned()));
+            assert_eq!(
+                row.value.unwrap().get("_id"),
+                Some(&QueryValue::Str("seed".into()))
+            );
+        }
+        DeliverMode::Keys => {
+            let mut row: KeysRow = match codec {
+                BodyCodec::Named => rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap(),
+                BodyCodec::Numeric => wire_decode(frame.data.as_deref().unwrap()).unwrap(),
+            };
+            row.key = decode_storage_key(frame.data.as_deref().unwrap(), &row.key);
+            assert_eq!(row.table, "users");
+            assert_eq!(row.op, "put");
+            // Same journal-key form: exact hex of the seed record's id.
+            assert_eq!(row.key, QueryValue::Str(expected_key.to_owned()));
+            assert_eq!(row.commit_version, version);
+        }
+        _ => panic!("cache codec test only exercises Records and Keys"),
+    }
+}
+
+async fn database_named(name: &str) -> Arc<ShamirDb> {
+    let db = Arc::new(ShamirDb::init_memory().await.unwrap());
+    db.create_db(name).await.expect("create_db");
+    let config = RepoConfig::new("main", BoxRepoFactory::in_memory())
+        .add_table(TableConfig::new("users"))
+        .add_table(TableConfig::new("other"));
+    db.add_repo(name, config).await.unwrap();
+    for path in [
+        ResourcePath::database(name),
+        ResourcePath::store(name, "main"),
+        ResourcePath::table(name, "main", "users"),
+        ResourcePath::table(name, "main", "other"),
+    ] {
+        db.set_resource_meta(&path, &ResourceMeta::open())
+            .await
+            .unwrap();
+    }
+    db
 }
 
 async fn database() -> Arc<ShamirDb> {
@@ -107,7 +216,7 @@ async fn database() -> Arc<ShamirDb> {
     db
 }
 
-async fn write(db: Arc<ShamirDb>, key: &str, both: bool) {
+async fn write_to(db: &ShamirDb, db_name: &str, key: &str, both: bool) -> WrittenKeys {
     let mut batch = Batch::new();
     batch.transactional();
     batch.insert(
@@ -125,9 +234,73 @@ async fn write(db: Arc<ShamirDb>, key: &str, both: bool) {
             }),
         );
     }
-    db.execute_as(Actor::System, "test_db", &batch.build())
+    let response = db
+        .execute_as(Actor::System, db_name, &batch.build())
         .await
         .unwrap();
+    written_keys(&response, key)
+}
+
+/// Collect (table, hex RecordId) for every inserted row in a write response.
+fn written_keys(response: &BatchResponse, key: &str) -> WrittenKeys {
+    let mut out = WrittenKeys::new();
+    for alias in ["user", "other"] {
+        let Some(result) = response.results.get(alias) else {
+            continue;
+        };
+        let Some(QueryRecord::Inserted(record)) = result.records.first() else {
+            continue;
+        };
+        let Some(id) = &record.id else {
+            continue;
+        };
+        out.insert(
+            (table_of_alias(alias).to_owned(), key.to_owned()),
+            hex_encode(id.as_bytes()),
+        );
+    }
+    out
+}
+
+fn make_subscribe_batch(deliver: DeliverMode, initial: bool) -> BatchRequest {
+    let mut batch = Batch::new();
+    batch.subscribe(
+        "watch",
+        shamir_query_builder::batch::subscribe::Subscribe::table("users").build(),
+    );
+    let mut request = batch.build();
+    if let Some(entry) = request.queries.get_mut("watch") {
+        if let BatchOp::Subscribe(op) = &mut entry.op {
+            op.deliver = deliver;
+            op.initial = initial;
+        }
+    }
+    request
+}
+
+async fn write(db: Arc<ShamirDb>, key: &str, both: bool) -> WrittenKeys {
+    let mut batch = Batch::new();
+    batch.transactional();
+    batch.insert(
+        "user",
+        insert("users").row(doc! {
+            "_id" => key,
+            "group" => 7
+        }),
+    );
+    if both {
+        batch.insert(
+            "other",
+            insert("other").row(doc! {
+                "_id" => key
+            }),
+        );
+    }
+    let response = db
+        .execute_as(Actor::System, "test_db", &batch.build())
+        .await
+        .unwrap();
+    written_keys(&response, key)
 }
 
 // stage 0 commits after activation W but before S: old code replays the row.
@@ -135,7 +308,7 @@ async fn write(db: Arc<ShamirDb>, key: &str, both: bool) {
 // stage 2 commits between targets: old code sees the new row in only target two.
 async fn interleaving(stage: u8, resume: bool) {
     let db = database().await;
-    write(db.clone(), "seed", true).await;
+    let mut written: WrittenKeys = write(db.clone(), "seed", true).await;
     let old = db.changelog_visible_floor("test_db", "main").await.unwrap();
     let gate = db
         .get_db("test_db")
@@ -189,7 +362,7 @@ async fn interleaving(stage: u8, resume: bool) {
     // Spawn rather than awaiting a committer inline while a lower version may park.
     let writer_db = db.clone();
     let writer = tokio::spawn(async move { write(writer_db, "during", true).await });
-    writer.await.unwrap();
+    written.extend(writer.await.unwrap());
     let during = db.changelog_visible_floor("test_db", "main").await.unwrap();
     assert!(during > old);
     hook.release.notify_one();
@@ -220,7 +393,7 @@ async fn interleaving(stage: u8, resume: bool) {
         }
     }
     // An observable later transaction fences off any replay of <= S.
-    write(db.clone(), "fence", false).await;
+    written.extend(write(db.clone(), "fence", false).await);
     all.push(tokio::select! {
         biased;
         frame = observed.recv() => frame.unwrap(),
@@ -260,10 +433,25 @@ async fn interleaving(stage: u8, resume: bool) {
         .filter(|frame| frame.push == PushKind::Event)
         .map(|frame| {
             let payload = row(frame);
+            assert_eq!(payload.op, "put");
             let value = payload.value.expect("Records delivery includes the row");
             let Some(QueryValue::Str(key)) = value.get("_id") else {
                 panic!("row must contain its string _id");
             };
+            // Snapshot rows (commit_version 0) carry the record `_id`;
+            // journal rows carry the exact hex of that record's 16-byte
+            // RecordId, captured from the write responses above.
+            let expected_key = if payload.commit_version == 0 {
+                QueryValue::Str(key.clone())
+            } else {
+                let hex = written
+                    .get(&(payload.table.clone(), key.clone()))
+                    .unwrap_or_else(|| {
+                        panic!("journal row for a record the test did not write: {key:?}")
+                    });
+                QueryValue::Str(hex.clone())
+            };
+            assert_eq!(payload.key, expected_key);
             (payload.table, key.clone(), payload.commit_version)
         })
         .collect();
@@ -369,6 +557,206 @@ async fn snapshot_failure_closes_without_ready_and_releases_pin() {
         assert!(gate.active_snapshots_empty());
         assert_eq!(registry.count(), 0);
     }
+}
+
+// Codec-provenance oracle: two concurrent bridges over one journal version,
+// one per codec, in either cache fill order. Each subscriber must decode its
+// OWN payload from the shared deliver cache; the payloads must differ; and
+// eviction between the two orders must not merge the codec entries. Grant,
+// ack and live routing are asserted on the handler activation path (which
+// production still gates to Named until numeric push is opted in).
+async fn bridge_codec_pair(fill_numeric_first: bool, deliver: DeliverMode, db_name: &str) {
+    let db = database_named(db_name).await;
+    let written = write_to(&db, db_name, "seed", false).await;
+    let seed_hex = written
+        .get(&("users".to_owned(), "seed".to_owned()))
+        .expect("seed insert returned its record id")
+        .clone();
+    let version = db.changelog_visible_floor(db_name, "main").await.unwrap();
+    let db_id = Arc::as_ptr(&db) as u64;
+    let mut hasher = THasher::default().build_hasher();
+    db_id.hash(&mut hasher);
+    db_name.hash(&mut hasher);
+    let cache_db_id = hasher.finish();
+    let order: Vec<(u64, BodyCodec)> = if fill_numeric_first {
+        vec![(1, BodyCodec::Numeric), (2, BodyCodec::Named)]
+    } else {
+        vec![(1, BodyCodec::Named), (2, BodyCodec::Numeric)]
+    };
+    let registry = Arc::new(SubscriptionRegistry::with_cap(4));
+    let mut cache_receivers = Vec::new();
+    for (id, codec) in order {
+        registry.try_reserve().unwrap();
+        registry.reserve_pending(id);
+        let (frames, mut observed) = mpsc::channel(8);
+        let handle = tokio::spawn(bridge_task(
+            id,
+            Arc::clone(&db),
+            db_name.to_owned(),
+            vec![SourceBuilder::table("users").build()],
+            deliver.clone(),
+            Actor::System,
+            Arc::new(Sink(frames)),
+            Some(version),
+            false,
+            BatchLimits::default(),
+            Arc::clone(&registry),
+            codec,
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .expect("history delivery deadline")
+            .expect("history event");
+        assert_eq!(event.push, PushKind::Event);
+        assert_eq!(event.sub, id);
+        assert_eq!(event.seq, 0);
+        assert_payload(&event, codec, &deliver, version, &seed_hex);
+        let mode = if matches!(deliver, DeliverMode::Records) {
+            0
+        } else {
+            1
+        };
+        let cached = deliver_cache_get(cache_db_id, "main", version, 0, mode, codec)
+            .expect("cache stores the codec-specific payload");
+        assert_eq!(cached.as_slice(), event.data.as_deref().unwrap());
+        let other_codec = match codec {
+            BodyCodec::Named => BodyCodec::Numeric,
+            BodyCodec::Numeric => BodyCodec::Named,
+        };
+        if cache_receivers.is_empty() {
+            assert!(
+                deliver_cache_get(cache_db_id, "main", version, 0, mode, other_codec).is_none()
+            );
+        } else {
+            let earlier = deliver_cache_get(cache_db_id, "main", version, 0, mode, other_codec)
+                .expect("previous subscriber's payload is independently cached");
+            assert_ne!(earlier.as_slice(), cached.as_slice());
+        }
+        cache_receivers.push((handle, observed));
+    }
+    for (handle, _) in cache_receivers {
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(registry.count(), 0);
+    // Evict between the two fill orders so the second order cannot pass by
+    // reading the first order's cache leftovers.
+    deliver_cache_evict_up_to(u64::MAX);
+    let registry = Arc::new(SubscriptionRegistry::with_cap(4));
+    let (frames, mut observed) = mpsc::channel(8);
+    let conn = ConnectionServices {
+        conn_id: 7,
+        push: Some(Arc::new(Sink(frames)) as Arc<dyn PushSink>),
+        extensions: Some(registry.clone() as Arc<dyn std::any::Any + Send + Sync>),
+    };
+    let batch = make_subscribe_batch(deliver.clone(), false);
+    let mut response = BatchResponse {
+        id: QueryValue::Int(1),
+        results: Default::default(),
+        execution_plan: vec![],
+        edge_provenance: Default::default(),
+        execution_time_us: 0,
+        transaction: None,
+        interner_delta: Default::default(),
+    };
+    response.results.insert(
+        "watch".to_owned(),
+        QueryResult::with_value(QueryValue::Map(new_map())),
+    );
+    // `activate_subscriptions` returns a FAILURE flag (true = failed) — the
+    // same bool `repo_admin/execute.rs` consumes; success must return false.
+    assert!(
+        !activate_subscriptions(
+            &conn,
+            &db,
+            db_name,
+            &batch,
+            &mut response,
+            Actor::System,
+            BodyCodec::Named,
+        )
+        .await,
+        "activation with a push channel must grant the subscription",
+    );
+    let grant = response.results["watch"]
+        .value
+        .as_ref()
+        .and_then(|value| value.get("sub"))
+        .cloned();
+    let grant_id = match grant {
+        Some(QueryValue::Int(value)) => u64::try_from(value).unwrap(),
+        other => panic!("grant acknowledgement missing subscription id: {other:?}"),
+    };
+    assert_eq!(registry.count(), 1);
+    let mut live_row = Batch::new();
+    live_row.insert("reactive", insert("users").row(doc! { "_id" => "live" }));
+    let live_response = db
+        .execute_as(Actor::System, db_name, &live_row.build())
+        .await
+        .unwrap();
+    // The journal key of a live row is the hex of its 16-byte `RecordId`.
+    let live_key_hex = match live_response.results["reactive"].records.first() {
+        Some(QueryRecord::Inserted(record)) => hex_encode(
+            record
+                .id
+                .as_ref()
+                .expect("the live insert reports its record id")
+                .as_bytes(),
+        ),
+        other => panic!("the live insert must report an inserted record: {other:?}"),
+    };
+    let event = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+        .await
+        .expect("live delivery deadline")
+        .expect("live event after the grant");
+    assert_eq!(event.push, PushKind::Event);
+    assert_eq!(event.sub, grant_id);
+    match deliver {
+        DeliverMode::Records => {
+            let live = row(&event);
+            assert_eq!(live.table, "users");
+            assert_eq!(
+                live.value.as_ref().and_then(|v| v.get("_id")),
+                Some(&QueryValue::Str("live".into()))
+            );
+            assert!(live.commit_version > version);
+        }
+        DeliverMode::Keys => {
+            let live: KeysRow = rmp_serde::from_slice(event.data.as_deref().unwrap()).unwrap();
+            assert_eq!(live.table, "users");
+            assert_eq!(live.key, QueryValue::Str(live_key_hex));
+            assert!(live.commit_version > version);
+        }
+        _ => panic!("activation oracle only exercises Records and Keys"),
+    }
+    // Closing the connection must release the subscription slot (cleanup).
+    registry.close_all();
+    let mut released = false;
+    for _ in 0..10_000 {
+        if registry.count() == 0 {
+            released = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        released,
+        "closed connection must release the subscription slot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_named_and_numeric_bridges_decode_records_and_keys() {
+    bridge_codec_pair(false, DeliverMode::Records, "codec_named_records").await;
+    bridge_codec_pair(false, DeliverMode::Keys, "codec_named_keys").await;
+    bridge_codec_pair(true, DeliverMode::Records, "codec_numeric_records").await;
+    bridge_codec_pair(true, DeliverMode::Keys, "codec_numeric_keys").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_numeric_and_named_bridges_decode_keys_and_records_reverse_order() {
+    bridge_codec_pair(true, DeliverMode::Records, "codec_reverse_records").await;
+    bridge_codec_pair(true, DeliverMode::Keys, "codec_reverse_keys").await;
 }
 
 // Compatibility control: snapshot filters and authorization still apply.

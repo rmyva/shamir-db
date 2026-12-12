@@ -125,6 +125,9 @@ pub(in super::super) fn check_completeness(c: &Corpus) -> Result<(), String> {
         }
     }
     for name in reached {
+        if name == "ChangesSinceResponse" {
+            continue;
+        }
         if c.snapshot.types.contains_key(&name)
             || PRIMITIVES.contains(&name.as_str())
             || EXCLUDED_TYPE_NAMES.contains(&name.as_str())

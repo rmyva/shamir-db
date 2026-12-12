@@ -28,3 +28,25 @@ export { PINNED_DESERIALIZE_WITH, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_S
  * `Pagination`'s own slice closure.
  */
 export const C4J2_SLICE_ADDITIONS: ReadonlySet<string> = new Set(['Pagination', 'SelectItem']);
+
+/**
+ * Round batch-l O8 (tasks #2030/#2072): the CLOSED write-slot operand helper
+ * pairs the snapshot's write-op members carry (`types.rs` 102-103, 146-147,
+ * 186-194; `serialize_with`/`deserialize_with` on exactly these four
+ * `Type.member` keys, value = `[raw member type, serialize fn, deserialize
+ * fn]`). `ops/write/operand.rs` 23 (non-wire passthrough) and the literal
+ * fall-through prove a LITERAL value's bytes are identical to the plain
+ * `QueryValue` / `Vec<QueryValue>` member form — the helpers only change how
+ * marker maps (`$ref`/`$fn`/...) are encoded — so these members stay in the
+ * slice with the facts recorded in the emitted `serde` rows. A
+ * `deserialize_values`/`deserialize_value` fact on any OTHER member (or a
+ * changed raw type on these keys) fails closed. The mirrors
+ * (`ids/__tests__/adapter-mirror.ts`, `ids/__tests__/ids-drift.test.ts`)
+ * restate this list independently.
+ */
+export const PINNED_WRITE_SLOT_OPERAND_HELPERS: Readonly<Record<string, readonly [string, string, string]>> = {
+  'InsertOp.values': ['Vec<QueryValue>', 'serialize_values', 'deserialize_values'],
+  'UpdateOp.set': ['QueryValue', 'serialize_value', 'deserialize_value'],
+  'SetOp.key': ['QueryValue', 'serialize_value', 'deserialize_value'],
+  'SetOp.value': ['QueryValue', 'serialize_value', 'deserialize_value'],
+};

@@ -126,7 +126,11 @@ export const ADAPTER_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'InsertedRecord',
   'QueryValue',
   // Round C4k: `FieldRuleDto`/`QueryRecord` seeded in `../c4k-seeds.js` (field_rule_tests.rs 94-199/290-446; query_record_tests.rs literals).
+  // Round C4l: the five adapter-owned types are seeded in `../c4l-seeds.js` (`C4L_ADAPTER_ORACLE_SEEDS`;
+  // `batch_response_tests.rs`, `schema_migration_*_tests.rs` literals) — they join the EXTENDED
+  // adapter-owned set of `../generate-nested.ts` (`isAdapterOwnedBase`), never this C4k list.
 ]);
+
 /**
  * Round C4c-2 closure gate: admitting an adapter-owned base type as a struct
  * member is a WIDENED fact of the round, so a struct whose eligibility rides
@@ -197,7 +201,7 @@ export const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set([
  * `DbResponse::TxCommitted { transaction: TransactionInfo::committed(1, 41,
  * 42, true) }`, response_tests.rs lines 283-289).
  */
-export const ROOT_ADAPTER_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record']); // round C4k remainder: +`record` (the `DbResponse::Record` root is now pinned byte for byte by the exact literals of `converted/roots_side/cursor_roots_tests.rs` `record_root_has_exact_numeric_and_named_bytes`: NUMERIC `81 1b 81 00 07` / NAMED, and `create_cursor`/`cursor_page` close WITHOUT a seed — their payloads are slice STRUCTS, not adapter-owned members)
+export const ROOT_ADAPTER_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch']); // round C4k remainder: +`record` (the `DbResponse::Record` root is now pinned byte for byte by the exact literals of `converted/roots_side/cursor_roots_tests.rs` `record_root_has_exact_numeric_and_named_bytes`: NUMERIC `81 1b 81 00 07` / NAMED, and `create_cursor`/`cursor_page` close WITHOUT a seed — their payloads are slice STRUCTS, not adapter-owned members); round C4l: +`batch`/+`tx_batch` (the `DbResponse::Batch`/`TxBatch` payloads ride the adapter-owned `BatchResponse`; `batch_response_tests.rs` BATCH_RESPONSE_NUMERIC/NAMED and `execute_oracle_tests.rs` pin the bytes)
 
 /**
  * Round C4c-2: the CLOSED adapter module-name mapping, one entry per
@@ -227,7 +231,7 @@ export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
   // Round C4j: the two data-terminal adapters (module files under
   // `adapters/impl/c4j/`).
   InsertedRecord: 'inserted-record',
-  QueryValue: 'query-value', // round C4k: `FieldRuleDto: 'field-rule-dto'` is added in `../c4k-seeds.js` (the `impl/c4k/` subfolder).
+  QueryValue: 'query-value', // round C4k: `FieldRuleDto` is added in `../c4k-seeds.js` (the `impl/c4k/` subfolder).
 };
 
 /**
@@ -429,6 +433,14 @@ export const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // rows 6 B, full 128 B NUMERIC + 478 B NAMED).
   'ReadQuery',
   'QueryResult',
+  'BatchResponse',
+  'SchemaMigrationSubmission',
+  'SchemaMigrationMetadata',
+  'SchemaMigrationFunctionDependencies',
+  'SchemaMigrationOp',
+  // Round C4l: `ReplRepoInfo` rides the exact `Option<[u8; 16]>` lineage-id member
+  // (`repl_response_tests.rs` Hello goldens pin the byte-array form).
+  'ReplRepoInfo',
 ]);
 
 /**
@@ -757,17 +769,12 @@ export const ENUM_DEFAULTS: Readonly<Record<string, string>> = {
  * Rust oracle under `wire/codec/tests/derive/converted/` pins with exact
  * golden literals. Enum `tag`/`content`/`untagged` metadata describes the
  * NAMED form and does not by itself exclude. Candidates that stay OUT:
- * `ReplResponse` (the C4d brief keeps the RESPONSE side out: its
- * `ReplRepoInfo` boundary is roundtrip-only, see `repl_response_tests.rs`);
- * round C4d admits `ReplRequest` (see `EXT_ENUM_ORACLE_SEEDS`); round C4c-1
- * admits the former brief exclusions `ResourceRef`
- * (fixed `[String; N]` members are now the pinned `string-array` + `len`
- * rule) and `ActivityRow` (`usize` members are now the terminal `u64` tag)),
- * `ExportPhase`/`ExportFailure`/`ChangeOpKind` (structurally eligible but NO
- * converted oracle pins their exact enum bytes, and none of the three is
- * mentioned in `converted/` at all). Round C4f item 3 admits `SelectExpr`
- * (its converted oracle `converted/read_side/tagged/select_expr_tests.rs`
- * pins every accept and reject frame; the recursive `Box<SelectExpr>`
+ * C4l adds converted numeric oracles for ReplResponse's Hello publication
+ * scopes, Pull and Error payloads, replacing the previous roundtrip-only gap.
+ * Round C4l now admits ReplResponse and its proven nested Hello publication
+ * shape; ExportPhase/ExportFailure/ChangeOpKind remain outside the converted
+ * numeric oracle set.
+ * Round C4f item 3 admits `SelectExpr` (its converted oracle pins every accept and reject frame; the recursive `Box<SelectExpr>`
  * member joins as the EXACT member type text, bounded by the generated
  * graph's own `SLICE_DEPTH_BUDGET`); `SelectItem`/`Pagination` stay out
  * C4j2-era (members outside the slice, `deserialize_with`
@@ -827,6 +834,8 @@ export const C4GH_COMPACT_NAMES: ReadonlySet<string> = new Set([
   // single-line variant rows) to keep the generated module small; the row
   // text is still the exact `memberRowText` output.
   'ReplRequest',
+  // Round C4l: ReplResponse's three variants are also emitted compactly.
+  'ReplResponse',
   // Round C4hi: the six seeded structs join in the COMPACT emission form
   // (same reason; each row is still the exact `memberRowText` output).
   'DeleteOp',
@@ -967,6 +976,8 @@ export const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // `"temporal":{"kind":"as_of","at":{"version":9}}`); it closes over the
   // already-slice `At` (C4gh) and `OrderDirection` enums.
   'Temporal',
+  // C4l: the ReplResponse enum has its own root payload table after the Rust response goldens.
+  'ReplResponse',
 ]);
 
 /**
@@ -981,4 +992,4 @@ export const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
  * `ReplRequest`, pinned by the `repl_request_tests.rs` accept frames and
  * the shared admin-family vectors).
  */
-export const ROOT_ENUM_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['DbRequest:repl']);
+export const ROOT_ENUM_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['DbRequest:repl', 'DbResponse:repl']);

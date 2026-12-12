@@ -12,6 +12,7 @@ use shamir_engine_query::query::read::value_bytes::ValueBytes;
 use shamir_query_types::batch::RequestMetadata;
 use shamir_storage::error::DbError;
 use shamir_tx::CancelHandle;
+use shamir_types::types::value::QueryValue;
 
 /// Per-read credit, never a delta of the shared root counter.
 /// Intermediate charges are retained; only surviving, charged output rows
@@ -37,13 +38,15 @@ impl<'a> ScopeRowMeter<'a> {
         match record {
             QueryRecord::Direct(value) => ValueBytes::row_bytes(value),
             QueryRecord::IdBytes(bytes) => 72u64.saturating_add(bytes.len() as u64),
-            // Sinks never produce Inserted; keep its estimator authoritative.
             QueryRecord::Inserted(_) => ResultSize::result(&QueryResult {
                 records: vec![record.clone()],
                 ..QueryResult::default()
             })
             .saturating_sub(80),
-            QueryRecord::TypedReply(_) => 512,
+            QueryRecord::TypedReply(reply) => ValueBytes::row_bytes(
+                &crate::query::batch::query_value_serializer::to_query_value(reply)
+                    .unwrap_or(QueryValue::Null),
+            ),
         }
     }
 

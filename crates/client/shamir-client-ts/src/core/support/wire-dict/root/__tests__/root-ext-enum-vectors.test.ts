@@ -21,6 +21,7 @@ import {
   DB_REQUEST_PAYLOAD_ENUMS,
   DB_REQUEST_PAYLOAD_FIELDS,
   DB_RESPONSE_IDS,
+  DB_RESPONSE_PAYLOAD_ENUMS,
   DB_RESPONSE_PAYLOAD_FIELDS,
 } from '../../ids/generated/ids.gen.js';
 import { decodeDbRequest, encodeDbRequest } from '../request.js';
@@ -54,7 +55,7 @@ const SLICE_PAYLOAD_VARIANTS: Readonly<Record<string, ReadonlySet<string>>> = {
   // Round C4d: the seeded NEWTYPE-over-slice-enum variants ride
   // `DB_REQUEST_PAYLOAD_ENUMS` and count as supported payload variants.
   DbRequest: new Set<string>([...Object.keys(DB_REQUEST_PAYLOAD_FIELDS), ...Object.keys(DB_REQUEST_PAYLOAD_ENUMS)]),
-  DbResponse: new Set<string>(Object.keys(DB_RESPONSE_PAYLOAD_FIELDS)),
+  DbResponse: new Set<string>([...Object.keys(DB_RESPONSE_PAYLOAD_FIELDS), ...Object.keys(DB_RESPONSE_PAYLOAD_ENUMS)]),
 };
 
 function inSlice(type: string, variant: string | undefined): boolean {
@@ -216,20 +217,23 @@ describe('round C4a: exhaustiveness control', () => {
       ['activity_page', 'api_token_created', 'api_tokens_listed', 'api_user_tokens_revoked', 'as_of_visibility_timeout',
         'cancel_outcome', 'change_password_challenge', 'cursor_closed', 'ddl_op_status', 'error', 'replicator_set',
         'shape_stats_page', 'status', 'superuser_set', 'tx_committed', 'tx_opened', 'tx_rolled_back', 'user_created',
-        'visibility_observed', 'cursor_page', 'record'].sort(),
+        'visibility_observed', 'cursor_page', 'record', 'batch', 'tx_batch', 'repl'].sort(),
     );
-    expect(SLICE_PAYLOAD_VARIANTS.DbResponse.size).toBe(21);
+    // + the C4l `repl` enum payload (`DB_RESPONSE_PAYLOAD_ENUMS.repl`,
+    // ids.gen.ts, over the slice ext enum `ReplResponse`) = 24.
+    expect(SLICE_PAYLOAD_VARIANTS.DbResponse.size).toBe(24);
   });
 
   it('every root accept vector is handled or in the explicit count-checked outside list', () => {
     const outside = rootAccepts.filter((vector) => !inSlice(vector.type, vector.variant));
+    // C4l admits `batch` and `tx_batch` because BatchResponse now has its own
+    // adapter; the only unsupported payload remains DbRequest `execute`.
     expect(outside.map((vector) => vector.name)).toEqual(['dbrequest-execute-frame-a']);
-    // 43 C3 root accepts + 4 round C4a frames + the 2 round C4c-2
-    // adapter-riding frames + the round C4d `repl` frame + the 5 round C4f
-    // item-5 DbResponse frames (`activity_page` ×2, `ddl_op_status` ×2,
-    // `status`) + the 3 cursor-lane frames (`create_cursor`, `cursor_page`,
-    // `record`) = 58 total, of which all but the execute frame (57) are
-    // handled.
+    // The shared fixture carries 58 root accept vectors; the six unit-variant
+    // frames are `entry.unit` in-slice and every payload variant now has a
+    // generated table (C4l adds `batch`/`tx_batch` via the BatchResponse
+    // adapter and `repl` via `DB_RESPONSE_PAYLOAD_ENUMS`), so all but the
+    // DbRequest `execute` frame (57) are handled.
     expect(rootAccepts.length - outside.length).toBe(57);
   });
 

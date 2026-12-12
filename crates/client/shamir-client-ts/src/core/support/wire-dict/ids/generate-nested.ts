@@ -86,18 +86,28 @@ import {
   TUPLE_PAIR_STRUCT_SEEDS,
   VEC_FIELD_PATH_MEMBER_SEEDS,
 } from './nested-seeds.js';
-// Round C4k: the round's own seed file AUGMENTS these two lists with `FieldRuleDto`.
-import { C4K_ADAPTER_MODULE_NAMES as ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS as ADAPTER_ORACLE_SEEDS } from '../c4k-seeds.js';
-import { C4J2_SLICE_ADDITIONS, PINNED_DESERIALIZE_WITH, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './pinned-member-facts.js';
+import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../c4k-seeds.js';
+import { C4L_SLICE_ADDITIONS, C4L_ADAPTER_MODULE_NAMES, C4L_ADAPTER_ORACLE_SEEDS, C4L_ROOT_ENUM_ADAPTER_NAMES } from '../c4l-seeds.js';
+import { C4J2_SLICE_ADDITIONS, PINNED_DESERIALIZE_WITH, PINNED_WRITE_SLOT_OPERAND_HELPERS, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './pinned-member-facts.js';
 export { ROOT_ADAPTER_PAYLOAD_SEEDS }; // round C4j2: the closure-gate additions set lives in ./pinned-member-facts.js (C4J2_SLICE_ADDITIONS)
 export { ROOT_ENUM_PAYLOAD_SEEDS };
-/** Serde fact of a snapshot field or type. */
+/** The EXTENDED closed adapter-owned set for member resolution: the C4k
+ * adapter list (which itself extends the C4c-2 base list with
+ * `FieldRuleDto`/`QueryRecord`) plus the C4l adapter-owned structs and the
+ * root-enum family. The C4k hand_written check keeps its OWN narrow list
+ * membership via `C4K_ADAPTER_ORACLE_SEEDS`. */
+const ADAPTER_OWNED_ALL: ReadonlySet<string> = new Set([
+  ...C4K_ADAPTER_ORACLE_SEEDS,
+  ...C4L_ADAPTER_ORACLE_SEEDS,
+  ...Object.keys(C4L_ROOT_ENUM_ADAPTER_NAMES),
+]);
+
 export interface SnapshotSerdeFact {
   readonly name: string;
   readonly value?: string;
 }
 /** Snapshot type entry (only the members the generator reads). */
-interface SnapshotType {
+export interface SnapshotType {
   readonly kind?: string;
   readonly verdict?: string;
   readonly impl?: string;
@@ -259,7 +269,7 @@ function structRidesAdapterMembership(fields: readonly SnapshotField[]): boolean
   // new member tag (`memberTag` below), NOT through the runtime registry —
   // it is not an adapter-membership ride.
   return fields.some(
-    (field) => ADAPTER_ORACLE_SEEDS.has(shortName(unwrap(field.type).inner)) && !fieldRidesBase58Member(field),
+    (field) => ADAPTER_OWNED_ALL.has(shortName(unwrap(field.type).inner)) && !fieldRidesBase58Member(field),
   );
 }
 
@@ -368,13 +378,13 @@ function structMemberAdmissible(field: SnapshotField, slice: ReadonlySet<string>
       baseIsTerminal(base) ||
       Object.hasOwn(MEMBER_TYPE_ALIASES, base) ||
       slice.has(base) ||
-      ADAPTER_ORACLE_SEEDS.has(base)
+      ADAPTER_OWNED_ALL.has(base)
     );
   }
   if (base === 'u8') {
     return field.type === 'Vec<u8>' && (field.serde ?? []).some((fact) => fact.name === 'with' && fact.value === 'serde_bytes');
   }
-  return base === 'String' || slice.has(base) || ADAPTER_ORACLE_SEEDS.has(base);
+  return base === 'String' || slice.has(base) || ADAPTER_OWNED_ALL.has(base);
 }
 
 /**
@@ -392,6 +402,14 @@ export function selectSliceTypes(snapshot: Snapshot): ReadonlySet<string> {
     for (const name of Object.keys(types)) {
       if (slice.has(name)) continue;
       const entry = types[name]!;
+      if (name === 'ReplResponse') {
+        if (extEnumAdmissible(name, entry, slice)) {
+          slice.add(name);
+          changed = true;
+        }
+        continue;
+      }
+      if (C4L_ADAPTER_ORACLE_SEEDS.has(name)) continue;
       // Round C4a: an externally tagged enum whose enum-level metadata is only the
       // NAMED-form `tag` may be verdict `named`; its NUMERIC bytes come from the WireCodec
       // derive, so an oracle-seeded enum candidate bypasses the `indexed` gate.
@@ -436,7 +454,9 @@ export function selectSliceTypes(snapshot: Snapshot): ReadonlySet<string> {
             if (fact.name === 'deserialize_with') {
               const pinnedDoubleOption =
                 fact.value === 'deserialize_double_option' && field.type === DOUBLE_OPTION_TYPE;
-              if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type) ok = false; // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
+              // round batch-l O8: the closed write-slot operand helper pairs (see `PINNED_WRITE_SLOT_OPERAND_HELPERS` in `./pinned-member-facts.ts`) are pinned byte rules on their exact `Type.member` keys (operand.rs 23 + the literal fall-through: literal bytes = the plain member form)
+              const writeSlotHelpers = PINNED_WRITE_SLOT_OPERAND_HELPERS[`${name}.${field.wire}`];
+              if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type && !(writeSlotHelpers !== undefined && writeSlotHelpers[0] === field.type && writeSlotHelpers[2] === fact.value)) ok = false; // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
             }
             // Round C4f: the closed base58 `RecordId` member forms (see the
             // seed doc) are pinned byte rules too.
@@ -513,11 +533,12 @@ function fail(message: string): never {
   throw new Error(`wire dictionary nested tables: ${message}`);
 }
 
-/** True when `base` names a closed adapter-owned type (`ADAPTER_ORACLE_SEEDS`).
- * Exported for `generate-ids.ts`, which admits adapter-owned members at the
- * seeded root payload variants. */
+/** True when `base` names a closed adapter-owned type (the EXTENDED
+ * `ADAPTER_OWNED_ALL` set: C4k base + the C4l adapters + the root-enum
+ * family). Exported for `generate-ids.ts`, which admits adapter-owned
+ * members at the seeded root payload variants. */
 export function isAdapterOwnedBase(base: string): boolean {
-  return ADAPTER_ORACLE_SEEDS.has(base);
+  return ADAPTER_OWNED_ALL.has(base);
 }
 
 /**
@@ -643,7 +664,7 @@ export function defaultLiteral(field: SnapshotField): string | undefined {
  * tag, or a slice type name; every `skip_serializing_if` / `with` /
  * `deserialize_with` fact must be one of the pinned byte rules.
  */
-export function memberTag(field: SnapshotField, slice: ReadonlySet<string>): { option: boolean; vec: boolean; tag: string; len?: number; double?: true } {
+export function memberTag(field: SnapshotField, slice: ReadonlySet<string>, memberKey?: string): { option: boolean; vec: boolean; tag: string; len?: number; double?: true } {
   for (const fact of field.serde ?? []) {
     if (fact.name === 'skip_serializing_if' && (fact.value === undefined || !SKIP_VALUES.has(fact.value))) {
       fail(`unpinnable skip_serializing_if on field "${field.wire}"`);
@@ -652,7 +673,9 @@ export function memberTag(field: SnapshotField, slice: ReadonlySet<string>): { o
     // on the exact `Option<Option<u64>>`) is a pinned byte rule.
     const pinnedDoubleOption =
       fact.value === 'deserialize_double_option' && field.type === DOUBLE_OPTION_TYPE;
-    if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type) { // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
+    // round batch-l O8: the closed write-slot operand helper pairs are pinned byte rules on their exact `Type.member` keys (see `./pinned-member-facts.ts`)
+    const writeSlotHelpers = PINNED_WRITE_SLOT_OPERAND_HELPERS[memberKey ?? ''];
+    if (fact.name === 'deserialize_with' && fact.value !== 'deserialize_tx_isolation' && !pinnedDoubleOption && PINNED_DESERIALIZE_WITH[fact.value ?? ''] !== field.type && !(writeSlotHelpers !== undefined && writeSlotHelpers[0] === field.type && writeSlotHelpers[2] === fact.value)) { // round C4j2: the closed decode-only validators are pinned byte rules (the fts_tokenizer fact additionally carries the decode value rule of payload.ts PINNED_VALUE_VALIDATORS)
       fail(`deserialize_with on nested field "${field.wire}"`);
     }
     if (fact.name === 'with' &&
@@ -736,7 +759,7 @@ export function memberTag(field: SnapshotField, slice: ReadonlySet<string>): { o
     // Round C4c-2: Option/Vec wrappers are transparent — a Vec of an
     // adapter-owned type resolves through the registry exactly like the
     // plain/Option member below, so it is admitted with `vec: true`.
-    if (!slice.has(base) && !ADAPTER_ORACLE_SEEDS.has(base)) {
+    if (!slice.has(base) && !ADAPTER_OWNED_ALL.has(base)) {
       fail(`Vec element outside the slice on field "${field.wire}"`);
     }
     return { option, vec: true, tag: base };
@@ -754,7 +777,7 @@ export function memberTag(field: SnapshotField, slice: ReadonlySet<string>): { o
   if (field.type === 'Box<SelectExpr>') return { option: false, vec: false, tag: 'SelectExpr' };
   // Round C4c-2: an adapter-owned member resolves through the registry; the
   // emitted row carries the type name as the tag.
-  if (ADAPTER_ORACLE_SEEDS.has(base)) return { option, vec: false, tag: base };
+  if (ADAPTER_OWNED_ALL.has(base)) return { option, vec: false, tag: base };
   if (!slice.has(base)) fail(`member outside the slice on field "${field.wire}"`);
   return { option, vec: false, tag: base };
 }
@@ -904,7 +927,7 @@ export function generateNestedTables(snapshot: unknown): string {
     const entry = types[name]!;
     const deny = (entry.serde ?? []).some((fact) => fact.name === 'deny_unknown_fields');
     const structRows = (entry.fields ?? []).map((field, index) => {
-      const { option, vec, tag, len, double } = memberTag(field, slice);
+      const { option, vec, tag, len, double } = memberTag(field, slice, `${name}.${field.wire}`);
       return memberRowText(index, field, tag, option, vec, len, double);
     });
     if (C4GH_COMPACT_NAMES.has(name)) {
@@ -922,26 +945,39 @@ export function generateNestedTables(snapshot: unknown): string {
   }
   out.push('});\n\n');
   // Round C4c-2: the closed adapter-owned family. Each seed must exist in
-  // the snapshot with `impl: hand_written`; the row is derived from the
+  // the snapshot with its round's pinned `impl` (C4k: `hand_written`;
+  // C4l: `derived`); the row is derived from the
   // snapshot (member count), not hard-coded, so a mutated snapshot drifts
   // the generated text (see the drift controls).
   out.push('export const SLICE_ADAPTERS = Object.freeze({\n');
-  for (const name of ADAPTER_ORACLE_SEEDS) {
-    if (!Object.hasOwn(types, name)) fail(`adapter-owned type ${name} is missing from the snapshot`);
+  for (const name of C4K_ADAPTER_ORACLE_SEEDS) {
+    if (!Object.hasOwn(types, name)) fail(`C4k adapter-owned type ${name} is missing from the snapshot`);
+  }
+  for (const name of C4L_ADAPTER_ORACLE_SEEDS) {
+    if (!Object.hasOwn(types, name)) fail(`C4l adapter-owned type ${name} is missing from the snapshot`);
+  }
+  for (const name of C4L_SLICE_ADDITIONS) {
+    if (!Object.hasOwn(types, name)) fail(`C4l selected type ${name} is missing from the snapshot`);
+  }
+  for (const [name, moduleName] of Object.entries(C4L_ROOT_ENUM_ADAPTER_NAMES)) {
+    if (!Object.hasOwn(types, name)) fail(`C4l root enum ${name} is missing from the snapshot`);
+    out.push(`  '${name}': Object.freeze({ adapter: '${moduleName}', members: 0 }),\n`);
   }
   for (const name of Object.keys(types)) {
-    if (!ADAPTER_ORACLE_SEEDS.has(name)) continue;
+    if (!C4K_ADAPTER_ORACLE_SEEDS.has(name) && !C4L_ADAPTER_ORACLE_SEEDS.has(name)) continue;
     const entry = types[name]!;
-    if (entry.impl !== 'hand_written') fail(`adapter-owned type ${name} is not impl: hand_written`);
     const members = (entry.fields ?? []).length;
-    // Own keys only: the mapping is a closed literal, never a prototype
-    // inherited member.
-    const moduleName = Object.hasOwn(ADAPTER_MODULE_NAMES, name)
-      ? ADAPTER_MODULE_NAMES[name]
-      : undefined;
-    if (moduleName === undefined) {
-      fail(`adapter-owned type ${name} has no pinned adapter module name`);
-    }
+    const isC4k = C4K_ADAPTER_ORACLE_SEEDS.has(name);
+    const isC4lAdapter = C4L_ADAPTER_ORACLE_SEEDS.has(name);
+    if (isC4k && entry.impl !== 'hand_written') fail(`C4k adapter-owned type ${name} must be hand_written`);
+    if (isC4lAdapter && entry.impl !== 'derived') fail(`C4l adapter-owned type ${name} must be derived`);
+    if (C4L_SLICE_ADDITIONS.has(name) && !C4L_ROOT_ENUM_ADAPTER_NAMES[name as keyof typeof C4L_ROOT_ENUM_ADAPTER_NAMES] && !C4L_ADAPTER_MODULE_NAMES[name]) fail(`C4l slice addition ${name} has no adapter mapping`);
+    const moduleName = isC4k
+      ? C4K_ADAPTER_MODULE_NAMES[name]
+      : isC4lAdapter
+        ? C4L_ADAPTER_MODULE_NAMES[name]
+        : C4L_ROOT_ENUM_ADAPTER_NAMES[name as keyof typeof C4L_ROOT_ENUM_ADAPTER_NAMES];
+    if (moduleName === undefined) fail(`adapter-owned type ${name} has no pinned module name`);
     out.push(`  '${name}': Object.freeze({ adapter: '${moduleName}', members: ${members} }),\n`);
   }
   out.push('});\n');

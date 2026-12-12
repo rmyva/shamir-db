@@ -3,11 +3,10 @@
 //! §3 of `wire-dict-2-operands-preflight.md`: the drain in
 //! `interner_cache/ops.rs` (`execute_with_touch`) must keep every executable
 //! marker row — `$param`, `$query` (including optional `path`), `$fn`,
-//! `$cond`, `$expr` — on `InsertOp.values` at ANY nested depth (map / list /
-//! set), and divert only fully-literal rows into `records_idmsgpack`.
-//! The `qv_has_operand_marker` predicate recognizes all five markers; before
-//! the fix it recognized only `$fn`, so the non-`$fn` marker rows below failed
-//! (CI run of the test-only branch state).
+//! `$cond`, `$expr`, plus contextual `$ref` inside a `$fn` argument — on
+//! `InsertOp.values` at ANY nested depth (map / list / set), and divert only
+//! fully-literal rows into `records_idmsgpack`.
+//! The client-recognized marker families and literal `$ref` have distinct flows.
 //!
 //! REAL outgoing-request capture seam: `Client::for_test` duplex pipes plus
 //! an emulated server that decodes the client's single `DbRequest::Execute`
@@ -317,6 +316,54 @@ async fn rv_client_6f13e5aa_expr_marker_in_set_stays_in_values() {
     );
     let expected = mpack!({ "sku": 1, "spec": [ { "$expr": { "op": "add", "args": [ 1, 1 ] } } ] });
     assert_eq!(op.values[0], expected);
+}
+
+/// A standalone `$ref` map is ordinary literal data (diverted to
+/// `records_idmsgpack` like any literal row), while `$ref` nested in a `$fn`
+/// argument is retained on `values` for the table-layer source-record
+/// resolver.
+#[tokio::test]
+async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
+    let literal_ref = mpack!({ "$ref": [ "other" ] });
+    let literal_harness = harness(&[("$ref", 2), ("other", 3)]).await;
+    let op = execute_and_capture(literal_harness, literal_ref.clone()).await;
+    assert!(
+        op.values.is_empty(),
+        "standalone $ref row is literal and is diverted off values"
+    );
+    assert_eq!(op.records_idmsgpack.len(), 1);
+    let literal_record =
+        RecordView::new(op.records_idmsgpack[0].as_ref()).expect("literal ref record");
+    let literal_ref_field = literal_record.get_by_id(2).expect("literal $ref key");
+    let literal_ref_items = match literal_ref_field {
+        shamir_types::record_view::RecordValue::Arr(seq) => seq,
+        other => panic!("literal $ref stays a list value, got {other:?}"),
+    };
+    assert_eq!(
+        literal_ref_items.len(),
+        1,
+        "literal $ref stays ordinary data"
+    );
+    match literal_ref_items.iter().next() {
+        Some(shamir_types::record_view::RecordValue::Str(name)) => {
+            assert_eq!(name.as_ref(), "other", "literal element remains data")
+        }
+        other => panic!("literal $ref element stays a string, got {other:?}"),
+    }
+
+    let row = mpack!({ "normalized": { "$fn": { "name": "strings/lower", "args": [ { "$ref": [ "email" ] } ] } } });
+    let fn_harness = harness(&[
+        ("normalized", 1),
+        ("$fn", 2),
+        ("name", 3),
+        ("args", 4),
+        ("$ref", 5),
+        ("email", 6),
+    ])
+    .await;
+    let op = execute_and_capture(fn_harness, row.clone()).await;
+    assert_eq!(op.values, vec![row]);
+    assert!(op.records_idmsgpack.is_empty());
 }
 
 /// CONTROL: a fully-literal row IS diverted — `values` empties and exactly

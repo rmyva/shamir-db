@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { generateNestedTables } from '../generate-nested.js';
-import { DB_REQUEST_PAYLOAD_ENUMS } from '../generated/ids.gen.js';
+import { DB_REQUEST_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_ENUMS } from '../generated/ids.gen.js';
 import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
 import { WireStrictError, type WireStrictErrorKind } from '../../primitives/errors.js';
 import { StrictReader } from '../../primitives/reader.js';
@@ -75,7 +75,7 @@ const C4GH_STRUCT_SEEDS = [
  * independent literal, not an import): keys are `<root>:<wire>` because the
  * same-named `repl` variant exists on BOTH roots; only the `DbRequest` one
  * joins the generated payload-enum table. */
-const ROOT_ENUM_PAYLOAD_SEEDS = ['DbRequest:repl'] as const;
+const ROOT_ENUM_PAYLOAD_SEEDS = ['DbRequest:repl', 'DbResponse:repl'] as const;
 
 /** Round C4hi MEMBER-LEVEL `Vec<FieldPath>` pair seeds (independent
  * restatement, not an import): the CLOSED set of exact
@@ -186,7 +186,6 @@ describe('round C4gh slice additions: closed covered set', () => {
     // externally-tagged-enum keys so sibling-round additions (e.g. C4f's
     // oracle-pinned enums) don't break the C4gh baseline order pin.
     const C4GH_BASELINE_EXT_KEYS = new Set([
-      // Round C4d: `ReplRequest` joins FIRST (snapshot key order, index 10).
       'ReplRequest',
       'ActivityRow',
       'ResourceRef',
@@ -208,7 +207,6 @@ describe('round C4gh slice additions: closed covered set', () => {
       'SubAction',
     ]);
     expect(extKeys.filter((name) => C4GH_BASELINE_EXT_KEYS.has(name))).toEqual([
-      // Round C4d: `ReplRequest` joins FIRST (snapshot key order, index 10).
       'ReplRequest',
       'ActivityRow',
       'ResourceRef',
@@ -242,23 +240,22 @@ describe('round C4gh slice additions: closed covered set', () => {
     expect(structKeys.length).toBeGreaterThanOrEqual(117); // grammar +3 (96), round C4d +SchemaMigrationPredecessor (97), round C4f +5 +ActivityPage +StatusRepository +OperatorStatus (105), round C4hi +6 (111), round C4j +InsertOp +UpdateOp +UpdateSelect +SchemaMigrationStatusRequest (115), round C4k +Select (116), round 373 +InsertConflict (`InsertOp.on_conflict` closure)
   });
 
-  it('the DbRequest:repl seed pins the generated payload-enum table exactly (round C4d)', () => {
-    // Root-qualified literal (not an import): only `DbRequest:repl` is
-    // seeded; the same-named `DbResponse` variant exists in the snapshot but
-    // stays OUT (no DbResponse enum table is generated at all).
-    expect([...ROOT_ENUM_PAYLOAD_SEEDS]).toEqual(['DbRequest:repl']);
+  it('the DbRequest and DbResponse repl seeds pin their generated payload-enum tables (round C4l)', () => {
+    // Root-qualified literals are independent per root; both repl variants are seeded.
+    expect([...ROOT_ENUM_PAYLOAD_SEEDS]).toEqual(['DbRequest:repl', 'DbResponse:repl']);
     expect({ ...DB_REQUEST_PAYLOAD_ENUMS }).toEqual(
-      Object.fromEntries(
-        ROOT_ENUM_PAYLOAD_SEEDS.map((key) => [key.slice('DbRequest:'.length), 'ReplRequest']),
-      ),
+      Object.fromEntries(ROOT_ENUM_PAYLOAD_SEEDS.filter((key) => key.startsWith('DbRequest:')).map((key) => [key.slice('DbRequest:'.length), 'ReplRequest'])),
     );
-    expect(ROOT_ENUM_PAYLOAD_SEEDS.some((key) => key.startsWith('DbResponse:'))).toBe(false);
-    expect(snapshot.types['DbResponse']!.variants!.some((variant) => variant.wire === 'repl')).toBe(true);
+    expect(DB_RESPONSE_PAYLOAD_ENUMS).toEqual({ repl: 'ReplResponse' });
+    expect(ROOT_ENUM_PAYLOAD_SEEDS.some((key) => key.startsWith('DbResponse:'))).toBe(true);
+    const responseRootVariant = snapshot.types['DbResponse']!.variants!.find((candidate) => candidate.wire === 'repl')!;
+    expect(responseRootVariant.shape).toBe('newtype');
+    expect(responseRootVariant.fields![0]!.type).toBe('ReplResponse');
     // Mirror of the generator's external-not-all-unit gate: each seeded key
     // names a NEWTYPE variant whose inner type is a slice enum that is
     // EXTERNALLY TAGGED (no enum-level `flatten`) and has at least one
     // non-unit variant — an already-selected ALL-UNIT enum never joins.
-    for (const key of ROOT_ENUM_PAYLOAD_SEEDS) {
+    for (const key of ROOT_ENUM_PAYLOAD_SEEDS.filter((seed) => seed.startsWith('DbRequest:'))) {
       const root = key.slice(0, key.indexOf(':'));
       const wire = key.slice(key.indexOf(':') + 1);
       const variant = snapshot.types[root]!.variants!.find((candidate) => candidate.wire === wire)!;
@@ -625,9 +622,11 @@ describe('round C4gh slice additions: mutated-snapshot drift controls', () => {
     // it is exactly those two keys (and never the unseeded BatchResponse).
     expect([...VEC_VEC_STRING_PAIR_SEEDS]).toEqual(['CreateIndexOp.fields', 'CreateIndexOp.include']);
     expect(VEC_VEC_STRING_PAIR_SEEDS.every((key) => riders.includes(key))).toBe(true);
-    // The unseeded rider stays OUT of every generated table (fail-closed).
+    // `BatchResponse` stays OUT of the struct tables (adapter-owned), but the
+    // committed module carries its `SLICE_ADAPTERS` row — the `.freeze({`
+    // text therefore IS present (round C4l; `members: 7`).
     expect(Object.hasOwn(SLICE_STRUCTS, 'BatchResponse')).toBe(false);
-    expect(committedNested.includes(`'BatchResponse'`)).toBe(false);
+    expect(committedNested.includes(`'BatchResponse': Object.freeze({`)).toBe(true);
     // The seeded members carry the exact generated rows: the string-array
     // tag with `vec: true` (an array of `FieldPath`-shaped string arrays),
     // `include` additionally with its pinned bare-Vec default `dv: []`.

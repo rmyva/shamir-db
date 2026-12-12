@@ -1,5 +1,5 @@
-/// Pinned numeric reply-record identifiers. IDs 0–2 are currently supported;
-/// ID 3 is reserved and IDs 4–7 are deferred to later reply families.
+/// Pinned numeric reply-record identifiers. IDs 0–2 and 4 are currently supported;
+/// ID 3 is reserved and IDs 5–7 are deferred to later reply families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ReplyTypeId {
@@ -11,7 +11,7 @@ pub enum ReplyTypeId {
     ExportCancelReceipt = 2,
     /// Reserved for the not-live seed repository status shape.
     SeedRepositoryStatusReserved = 3,
-    /// Deferred changes-since response.
+    /// Changes-since response.
     ChangesSinceResponseDeferred = 4,
     /// Deferred schema-migration apply result.
     SchemaMigrationApplyResultDeferred = 5,

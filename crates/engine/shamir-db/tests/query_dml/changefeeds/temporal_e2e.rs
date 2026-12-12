@@ -34,6 +34,7 @@ use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{insert, update};
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{PurgeScope, Retention};
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 use shamir_types::types::value::QueryValue;
 
 // ---------------------------------------------------------------------------
@@ -173,7 +174,13 @@ async fn run_changes_since(shamir: &ShamirDb, db: &str, cursor: u64) -> QueryVal
         )
         .await
         .expect("ChangesSince execute");
-    resp.results["cs"].records[0].as_value().into_owned()
+    let QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(response)) =
+        &resp.results["cs"].records[0]
+    else {
+        panic!("ChangesSince result is a typed response record");
+    };
+    let bytes = rmp_serde::to_vec_named(response).expect("ChangesSince response encoding");
+    rmp_serde::from_slice(&bytes).expect("ChangesSince named response value")
 }
 
 // ---------------------------------------------------------------------------

@@ -3,26 +3,24 @@
 //!
 //! The named client default is what ships today; this leg pins the
 //! compatibility promise that the numeric rollout never changes what an
-//! old named body gets back. The fixture file name is stable — the later
-//! strict-refusal and rollback rehearsal reuses
-//! `fixtures/captured_named_ping_body.bin` unchanged.
+//! old named body gets back. Strict-mode refusal is kept in its separate
+//! decoder oracle; this live-server leg is positive compatibility evidence.
 
 use std::time::Duration;
 
-use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
+use shamir_query_types::wire::db_message::DbRequest;
+use shamir_query_types::wire::preflight::{decode_db_request, sniff_root, BodyCodec as SniffCodec};
 use shamir_test_diag::FlakeGuard;
 
 use super::fixture::captured_named_ping_body;
-use crate::common::{boot, NAMED_PONG};
+use crate::common::{boot, NAMED_PONG, NUM_PING, NUM_PONG};
 use crate::numeric::native_wire::RawNative;
 
 /// Bound for the whole raw wire run and the shutdown await.
 const AWAIT: Duration = Duration::from_secs(60);
 
-/// Assert the exact named Ping/Pong envelope bytes for one request id,
-/// given the raw reply envelope bytes (unprefixed, as read by
-/// `native_wire`). Named reply envelope: fixmap2(0x82), "rid" fixint,
-/// "res" bin8(N) + N bytes. Recount: 1 + 4 + 1 + 4 + 2 + N.
+const LEGACY_NAMED_PING: &[u8] = &[0x81, 0xa2, b'o', b'p', 0xa4, b'p', b'i', b'n', b'g'];
+
 fn assert_named_pong_envelope(rid: u8, body: &[u8], reply_envelope: &[u8]) {
     let mut expected = vec![
         0x82, 0xa3, b'r', b'i', b'd', rid, 0xa3, b'r', b'e', b's', 0xc4,
@@ -50,24 +48,31 @@ async fn captured_named_fixture_gets_legacy_named_reply() {
     let run = tokio::task::spawn_blocking(move || {
         let mut raw = RawNative::connect_plain(plain).expect("raw plain connect + SCRAM handshake");
         let fixture = captured_named_ping_body();
+        assert_eq!(fixture, LEGACY_NAMED_PING);
+        let decoded = decode_db_request(fixture).expect("dual server named request decode");
+        assert_eq!(decoded.codec, SniffCodec::Named);
+        assert!(
+            matches!(decoded.request, DbRequest::Ping),
+            "named Ping control"
+        );
+        let numeric = raw.request(0, NUM_PING).expect("numeric success control");
+        assert_eq!(numeric.res, NUM_PONG);
+        let decoded_numeric = decode_db_request(NUM_PING).expect("numeric request decode");
+        assert_eq!(decoded_numeric.codec, SniffCodec::Numeric);
+        assert!(
+            matches!(decoded_numeric.request, DbRequest::Ping),
+            "numeric Ping control"
+        );
         let reply = raw.request(1, fixture).expect("legacy named reply");
-        // Decoded payload, not only status: the reply body is exactly the
-        // named Pong, and the reply envelope is the named shape.
         assert_named_pong_envelope(1, NAMED_PONG, &reply.res_envelope_bytes);
         assert_eq!(
             reply.res, NAMED_PONG,
             "captured old named body gets the legacy named Pong body"
         );
-        assert_eq!(
-            sniff_root(&reply.res),
-            Ok(SniffCodec::Named),
-            "legacy reply classifies as named"
-        );
-        // The session survives with the client default intact: a second
-        // captured body is answered identically.
+        assert_eq!(sniff_root(&reply.res), Ok(SniffCodec::Named));
         let again = raw.request(2, fixture).expect("second legacy named reply");
         assert_named_pong_envelope(2, NAMED_PONG, &again.res_envelope_bytes);
-        assert_eq!(again.res, NAMED_PONG, "second legacy named Pong body");
+        assert_eq!(again.res, NAMED_PONG);
         raw.close();
     });
     tokio::time::timeout(AWAIT, run)
