@@ -208,9 +208,9 @@ fn update_op_select_omitted_return_mode_defaults_to_changed() {
     // Input: `select` present but EMPTY ({}) — both UpdateSelect members
     // omitted (ops/write/types.rs lines 19-43: `return_mode` is member id 0
     // with `#[serde(default)]`, `fields` is skip-None). The numeric form is
-    // 83 00 a5"users" 02 81 c4 01 15 01 03 80 = 15 bytes (recount 1:
-    // 1 header + 7 + 5 + 2 = 15; recount 2: [00 + a5"users" = 7]
-    // + [02 + 81 c4 01 15 01 = 5] + [03 + 80 = 2]).
+    // 83 00 a5"users" 02 81 c4 01 15 01 03 80 = 16 bytes (recount 1:
+    // 1 header + 7 + 6 + 2 = 16; recount 2: [00 + a5"users" = 7]
+    // + [02 + 81 c4 01 15 01 = 6] + [03 + 80 = 2]).
     let input: &[u8] = &[
         0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xc4, 0x01, 0x15, 0x01, 0x03,
         0x80,
@@ -233,7 +233,7 @@ fn update_op_select_omitted_return_mode_defaults_to_changed() {
         0x81, 0x00, 0x01,
     ];
     assert_eq!(wire_encode(&decoded).unwrap(), canonical);
-    assert_eq!(input.len(), 15);
+    assert_eq!(input.len(), 16);
     assert_eq!(canonical.len(), 17);
     assert!(!is_wire_mode());
 }

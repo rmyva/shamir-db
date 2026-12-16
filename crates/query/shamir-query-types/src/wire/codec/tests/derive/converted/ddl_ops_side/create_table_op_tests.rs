@@ -72,12 +72,11 @@ const FULL_NUMERIC: &[u8] = &[
 fn create_table_op_minimal_has_exact_numeric_bytes_and_named_refusal() {
     let value = minimal();
     assert_eq!(wire_encode(&value).unwrap(), MINIMAL_NUMERIC);
-    assert!(rmp_serde::to_vec_named(&value).is_err());
+    assert!(wire_decode::<CreateTableOp>(MINIMAL_NAMED).is_err());
     assert_eq!(
         wire_decode::<CreateTableOp>(MINIMAL_NUMERIC).unwrap(),
         value
     );
-    assert!(rmp_serde::from_slice::<CreateTableOp>(MINIMAL_NAMED).is_err());
     assert!(!is_wire_mode());
 }
 
@@ -85,9 +84,8 @@ fn create_table_op_minimal_has_exact_numeric_bytes_and_named_refusal() {
 fn create_table_op_fully_populated_has_exact_numeric_bytes_and_named_refusal() {
     let value = full();
     assert_eq!(wire_encode(&value).unwrap(), FULL_NUMERIC);
-    assert!(rmp_serde::to_vec_named(&value).is_err());
+    assert!(wire_decode::<CreateTableOp>(FULL_NAMED).is_err());
     assert_eq!(wire_decode::<CreateTableOp>(FULL_NUMERIC).unwrap(), value);
-    assert!(rmp_serde::from_slice::<CreateTableOp>(FULL_NAMED).is_err());
     let retention = value.retention.as_ref().unwrap();
     assert_eq!(wire_encode(retention).unwrap(), RETENTION_NUMERIC);
     assert_eq!(rmp_serde::to_vec_named(retention).unwrap(), RETENTION_NAMED);

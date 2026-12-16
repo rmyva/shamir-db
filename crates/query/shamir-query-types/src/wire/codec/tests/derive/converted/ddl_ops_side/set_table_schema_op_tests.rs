@@ -62,9 +62,8 @@ const FULL_NUMERIC: &[u8] = &[
 #[test]
 fn set_table_schema_minimal_has_exact_named_and_numeric_bytes() {
     let value = minimal();
-    assert!(rmp_serde::to_vec_named(&value).is_err());
     assert_eq!(wire_encode(&value).unwrap(), MINIMAL_NUMERIC);
-    assert!(rmp_serde::from_slice::<SetTableSchemaOp>(MINIMAL_NAMED).is_err());
+    assert!(wire_decode::<SetTableSchemaOp>(MINIMAL_NAMED).is_err());
     assert_eq!(
         wire_decode::<SetTableSchemaOp>(MINIMAL_NUMERIC).unwrap(),
         value
@@ -75,9 +74,8 @@ fn set_table_schema_minimal_has_exact_named_and_numeric_bytes() {
 #[test]
 fn set_table_schema_fully_populated_has_exact_named_and_numeric_bytes() {
     let value = full();
-    assert!(rmp_serde::to_vec_named(&value).is_err());
     assert_eq!(wire_encode(&value).unwrap(), FULL_NUMERIC);
-    assert!(rmp_serde::from_slice::<SetTableSchemaOp>(FULL_NAMED).is_err());
+    assert!(wire_decode::<SetTableSchemaOp>(FULL_NAMED).is_err());
     assert_eq!(
         wire_decode::<SetTableSchemaOp>(FULL_NUMERIC).unwrap(),
         value

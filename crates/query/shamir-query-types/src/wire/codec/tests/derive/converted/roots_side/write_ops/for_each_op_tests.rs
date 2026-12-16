@@ -9,12 +9,14 @@ use shamir_collections::TMap;
 /// The BatchRequest subframe copied BYTE-FOR-BYTE from the existing numeric
 /// execute golden: `roots_side/execute_oracle_tests.rs` fn `frame_c_numeric`
 /// (lines 589-611), `frame_c_numeric()[11..]` — the full FRAME C batch
-/// (89 bytes; root + Execute payload prefix is 11 bytes), keyed at numeric OpSlot 0.
+/// (82 bytes; root + Execute payload prefix is 11 bytes), keyed at numeric OpSlot 0.
 /// existing goldens READ_QUERY_PLAIN_NUMERIC (298-300),
 /// FILTER_IS_NULL_NUMERIC (304-306) and LIMITS_NUMERIC (207-219).
-/// 89 bytes; recount 1: 1+2+2+1+3+4+15+2+1+12+3+41+2 = 89; recount 2: the
-/// copied list holds 89 entries and the reconstructed value below must
-/// encode back to exactly these bytes.
+/// The IsNull filter carries the NUMERIC IdPath [21] = 91 15, never the old
+/// string key "active".
+/// 82 bytes; recount 1: 1+2+2+1+2+4+14+2+1+6+3+41+2 = 81 body + 1 header =
+/// 82; recount 2: the copied list holds 82 entries and the reconstructed
+/// value below must encode back to exactly these bytes.
 const EXECUTE_FRAME_C_BATCH: &[u8] = &[
     0x86, //
     0x00, 0xc0, //
@@ -26,7 +28,7 @@ const EXECUTE_FRAME_C_BATCH: &[u8] = &[
     0xc2, // select
     0x01, 0xc3, //
     0x03, //
-    0x81, 0x09, 0x81, 0x00, 0x91, 0xa6, b'a', b'c', b't', b'i', b'v', b'e', //
+    0x81, 0x09, 0x81, 0x00, 0x91, 0x15, // FieldId(21) numeric IdPath
     0x08, 0xc2, 0x0a, //
     0x8a, 0x00, 0x32, 0x01, 0x0a, 0x02, 0x1e, 0x03, 0xce, 0x00, 0xa0, 0x00, 0x00, 0x04, 0x04, 0x05,
     0xcd, 0x03, 0xe8, 0x06, 0xcd, 0x27, 0x10, 0x07, 0xce, 0x00, 0x0f, 0x42, 0x40, 0x08, 0xce, 0x00,
@@ -86,20 +88,20 @@ fn for_each_op_exact_numeric_bytes_cover_the_over_hole_shapes() {
     // uses the declaration index 2). The nested batch bytes are the EXISTING
     // execute FRAME C golden subframe, never a hand-invented frame.
     // Frame A: over = String("x") = {5: a"x"} (4 bytes).
-    // 98 bytes; recount: 1 + 6 + 2 + 89 = 98.
+    // 91 bytes; recount: 1 + 6 + 2 + 82 = 91.
     // Frame B: over = Param("p") = {12: {0: a"p"}} (6 bytes).
-    // 100 bytes; recount: 1 + 8 + 2 + 89 = 100.
+    // 92 bytes; recount: 1 + 8 + 2 + 82 = 92.
     let cases: [(ForEachOp, usize, &[u8]); 2] = [
         (
             for_each(FilterValue::String("x".into())),
-            98,
+            91,
             &[0x83, 0x00, 0x81, 0x05, 0xa1, b'x', 0x01, 0x00, 0x02],
         ),
         (
             for_each(FilterValue::Param {
                 slot: crate::read::BindingSlot(1),
             }),
-            100,
+            92,
             &[0x83, 0x00, 0x81, 0x0c, 0x81, 0x00, 0x01, 0x01, 0x00, 0x02],
         ),
     ];
@@ -136,13 +138,16 @@ fn for_each_op_rejects_frames_with_derived_decode_classes() {
     // Unknown member: declared ids are 0 over, 1 bind_row, 2 batch — id 3 is
     // UNDECLARED and the struct is deny_unknown_fields -> Decode. The frame
     // carries the COMPLETE valid members (0 over, 1 bind_row, 2 batch = the
-    // FRAME C golden) and only appends the undeclared {3: nil} pair (header
-    // grows 0x83 -> 0x84): 1 + 6 + 2 + 90 + 2 = 101 bytes.
+    // FRAME C golden with the numeric IdPath [21]) and only appends the
+    // undeclared {3: nil} pair (header grows 0x83 -> 0x84): 1 + 8 + 82 + 2
+    // = 93 bytes (rederived by hand from the corrected 82-byte subframe;
+    // the earlier "101" assumed the retired string-keyed filter and the
+    // miscounted 89-byte body).
     let mut unknown = vec![0x84];
     unknown.extend_from_slice(&[0x00, 0x81, 0x05, 0xa1, b'x', 0x01, 0x00, 0x02]);
     unknown.extend_from_slice(EXECUTE_FRAME_C_BATCH);
     unknown.extend_from_slice(&[0x03, 0xc0]);
-    assert_eq!(unknown.len(), 101);
+    assert_eq!(unknown.len(), 93);
     assert_rejected(&unknown, Expected::Decode);
     // Wrong member type: string where numeric bind_row (id 1) lives. The
     // earlier members are valid: the map visits {0: over, 2: batch} first
@@ -154,7 +159,7 @@ fn for_each_op_rejects_frames_with_derived_decode_classes() {
     wrong_bind.extend_from_slice(&[0x00, 0x81, 0x05, 0xa1, b'x', 0x02]);
     wrong_bind.extend_from_slice(EXECUTE_FRAME_C_BATCH);
     wrong_bind.extend_from_slice(&[0x01, 0xa1, b'p']);
-    assert_eq!(wrong_bind.len(), 100);
+    assert_eq!(wrong_bind.len(), 92);
     assert_rejected(&wrong_bind, Expected::Decode);
     // Trailing bytes after a valid frame -> Decode.
     let mut trailing = vec![0x83];

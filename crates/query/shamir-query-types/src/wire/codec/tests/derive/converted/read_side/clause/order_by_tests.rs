@@ -17,9 +17,8 @@ struct OrderByItemTwin {
 // member 2 is NullsOrder::Last (1). All enum variants use numeric indexes.
 // 8 bytes: map header + member 0 key + one-byte path + direction entry + nulls entry.
 const ITEM_FULL: &[u8] = &[0x83, 0x00, 0x91, 0x01, 0x01, 0x01, 0x02, 0x01];
-// Default direction remains present; absent Option nulls is omitted from serialization.
-// 6 bytes: map header + member 0 key + one-byte path + direction key/value.
-const ITEM_DEFAULT: &[u8] = &[0x82, 0x00, 0x91, 0x01, 0x01, 0x01, 0x00];
+// Default direction (Asc = 0) remains present; absent Option nulls is omitted.
+const ITEM_DEFAULT: &[u8] = &[0x82, 0x00, 0x91, 0x01, 0x01, 0x00];
 // Both direction and nulls absent; this frame is rejected because direction is required.
 // 4 bytes: map header + member 0 key + one-byte path.
 const ITEM_ABSENT: &[u8] = &[0x81, 0x00, 0x91, 0x01, 0x01];
@@ -93,8 +92,9 @@ fn assert_error(bytes: &[u8], expected: Expected) {
 fn order_by_item_rejects_unknown_member_and_wrong_member_type() {
     // Member ids 0, 1, 2 are field, direction, nulls; unknown id 3 is rejected.
     assert_error(&[0x82, 0x00, 0x90, 0x03, 0xc0], Expected::Decode);
-    // Wrong field member type: nil cannot decode as a FieldTarget.
-    assert_error(&[0x82, 0x00, 0xc0, 0x01, 0xc0], Expected::Decode);
+    // Wrong field member type: nil hits the FieldTarget visitor's unit-value
+    // rejection, reported as an invalid-shape error.
+    assert_error(&[0x82, 0x00, 0xc0, 0x01, 0xc0], Expected::InvalidShape);
     // A string segment (the named FieldPath form) cannot decode as a numeric source path.
     // 6 bytes: map header + member 0 key + string + member 1 key + nil.
     assert_error(&[0x82, 0x00, 0xa1, b'x', 0x01, 0xc0], Expected::Decode);

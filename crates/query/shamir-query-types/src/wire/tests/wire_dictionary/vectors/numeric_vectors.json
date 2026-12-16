@@ -313,28 +313,28 @@
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e81008100928101118101ff"
+    "hex": "810e8100928100118101ff"
   },
   {
     "name": "filter-value-navigation-field-step",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e8100810091810108"
+    "hex": "810e810091810008"
   },
   {
     "name": "filter-value-navigation-positive-list-index-step",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e8100810091810103"
+    "hex": "810e810091810103"
   },
   {
     "name": "filter-value-navigation-empty",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e8100810090"
+    "hex": "810e810090"
   },
   {
     "name": "filter-value-literal-document-map-f17-int1",
@@ -397,7 +397,7 @@
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "8109810081018200a47069636b019191810d810002"
+    "hex": "8109810081018200a47069636b0191810691810d810002"
   },
   {
     "name": "filter-value-fn-call-has-key-literal-key",
@@ -411,14 +411,14 @@
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "8109810081018200a66578697374730191810e81008100928101118101ff"
+    "hex": "8109810081018200a66578697374730191810e8100928100118101ff"
   },
   {
     "name": "filter-value-fn-call-exists-navigation-empty",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "8109810081018200a66578697374730191810e8100810090"
+    "hex": "8109810081018200a66578697374730191810e810090"
   },
   {
     "name": "reject-filter-value-fn-call-pick-bare-literal-key",
@@ -1530,7 +1530,7 @@
     "family": "root",
     "type": "DbResponse",
     "kind": "accept",
-    "hex": "810e8200a96e6f745f666f756e6401a66e6f20726f77",
+    "hex": "810e81000a",
     "variant": "error"
   },
   {

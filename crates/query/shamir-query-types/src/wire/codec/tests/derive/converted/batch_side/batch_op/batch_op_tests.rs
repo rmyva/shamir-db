@@ -1,9 +1,18 @@
 //! BatchOp numeric/named wire oracles, table driven from the snapshot `ops` array.
 
+use crate::admin::types::schema_ops::{
+    AddSchemaRuleOp, ConstraintsDto, FieldRuleDto, RemoveSchemaRuleOp,
+};
+use crate::admin::types::CreateIndexOp;
+use crate::batch::{BatchOp, BatchRequest, ForEachOp, SubBatchOp};
+use crate::filter::{Filter, FilterValue};
+use crate::ops::write::types::{DeleteOp, SetOp, UpdateOp};
+use crate::ops::write::{DVal, InsertOp};
+use crate::read::{BindingSlot, FieldId, FieldTarget, IdPath, ReadQuery};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode, StrictIdsError};
-use crate::write::InsertOp;
 use crate::TableRef;
 use serde::Deserialize;
+use shamir_collections::TMap;
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -287,14 +296,118 @@ fn blocked_type(variant: &str) -> Option<&'static str> {
         .map(|(_, pending)| *pending)
 }
 
-fn samples() -> Vec<(&'static str, crate::batch::BatchOp)> {
+/// Nonempty source path [17] used by the converted typed samples.
+fn path17() -> IdPath {
+    IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap()
+}
+
+/// Minimal current-typed BatchRequest: no name, no retired members.
+fn sample_request() -> BatchRequest {
+    BatchRequest {
+        id: 1,
+        name: None,
+        transactional: false,
+        isolation: None,
+        durability: None,
+        index_visibility: None,
+        visibility_wait: None,
+        queries: TMap::default(),
+        return_all: true,
+        return_only: None,
+        limits: Default::default(),
+        interner_epochs: TMap::default(),
+        result_encoding: Default::default(),
+    }
+}
+
+/// Typed construction for variants whose named JSON form is retired; the
+/// sample list below keeps the untouched JSON-only variants.
+fn typed_sample(variant: &str) -> Option<BatchOp> {
+    Some(match variant {
+        "Read" => BatchOp::Read(ReadQuery::new("x")),
+        "Update" => BatchOp::Update(UpdateOp {
+            update: TableRef::new("x"),
+            where_clause: None,
+            set: DVal::Int(1),
+            select: None,
+            expected_version: None,
+        }),
+        "Set" => BatchOp::Set(SetOp {
+            set: TableRef::new("x"),
+            key: DVal::Int(1),
+            value: DVal::Int(1),
+        }),
+        "Delete" => BatchOp::Delete(DeleteOp {
+            delete_from: TableRef::new("x"),
+            where_clause: Filter::Eq {
+                field: FieldTarget::Source(path17()),
+                value: FilterValue::Int(1),
+            },
+            select: None,
+            expected_version: None,
+        }),
+        "CreateIndex" => BatchOp::CreateIndex(CreateIndexOp {
+            create_index: "x".into(),
+            table: "x".into(),
+            fields: vec![path17()],
+            unique: false,
+            sorted: false,
+            repo: "main".into(),
+            index_type: None,
+            fts_tokenizer: None,
+            fts_language: None,
+            functional_op: None,
+            functional_args: None,
+            vector_dim: None,
+            vector_metric: None,
+            vector_quantization: None,
+            include: Vec::new(),
+            if_not_exists: false,
+        }),
+        "AddSchemaRule" => {
+            BatchOp::AddSchemaRule(AddSchemaRuleOp {
+                add_schema_rule: "x".into(),
+                repo: "main".into(),
+                rule: FieldRuleDto {
+                    path: path17(),
+                    r#type: "string".into(),
+                    constraints: ConstraintsDto::default(),
+                    keyset_safe: false,
+                },
+            })
+        }
+        "RemoveSchemaRule" => {
+            BatchOp::RemoveSchemaRule(RemoveSchemaRuleOp {
+                remove_schema_rule: "x".into(),
+                repo: "main".into(),
+                path: path17(),
+            })
+        }
+        "Batch" => BatchOp::Batch(SubBatchOp {
+            batch: sample_request(),
+            bind: TMap::default(),
+        }),
+        "ForEach" => BatchOp::ForEach(ForEachOp {
+            over: FilterValue::Int(1),
+            bind_row: BindingSlot(0),
+            batch: sample_request(),
+        }),
+        _ => return None,
+    })
+}
+
+fn samples() -> Vec<(&'static str, BatchOp)> {
     let mut decoded = Vec::new();
     let mut failures = Vec::new();
     for (variant, json) in SAMPLE_JSON {
+        if let Some(value) = typed_sample(variant) {
+            decoded.push((*variant, value));
+            continue;
+        }
         if *variant == "Insert" {
             decoded.push((
                 *variant,
-                crate::batch::BatchOp::Insert(InsertOp {
+                BatchOp::Insert(InsertOp {
                     insert_into: TableRef::new("x"),
                     records_idmsgpack: vec![],
                     select: None,
@@ -303,7 +416,7 @@ fn samples() -> Vec<(&'static str, crate::batch::BatchOp)> {
             ));
             continue;
         }
-        match serde_json::from_str::<crate::batch::BatchOp>(json) {
+        match serde_json::from_str::<BatchOp>(json) {
             Ok(value) => decoded.push((*variant, value)),
             Err(error) => failures.push(format!("{variant}: {error}")),
         }
@@ -321,8 +434,8 @@ fn samples() -> Vec<(&'static str, crate::batch::BatchOp)> {
 }
 
 /// Exhaustive over `BatchOp`: a new variant must fail to compile here.
-fn exhaustive(value: &crate::batch::BatchOp) {
-    use crate::batch::BatchOp as B;
+fn exhaustive(value: &BatchOp) {
+    use BatchOp as B;
     match value {
         B::Read(_)
         | B::Insert(_)

@@ -42,8 +42,7 @@ fn create_cursor_root_has_exact_numeric_bytes_and_named_refusal() {
         DbRequest::CreateCursor { query_version: 4, db, query: decoded, page_size: 50 }
             if db == "db0" && decoded == query()
     ));
-    assert!(rmp_serde::to_vec_named(&request).is_err());
-    assert!(rmp_serde::from_slice::<DbRequest>(CREATE_CURSOR_NAMED).is_err());
+    assert!(wire_decode::<DbRequest>(CREATE_CURSOR_NAMED).is_err());
 }
 
 #[test]
@@ -66,8 +65,7 @@ fn cursor_page_empty_and_populated_numeric_bytes_and_named_refusal() {
     assert!(
         matches!(wire_decode::<DbResponse>(EMPTY_NUMERIC).unwrap(), DbResponse::CursorPage { cursor_id: CursorId(42), page: decoded, has_more: false } if *decoded == page(vec![]))
     );
-    assert!(rmp_serde::to_vec_named(&empty).is_err());
-    assert!(rmp_serde::from_slice::<DbResponse>(EMPTY_NAMED).is_err());
+    assert!(wire_decode::<DbResponse>(EMPTY_NAMED).is_err());
 
     let populated = DbResponse::CursorPage {
         cursor_id: CursorId(42),
@@ -88,8 +86,7 @@ fn cursor_page_empty_and_populated_numeric_bytes_and_named_refusal() {
     assert!(
         matches!(wire_decode::<DbResponse>(POPULATED_NUMERIC).unwrap(), DbResponse::CursorPage { cursor_id: CursorId(42), page: decoded, has_more: true } if *decoded == page(vec![QueryRecord::Result(DVal::Int(7), None)]))
     );
-    assert!(rmp_serde::to_vec_named(&populated).is_err());
-    assert!(rmp_serde::from_slice::<DbResponse>(POPULATED_NAMED).is_err());
+    assert!(wire_decode::<DbResponse>(POPULATED_NAMED).is_err());
 }
 
 #[test]

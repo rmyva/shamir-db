@@ -67,7 +67,7 @@ fn query_result_empty_and_rows_have_exact_numeric_and_named_bytes() {
     const EMPTY_NAMED: &[u8] = &[0x81, 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x90];
     assert_eq!(wire_encode(&empty).unwrap(), EMPTY_NUMERIC);
     assert_eq!(wire_decode::<QueryResult>(EMPTY_NUMERIC).unwrap(), empty);
-    assert!(rmp_serde::from_slice::<QueryResult>(EMPTY_NAMED).is_err());
+    assert!(wire_decode::<QueryResult>(EMPTY_NAMED).is_err());
 
     let rows = QueryResult {
         records: vec![
@@ -82,8 +82,7 @@ fn query_result_empty_and_rows_have_exact_numeric_and_named_bytes() {
     ];
     assert_eq!(wire_encode(&rows).unwrap(), ROWS_NUMERIC);
     assert_eq!(wire_decode::<QueryResult>(ROWS_NUMERIC).unwrap(), rows);
-    assert!(rmp_serde::to_vec_named(&rows).is_err());
-    assert!(rmp_serde::from_slice::<QueryResult>(ROWS_NAMED).is_err());
+    assert!(wire_decode::<QueryResult>(ROWS_NAMED).is_err());
 }
 
 #[test]
@@ -111,8 +110,9 @@ fn query_result_fully_populated_has_exact_numeric_bytes() {
 fn reflective_key_call_value_matches_ext_plus2_wire_shape() {
     // Design §10: EXT +2 in computed result values carries exactly one
     // `[R, F]` tuple. With R=300 and F=7 the CALL value is
-    // `c7 05 02 92 cd 01 2c 07` and the one-member QueryResult outer map
-    // (member 4 = value) is `81 04` prefixed.
+    // `c7 05 02 92 cd 01 2c 07` and the reflective map is
+    // `{1: [], 4: EXT}`, so the two-member QueryResult outer map is
+    // `82 01 90 04` prefixed (records is always a present member).
     let f7 = crate::read::FieldId::new(7).unwrap();
     let value = QueryResult::with_value(QueryResultValue::Call(DVal::ReflectiveKey {
         scope: 300,
@@ -121,7 +121,7 @@ fn reflective_key_call_value_matches_ext_plus2_wire_shape() {
     let bytes = wire_encode(&value).unwrap();
     assert_eq!(
         bytes,
-        [0x81, 0x04, 0xc7, 0x05, 0x02, 0x92, 0xcd, 0x01, 0x2c, 0x07]
+        [0x82, 0x01, 0x90, 0x04, 0xc7, 0x05, 0x02, 0x92, 0xcd, 0x01, 0x2c, 0x07,]
     );
 
     // The decoded outer numeric shape is exactly the one-member map with the

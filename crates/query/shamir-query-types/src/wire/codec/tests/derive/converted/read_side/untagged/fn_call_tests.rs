@@ -5,7 +5,9 @@ use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 use shamir_types::types::common::TMap;
 
-// Hand-authored MessagePack named-Serde goldens.
+// Hand-authored MessagePack named-Serde goldens (legacy named frames, kept
+// only as numeric-decoder refusal stimuli — the named serializer itself may
+// legitimately succeed for these field-free values).
 const SIMPLE_NOW_NAMED: &[u8] = &[0xa3, b'N', b'O', b'W'];
 const COMPLEX_COALESCE_NAMED: &[u8] = &[
     0x81, 0xa4, b'n', b'a', b'm', b'e', 0xa8, b'C', b'O', b'A', b'L', b'E', b'S', b'C', b'E',
@@ -20,22 +22,23 @@ const COMPLEX_COALESCE_NUMERIC: &[u8] = &[
 #[test]
 fn fn_call_named_forms_are_refused_and_numeric_forms_round_trip() {
     let simple = FnCall::Simple("NOW".into());
-    assert!(rmp_serde::to_vec_named(&simple).is_err());
+    // The named serializer may succeed for this field-free value; the contract
+    // is the numeric round trip plus numeric refusal of the legacy frames.
     assert_eq!(wire_encode(&simple).unwrap(), SIMPLE_NOW_NUMERIC);
     assert_eq!(wire_decode::<FnCall>(SIMPLE_NOW_NUMERIC).unwrap(), simple);
-    assert!(rmp_serde::from_slice::<FnCall>(SIMPLE_NOW_NAMED).is_err());
+    assert!(wire_decode::<FnCall>(SIMPLE_NOW_NAMED).is_err());
 
     let complex = FnCall::Complex {
         name: "COALESCE".into(),
         args: Vec::new(),
     };
-    assert!(rmp_serde::to_vec_named(&complex).is_err());
     assert_eq!(wire_encode(&complex).unwrap(), COMPLEX_COALESCE_NUMERIC);
     assert_eq!(
         wire_decode::<FnCall>(COMPLEX_COALESCE_NUMERIC).unwrap(),
         complex
     );
-    assert!(rmp_serde::from_slice::<FnCall>(COMPLEX_COALESCE_NAMED).is_err());
+    // Explicit field-bearing legacy frame: refused by the numeric decoder.
+    assert!(wire_decode::<FnCall>(COMPLEX_COALESCE_NAMED).is_err());
 }
 
 #[test]
@@ -47,16 +50,18 @@ fn fn_call_empty_strings_round_trip_numeric_and_refuse_named() {
             args: Vec::new(),
         },
     ] {
-        assert!(rmp_serde::to_vec_named(&value).is_err());
+        // Field-free named serialization is not generically an error; only the
+        // local numeric round trip is contractual here.
         let numeric = wire_encode(&value).unwrap();
         assert_eq!(wire_decode::<FnCall>(&numeric).unwrap(), value);
     }
 }
 
-/// Hand-derived standalone row-10 numeric vector: the Complex variant with
-/// NONEMPTY args carrying the closed argument tags 13/14/15 (§A row 10).
-/// `81 01` selects the Complex variant; the payload map carries member 0 =
-/// name and member 1 = the args array (declaration order, `args` member id 1).
+/// Hand-derived standalone row-10 numeric vector (§A row 10), verified byte by
+/// byte against the current encoders. `81 01` selects the Complex variant; the
+/// payload map carries member 0 = name and member 1 = the args array — a
+/// direct list of tagged `FilterValue`s with no further wrapper: each arg is
+/// exactly the closed one-entry tag map `{tag:{0:...}}` of design §10.
 const COMPLEX_ROW10_ARGS_NUMERIC: &[u8] = &[
     0x81, 0x01, // {1: payload} — Complex variant
     0x82, // payload: two members

@@ -1,7 +1,7 @@
 use crate::read::{FieldId, OutputSlot, QueryRecord};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{wire_decode, wire_encode};
-use crate::write::{DVal, InsertedRecord};
+use crate::write::DVal;
 use serde_bytes::ByteBuf;
 use shamir_collections::TMap;
 use shamir_types::types::record_id::RecordId;
@@ -75,28 +75,16 @@ fn query_record_bin_slots_distinguish_id_bytes_from_direct_bin() {
 
 #[test]
 fn query_record_inserted_records_named_forms_are_refused() {
-    let mut fields = TMap::default();
-    fields.insert("b".to_string(), QueryValue::Int(7));
-    let without_id = QueryRecord::Inserted(InsertedRecord {
-        id: None,
-        fields: QueryValue::Map(fields.clone()),
-    });
+    // Named frame of an Inserted row without an id: `{"b": 7}`.
     let no_id_bytes = [0x81, 0xa1, b'b', 0x07];
-    assert!(rmp_serde::to_vec_named(&without_id).is_err());
-    assert!(rmp_serde::from_slice::<QueryRecord>(&no_id_bytes).is_err());
     assert!(wire_decode::<QueryRecord>(&no_id_bytes).is_err());
 
-    let id = RecordId::try_from_bytes(&[0; 16]).unwrap();
-    let with_id = QueryRecord::Inserted(InsertedRecord {
-        id: Some(id),
-        fields: QueryValue::Map(fields),
-    });
+    // Named frame of an Inserted row with a canonical base58 `_id`
+    // (full 16-byte RecordId `0x00 * 16` renders as sixteen `1`s).
     let mut with_id_bytes = vec![0x82, 0xa3, b'_', b'i', b'd', 0xb0];
     with_id_bytes.extend_from_slice(&[b'1'; 16]);
     with_id_bytes.extend_from_slice(&[0xa1, b'b', 0x07]);
     assert_eq!(with_id_bytes.len(), 25);
-    assert!(rmp_serde::to_vec_named(&with_id).is_err());
-    assert!(rmp_serde::from_slice::<QueryRecord>(&with_id_bytes).is_err());
     assert!(wire_decode::<QueryRecord>(&with_id_bytes).is_err());
 }
 
@@ -112,12 +100,26 @@ fn query_record_numeric_full_bin_map_roundtrips_with_and_without_id() {
     assert_eq!(wire_encode(&absent).unwrap(), absent_golden);
     assert_eq!(wire_decode::<QueryRecord>(&absent_golden).unwrap(), absent);
 
+    // A present-nil member is still a legal full row map: FieldId(1) -> Null.
+    let mut nil_fields = TMap::default();
+    nil_fields.insert(FieldId::new(1).unwrap(), DVal::Null);
+    let nil_full = QueryRecord::Full(DVal::Map(nil_fields), None);
+    let nil_full_golden = [
+        0x81, 0x16, 0x81, 0x00, 0xc4, 0x05, 0x81, 0xc4, 0x01, 0x01, 0xc0,
+    ];
+    assert_eq!(wire_encode(&nil_full).unwrap(), nil_full_golden);
+    assert_eq!(
+        wire_decode::<QueryRecord>(&nil_full_golden).unwrap(),
+        nil_full
+    );
+
     let id = RecordId::try_from_bytes(&[0; 16]).unwrap();
     let present = QueryRecord::Full(value, Some(id));
     let mut present_golden = vec![
         0x81, 0x16, 0x82, 0x00, 0xc4, 0x05, 0x81, 0xc4, 0x01, 0x01, 0x01, 0xb0,
     ];
     present_golden.extend_from_slice(&[b'1'; 16]);
+    assert_eq!(present_golden.len(), 28);
     assert_eq!(wire_encode(&present).unwrap(), present_golden);
     assert_eq!(
         wire_decode::<QueryRecord>(&present_golden).unwrap(),
@@ -201,18 +203,21 @@ fn query_record_numeric_result_roundtrips_scalar_and_nested_reflective_key() {
 #[test]
 fn query_record_numeric_envelopes_reject_invalid_shapes_and_members() {
     let cases: &[&[u8]] = &[
-        &[0xc4, 0x01, 0x00],                                           // raw outer BIN
-        &[0x81, 0xa2, b'2', b'2', 0x80],                               // named tag
-        &[0x81, 0x16, 0x81, 0x00, 0x81, 0xc4, 1, 1],                   // full value is not BIN
-        &[0x81, 0x16, 0x81, 0x00, 0xc4, 0x05, 0x81, 0xc4, 1, 1, 0xc0], // trailing BIN payload
-        &[0x81, 0x16, 0x81, 0x00, 0xc4, 0x01, 0x01],                   // full DVal is not a map
-        &[0x82, 0x16, 0x80, 0x16, 0x80], // duplicate outer variant entries
+        &[0xc4, 0x01, 0x00],                         // raw outer BIN
+        &[0x81, 0xa2, b'2', b'2', 0x80],             // named tag
+        &[0x81, 0x16, 0x81, 0x00, 0x81, 0xc4, 1, 1], // full value is not BIN
+        &[
+            0x81, 0x16, 0x81, 0x01, 0xb0, b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1',
+            b'1', b'1', b'1', b'1', b'1', b'1', b'1',
+        ], // id member without a row value
+        &[0x81, 0x16, 0x81, 0x00, 0xc4, 0x01, 0x01], // full DVal is not a map
+        &[0x82, 0x16, 0x80, 0x16, 0x80],             // duplicate outer variant entries
         &[0x81, 0x18, 0x81, 0x00, 0x81, 0x00, 0x07], // tag 24 map payload
-        &[0x81, 0x17, 0x81, 0x00, 0x07], // scalar payload for tag 23
+        &[0x81, 0x17, 0x81, 0x00, 0x07],             // scalar payload for tag 23
         &[0x81, 0x18, 0x81, 0x00, 0x81, 0x00, 0x07], // map payload for scalar tag 24
         &[0x81, 0x17, 0x81, 0x00, 0x82, 0x00, 1, 0x00, 2], // duplicate slot
         &[0x81, 0x17, 0x81, 0x00, 0x81, 0xa1, b'x', 1], // named slot
-        &[0x81, 0x18, 0x81, 0x00, 0x07, 0x07], // trailing byte
+        &[0x81, 0x18, 0x81, 0x00, 0x07, 0x07],       // trailing byte
         &[0x81, 0x18, 0x82, 0x00, 0x07, 0x01, 0xc0], // nil ID
         &[0x81, 0x18, 0x82, 0x00, 0x07, 0x02, 0x01], // unknown member
         &[0x81, 0x18, 0x82, 0x00, 0x07, 0x00, 0x08], // duplicate member

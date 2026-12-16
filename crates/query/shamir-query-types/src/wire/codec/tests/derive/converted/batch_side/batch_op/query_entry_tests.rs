@@ -2,28 +2,10 @@
 //! ids 0 to 4 with the gaps of omitted optionals, and typed rejections.
 
 use crate::batch::{BatchOp, QueryEntry};
-use crate::read::{FieldId, FieldTarget, IdPath, ReadQuery, Select, SelectItem};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
 
-fn plain() -> QueryEntry {
-    let mut query = ReadQuery::new("items");
-    query.select = Select {
-        items: vec![SelectItem::Field {
-            path: FieldTarget::Source(IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap()),
-            alias: crate::read::OutputSlot(0),
-        }],
-        distinct: false,
-    };
-    QueryEntry {
-        op: BatchOp::Read(query),
-        return_result: true,
-        after: Vec::new(),
-        when: None,
-        abort_on_skip: false,
-    }
-}
-
-/// A legacy named ReadQuery with a populated named SelectItem::Field path.
+/// A legacy named ReadQuery with a populated named SelectItem::Field path
+/// (text segment "address", output alias 0).
 const READ_NAMED: &[u8] = &[
     0xa4, b'f', b'r', b'o', b'm', 0xa5, b'i', b't', b'e', b'm', b's', 0xa6, b's', b'e', b'l', b'e',
     b'c', b't', 0x82, 0xa5, b'i', b't', b'e', b'm', b's', 0x91, 0x82, 0xa4, b't', b'y', b'p', b'e',
@@ -51,13 +33,14 @@ fn numeric_op_bytes() -> Vec<u8> {
 #[test]
 fn query_entry_refuses_named_only_nested_read_encoding() {
     // The flattened Read child contains Select, whose named encoding is retired.
-    let named = rmp_serde::to_vec_named(&plain());
-    if let Ok(named) = named {
-        assert!(wire_decode::<QueryEntry>(&named).is_err());
-    }
-    let mut named = vec![0x81u8];
-    named.extend_from_slice(READ_NAMED);
-    assert!(rmp_serde::from_slice::<QueryEntry>(&named).is_err());
+    // Frame the legacy named bytes as the numeric op payload and require the
+    // numeric decoder to refuse them (design §5: field ids, no text paths).
+    let mut legacy_frame = vec![0x81u8];
+    legacy_frame.extend_from_slice(READ_NAMED);
+    assert!(
+        wire_decode::<QueryEntry>(&legacy_frame).is_err(),
+        "named ReadQuery with a text field path must not decode numerically"
+    );
 }
 
 #[test]

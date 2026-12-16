@@ -1,15 +1,17 @@
 use crate::batch::{TransactionInfo, TransactionStatus, VisibilityPendingReason, VisibilityState};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode, StrictIdsError};
 
-// Most oracles keep visibility None; the committed cases at the end carry Some(VisibilityState).
+// Numeric populates every optional slot so the golden covers ids 2-7; visibility stays None.
+// WireFault encodes in wire mode as the one-entry map {0: code} (design §15).
 const POPULATED_NUMERIC: &[u8] = &[
-    0x88, 0x00, 0x07, 0x01, 0x01, 0x02, 0x81, 0x00, 0x0a, 0x03, 0x81, 0x00, 0x06, 0x04, 0x0a, 0x05,
+    0x88, 0x00, 0x07, 0x01, 0x01, 0x02, 0x81, 0x00, 0x0a, 0x03, 0x06, 0x04, 0x81, 0x00, 0x06, 0x05,
     0x05, 0x06, 0x06, 0x07, 0xc2,
 ];
+// Aborted minimal: ids 2-6 and 8 omitted; materialized id 7 serializes true.
 const MINIMAL_NUMERIC: &[u8] = &[0x83, 0x00, 0x01, 0x01, 0x01, 0x07, 0xc3];
+// Indeterminate: error id 4, snapshot id 5, commit id 6, materialized id 7 false.
 const VALID_INDETERMINATE: &[u8] = &[
-    0x86, 0x00, 0x08, 0x01, 0x02, 0x04, 0x81, 0x00, 0x0a, 0x05, 0x09, 0x06, 0x81, 0x00, 0x0a, 0x07,
-    0xc2,
+    0x86, 0x00, 0x08, 0x01, 0x02, 0x04, 0x81, 0x00, 0x0a, 0x05, 0x09, 0x06, 0x0a, 0x07, 0xc2,
 ];
 
 fn populated() -> TransactionInfo {
@@ -65,10 +67,8 @@ fn transaction_info_minimal_defaults_leave_numeric_id_gaps() {
         value
     );
 
-    // With id 7 omitted, the decoder applies its true default.
-    let omitted_materialized = [
-        0x82, 0x00, 0x01, 0x01, 0xa7, b'a', b'b', b'o', b'r', b't', b'e', b'd',
-    ];
+    // With id 7 omitted, the decoder applies its true default. Status must be numeric.
+    let omitted_materialized = [0x82, 0x00, 0x01, 0x01, 0x01];
     assert!(
         wire_decode::<TransactionInfo>(&omitted_materialized)
             .unwrap()
@@ -88,7 +88,7 @@ fn transaction_info_valid_indeterminate_invariant_survives_numeric_decode() {
 
 #[test]
 fn transaction_info_numeric_decoder_rejects_malformed_fields_and_validation() {
-    let wrong_type = [0x82, 0x00, 0x01, 0x01, 0x01];
+    let wrong_type = [0x82, 0x00, 0xa1, b'x', 0x01, 0x01];
     let missing_status = [0x81, 0x00, 0x01];
     let duplicate_id = [0x83, 0x00, 0x01, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01];
     let positional = [0x92, 0x01, 0xa7, b'a', b'b', b'o', b'r', b't', b'e', b'd'];
@@ -112,16 +112,14 @@ fn transaction_info_numeric_decoder_rejects_malformed_fields_and_validation() {
     );
 
     // TransactionInfo.Fields is permissive: unknown numeric ids are ignored.
-    let unknown_id = [0x83, 0x00, 0x01, 0x01, 0x01, 0x01, 0x09, 0xc0];
+    let unknown_id = [0x83, 0x00, 0x01, 0x01, 0x01, 0x09, 0xc0];
     assert_eq!(
         wire_decode::<TransactionInfo>(&unknown_id).unwrap(),
         minimal()
     );
     assert!(!is_wire_mode());
 
-    let trailing = [
-        0x83, 0x00, 0x01, 0x01, 0xa7, b'a', b'b', b'o', b'r', b't', b'e', b'd', 0x07, 0xc3, 0xff,
-    ];
+    let trailing = [0x83, 0x00, 0x01, 0x01, 0x01, 0x07, 0xc3, 0xff];
     assert!(matches!(
         wire_decode::<TransactionInfo>(&trailing),
         Err(StrictIdsError::Decode(_))
@@ -129,7 +127,7 @@ fn transaction_info_numeric_decoder_rejects_malformed_fields_and_validation() {
     assert!(!is_wire_mode());
 
     // Committed without visibility, and the indeterminate reason and version rules.
-    let committed_without_visibility = [0x84, 0x00, 0x01, 0x01, 0x00, 0x07, 0xc3];
+    let committed_without_visibility = [0x83, 0x00, 0x01, 0x01, 0x00, 0x07, 0xc3];
     let indeterminate_with_reason = [0x83, 0x00, 0x01, 0x01, 0x02, 0x02, 0x81, 0x00, 0x06];
     let indeterminate_without_commit_version = [0x82, 0x00, 0x01, 0x01, 0x02];
     let unknown_status = [0x82, 0x00, 0x01, 0x01, 0x03];
@@ -152,7 +150,8 @@ fn transaction_info_numeric_decoder_rejects_malformed_fields_and_validation() {
 
 #[test]
 fn transaction_status_accepts_only_numeric_contract_values() {
-    let committed = [0x84, 0x00, 0x01, 0x01, 0x00, 0x07, 0xc3, 0x08, 0x00];
+    // Visibility is absent for aborted-style minimal values: only ids 0/1/7, count 3.
+    let committed = [0x83, 0x00, 0x01, 0x01, 0x00, 0x07, 0xc3];
     assert_eq!(
         wire_encode(&TransactionInfo {
             status: TransactionStatus::Committed,
@@ -194,18 +193,19 @@ fn transaction_info_numeric_visibility_field_keeps_id_eight() {
         visibility: Some(VisibilityState::Visible),
     };
     let visible_numeric = [0x84, 0x00, 0x02, 0x01, 0x00, 0x07, 0xc3, 0x08, 0x00];
-    // Named status aliases are retired; numeric status values are 0, 1, 2.
-    let visible_named = [
-        0x84, 0x00, 0x02, 0x01, 0xa9, b'c', b'o', b'm', b'm', b'i', b't', b't', b'e', b'd',
-    ];
-    assert!(wire_decode::<TransactionInfo>(&visible_named).is_err());
+    // The named spelling of the same value is refused: the decoder rejects string
+    // identifiers outright, including the retired "committed" status alias.
+    let visible_named = rmp_serde::to_vec_named(&visible).unwrap();
+    assert!(matches!(
+        wire_decode::<TransactionInfo>(&visible_named),
+        Err(StrictIdsError::InvalidIdentifier)
+    ));
 
     assert_eq!(wire_encode(&visible).unwrap(), visible_numeric);
     assert_eq!(
         wire_decode::<TransactionInfo>(&visible_numeric).unwrap(),
         visible
     );
-    assert!(rmp_serde::to_vec_named(&visible).is_err());
 
     // Pending: variant 1 of VisibilityState, payload ids visible_through=0, blocking_version=1,
     // reason=2 (Timeout is unit variant 0 of the reason enum).

@@ -13,7 +13,7 @@
 use shamir_collections::new_map;
 
 use crate::admin::DropDbOp;
-use crate::batch::{BatchOp, BatchRequest, BatchResponse, QueryEntry};
+use crate::batch::{BatchLimits, BatchOp, BatchResponse, QueryEntry};
 use crate::ops::write::DVal;
 use crate::read::OpSlot;
 use crate::wire::codec::wire_encode;
@@ -250,49 +250,67 @@ pub(crate) fn encoder_seeds_named() -> Vec<TypedSeed> {
     ]
 }
 
-/// A valid `DbRequest::Execute` carrying `n` VALID `queries` entries (real
-/// `QueryEntry` maps, real `BatchRequest.id`), used at and one above the
-/// documented alias cap. Frames are produced by `wire_encode` — never
-/// hand-typed.
-pub(crate) fn valid_execute(n_queries: usize) -> DbRequest {
+/// Build spec-valid numeric Execute frames with real QueryEntry values and no
+/// tombstoned BatchRequest member 12. The entries and limits use the numeric
+/// DTO encoder; only the enclosing maps are assembled here.
+pub(crate) fn valid_execute_frame(n_queries: usize) -> Vec<u8> {
     let op = BatchOp::DropDb(DropDbOp {
         drop_db: "scratch".to_owned(),
         hmac: None,
         cascade: false,
         if_exists: false,
     });
-    let mut queries = new_map();
+    let limits = wire_encode(&BatchLimits::default()).expect("numeric BatchLimits encode");
+    let mut queries = Vec::new();
+    rmp::encode::write_map_len(
+        &mut queries,
+        u32::try_from(n_queries).expect("queries map length fits u32"),
+    )
+    .expect("queries map header");
     for i in 0..n_queries {
-        queries.insert(
-            crate::read::OpSlot(i as u64),
-            QueryEntry {
-                op: op.clone(),
-                return_result: true,
-                after: Vec::new(),
-                when: None,
-                abort_on_skip: false,
-            },
-        );
+        rmp::encode::write_uint(&mut queries, u64::try_from(i).expect("query slot fits u64"))
+            .expect("query slot");
+        let entry = QueryEntry {
+            op: op.clone(),
+            return_result: true,
+            after: Vec::new(),
+            when: None,
+            abort_on_skip: false,
+        };
+        queries.extend(wire_encode(&entry).expect("numeric QueryEntry encode"));
     }
-    DbRequest::Execute {
-        query_version: crate::wire::db_message::CURRENT_QUERY_LANG_VERSION,
-        db: "db0".to_owned(),
-        batch: BatchRequest {
-            id: 0,
-            name: None,
-            transactional: false,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries,
-            return_all: true,
-            return_only: None,
-            limits: crate::batch::BatchLimits::default(),
-            interner_epochs: new_map(),
-            result_encoding: crate::batch::ResultEncoding::Name,
-        },
-    }
+
+    let mut batch = Vec::new();
+    rmp::encode::write_map_len(&mut batch, 5).expect("BatchRequest map header");
+    rmp::encode::write_uint(&mut batch, 0).expect("batch id key");
+    rmp::encode::write_uint(&mut batch, 0).expect("batch id");
+    rmp::encode::write_uint(&mut batch, 2).expect("transactional key");
+    rmp::encode::write_bool(&mut batch, false).expect("transactional value");
+    rmp::encode::write_uint(&mut batch, 7).expect("queries key");
+    batch.extend(queries);
+    rmp::encode::write_uint(&mut batch, 8).expect("return_all key");
+    rmp::encode::write_bool(&mut batch, true).expect("return_all value");
+    rmp::encode::write_uint(&mut batch, 10).expect("limits key");
+    batch.extend(limits);
+
+    let mut execute_payload = Vec::new();
+    rmp::encode::write_map_len(&mut execute_payload, 3).expect("Execute payload header");
+    rmp::encode::write_uint(&mut execute_payload, 0).expect("query version key");
+    rmp::encode::write_uint(
+        &mut execute_payload,
+        crate::wire::db_message::CURRENT_QUERY_LANG_VERSION as u64,
+    )
+    .expect("query version");
+    rmp::encode::write_uint(&mut execute_payload, 1).expect("database key");
+    rmp::encode::write_str(&mut execute_payload, "db0").expect("database value");
+    rmp::encode::write_uint(&mut execute_payload, 2).expect("batch key");
+    execute_payload.extend(batch);
+
+    let mut root = Vec::new();
+    rmp::encode::write_map_len(&mut root, 1).expect("DbRequest root header");
+    rmp::encode::write_uint(&mut root, 2).expect("Execute variant id");
+    root.extend(execute_payload);
+    root
 }
 
 /// Deep response frames: `depth` nested `fixarray` levels replace the null

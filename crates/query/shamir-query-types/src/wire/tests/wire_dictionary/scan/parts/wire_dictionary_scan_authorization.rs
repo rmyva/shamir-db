@@ -237,12 +237,17 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
     ),
     (
         "ops::batch::req::batch_request",
-        "capped_string_map",
+        "capped_map",
         "BatchRequest",
     ),
     (
         "ops::batch::req::batch_request",
-        "capped_string_vec_opt",
+        "capped_vec_opt",
+        "BatchRequest",
+    ),
+    (
+        "ops::batch::req::batch_request",
+        "reject_wire_name",
         "BatchRequest",
     ),
     ("ops::write::types", "serialize_write_dval", "UpdateOp"),
@@ -313,6 +318,16 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "admin::types::ddl::function_ops",
         "deserialize_artifact_refusal",
         "CheckFunctionSpec",
+    ),
+    (
+        "admin::types::ddl::validator_ops",
+        "serialize_artifact_refusal",
+        "CreateValidatorOp",
+    ),
+    (
+        "admin::types::ddl::validator_ops",
+        "deserialize_artifact_refusal",
+        "CreateValidatorOp",
     ),
 ];
 

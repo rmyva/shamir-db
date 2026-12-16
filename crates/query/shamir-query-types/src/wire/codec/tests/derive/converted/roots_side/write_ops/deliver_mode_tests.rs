@@ -200,9 +200,14 @@ fn deliver_mode_call_numeric_bytes_and_named_refusal() {
         0x81, 0xa4, b'c', b'a', b'l', b'l', 0x82, 0xa4, b'c', b'a', b'l', b'l', 0xa2, b'f', b'n',
         0xa4, b'r', b'e', b'p', b'o', 0xa4, b'm', b'a', b'i', b'n',
     ];
+    // The field-free Call (empty params, id-1 hole) is a legitimate named
+    // encoding via `to_vec_named` — no refusal is asserted for it. The named
+    // legacy refusal is pinned on the FIELD-BEARING params Call below.
     // Named DeliverMode frames are retired; preserve numeric positive coverage.
-    assert!(rmp_serde::to_vec_named(&DeliverMode::Call(call.clone())).is_err());
     assert!(rmp_serde::from_slice::<DeliverMode>(CALL_NAMED).is_err());
+    // Named field-bearing refusal stimulus, verified through the NUMERIC
+    // wire decoder: the string-keyed legacy frame must not decode.
+    assert!(wire_decode::<DeliverMode>(CALL_NAMED).is_err());
 
     // Call WITH one positional parameter (FilterValue::Int(7) -> {2: 7}):
     // params id 1 is filled; CALL_PARAMS_NUMERIC.len() = 18. Recount (1):
@@ -236,6 +241,8 @@ fn deliver_mode_call_numeric_bytes_and_named_refusal() {
         b'm', b'a', b'i', b'n',
     ];
     assert!(rmp_serde::from_slice::<DeliverMode>(CALL_PARAMS_NAMED).is_err());
+    // Same refusal stimulus through the numeric wire decoder.
+    assert!(wire_decode::<DeliverMode>(CALL_PARAMS_NAMED).is_err());
     assert!(!is_wire_mode());
 }
 

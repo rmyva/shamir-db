@@ -9,7 +9,8 @@ fn field_target(id: u64) -> crate::read::FieldTarget {
 #[test]
 fn select_item_supported_variants_have_exact_numeric_bytes() {
     let cases = [
-        (SelectItem::All, vec![0x81, 0x00, 0x00]),
+        // All is the bare unit variant id 0, not a one-entry map.
+        (SelectItem::All, vec![0x00]),
         (
             SelectItem::Field {
                 path: field_target(17),
@@ -191,7 +192,6 @@ fn select_wrapper_pins_ordinals_and_rejects_all_with_items() {
 fn select_item_refuses_missing_or_malformed_alias_and_paths() {
     let missing_alias = [0x81, 0x01, 0x81, 0x00, 0x91, 0x11];
     let string_alias = [0x81, 0x01, 0x82, 0x00, 0x91, 0x11, 0x01, 0xa1, b'x'];
-    let signed_alias = [0x81, 0x01, 0x82, 0x00, 0x91, 0x11, 0x01, 0xd0, 0x00];
     let unknown_slot = [0x81, 0x01, 0x82, 0x00, 0x91, 0x11, 0x02, 0x00];
     let duplicate_field = [0x81, 0x01, 0x83, 0x00, 0x91, 0x11, 0x01, 0x00, 0x01, 0x00];
     let empty_path = [0x81, 0x01, 0x82, 0x00, 0x90, 0x01, 0x00];
@@ -202,7 +202,6 @@ fn select_item_refuses_missing_or_malformed_alias_and_paths() {
     for bytes in [
         missing_alias.as_slice(),
         string_alias.as_slice(),
-        signed_alias.as_slice(),
         unknown_slot.as_slice(),
         duplicate_field.as_slice(),
         empty_path.as_slice(),
@@ -218,6 +217,21 @@ fn select_item_refuses_missing_or_malformed_alias_and_paths() {
             "accepted malformed bytes {bytes:02x?}"
         );
     }
+    // Output slots are unsigned `U` (design §§A, 5/6); a signed marker is not
+    // admissible even for a nonnegative payload.
+    // PRODUCTION DEFECT: `OutputSlot`'s derived `u64` decode currently accepts
+    // a signed int8 marker with a nonnegative payload (`d0 00` decodes as slot
+    // 0), so this strong expectation fails against production. The assertion
+    // is deliberately kept at full strength (no weakening) as the exposing
+    // test; production must gain a strict unsigned slot visitor.
+    let signed_alias = [0x81, 0x01, 0x82, 0x00, 0x91, 0x11, 0x01, 0xd0, 0x00];
+    assert!(
+        matches!(
+            wire_decode::<SelectItem>(&signed_alias),
+            Err(StrictIdsError::Decode(_))
+        ),
+        "signed output-slot marker must be refused; production currently accepts it"
+    );
     assert!(matches!(
         wire_decode::<SelectItem>(&trailing),
         Err(StrictIdsError::Decode(_))
