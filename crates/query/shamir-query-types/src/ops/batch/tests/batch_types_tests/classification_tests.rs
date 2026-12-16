@@ -7,12 +7,27 @@ use crate::admin::{ReplDirection, ReplMode, SubAction};
 use crate::batch::{
     BatchLimits, BatchOp, BatchRequest, ForEachOp, QueryEntry, ResultEncoding, SubBatchOp,
 };
-use crate::filter::FilterValue;
-use crate::read::{BindingSlot, FieldId, IdPath, OpSlot};
+use crate::filter::{Filter, FilterValue};
+use crate::read::{BindingSlot, FieldId, FieldTarget, IdPath, OpSlot};
+use crate::wire::codec::{wire_decode, wire_encode};
 use crate::write::InsertOp;
 use crate::TableRef;
 
 use super::batch_types_tests::roundtrip_op;
+
+fn typed_roundtrip(op: BatchOp) -> BatchOp {
+    let bytes = wire_encode(&op).unwrap();
+    let back: BatchOp = wire_decode(&bytes).unwrap();
+    assert_eq!(op, back);
+    back
+}
+
+fn filter_on(field: u64, value: i64) -> Filter {
+    Filter::Eq {
+        field: FieldTarget::Source(IdPath::new(vec![FieldId::new(field).unwrap()]).unwrap()),
+        value: FilterValue::Int(value),
+    }
+}
 
 fn typed_insert() -> BatchOp {
     BatchOp::Insert(InsertOp {
@@ -78,17 +93,14 @@ fn is_write_insert_is_true() {
 
 #[test]
 fn is_write_set_is_true() {
-    let op = roundtrip_op(mpack!({"set": "users", "key": {"id": 1_i64}, "value": {"name": "x"}}));
+    let op = typed_set();
     assert!(matches!(op, BatchOp::Set(_)));
     assert!(op.is_write());
 }
 
 #[test]
 fn is_write_delete_is_true() {
-    let op = roundtrip_op(mpack!({
-        "delete_from": "users",
-        "where": {"op": "eq", "field": "id", "value": 1_i64}
-    }));
+    let op = typed_roundtrip(typed_delete());
     assert!(matches!(op, BatchOp::Delete(_)));
     assert!(op.is_write());
 }
@@ -125,13 +137,8 @@ fn required_access_insert_is_create_action() {
     assert_eq!(path, ResourcePath::table("mydb", "main", "users"));
 }
 
-/// #2196: an insert with `on_conflict` returns the EXISTING row's contents
-/// on a unique-key match, so it additionally requires `Action::Read` on the
-/// target table — over and above the unchanged `Action::Create` primary
-/// requirement (never a downgrade).
-#[test]
-fn on_conflict_insert_additionally_requires_read() {
-    let op = BatchOp::Insert(InsertOp {
+fn on_conflict_insert() -> BatchOp {
+    BatchOp::Insert(InsertOp {
         insert_into: TableRef::new("users"),
         records_idmsgpack: vec![],
         select: None,
@@ -139,7 +146,48 @@ fn on_conflict_insert_additionally_requires_read() {
             target: vec![IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap()],
             action: crate::write::ConflictAction::Select,
         }),
-    });
+    })
+}
+
+fn typed_set() -> BatchOp {
+    let mut map = shamir_collections::TMap::default();
+    map.insert(FieldId::new(1).unwrap(), crate::write::DVal::Int(1));
+    BatchOp::Set(crate::write::SetOp {
+        set: TableRef::new("users"),
+        key: crate::write::DVal::Int(1),
+        value: crate::write::DVal::Map(map),
+    })
+}
+
+fn typed_update() -> BatchOp {
+    let mut set = shamir_collections::TMap::default();
+    set.insert(
+        FieldId::new(2).unwrap(),
+        crate::write::DVal::String("y".into()),
+    );
+    BatchOp::Update(crate::write::UpdateOp {
+        update: TableRef::new("users"),
+        where_clause: Some(filter_on(1, 1)),
+        set: crate::write::DVal::Map(set),
+        select: None,
+        expected_version: None,
+    })
+}
+
+fn typed_delete() -> BatchOp {
+    BatchOp::Delete(crate::write::DeleteOp {
+        delete_from: TableRef::new("users"),
+        where_clause: filter_on(1, 1),
+        select: None,
+        expected_version: None,
+    })
+}
+/// on a unique-key match, so it additionally requires `Action::Read` on the
+/// target table — over and above the unchanged `Action::Create` primary
+/// requirement (never a downgrade).
+#[test]
+fn on_conflict_insert_additionally_requires_read() {
+    let op = on_conflict_insert();
     assert!(matches!(op, BatchOp::Insert(_)));
     let extra = op.additional_required_access("mydb");
     assert_eq!(extra.len(), 1);
@@ -161,7 +209,7 @@ fn plain_insert_has_no_additional_required_access() {
 
 #[test]
 fn required_access_set_is_write_action() {
-    let op = roundtrip_op(mpack!({"set": "users", "key": {"id": 1_i64}, "value": {"name": "x"}}));
+    let op = typed_set();
     assert!(matches!(op, BatchOp::Set(_)));
     let (action, path) = op.required_access("mydb").expect("Set has a table_ref");
     assert_eq!(action, Action::Write);
@@ -170,11 +218,7 @@ fn required_access_set_is_write_action() {
 
 #[test]
 fn required_access_update_is_write_action() {
-    let op = roundtrip_op(mpack!({
-        "update": "users",
-        "where": {"op": "eq", "field": "id", "value": 1_i64},
-        "set": {"name": "y"}
-    }));
+    let op = typed_roundtrip(typed_update());
     assert!(matches!(op, BatchOp::Update(_)));
     let (action, path) = op.required_access("mydb").expect("Update has a table_ref");
     assert_eq!(action, Action::Write);
@@ -183,10 +227,7 @@ fn required_access_update_is_write_action() {
 
 #[test]
 fn required_access_delete_is_delete_action() {
-    let op = roundtrip_op(mpack!({
-        "delete_from": "users",
-        "where": {"op": "eq", "field": "id", "value": 1_i64}
-    }));
+    let op = typed_roundtrip(typed_delete());
     assert!(matches!(op, BatchOp::Delete(_)));
     let (action, path) = op.required_access("mydb").expect("Delete has a table_ref");
     assert_eq!(action, Action::Delete);
@@ -773,12 +814,8 @@ fn activity_name_vocabulary_is_pinned() {
     assert_eq!(read.activity_name(), "read");
     let typed = typed_insert();
     assert_eq!(typed.activity_name(), "write");
-    for wire in [
-        mpack!({"update": "users", "set": {}}),
-        mpack!({"set": "users", "key": {"id": 1_i64}, "value": {"name": "x"}}),
-        mpack!({"delete_from": "users", "where": {"op": "eq", "field": ["id"], "value": 1_i64}}),
-    ] {
-        assert_eq!(roundtrip_op(wire).activity_name(), "write");
+    for wire in [typed_update(), typed_set(), typed_delete()] {
+        assert_eq!(typed_roundtrip(wire).activity_name(), "write");
     }
     let migrate = roundtrip_op(mpack!({"migration_status": ""}));
     assert_eq!(migrate.activity_name(), "admin:migration_status");

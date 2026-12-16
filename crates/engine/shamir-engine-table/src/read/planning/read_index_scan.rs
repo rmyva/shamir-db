@@ -16,7 +16,7 @@ use shamir_engine_query::query::read::{
     exec, QueryRecord, QueryResult, QueryStats, ReadQuery, SelectItem,
 };
 use shamir_index::base_index::sorted_index_manager::decode_covering_projection;
-use shamir_query_types::read::OrderDirection;
+use shamir_query_types::read::{FieldTarget, OrderDirection};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::{new_map, new_set};
@@ -69,23 +69,26 @@ impl TableManager {
                 && !query.select.items.is_empty()
             {
                 // Guard 5: every item must be SelectItem::Field { path: [single_seg], .. }
-                let all_top_level_fields =
-                    query.select.items.iter().all(
-                        |item| matches!(item, SelectItem::Field { path, .. } if path.len() == 1),
-                    );
+                let all_top_level_fields = query.select.items.iter().all(|item| {
+                    matches!(
+                        item,
+                        SelectItem::Field { path, .. }
+                            if matches!(path, FieldTarget::Source(p) if p.segments().len() == 1)
+                    )
+                });
 
                 if all_top_level_fields {
-                    // Collect the selected field names (single segment each).
-                    let selected_fields: Vec<&str> = query
+                    // Collect the selected field ids (single segment each).
+                    let selected_fields: Vec<u64> = query
                         .select
                         .items
                         .iter()
-                        .filter_map(|item| {
-                            if let SelectItem::Field { path, .. } = item {
-                                path.first().map(|s| s.as_str())
-                            } else {
-                                None
-                            }
+                        .filter_map(|item| match item {
+                            SelectItem::Field {
+                                path: FieldTarget::Source(p),
+                                ..
+                            } => p.segments().first().map(|id| id.get()),
+                            _ => None,
                         })
                         .collect();
 
@@ -95,11 +98,12 @@ impl TableManager {
                         .find_by_name_interned(index_name)
                         .filter(|d| d.is_covering())
                     {
-                        // Guard 7: every selected field is present in included_fields.
+                        // Guard 7: every selected field is present in the
+                        // pre-interned covering projection (id paths only).
                         let all_covered = selected_fields.iter().all(|sel_field| {
-                            def.included_fields
+                            def.included_fields_interned
                                 .iter()
-                                .any(|inc| inc.len() == 1 && inc[0].as_str() == *sel_field)
+                                .any(|inc| inc.len() == 1 && inc[0] == *sel_field)
                         });
 
                         if all_covered {
@@ -304,7 +308,12 @@ impl TableManager {
             };
 
             if let Some(ref order_by) = query.order_by {
-                exec::apply_order_by_qv(&mut result_qv, order_by);
+                exec::apply_order_by_qv(
+                    &mut result_qv,
+                    order_by,
+                    interner,
+                    &crate::read::dispatch::explain::select_slot_keys(&query.select, interner)?,
+                );
             }
 
             let (paged_qv, pagination) =
@@ -390,7 +399,12 @@ impl TableManager {
             )?;
 
             if let Some(ref order_by) = query.order_by {
-                exec::apply_order_by_qv(&mut result_qv, order_by);
+                exec::apply_order_by_qv(
+                    &mut result_qv,
+                    order_by,
+                    interner,
+                    &crate::read::dispatch::explain::select_slot_keys(&query.select, interner)?,
+                );
             }
 
             let (paged_qv, pagination) =
@@ -769,7 +783,12 @@ impl TableManager {
                 result_qv = exec::apply_distinct_qv(result_qv);
             }
             if let Some(ref order_by) = query.order_by {
-                exec::apply_order_by_qv(&mut result_qv, order_by);
+                exec::apply_order_by_qv(
+                    &mut result_qv,
+                    order_by,
+                    interner,
+                    &crate::read::dispatch::explain::select_slot_keys(&query.select, interner)?,
+                );
             }
 
             let (records_qv, pagination) =
@@ -866,7 +885,12 @@ impl TableManager {
                 result_qv = exec::apply_distinct_qv(result_qv);
             }
             if let Some(ref order_by) = query.order_by {
-                exec::apply_order_by_qv(&mut result_qv, order_by);
+                exec::apply_order_by_qv(
+                    &mut result_qv,
+                    order_by,
+                    interner,
+                    &crate::read::dispatch::explain::select_slot_keys(&query.select, interner)?,
+                );
             }
 
             let (records_qv, pagination) =

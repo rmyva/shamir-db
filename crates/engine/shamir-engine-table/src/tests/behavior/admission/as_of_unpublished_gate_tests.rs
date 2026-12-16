@@ -24,8 +24,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::Future;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::Query;
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{FieldId, ReadQuery};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
@@ -78,10 +79,17 @@ async fn fixture() -> (TableManager, Arc<MvccStore>, Arc<RepoTxGate>, KvOp, KvOp
 }
 
 async fn read_version(table: &TableManager, version: u64) -> DbResult<QueryResult> {
+    let interner = table.interner().get().await.unwrap();
+    let score_id = interner.get_ind("score").unwrap().id();
+    let scope = std::rc::Rc::new(
+        LocalFieldDictionary::from_pairs([("score", FieldId::new(score_id).unwrap())]).unwrap(),
+    );
     let query = Query::from("t")
+        .with_scope(scope)
         .select(["score"])
         .as_of_version(version)
-        .build();
+        .build()
+        .unwrap();
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
@@ -89,10 +97,17 @@ async fn read_version(table: &TableManager, version: u64) -> DbResult<QueryResul
 }
 
 async fn read_timestamp(table: &TableManager, ts: u64) -> DbResult<QueryResult> {
+    let interner = table.interner().get().await.unwrap();
+    let score_id = interner.get_ind("score").unwrap().id();
+    let scope = std::rc::Rc::new(
+        LocalFieldDictionary::from_pairs([("score", FieldId::new(score_id).unwrap())]).unwrap(),
+    );
     let query = Query::from("t")
+        .with_scope(scope)
         .select(["score"])
         .as_of_timestamp(ts)
-        .build();
+        .build()
+        .unwrap();
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
@@ -153,7 +168,17 @@ async fn as_of_real_read_bounds_materialized_unpublished_version() {
 
     // ── Unpublished version (At::Version): parks, then times out. Never
     //    returns the v2 row. ──
-    let query = Query::from("t").select(["score"]).as_of_version(2).build();
+    let interner = table.interner().get().await.unwrap();
+    let score_id = interner.get_ind("score").unwrap().id();
+    let scope = std::rc::Rc::new(
+        LocalFieldDictionary::from_pairs([("score", FieldId::new(score_id).unwrap())]).unwrap(),
+    );
+    let query = Query::from("t")
+        .with_scope(scope)
+        .select(["score"])
+        .as_of_version(2)
+        .build()
+        .unwrap();
     let mut read = budget_read(&table, query);
     {
         // First poll must PARK (version above the floor), not serve data.
@@ -185,10 +210,17 @@ async fn as_of_real_read_bounds_materialized_unpublished_version() {
 
     // ── Timestamp route: ts index resolves to the UNPUBLISHED v2, and the
     //    same gate bound applies — timeout, never the v2 row. ──
+    let interner = table.interner().get().await.unwrap();
+    let score_id = interner.get_ind("score").unwrap().id();
+    let scope = std::rc::Rc::new(
+        LocalFieldDictionary::from_pairs([("score", FieldId::new(score_id).unwrap())]).unwrap(),
+    );
     let query = Query::from("t")
+        .with_scope(scope)
         .select(["score"])
         .as_of_timestamp(u64::MAX)
-        .build();
+        .build()
+        .unwrap();
     let mut read = budget_read(&table, query);
     // Register the timer (first poll parks in the gate observation) BEFORE
     // advancing paused time, mirroring the budget-timeout test above.

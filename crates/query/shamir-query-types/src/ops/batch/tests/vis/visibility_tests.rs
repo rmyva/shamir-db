@@ -1,13 +1,16 @@
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
 use shamir_types::mpack;
 
 use crate::batch::{
     TransactionInfo, TransactionStatus, VisibilityPendingReason, VisibilityState, VisibilityWait,
 };
+use crate::wire::codec::{wire_decode, wire_encode};
 
 fn roundtrip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
-    let bytes = rmp_serde::to_vec_named(&value).expect("encode");
-    let back: T = rmp_serde::from_slice(&bytes).expect("decode");
+    let bytes = wire_encode(&value).expect("encode");
+    let back: T = wire_decode(&bytes).expect("decode");
     assert_eq!(back, value);
 }
 
@@ -64,22 +67,19 @@ fn visibility_contract_roundtrips_every_variant_and_u64_boundary() {
 fn abort_code_is_optional_and_roundtrips_when_present() {
     // An older payload without `abort_code` must still decode; the field
     // defaults to `None` and does not affect validation.
-    let legacy = mpack!({
-        "tx_id": 7_i64,
-        "status": 1_i64,
-        "reason": {0: 10_i64}
-    });
-    let bytes = rmp_serde::to_vec_named(&legacy).expect("encode legacy payload");
-    let info: TransactionInfo = rmp_serde::from_slice(&bytes).expect("decode legacy payload");
+    // Hand-derived numeric TransactionInfo: tx_id=7, status=Aborted, reason
+    // WireFault(Internal); omitted member 3 defaults abort_code to None.
+    let legacy = [0x83, 0x00, 0x07, 0x01, 0x01, 0x02, 0x81, 0x00, 0x0a];
+    let info: TransactionInfo = wire_decode(&legacy).expect("decode legacy payload");
     assert_eq!(info.abort_code, None);
     assert_eq!(info.status, TransactionStatus::Aborted);
     assert_eq!(info.validate(), Ok(()));
 
-    // Present: it survives a full serde round trip alongside the reason.
+    // Present: it survives a full numeric round trip alongside the reason.
     let coded = TransactionInfo::aborted(7, "call_in_tx_not_supported").with_abort_code(6);
     assert_eq!(coded.abort_code, Some(6));
     assert_eq!(coded.validate(), Ok(()));
-    roundtrip(coded.clone());
+    roundtrip(coded);
 
     // Committed and indeterminate outcomes never carry an abort code.
     assert_eq!(TransactionInfo::committed(7, 40, 43, true).abort_code, None);
@@ -144,30 +144,34 @@ fn malformed_committed_visibility_is_not_assumed_visible() {
 }
 
 #[test]
-fn visibility_tags_match_independent_wire_vectors() {
-    // Wire-format subject: vectors come from the VIS-1 brief, not the encoder.
-    let bytes = rmp_serde::to_vec_named(&mpack!({
-        "mode": "bounded",
-        "timeout_ms": 0_i64
-    }))
-    .unwrap();
+fn visibility_tags_match_independent_numeric_vectors() {
+    // Wire-format subject: hand-derived numeric vectors, not the encoder.
+    // VisibilityWait: Strict = bare tag 0; Bounded = {1: {0: timeout_ms}}.
+    let bounded_zero = [0x81, 0x01, 0x81, 0x00, 0x00];
     assert_eq!(
-        rmp_serde::from_slice::<VisibilityWait>(&bytes).unwrap(),
+        wire_decode::<VisibilityWait>(&bounded_zero).unwrap(),
         VisibilityWait::Bounded { timeout_ms: 0 }
     );
-    let bytes = rmp_serde::to_vec_named(&mpack!({
-        "state": "pending",
-        "visible_through": 41_i64,
-        "blocking_version": 42_i64,
-        "reason": "reopen_required"
-    }))
-    .unwrap();
+    let strict = [0x00];
     assert_eq!(
-        rmp_serde::from_slice::<VisibilityState>(&bytes).unwrap(),
+        wire_decode::<VisibilityWait>(&strict).unwrap(),
+        VisibilityWait::Strict
+    );
+    // VisibilityState: Visible = bare tag 0; Pending = {1: {0: visible_through,
+    // 1: blocking_version, 2: reason}}, reason Timeout = bare 0,
+    // ReopenRequired = bare 1.
+    let pending = [0x81, 0x01, 0x83, 0x00, 0x29, 0x01, 0x2a, 0x02, 0x01];
+    assert_eq!(
+        wire_decode::<VisibilityState>(&pending).unwrap(),
         VisibilityState::Pending {
             visible_through: 41,
             blocking_version: 42,
             reason: VisibilityPendingReason::ReopenRequired,
         }
+    );
+    let visible = [0x00];
+    assert_eq!(
+        wire_decode::<VisibilityState>(&visible).unwrap(),
+        VisibilityState::Visible
     );
 }

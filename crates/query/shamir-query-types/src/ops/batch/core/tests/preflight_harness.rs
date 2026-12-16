@@ -6,6 +6,7 @@
 //! item), and typed-refusal checks. No hand-typed seed bytes: every seed
 //! is serialized from crate types.
 
+use serde::ser::SerializeMap;
 use serde::Serialize;
 
 use shamir_collections::TMap;
@@ -15,14 +16,19 @@ use crate::batch::{
     BatchLimits, BatchOp, BatchRequest, IndexVisibility, IsolationLevel, QueryEntry,
     RequestDurability, ResultEncoding, SubBatchOp, VisibilityWait,
 };
-use crate::read::{OpSlot, ReadQuery};
-use crate::wire::{DbRequest, CURRENT_QUERY_LANG_VERSION};
+use crate::read::OpSlot;
+use crate::wire::{
+    codec::{wire_decode, wire_encode, StrictIdsError},
+    DbRequest, CURRENT_QUERY_LANG_VERSION,
+};
+
+pub(crate) use super::wire_bytes::*;
 
 /// Cap source: `MAX_ALIAS_ENTRIES = BatchLimits::CEILING.max_queries` at
-/// wire_preflight.rs:11, fixed to 1000 at batch_limits.rs:131-133. The
-/// preflight counts entries BEFORE materializing each value
-/// (wire_preflight.rs:66-71 maps, wire_preflight.rs:110-119 sequences), so
-/// the documented cap is enforced BEFORE any proportional allocation.
+/// numeric_caps.rs:55, fixed to 1000 at batch_limits.rs. The numeric alias
+/// walk counts entries BEFORE materializing any value (numeric_caps.rs
+/// `count_alias_map` / `count_return_only`), so the documented cap is
+/// enforced before any proportional allocation.
 pub const CAP: usize = BatchLimits::CEILING.max_queries;
 
 /// 2-second watchdog for every synchronous case. Note: a CPU loop that
@@ -31,8 +37,10 @@ pub const CAP: usize = BatchLimits::CEILING.max_queries;
 /// worker thread).
 const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Deep-nesting workers recurse up to rmp-serde's default 1024-frame depth;
-/// 32 MiB keeps every frame well inside the guard page budget.
+/// Workers exercise both bounds: the numeric raw walk is bounded by
+/// `MAX_RAW_WIRE_DEPTH = 256` (raw_cursor.rs:28) and the typed rmp-serde
+/// decode by its default 1024-frame depth limit; 32 MiB keeps every frame
+/// well inside the guard page budget.
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 
 /// Uniform failure diagnostics: `case=... offset=... byte=... input=<hex>`
@@ -187,7 +195,10 @@ pub fn is_cap_refusal(error: &rmp_serde::decode::Error) -> bool {
 }
 
 pub fn decode_typed(bytes: &[u8]) -> Result<DbRequest, rmp_serde::decode::Error> {
-    rmp_serde::from_slice(bytes)
+    wire_decode(bytes).map_err(|error| match error {
+        StrictIdsError::Decode(error) => error,
+        other => rmp_serde::decode::Error::Syntax(other.to_string()),
+    })
 }
 
 /// Decoded-value equality for `DbRequest` (which derives no `Eq`/`PartialEq`):
@@ -218,28 +229,28 @@ fn same_execute(a: &DbRequest, b: &DbRequest) -> bool {
 /// byte-for-byte. MessagePack has no checksum, so a mutated value can be a
 /// different valid value; stability, not seed equality, is the oracle.
 pub fn stable_under_reencode(bytes: &[u8]) -> bool {
-    let Ok(first) = rmp_serde::from_slice::<DbRequest>(bytes) else {
+    let Ok(first) = wire_decode::<DbRequest>(bytes) else {
         return false;
     };
-    let Ok(re1) = rmp_serde::to_vec_named(&first) else {
+    let Ok(re1) = wire_encode(&first) else {
         return false;
     };
-    let Ok(second) = rmp_serde::from_slice::<DbRequest>(&re1) else {
+    let Ok(second) = wire_decode::<DbRequest>(&re1) else {
         return false;
     };
     if !same_execute(&first, &second) {
         return false;
     }
-    rmp_serde::to_vec_named(&second).is_ok_and(|re2| re1 == re2)
+    wire_encode(&second).is_ok_and(|re2| re1 == re2)
 }
 
 /// Canonical-encoding oracle for a producer seed: the decoded value
 /// re-encodes to exactly the producer bytes.
 pub fn reencode_matches(bytes: &[u8]) -> bool {
-    let Ok(decoded) = rmp_serde::from_slice::<DbRequest>(bytes) else {
+    let Ok(decoded) = wire_decode::<DbRequest>(bytes) else {
         return false;
     };
-    rmp_serde::to_vec_named(&decoded).is_ok_and(|re| re == bytes)
+    wire_encode(&decoded).is_ok_and(|re| re == bytes)
 }
 
 /// Seed-control oracle: the decoded value compared against the actual
@@ -247,7 +258,7 @@ pub fn reencode_matches(bytes: &[u8]) -> bool {
 /// is pattern-matched and its fields compared (`BatchRequest` derives
 /// `PartialEq`).
 pub fn decoded_execute_matches(bytes: &[u8], producer: &DbRequest) -> bool {
-    let Ok(decoded) = rmp_serde::from_slice::<DbRequest>(bytes) else {
+    let Ok(decoded) = wire_decode::<DbRequest>(bytes) else {
         return false;
     };
     same_execute(&decoded, producer)
@@ -255,7 +266,18 @@ pub fn decoded_execute_matches(bytes: &[u8], producer: &DbRequest) -> bool {
 
 pub fn queries_map(n: usize) -> TMap<OpSlot, QueryEntry> {
     (0..n)
-        .map(|i| (OpSlot(i as u64), QueryEntry::from(ReadQuery::new("t"))))
+        .map(|i| {
+            (
+                OpSlot(i as u64),
+                QueryEntry {
+                    op: BatchOp::CancelTx(0),
+                    return_result: true,
+                    after: Vec::new(),
+                    when: None,
+                    abort_on_skip: false,
+                },
+            )
+        })
         .collect()
 }
 
@@ -286,7 +308,7 @@ pub fn seed_batch() -> BatchRequest {
 }
 
 fn encode(request: &DbRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(request).expect("the crate's own encoder serializes its own DTO")
+    wire_encode(request).expect("the crate's numeric encoder serializes its own DTO")
 }
 
 /// The producer the client actually sends: `DbRequest::Execute`.
@@ -400,46 +422,79 @@ pub fn over_cap_return_only_wire(n: usize) -> Vec<u8> {
 /// (`InvalidMarkerRead`) on both the preflight and the typed decode.
 ///
 /// Minimal `batch` whose LAST pair is `queries`.
-#[derive(Serialize)]
 struct LastQueriesBatchWire {
     id: u64,
     queries: TMap<OpSlot, QueryEntry>,
 }
 
-/// Minimal `batch` whose LAST pair is `return_only` (a small REQUIRED
-/// `queries` map precedes it).
-#[derive(Serialize)]
+impl Serialize for LastQueriesBatchWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&7u64, &self.queries)?;
+        map.end()
+    }
+}
+
 struct LastReturnOnlyBatchWire {
     id: u64,
     queries: TMap<OpSlot, QueryEntry>,
     return_only: Vec<OpSlot>,
 }
 
-/// Minimal `batch` whose LAST pair is `interner_epochs`.
-#[derive(Serialize)]
+impl Serialize for LastReturnOnlyBatchWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&7u64, &self.queries)?;
+        map.serialize_entry(&9u64, &self.return_only)?;
+        map.end()
+    }
+}
+
 struct LastEpochsBatchWire {
     id: u64,
     queries: TMap<OpSlot, QueryEntry>,
     interner_epochs: TMap<String, u64>,
 }
 
-/// Envelope mirroring the real `DbRequest::Execute` wire layout.
-#[derive(Serialize)]
+impl Serialize for LastEpochsBatchWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&7u64, &self.queries)?;
+        map.serialize_entry(&11u64, &self.interner_epochs)?;
+        map.end()
+    }
+}
+
+/// Numeric DbRequest enum wrapper: `{2: {0: query_version, 1: db, 2: batch}}`.
 struct LastFieldEnvelope<B> {
-    op: &'static str,
-    query_version: u32,
-    db: &'static str,
     batch: B,
 }
 
+impl<B: Serialize> Serialize for LastFieldEnvelope<B> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct ExecuteFields<'a, B> {
+            query_version: u32,
+            db: &'static str,
+            batch: &'a B,
+        }
+        let fields = ExecuteFields {
+            query_version: CURRENT_QUERY_LANG_VERSION,
+            db: "x",
+            batch: &self.batch,
+        };
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(&2u64, &fields)?;
+        map.end()
+    }
+}
+
 fn last_field_execute<B: Serialize>(batch: B) -> Vec<u8> {
-    rmp_serde::to_vec_named(&LastFieldEnvelope {
-        op: "execute",
-        query_version: CURRENT_QUERY_LANG_VERSION,
-        db: "x",
-        batch,
-    })
-    .expect("the crate's own encoder serializes the minimal last-field producer")
+    wire_encode(&LastFieldEnvelope { batch })
+        .expect("the crate's numeric encoder serializes the minimal last-field producer")
 }
 
 /// Valid minimal Execute wire whose `batch` is exactly `{id, queries}` with
@@ -479,103 +534,177 @@ pub struct DupQueries(pub usize);
 
 impl Serialize for DupQueries {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer
-            .collect_map((0..self.0).map(|_| (OpSlot(1), QueryEntry::from(ReadQuery::new("t")))))
+        serializer.collect_map((0..self.0).map(|_| {
+            (
+                OpSlot(1),
+                QueryEntry {
+                    op: BatchOp::CancelTx(0),
+                    return_result: true,
+                    after: Vec::new(),
+                    when: None,
+                    abort_on_skip: false,
+                },
+            )
+        }))
     }
 }
 
 /// Inner sub-batch wire carrying `n` duplicate queries keys inside a
 /// nested `SubBatchOp.batch`.
-#[derive(Serialize)]
 struct DupNestedBatchWire {
     id: u64,
     queries: DupQueries,
 }
 
-/// The nested `QueryEntry`: the op map `{"batch": <sub-batch>}`
-/// (`BatchOp::Batch` discriminant; `return_result` is defaulted).
-#[derive(Serialize)]
-struct DupNestedEntry {
-    batch: DupNestedBatchWire,
+impl Serialize for DupNestedBatchWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&7u64, &self.queries)?;
+        map.end()
+    }
 }
 
-/// The top-level `batch.queries` map: alias "sub" → the nested entry.
-#[derive(Serialize)]
+struct DupNestedEntry(DupNestedBatchWire);
+
+impl Serialize for DupNestedEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct SubBatch<'a>(&'a DupNestedBatchWire);
+        impl Serialize for SubBatch<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(&0u64, self.0)?;
+                map.serialize_entry(&1u64, &shamir_collections::new_map::<String, QueryValue>())?;
+                map.end()
+            }
+        }
+        struct BatchVariant<'a>(&'a DupNestedBatchWire);
+        impl Serialize for BatchVariant<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&66u64, &SubBatch(self.0))?;
+                map.end()
+            }
+        }
+        let mut map = serializer.serialize_map(Some(5))?;
+        map.serialize_entry(&0u64, &BatchVariant(&self.0))?;
+        map.serialize_entry(&1u64, &true)?;
+        map.serialize_entry(&2u64, &Vec::<OpSlot>::new())?;
+        map.serialize_entry(&3u64, &Option::<QueryValue>::None)?;
+        map.serialize_entry(&4u64, &false)?;
+        map.end()
+    }
+}
+
 struct DupNestedQueries(TMap<OpSlot, DupNestedEntry>);
 
-#[derive(Serialize)]
+impl Serialize for DupNestedQueries {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
 struct DupNestedTop {
     id: u64,
     queries: DupNestedQueries,
 }
 
-#[derive(Serialize)]
-struct DupNestedEnvelope {
-    op: &'static str,
-    query_version: u32,
-    db: &'static str,
-    batch: DupNestedTop,
+impl Serialize for DupNestedTop {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&7u64, &self.queries)?;
+        map.end()
+    }
 }
 
-/// Wire request whose NESTED sub-batch (`batch.queries["sub"].batch`)
+struct DupNestedEnvelope(DupNestedTop);
+
+impl Serialize for DupNestedEnvelope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Execute<'a> {
+            query_version: u32,
+            db: &'static str,
+            batch: &'a DupNestedTop,
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(
+            &2u64,
+            &Execute {
+                query_version: CURRENT_QUERY_LANG_VERSION,
+                db: "x",
+                batch: &self.0,
+            },
+        )?;
+        map.end()
+    }
+}
+
+/// Wire request whose NESTED sub-batch (`batch.queries[slot].batch`)
 /// queries map holds `n` wire entries all sharing the alias "dup". The
-/// raw preflight counts them (Shape::Op → "batch" → Shape::Batch →
-/// queries), while typed decoding buffers the nested `BatchOp` into a
-/// `QueryValue` first, whose strict map decode refuses the duplicate keys.
+/// raw preflight counts them structurally before buffered typed decode.
 pub fn nested_dup_queries_wire(n: usize) -> Vec<u8> {
-    rmp_serde::to_vec_named(&DupNestedEnvelope {
-        op: "execute",
-        query_version: CURRENT_QUERY_LANG_VERSION,
-        db: "x",
-        batch: DupNestedTop {
-            id: 0,
-            queries: DupNestedQueries(
-                [(
-                    OpSlot(1),
-                    DupNestedEntry {
-                        batch: DupNestedBatchWire {
-                            id: 0,
-                            queries: DupQueries(n),
-                        },
-                    },
-                )]
-                .into_iter()
-                .collect(),
-            ),
-        },
-    })
-    .expect("the crate's own encoder serializes the nested duplicate-key producer")
+    wire_encode(&DupNestedEnvelope(DupNestedTop {
+        id: 0,
+        queries: DupNestedQueries(
+            [(
+                OpSlot(1),
+                DupNestedEntry(DupNestedBatchWire {
+                    id: 0,
+                    queries: DupQueries(n),
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        ),
+    }))
+    .expect("the numeric encoder serializes the nested duplicate-key producer")
 }
 
-/// Wire request whose `batch.queries` map holds `n` wire entries all
-/// sharing the alias "dup". The raw preflight counts them, while the typed
-/// decode refuses the duplicates at decode_caps.rs:52-56 before any
-/// collapse. Values are the crate's own `QueryEntry` DTO.
-#[derive(Serialize)]
 struct DupBatchWire {
     id: u64,
     queries: DupQueries,
 }
 
-#[derive(Serialize)]
-struct DupEnvelope {
-    op: &'static str,
-    query_version: u32,
-    db: &'static str,
-    batch: DupBatchWire,
+impl Serialize for DupBatchWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&7u64, &self.queries)?;
+        map.end()
+    }
+}
+
+struct DupEnvelope(DupBatchWire);
+
+impl Serialize for DupEnvelope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Execute<'a> {
+            query_version: u32,
+            db: &'static str,
+            batch: &'a DupBatchWire,
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(
+            &2u64,
+            &Execute {
+                query_version: CURRENT_QUERY_LANG_VERSION,
+                db: "x",
+                batch: &self.0,
+            },
+        )?;
+        map.end()
+    }
 }
 
 pub fn dup_queries_wire(n: usize) -> Vec<u8> {
-    rmp_serde::to_vec_named(&DupEnvelope {
-        op: "execute",
-        query_version: CURRENT_QUERY_LANG_VERSION,
-        db: "x",
-        batch: DupBatchWire {
-            id: 0,
-            queries: DupQueries(n),
-        },
-    })
-    .expect("the crate's own encoder serializes the duplicate-key producer")
+    wire_encode(&DupEnvelope(DupBatchWire {
+        id: 0,
+        queries: DupQueries(n),
+    }))
+    .expect("the numeric encoder serializes the duplicate-key producer")
 }
 
 /// Envelope for [`depth_wire`]: a shallow, structurally located field the
@@ -587,8 +716,8 @@ struct ShallowBlobWire {
 }
 
 /// Wire request with `n` levels of TRULY NESTED single-element arrays inside
-/// an unknown key the preflight skips with `IgnoredAny`
-/// (wire_preflight.rs:44-46). Construction is ITERATIVE on the ordinary
+/// an unknown key the numeric walk structurally skips via
+/// `skip_value_at_depth` (raw_cursor.rs). Construction is ITERATIVE on the ordinary
 /// test stack: `[QueryValue::Null]` is serialized ONCE by this crate's own
 /// serializer, its array header is PARSED out of those serializer-produced
 /// bytes with the existing structural header parser ([`read_header`]), and
@@ -600,7 +729,7 @@ struct ShallowBlobWire {
 /// fixture construction and no hand-typed MessagePack bytes: every byte
 /// originates from the crate's serializer.
 pub fn depth_wire(n: u32) -> Vec<u8> {
-    let frame = rmp_serde::to_vec_named(&[QueryValue::Null][..])
+    let frame = wire_encode(&[QueryValue::Null][..])
         .expect("the crate's own encoder serializes the single-array frame");
     let header = read_header(&frame, 0)
         .expect("the serializer-produced frame must begin with an array header");
@@ -612,7 +741,7 @@ pub fn depth_wire(n: u32) -> Vec<u8> {
     let leaf = frame
         .get(header.len..)
         .expect("the frame carries a leaf after its array header");
-    let shallow = rmp_serde::to_vec_named(&ShallowBlobWire {
+    let shallow = wire_encode(&ShallowBlobWire {
         blob: QueryValue::Null,
     })
     .expect("the crate's own encoder serializes the shallow envelope");
@@ -647,350 +776,45 @@ pub fn compact_seed() -> Vec<u8> {
     encode(&execute(batch))
 }
 
-/// Compact raw request map whose `batch.id` is deliberately a binary value.
-/// This is not a `BatchRequest` (whose ID is `u64`); it exists only to
-/// exercise raw preflight handling of bin16/bin32 and typed-decoder refusal.
+/// Compact raw numeric request map whose `batch.id` is deliberately binary.
+/// This exercises raw bin handling and typed-decoder refusal.
 pub fn compact_seed_with_bin(len: usize) -> Vec<u8> {
-    let batch: TMap<String, QueryValue> = [
-        ("id".to_owned(), QueryValue::Bin(vec![0xa5; len])),
-        (
-            "queries".to_owned(),
-            QueryValue::Map(shamir_collections::new_map()),
-        ),
-        ("return_all".to_owned(), QueryValue::Bool(false)),
-    ]
-    .into_iter()
-    .collect();
-    let root: TMap<String, QueryValue> = [
-        ("op".to_owned(), QueryValue::Str("execute".to_owned())),
-        (
-            "query_version".to_owned(),
-            QueryValue::Int(i64::from(CURRENT_QUERY_LANG_VERSION)),
-        ),
-        ("db".to_owned(), QueryValue::Str("x".to_owned())),
-        ("batch".to_owned(), QueryValue::Map(batch)),
-    ]
-    .into_iter()
-    .collect();
-    let wire = rmp_serde::to_vec_named(&root)
-        .expect("the crate's own encoder serializes the raw request map");
+    struct BinaryBatch(usize);
+    impl Serialize for BinaryBatch {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(3))?;
+            map.serialize_entry(&0u64, &QueryValue::Bin(vec![0xa5; self.0]))?;
+            map.serialize_entry(&7u64, &shamir_collections::new_map::<OpSlot, QueryEntry>())?;
+            map.serialize_entry(&8u64, &false)?;
+            map.end()
+        }
+    }
+    struct InvalidIdRequest(usize);
+    impl Serialize for InvalidIdRequest {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            #[derive(Serialize)]
+            struct Execute<B> {
+                query_version: u32,
+                db: &'static str,
+                batch: B,
+            }
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(
+                &2u64,
+                &Execute {
+                    query_version: CURRENT_QUERY_LANG_VERSION,
+                    db: "x",
+                    batch: BinaryBatch(self.0),
+                },
+            )?;
+            map.end()
+        }
+    }
+    let wire = wire_encode(&InvalidIdRequest(len))
+        .expect("the numeric encoder serializes the raw request map");
     assert!(
         decode_typed(&wire).is_err(),
-        "typed BatchRequest decoding must reject a binary ID"
+        "typed request must reject a binary ID"
     );
     wire
-}
-
-/// Parse the one-entry wire map's ROOT map header (a self-check that the
-/// producer really emitted a map, and the source of the pair-body split).
-fn tail_bin_pair_wire() -> Vec<u8> {
-    let pair: TMap<String, QueryValue> =
-        [("tail_bin".to_string(), QueryValue::Bin(vec![0xa5; 16]))]
-            .into_iter()
-            .collect();
-    let wire = rmp_serde::to_vec_named(&pair)
-        .expect("the crate's own encoder serializes the one-pair map");
-    let root = root_header(&wire).expect("the one-pair map header parses");
-    assert!(
-        root.is_map && root.declared == 1,
-        "the producer must emit exactly one map pair"
-    );
-    wire
-}
-
-/// Compact VALID request with a REAL request-level unknown key appended as
-/// the LAST wire pair: the compact Execute seed's root map header is
-/// PARSED (never scanned), its declared count is increased by one by
-/// rewriting the parsed header (widest 32-bit map form), and the pair body
-/// of an encoder-serialized one-entry `TMap<String, QueryValue>` — value
-/// `QueryValue::Bin`, emitted by the real encoder as bin8 (≤255 bytes) —
-/// is appended after it, excluding that map's own header. The preflight
-/// recognizes the real `batch` and skips the final unknown `tail_bin` via
-/// `IgnoredAny`, reaching the serialized bin8 value at end-of-input.
-pub fn compact_seed_with_bin8_tail() -> Vec<u8> {
-    let body = compact_seed();
-    let one = tail_bin_pair_wire();
-    let base = root_header(&body).expect("the compact seed root map header parses");
-    assert!(base.is_map, "the compact seed root must parse as a map");
-    let pair = root_header(&one).expect("the one-pair map root header parses");
-    let mut out = inflate_collection(
-        &body,
-        &base,
-        u32::try_from(base.declared + 1).expect("root count + 1 fits u32"),
-    )
-    .expect("the root header rewrite succeeds");
-    // The one-pair map's pair body, EXCLUDING its map header.
-    let start = pair
-        .pos
-        .checked_add(pair.len)
-        .expect("pair body start does not overflow usize");
-    out.extend_from_slice(one.get(start..).expect("pair body"));
-    out
-}
-
-fn u16_at(bytes: &[u8], pos: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]))
-}
-
-fn u32_at(bytes: &[u8], pos: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([
-        *bytes.get(pos)?,
-        *bytes.get(pos + 1)?,
-        *bytes.get(pos + 2)?,
-        *bytes.get(pos + 3)?,
-    ]))
-}
-
-/// Parse the root (byte-0) map/array header.
-pub fn root_header(bytes: &[u8]) -> Option<Header> {
-    read_header(bytes, 0)
-}
-
-/// `u32` → `usize` for length fields. `usize::from(u32)` does not exist in
-/// std, so every conversion goes through the checked form; on this crate's
-/// 64-bit test targets a u32 length always fits, and on a hypothetical
-/// 16-bit target the conversion fails cleanly (`None`) instead of
-/// truncating.
-fn usize_of_u32(value: u32) -> Option<usize> {
-    usize::try_from(value).ok()
-}
-
-/// One parsed MessagePack map/array header.
-pub struct Header {
-    pub is_map: bool,
-    pub declared: u64,
-    /// Byte offset of the first header byte.
-    pub pos: usize,
-    /// Header length in bytes.
-    pub len: usize,
-}
-
-/// Parse the map/array header at `pos` (fix, 16 and 32 forms).
-fn read_header(bytes: &[u8], pos: usize) -> Option<Header> {
-    let marker = *bytes.get(pos)?;
-    match marker {
-        0x80..=0x8f => Some(Header {
-            is_map: true,
-            declared: u64::from(marker & 0x0f),
-            pos,
-            len: 1,
-        }),
-        0xde => Some(Header {
-            is_map: true,
-            declared: u64::from(u16_at(bytes, pos + 1)?),
-            pos,
-            len: 3,
-        }),
-        0xdf => Some(Header {
-            is_map: true,
-            declared: u64::from(u32_at(bytes, pos + 1)?),
-            pos,
-            len: 5,
-        }),
-        0x90..=0x9f => Some(Header {
-            is_map: false,
-            declared: u64::from(marker & 0x0f),
-            pos,
-            len: 1,
-        }),
-        0xdc => Some(Header {
-            is_map: false,
-            declared: u64::from(u16_at(bytes, pos + 1)?),
-            pos,
-            len: 3,
-        }),
-        0xdd => Some(Header {
-            is_map: false,
-            declared: u64::from(u32_at(bytes, pos + 1)?),
-            pos,
-            len: 5,
-        }),
-        _ => None,
-    }
-}
-
-/// Structural MessagePack walker: returns the byte offset just past the
-/// value starting at `pos`. Containers parse their DECLARED count of
-/// members — a map skips BOTH the key and the associated value of each
-/// pair, an array skips each item — with checked arithmetic and bounds
-/// checks at every step; a declared member count larger than the actual
-/// body yields `None` once the bytes run out.
-fn skip_value(bytes: &[u8], pos: usize) -> Option<usize> {
-    if pos >= bytes.len() {
-        return None;
-    }
-    if let Some(header) = read_header(bytes, pos) {
-        let mut end = pos.checked_add(header.len)?;
-        for _ in 0..header.declared {
-            end = skip_value(bytes, end)?; // key
-            if header.is_map {
-                end = skip_value(bytes, end)?; // associated value
-            }
-        }
-        return (end <= bytes.len()).then_some(end);
-    }
-    let marker = *bytes.get(pos)?;
-    let mut end = pos.checked_add(1)?;
-    end = match marker {
-        // fixstr / str8 / str16 / str32
-        0xa0..=0xbf => end.checked_add(usize::from(marker & 0x1f))?,
-        0xd9 => end.checked_add(usize::from(*bytes.get(pos + 1)?))?,
-        0xda => end.checked_add(usize::from(u16_at(bytes, pos + 1)?))?,
-        0xdb => end.checked_add(usize_of_u32(u32_at(bytes, pos + 1)?)?)?,
-        // bin8 / bin16 / bin32
-        0xc4 => end.checked_add(usize::from(*bytes.get(pos + 1)?))?,
-        0xc5 => end.checked_add(usize::from(u16_at(bytes, pos + 1)?))?,
-        0xc6 => end.checked_add(usize_of_u32(u32_at(bytes, pos + 1)?)?)?,
-        // ext8 / ext16 / ext32: type byte + data
-        0xc7 => end.checked_add(2usize.checked_add(usize::from(*bytes.get(pos + 1)?))?)?,
-        0xc8 => end.checked_add(3usize.checked_add(usize::from(u16_at(bytes, pos + 1)?))?)?,
-        0xc9 => end.checked_add(5usize.checked_add(usize_of_u32(u32_at(bytes, pos + 1)?)?)?)?,
-        // fixext1/2/4/8/16: type byte + data
-        0xd4 => end.checked_add(2)?,
-        0xd5 => end.checked_add(3)?,
-        0xd6 => end.checked_add(5)?,
-        0xd7 => end.checked_add(9)?,
-        0xd8 => end.checked_add(17)?,
-        // float32 / float64
-        0xca => end.checked_add(4)?,
-        0xcb => end.checked_add(8)?,
-        // uint8/16/32/64
-        0xcc => end.checked_add(1)?,
-        0xcd => end.checked_add(2)?,
-        0xce => end.checked_add(4)?,
-        0xcf => end.checked_add(8)?,
-        // int8/16/32/64
-        0xd0 => end.checked_add(1)?,
-        0xd1 => end.checked_add(2)?,
-        0xd2 => end.checked_add(4)?,
-        0xd3 => end.checked_add(8)?,
-        // positive fixint, nil, false, true, negative fixint
-        0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => end,
-        // 0xc1 (never-used code) and any other marker: not a value.
-        _ => return None,
-    };
-    (end <= bytes.len()).then_some(end)
-}
-
-fn string_at(bytes: &[u8], pos: usize) -> Option<String> {
-    let marker = *bytes.get(pos)?;
-    let (len, hdr) = match marker {
-        0xa0..=0xbf => (usize::from(marker & 0x1f), 1),
-        0xd9 => (usize::from(*bytes.get(pos + 1)?), 2),
-        0xda => (usize::from(u16_at(bytes, pos + 1)?), 3),
-        0xdb => (usize_of_u32(u32_at(bytes, pos + 1)?)?, 5),
-        _ => return None,
-    };
-    let start = pos.checked_add(hdr)?;
-    let slice = bytes.get(start..start.checked_add(len)?)?;
-    String::from_utf8(slice.to_vec()).ok()
-}
-
-/// Walk a map at `pos` along `path` of string keys; returns the byte offset
-/// of the VALUE under the full path. Non-string keys are skipped as values,
-/// not fatal.
-fn find_in_map(bytes: &[u8], path: &[&str], pos: usize) -> Option<usize> {
-    let header = read_header(bytes, pos)?;
-    if !header.is_map {
-        return None;
-    }
-    let mut cursor = pos.checked_add(header.len)?;
-    for _ in 0..header.declared {
-        let key_end = skip_value(bytes, cursor)?;
-        if let Some(key) = string_at(bytes, cursor) {
-            if key == path[0] {
-                return if path.len() == 1 {
-                    Some(key_end)
-                } else {
-                    find_in_map(bytes, &path[1..], key_end)
-                };
-            }
-        }
-        cursor = skip_value(bytes, key_end)?;
-    }
-    None
-}
-
-/// Locate the collection header selected by `path` of map keys, starting at
-/// the top-level request map. Parses the real MessagePack structure; raw
-/// bytes are never scanned.
-pub fn find_collection(bytes: &[u8], path: &[&str]) -> Option<Header> {
-    let pos = find_in_map(bytes, path, 0)?;
-    read_header(bytes, pos)
-}
-
-/// Byte offset of the value selected by `path` of map keys.
-pub fn find_value_pos(bytes: &[u8], path: &[&str]) -> Option<usize> {
-    find_in_map(bytes, path, 0)
-}
-
-/// String/binary header families exercised by declared-length inflation.
-#[derive(Clone, Copy)]
-pub enum StrBinKind {
-    Str8,
-    Str16,
-    Str32,
-    Bin8,
-    Bin16,
-    Bin32,
-}
-
-/// Parse the string/binary header ACTUALLY PRESENT at `pos` from the bytes
-/// (real marker parsing, no scanning): `(declared length, header length)`.
-/// Covers fixstr (the producers' short fields) and the str8/16/32,
-/// bin8/16/32 forms written by [`inflate_string_len`].
-pub fn strbin_header_at(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
-    let marker = *bytes.get(pos)?;
-    match marker {
-        0xa0..=0xbf => Some((u64::from(marker & 0x1f), 1)),
-        0xd9 | 0xc4 => Some((u64::from(*bytes.get(pos + 1)?), 2)),
-        0xda | 0xc5 => Some((u64::from(u16_at(bytes, pos + 1)?), 3)),
-        0xdb | 0xc6 => Some((u64::from(u32_at(bytes, pos + 1)?), 5)),
-        _ => None,
-    }
-}
-
-/// Rewrite the declared length of the string/binary value at `path` to one
-/// larger than the bytes remaining after that value, so the DECLARED length
-/// exceeds the actual body (inflation). The old header is PARSED (real
-/// marker parsing — fixstr, str8/16/32, bin8/16/32), and the new declared
-/// length must fit the selected header width exactly: if it does not fit,
-/// this returns `None` instead of writing a truncated low byte (a wrapped
-/// count would NOT prove a declared length beyond the remaining bytes).
-pub fn inflate_string_len(bytes: &[u8], path: &[&str], kind: StrBinKind) -> Option<Vec<u8>> {
-    let pos = find_value_pos(bytes, path)?;
-    let (marker, hdr_len, max_len) = match kind {
-        StrBinKind::Str8 => (0xd9, 2usize, u64::from(u8::MAX)),
-        StrBinKind::Str16 => (0xda, 3, u64::from(u16::MAX)),
-        StrBinKind::Str32 => (0xdb, 5, u64::from(u32::MAX)),
-        StrBinKind::Bin8 => (0xc4, 2, u64::from(u8::MAX)),
-        StrBinKind::Bin16 => (0xc5, 3, u64::from(u16::MAX)),
-        StrBinKind::Bin32 => (0xc6, 5, u64::from(u32::MAX)),
-    };
-    let (_, old_hdr_len) = strbin_header_at(bytes, pos)?;
-    let remaining = bytes.len().checked_sub(pos)?.checked_sub(old_hdr_len)?;
-    let declared = u64::from(u32::try_from(remaining.checked_add(1)?).ok()?);
-    if declared > max_len {
-        // Widening the declared length beyond this header's width would wrap
-        // and no longer exceed the remaining bytes.
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() + hdr_len - old_hdr_len);
-    out.extend_from_slice(bytes.get(..pos)?);
-    out.push(marker);
-    let width = hdr_len - 1;
-    out.extend_from_slice(&declared.to_be_bytes()[8 - width..]);
-    out.extend_from_slice(bytes.get(pos.checked_add(old_hdr_len)?..)?);
-    Some(out)
-}
-
-/// Rewrite the declared count of `header` to `new_count` using the widest
-/// (32-bit) header form, keeping the body bytes unchanged.
-pub fn inflate_collection(bytes: &[u8], header: &Header, new_count: u32) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(bytes.len() + 4);
-    out.extend_from_slice(bytes.get(..header.pos)?);
-    out.push(if header.is_map { 0xdf } else { 0xdd });
-    out.extend_from_slice(&new_count.to_be_bytes());
-    out.extend_from_slice(bytes.get(header.pos.checked_add(header.len)?..)?);
-    Some(out)
 }

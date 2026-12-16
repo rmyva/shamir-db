@@ -9,34 +9,36 @@ use shamir_types::types::value::QueryValue;
 
 use crate::batch::batch_op::BatchOp;
 use crate::subscribe::DeliverMode;
+use crate::wire::codec::wire_decode;
 
 // Wire-format regression tests use raw input because a builder would bypass the decoding boundary.
 #[test]
 fn large_typed_unsigned_values_survive_batch_dispatch() {
+    // Hand-derived numeric ops: Update = variant 2 with members 0 (table),
+    // 2 (set) and 4 (expected_version); Delete = variant 4 with members 0
+    // (table), 1 (where) and 3 (expected_version).
+    let set_empty = [0x80u8];
+    let filter = [
+        0x81, 0x00, 0x81, 0x02, 0x82, 0x00, 0x91, 0x01, 0x01, 0x81, 0x05, 0xa1, b'x',
+    ];
     for version in [i64::MAX as u64 + 1, u64::MAX] {
-        for input in [
-            format!(
-                r#"{{
-                "update": "users",
-                "set": {{}},
-                "expected_version": {version}
-            }}"#
-            ),
-            format!(
-                r#"{{
-                "delete_from": "users",
-                "where": {{
-                    "op": "eq",
-                    "field": ["name"],
-                    "value": "x"
-                }},
-                "expected_version": {version}
-            }}"#
-            ),
-        ] {
-            let wire: serde_json::Value = serde_json::from_str(&input).unwrap();
-            let bytes = rmp_serde::to_vec_named(&wire).unwrap();
-            let op: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+        let mut version_bytes = vec![0xcf];
+        version_bytes.extend_from_slice(&version.to_be_bytes());
+        let mut update = vec![
+            0x81, 0x02, 0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02,
+        ];
+        update.extend_from_slice(&set_empty);
+        update.extend_from_slice(&[0x04]);
+        update.extend_from_slice(&version_bytes);
+        let mut delete = vec![
+            0x81, 0x04, 0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01,
+        ];
+        delete.extend_from_slice(&filter);
+        delete.extend_from_slice(&[0x03]);
+        delete.extend_from_slice(&version_bytes);
+        for (bytes, expected) in [(update, "update"), (delete, "delete")] {
+            let op: BatchOp =
+                wire_decode(&bytes).unwrap_or_else(|error| panic!("{expected} {version}: {error}"));
             let actual = match op {
                 BatchOp::Update(op) => op.expected_version,
                 BatchOp::Delete(op) => op.expected_version,
@@ -49,20 +51,17 @@ fn large_typed_unsigned_values_survive_batch_dispatch() {
 
 #[test]
 fn nested_batch_preserves_large_work_limit() {
-    let wire: serde_json::Value = serde_json::from_str(
-        r#"{
-        "batch": {
-            "id": null,
-            "queries": {},
-            "limits": {
-                "max_total_work": 18446744073709551615
-            }
-        }
-    }"#,
-    )
-    .unwrap();
-    let bytes = rmp_serde::to_vec_named(&wire).unwrap();
-    let op: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+    // Hand-derived numeric BatchOp::Batch (variant 66), whose SubBatchOp
+    // payload has member 0 (BatchRequest) and member 1 (bind); the request
+    // carries members 0 (id), 2 (transactional), 7 (queries), 8 (return_all),
+    // 10 (limits) and 12 (result_encoding). Limits member 7 is max_total_work.
+    let mut bytes = vec![
+        0x81, 0x42, 0x81, 0x00, 0x82, 0x00, 0x86, 0x00, 0x00, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc3,
+        0x0a, 0x81, 0x07, 0xcf,
+    ];
+    bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+    bytes.extend_from_slice(&[0x0c, 0x00, 0x01, 0xc0]);
+    let op: BatchOp = wire_decode(&bytes).unwrap();
     match op {
         BatchOp::Batch(op) => assert_eq!(op.batch.limits.max_total_work, u64::MAX),
         other => panic!("unexpected operation: {other:?}"),
@@ -150,86 +149,66 @@ fn decode(qv: &QueryValue) -> Result<BatchOp, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn unknown_operation_fields_name_the_typo() {
-    for (json, key) in [
-        (
-            r#"{
-                "from": "t",
-                "wehre": {
-                    "op": "is_null",
-                    "field": ["x"]
-                }
-            }"#,
-            "wehre",
-        ),
-        (
-            r#"{
-                "update": "t",
-                "set": {},
-                "expected_verison": 1
-            }"#,
-            "expected_verison",
-        ),
-        (
-            r#"{
-                "from": "t",
-                "return_results": true
-            }"#,
-            "return_results",
-        ),
-        (
-            r#"{
-                "from": "t",
-                "pagination": {
-                    "mode": "LimitOffset",
-                    "limt": 1
-                }
-            }"#,
-            "limt",
-        ),
-        (
-            r#"{
-                "create_table": "t",
-                "if_not_exist": true
-            }"#,
-            "if_not_exist",
-        ),
-        (
-            r#"{
-                "create_user": "u",
-                "password": "p",
-                "rolez": []
-            }"#,
-            "rolez",
-        ),
-        (
-            r#"{
-                "subscribe": [],
-                "intial": true
-            }"#,
-            "intial",
-        ),
-        (
-            r#"{
-                "call": "f",
-                "paramz": []
-            }"#,
-            "paramz",
-        ),
-        (
-            r#"{
-                "batch": {
-                    "id": 1,
-                    "queries": {}
-                },
-                "stray": true
-            }"#,
-            "stray",
-        ),
-    ] {
+fn numeric_wire_refuses_named_operation_fields() {
+    // These malformed named-operation forms were accepted by the old named
+    // BatchOp decoder. They are not numeric wire forms, so the numeric entrance
+    // must refuse each raw MessagePack stimulus.
+    let cases = [
+        r#"{
+            "from": "t",
+            "wehre": {
+                "op": "is_null",
+                "field": ["x"]
+            }
+        }"#,
+        r#"{
+            "update": "t",
+            "set": {},
+            "expected_verison": 1
+        }"#,
+        r#"{
+            "from": "t",
+            "return_results": true
+        }"#,
+        r#"{
+            "from": "t",
+            "pagination": {
+                "mode": "LimitOffset",
+                "limt": 1
+            }
+        }"#,
+        r#"{
+            "create_table": "t",
+            "if_not_exist": true
+        }"#,
+        r#"{
+            "create_user": "u",
+            "password": "p",
+            "rolez": []
+        }"#,
+        r#"{
+            "subscribe": [],
+            "intial": true
+        }"#,
+        r#"{
+            "call": "f",
+            "paramz": []
+        }"#,
+        r#"{
+            "batch": {
+                "id": 1,
+                "queries": {}
+            },
+            "stray": true
+        }"#,
+    ];
+    for json in cases {
         let value: QueryValue = serde_json::from_str(json).unwrap();
-        let error = decode(&value).unwrap_err().to_string();
-        assert!(error.contains(key), "{error}");
+        let bytes = rmp_serde::to_vec_named(&value).unwrap();
+        assert!(
+            wire_decode::<BatchOp>(&bytes).is_err(),
+            "named operation was accepted by numeric wire decoder: {json}"
+        );
     }
 }
 
@@ -265,40 +244,36 @@ fn table_ref_map_is_validated() {
 
 #[test]
 fn user_data_and_entry_metadata_remain_open() {
-    let request = r#"{
-        "id": 1,
-        "queries": {
-            "1": {
-                "update": "t",
-                "set": {
-                    "arbitrary_field": 1
-                },
-                "return_result": false,
-                "after": [2],
-                "when": {
-                    "op": "is_null",
-                    "field": ["x"]
-                }
-            },
-            "2": {
-                "from": "t",
-                "select": {"items": [{"type": "all"}], "distinct": false}
-            },
-            "3": {
-                "batch": {
-                    "id": 2,
-                    "queries": {}
-                },
-                "bind": {
-                    "1": 3
-                }
-            }
-        },
-        "limits": {
-            "max_queries": 10
-        }
-    }"#;
-    let decoded: crate::batch::BatchRequest = serde_json::from_str(request).unwrap();
+    // Hand-derived numeric BatchRequest: member 0 (id), 7 (queries),
+    // 10 (limits). Each entry: member 0 (op), 1 (return_result),
+    // 2 (after), 3 (when). Arbitrary user data inside write values uses
+    // K(F) keys (field 1 as BIN key `c4 01 01`).
+    let entry_op: Vec<u8> = vec![
+        0x81, 0x02, // BatchOp::Update (variant 2)
+        0x82, 0x00, 0xa1, b't', 0x02, 0x81, 0xc4, 0x01, 0x01, 0x01,
+    ];
+    let entry1: Vec<u8> = [
+        &[0x84, 0x00][..],
+        &entry_op,
+        &[
+            0x01, 0xc2, 0x02, 0x91, 0x02, 0x03, 0x81, 0x09, 0x81, 0x00, 0x91, 0x01,
+        ][..],
+    ]
+    .concat();
+    let entry2: Vec<u8> = [0x81, 0x00, 0x81, 0x00, 0x81, 0x00, 0xa1, b't'].to_vec();
+    let entry3: Vec<u8> = [
+        0x82, 0x00, 0x81, 0x00, 0x81, 0x42, 0x81, 0x00, 0x82, 0x00, 0x82, 0x00, 0x02, 0x07, 0x80,
+        0x01, 0x81, 0x02, 0x03,
+    ]
+    .to_vec();
+    let mut bytes: Vec<u8> = vec![0x83, 0x00, 0x01, 0x07, 0x83, 0x01];
+    bytes.extend_from_slice(&entry1);
+    bytes.extend_from_slice(&[0x02]);
+    bytes.extend_from_slice(&entry2);
+    bytes.extend_from_slice(&[0x03]);
+    bytes.extend_from_slice(&entry3);
+    bytes.extend_from_slice(&[0x0a, 0x81, 0x00, 0x0a]);
+    let decoded: crate::batch::BatchRequest = wire_decode(&bytes).unwrap();
     assert_eq!(decoded.queries.len(), 3);
     assert_eq!(decoded.limits.max_queries, 10);
     assert_eq!(
@@ -321,48 +296,43 @@ fn rv_query_types_77bfc767_ambiguous_discriminators_rejected() {
 
 #[test]
 fn rv_query_types_77bfc767_update_with_set_payload_still_accepted() {
-    // Real `UpdateOp` shape: `update` (TableRef), `set` (QueryValue map),
-    // `where` (Filter, tagged `{"op": "eq", "field": [...], "value": ...}`).
-    let qv = mpack!({
-        "update": "users",
-        "set": @ QueryValue::Map({
-            let mut m = shamir_types::types::common::TMap::default();
-            m.insert("name".to_string(), QueryValue::Str("x".to_string()));
-            m
-        }),
-        "where": @ QueryValue::Map({
-            let mut m = shamir_types::types::common::TMap::default();
-            m.insert(
-                "op".to_string(),
-                QueryValue::Str("eq".to_string()),
-            );
-            m.insert(
-                "field".to_string(),
-                QueryValue::List(vec![QueryValue::Str("name".to_string())]),
-            );
-            m.insert("value".to_string(), QueryValue::Str("x".to_string()));
-            m
-        })
-    });
-    match decode(&qv).expect("update + set is a legal UpdateOp") {
+    // Hand-derived numeric UpdateOp (variant 2): members 0 (table),
+    // 1 (where), 2 (set). The write value map uses K(F) keys.
+    let bytes: Vec<u8> = [&[
+        0x81, 0x02, 0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x82, 0x00, 0x91, 0x01,
+        0x01, 0x81, 0x05, 0xa1, b'x', 0x02, 0x81, 0xc4, 0x01, 0x01, 0xa1, b'x',
+    ][..]]
+    .concat();
+    match wire_decode::<BatchOp>(&bytes).expect("update + set is a legal UpdateOp") {
         BatchOp::Update(update) => assert_eq!(update.update.table, "users"),
         other => panic!("expected Update, got {other:?}"),
     }
 }
 
 #[test]
+fn numeric_read_envelope_is_hand_derived() {
+    // BatchOp::Read is variant 0; ReadOp members 0 (table) and 1 (select),
+    // with Select members 0 (fields) and 1 (include_id).
+    let bytes: &[u8] = &[
+        0x81, 0x00, 0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x82, 0x00, 0x91, 0x00,
+        0x01, 0xc2,
+    ];
+    match wire_decode::<BatchOp>(bytes).expect("numeric Read envelope") {
+        BatchOp::Read(read) => assert_eq!(read.from.table, "users"),
+        other => panic!("expected Read, got {other:?}"),
+    }
+}
+
+#[test]
 fn rv_query_types_77bfc767_set_alone_still_decodes_as_set() {
-    // Real `SetOp` shape: `set` (TableRef), `key` + `value` (QueryValue).
-    let qv = mpack!({
-        "set": "k",
-        "key": "user-1",
-        "value": @ QueryValue::Map({
-            let mut m = shamir_types::types::common::TMap::default();
-            m.insert("name".to_string(), QueryValue::Str("x".to_string()));
-            m
-        })
-    });
-    match decode(&qv).expect("set alone") {
+    // Hand-derived numeric SetOp (variant 3): members 0 (table), 1 (key),
+    // 2 (value); key and value are DVal with K(F) map keys.
+    let bytes: Vec<u8> = [&[
+        0x81, 0x03, 0x83, 0x00, 0xa1, b'k', 0x01, 0xa6, b'u', b's', b'e', b'r', b'-', b'1', 0x02,
+        0x81, 0xc4, 0x01, 0x01, 0xa1, b'x',
+    ][..]]
+    .concat();
+    match wire_decode::<BatchOp>(&bytes).expect("set alone") {
         BatchOp::Set(set) => assert_eq!(set.set.table, "k"),
         other => panic!("expected Set, got {other:?}"),
     }
@@ -378,21 +348,14 @@ fn rv_query_types_77bfc767_set_alone_still_decodes_as_set() {
 /// rejected); with the loop removed it passes.
 #[test]
 fn rv_query_types_77bfc767_read_with_payload_keys_decodes() {
-    let qv = mpack!({
-        "from": "users",
-        "where": @ QueryValue::Map({
-            let mut m = shamir_types::types::common::TMap::default();
-            m.insert("op".to_string(), QueryValue::Str("eq".to_string()));
-            m.insert(
-                "field".to_string(),
-                QueryValue::List(vec![QueryValue::Str("name".to_string())]),
-            );
-            m.insert("value".to_string(), QueryValue::Str("x".to_string()));
-            m
-        }),
-        "count_total": true
-    });
-    match decode(&qv).expect("payload keys belong to the typed op") {
+    // Hand-derived numeric ReadOp (variant 0): members 0 (table),
+    // 2 (where), 6 (count_total).
+    let bytes: Vec<u8> = [&[
+        0x81, 0x00, 0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x82, 0x00, 0x91, 0x01,
+        0x01, 0x81, 0x05, 0xa1, b'x', 0x06, 0xc3,
+    ][..]]
+    .concat();
+    match wire_decode::<BatchOp>(&bytes).expect("payload keys belong to the typed op") {
         BatchOp::Read(read) => {
             assert_eq!(read.from.table, "users");
             assert!(read.r#where.is_some(), "where filter must decode");

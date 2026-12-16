@@ -15,9 +15,10 @@
 //! type surfaces the same correct result AND that the old rejection error
 //! no longer fires for any of them.
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
 use shamir_query_types::read::{At, ReadQuery, SelectExpr, SelectExprValue, SelectItem, Temporal};
 use shamir_storage::storage_in_memory::InMemoryStore;
@@ -25,29 +26,27 @@ use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::{InnerValue, QueryValue};
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 /// A `SELECT age, (age + 1) AS bumped` item list — proves a real arithmetic
 /// `SelectExpr::Add { Field, Literal }` tree, not just a bare literal.
-fn select_with_expression() -> Select {
+fn select_with_expression(interner: &shamir_types::core::interner::Interner) -> Select {
     Select {
         items: vec![
             SelectItem::Field {
-                path: vec!["age".to_string()],
-                alias: None,
+                path: filter_field_target::field_target(interner, "age"),
+                alias: shamir_query_types::read::OutputSlot(0),
             },
             SelectItem::Expression {
                 expr: SelectExpr::Add {
                     left: Box::new(SelectExpr::Field {
-                        path: vec!["age".to_string()],
+                        path: filter_field_target::field_target(interner, "age"),
                     }),
                     right: Box::new(SelectExpr::Literal {
                         value: SelectExprValue::Int(1),
                     }),
                 },
-                alias: Some("bumped".to_string()),
+                alias: shamir_query_types::read::OutputSlot(1),
             },
         ],
         distinct: false,
@@ -107,7 +106,7 @@ async fn full_scan_evaluates_select_expression() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let query = ReadQuery::new("t").select(select_with_expression());
+    let query = ReadQuery::new("t").select(select_with_expression(interner));
     let result = tbl.read(&query, &ctx).await.unwrap();
     assert_expression_evaluated(&result.records);
 }
@@ -130,9 +129,9 @@ async fn index2_scan_evaluates_select_expression() {
     let ctx = FilterContext::new(interner, &refs);
 
     let query = ReadQuery::new("t")
-        .select(select_with_expression())
+        .select(select_with_expression(interner))
         .filter(Filter::Eq {
-            field: FieldPath::from(vec!["age".to_string()]),
+            field: filter_field_target::field_target(interner, "age"),
             value: FilterValue::Int(30),
         });
     let result = tbl.read(&query, &ctx).await.unwrap();
@@ -169,7 +168,7 @@ async fn temporal_asof_evaluates_select_expression() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let mut query = ReadQuery::new("t").select(select_with_expression());
+    let mut query = ReadQuery::new("t").select(select_with_expression(interner));
     query.temporal = Temporal::AsOf {
         at: At::Version(v1),
     };

@@ -3,17 +3,39 @@
 //! (new insert / committed owner / same-op duplicate), zero staging on
 //! conflict, and `affected` counting only inserted rows.
 
+use crate::TableManager;
 use shamir_query_builder::write;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{IsolationLevel, TxContext, TxId};
+use shamir_types::access::Actor;
+use shamir_types::core::interner::Interner;
 use shamir_types::mpack;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::InnerValue;
 
-use crate::TableManager;
-use shamir_types::access::Actor;
+/// Test scope: resolves builder spellings through the table's own interner
+/// (lookup only — never interns).
+struct TblScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| shamir_query_types::read::FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+async fn scope_of(tbl: &TableManager) -> TblScope<'_> {
+    TblScope {
+        interner: tbl.interner().get().await.unwrap(),
+    }
+}
 
 async fn make_table() -> TableManager {
     let data: std::sync::Arc<dyn Store> = std::sync::Arc::new(InMemoryStore::new());
@@ -33,13 +55,14 @@ async fn run_insert(
     op: &shamir_engine_query::query::write::InsertOp,
 ) -> Result<shamir_engine_query::query::write::WriteResult, DbError> {
     let mut tx = TxContext::new(TxId::new(tx_id), 0, u64::MAX, IsolationLevel::Snapshot);
-    tbl.execute_insert_tx(op, &mut tx, true, None, &Actor::System)
+    tbl.execute_insert_tx(op, &mut tx, true, None, &Actor::System, 0)
         .await
 }
 
 #[tokio::test]
 async fn on_conflict_rejects_target_without_unique_index() {
     let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
     // Intern the target field FIRST: otherwise the resolver would reject
     // `name` as a not-interned field before ever reaching the intended
     // no-ready-unique-index check, and this test would assert the wrong
@@ -51,9 +74,11 @@ async fn on_conflict_rejects_target_without_unique_index() {
         .touch_ind("name")
         .unwrap();
     let op = write::insert("t")
-        .row(mpack!({"name": "a"}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("name", "a").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let err = run_insert(&tbl, 1, &op).await.unwrap_err();
     assert!(
         matches!(err, DbError::Validation(ref m) if m.contains("ready unique index")),
@@ -76,17 +101,28 @@ async fn make_table_with_name_and_city_zip() -> TableManager {
 #[tokio::test]
 async fn on_conflict_rejects_target_not_exactly_unique_index_fields() {
     let tbl = make_table_with_name_and_city_zip().await;
+    let scope = scope_of(&tbl).await;
 
     // Superset of `by_name` AND of `by_city_zip`: exact-set match with NO
     // ready unique index — rejected, with NO staged writes and NO counter
     // delta (the refusal is pure validation, nothing observable moves).
     let op = write::insert("t")
-        .row(mpack!({"name": "a", "city": "n", "zip": "z"}))
-        .on_conflict_select(["name", "city", "zip"])
-        .build();
+        .row(
+            write::doc()
+                .set("name", "a")
+                .unwrap()
+                .set("city", "n")
+                .unwrap()
+                .set("zip", "z")
+                .unwrap(),
+        )
+        .on_conflict_select(&scope, ["name", "city", "zip"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(2), 0, u64::MAX, IsolationLevel::Snapshot);
     let err = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap_err();
     assert!(
@@ -105,12 +141,20 @@ async fn on_conflict_rejects_target_not_exactly_unique_index_fields() {
     // Subset of `by_city_zip` ([city] only), and disjoint from `by_name`:
     // matches NO ready unique index exactly — rejected, no writes.
     let op = write::insert("t")
-        .row(mpack!({"city": "n", "zip": "z"}))
-        .on_conflict_select(["city"])
-        .build();
+        .row(
+            write::doc()
+                .set("city", "n")
+                .unwrap()
+                .set("zip", "z")
+                .unwrap(),
+        )
+        .on_conflict_select(&scope, ["city"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(3), 0, u64::MAX, IsolationLevel::Snapshot);
     let err = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap_err();
     assert!(
@@ -130,10 +174,13 @@ async fn on_conflict_rejects_target_not_exactly_unique_index_fields() {
 #[tokio::test]
 async fn on_conflict_rejects_empty_target() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let op = write::insert("t")
-        .row(mpack!({"name": "a"}))
-        .on_conflict_select(Vec::<String>::new())
-        .build();
+        .row(write::doc().set("name", "a").unwrap())
+        .on_conflict_select(&scope, Vec::<String>::new())
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let err = run_insert(&tbl, 12, &op).await.unwrap_err();
     assert!(
         matches!(err, DbError::Validation(ref m) if m.contains("must be non-empty")),
@@ -144,10 +191,13 @@ async fn on_conflict_rejects_empty_target() {
 #[tokio::test]
 async fn on_conflict_rejects_duplicate_target_field() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let op = write::insert("t")
-        .row(mpack!({"name": "a"}))
-        .on_conflict_select(["name", "name"])
-        .build();
+        .row(write::doc().set("name", "a").unwrap())
+        .on_conflict_select(&scope, ["name", "name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let err = run_insert(&tbl, 13, &op).await.unwrap_err();
     assert!(
         matches!(err, DbError::Validation(ref m) if m.contains("duplicate field")),
@@ -158,10 +208,13 @@ async fn on_conflict_rejects_duplicate_target_field() {
 #[tokio::test]
 async fn on_conflict_rejects_record_missing_target_field() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let op = write::insert("t")
-        .row(mpack!({"other": 1}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("other", 1).unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let err = run_insert(&tbl, 4, &op).await.unwrap_err();
     assert!(
         matches!(err, DbError::Validation(ref m) if m.contains("missing target field")),
@@ -169,31 +222,46 @@ async fn on_conflict_rejects_record_missing_target_field() {
     );
 }
 
+/// FK1 §8: `on_conflict` together with `records_idmsgpack` is now SUPPORTED
+/// (the old pass-through rejection is gone): the target-field presence check
+/// runs on the id-keyed bytes and the get-or-create probe still applies.
 #[tokio::test]
-async fn on_conflict_rejects_records_idmsgpack() {
+async fn on_conflict_accepts_records_idmsgpack() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
+    // Encode one id-keyed storage record through the normal builder lane,
+    // then feed the raw BIN back in through the `row_idmsgpack` pass-through
+    // so this exercises the §8 records_idmsgpack path end to end.
+    let probe = write::insert("t")
+        .row(write::doc().set("name", "a").unwrap())
+        .build(&scope)
+        .unwrap();
+    let bytes = probe.records_idmsgpack[0].clone();
+    assert!(!bytes.is_empty(), "probe row must encode to a BIN record");
     let op = write::insert("t")
-        .row(mpack!({"name": "a"}))
-        .on_conflict_select(["name"])
-        .row_idmsgpack(vec![0x82, 0x01, 0x02])
-        .build();
-    let err = run_insert(&tbl, 5, &op).await.unwrap_err();
-    assert!(
-        matches!(err, DbError::Validation(ref m) if m.contains("records_idmsgpack")),
-        "on_conflict + records_idmsgpack must be rejected, got {err:?}"
-    );
+        .row_idmsgpack(bytes)
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
+    let result = run_insert(&tbl, 5, &op).await.unwrap();
+    assert_eq!(result.affected, 1, "absent candidate must be inserted");
+    assert_eq!(result.records.len(), 1);
 }
 
 #[tokio::test]
 async fn on_conflict_select_inserts_new_row() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let op = write::insert("t")
-        .row(mpack!({"name": "fresh"}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("name", "fresh").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(6), 0, u64::MAX, IsolationLevel::Snapshot);
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1, "new row must count as affected");
@@ -207,6 +275,7 @@ async fn on_conflict_select_inserts_new_row() {
 #[tokio::test]
 async fn on_conflict_select_returns_committed_owner_without_staging() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     // Seed a COMMITTED owner through the plain non-tx insert path.
     let interner = tbl.interner().get().await.unwrap();
     let name_key = interner.touch_ind("name").unwrap().into_key();
@@ -215,12 +284,14 @@ async fn on_conflict_select_returns_committed_owner_without_staging() {
     let owner = tbl.insert(&InnerValue::Map(seed)).await.unwrap();
 
     let op = write::insert("t")
-        .row(mpack!({"name": "taken"}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("name", "taken").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(7), 0, u64::MAX, IsolationLevel::Snapshot);
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -246,13 +317,19 @@ async fn on_conflict_select_returns_committed_owner_without_staging() {
 #[tokio::test]
 async fn on_conflict_select_same_op_duplicate_resolves_first_staged_row() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let op = write::insert("t")
-        .rows([mpack!({"name": "dup"}), mpack!({"name": "dup"})])
-        .on_conflict_select(["name"])
-        .build();
+        .rows([
+            write::doc().set("name", "dup").unwrap(),
+            write::doc().set("name", "dup").unwrap(),
+        ])
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(8), 0, u64::MAX, IsolationLevel::Snapshot);
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1, "only the FIRST row is inserted");
@@ -266,6 +343,7 @@ async fn on_conflict_select_same_op_duplicate_resolves_first_staged_row() {
 #[tokio::test]
 async fn on_conflict_select_projection_applies_to_existing_row() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let interner = tbl.interner().get().await.unwrap();
     let name_key = interner.touch_ind("name").unwrap().into_key();
     let mut seed = new_map();
@@ -273,13 +351,16 @@ async fn on_conflict_select_projection_applies_to_existing_row() {
     let owner = tbl.insert(&InnerValue::Map(seed)).await.unwrap();
 
     let op = write::insert("t")
-        .row(mpack!({"name": "proj"}))
-        .on_conflict_select(["name"])
-        .returning_fields(["name"])
-        .build();
+        .row(write::doc().set("name", "proj").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .returning_fields(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(9), 0, u64::MAX, IsolationLevel::Snapshot);
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.records[0].id, Some(owner));
@@ -295,62 +376,87 @@ async fn on_conflict_select_projection_applies_to_existing_row() {
 }
 
 #[tokio::test]
-async fn on_conflict_select_conflicting_candidate_leaves_no_interner_trace() {
+async fn on_conflict_unknown_candidate_field_is_reflected_and_leaves_no_interner_trace() {
     let tbl = make_table_with_unique_name().await;
-    // Seed a COMMITTED owner.
-    let interner = tbl.interner().get().await.unwrap();
-    let name_key = interner.touch_ind("name").unwrap().into_key();
-    let mut seed = new_map();
-    seed.insert(name_key, InnerValue::Str("taken2".into()));
-    let owner = tbl.insert(&InnerValue::Map(seed)).await.unwrap();
+    let scope = scope_of(&tbl).await;
 
-    // The candidate carries a brand-new NON-target field. It must never
-    // reach the interner: the probe encodes a TARGET-ONLY projection.
-    let op = write::insert("t")
-        .row(mpack!({"name": "taken2", "brand_new_field": 1}))
-        .on_conflict_select(["name"])
-        .build();
-    let mut tx = TxContext::new(TxId::new(10), 0, u64::MAX, IsolationLevel::Snapshot);
-    let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        result.affected, 0,
-        "conflict row must not count as affected"
+    // A brand-new NON-target candidate field cannot be expressed through the
+    // public textual builder (it would be refused at build time — unknown
+    // spelling) and, per §C, an unregistered ID is an ADMISSION error on the
+    // engine side too. Encode the candidate directly with an unknown field id
+    // and assert the contract-positive outcome: the whole op fails closed at
+    // preflight, and NOTHING is registered or staged.
+    let name_fid = scope.field("name").unwrap();
+    let unknown_raw: u64 = 99_999_999;
+    let unknown_fid = shamir_query_types::read::FieldId::new(unknown_raw).unwrap();
+    let mut row = new_map();
+    row.insert(
+        name_fid,
+        shamir_query_types::write::DVal::String("taken2".into()),
     );
-    assert_eq!(result.records[0].id, Some(owner));
+    row.insert(unknown_fid, shamir_query_types::write::DVal::Int(1));
+    let bytes =
+        shamir_query_types::wire::codec::wire_encode(&shamir_query_types::write::DVal::Map(row))
+            .unwrap();
+    let op = write::insert("t")
+        .row_idmsgpack(bytes)
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
+    let mut tx = TxContext::new(TxId::new(10), 0, u64::MAX, IsolationLevel::Snapshot);
+    let err = tbl
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::Validation(ref m) if m.contains("unresolved interner key")),
+        "unknown candidate field id must fail closed at preflight, got {err:?}"
+    );
     assert!(
         !tx.write_set.contains_key(&tbl.table_token()),
-        "no staging for the conflict row"
+        "no staging for the rejected candidate"
     );
     assert!(
         !tx.counter_deltas.contains_key(&tbl.table_token()),
-        "no counter delta for the conflict row"
+        "no counter delta for the rejected candidate"
     );
     assert!(
         tx.interner_deltas.is_empty(),
-        "no WAL interner delta for the conflict row"
+        "no WAL interner delta for the rejected candidate"
     );
     let interner = tbl.interner().get().await.unwrap();
     assert!(
         interner.get_ind("brand_new_field").is_none(),
-        "the non-target candidate field must NOT be interned"
+        "the non-target candidate spelling must NOT be interned"
+    );
+    assert!(
+        interner
+            .get_str(&shamir_types::core::interner::InternerKey::new(unknown_raw))
+            .is_none(),
+        "the unknown candidate field ID must NOT be registered"
     );
 }
 
 #[tokio::test]
 async fn on_conflict_select_returns_overlay_field_from_prior_staged_row() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let mut tx = TxContext::new(TxId::new(12), 0, u64::MAX, IsolationLevel::Snapshot);
 
     // Op 1 introduces `notes` through this transaction's interner overlay.
     let op1 = write::insert("t")
-        .row(mpack!({"name": "overlay-prev", "notes": "staged value"}))
-        .build();
+        .row(
+            write::doc()
+                .set("name", "overlay-prev")
+                .unwrap()
+                .set("notes", "staged value")
+                .unwrap(),
+        )
+        .build(&scope)
+        .unwrap();
     let first = tbl
-        .execute_insert_tx(&op1, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op1, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     let staged_id = first.records[0].id;
@@ -367,12 +473,15 @@ async fn on_conflict_select_returns_overlay_field_from_prior_staged_row() {
     // Op 2 resolves the duplicate through the staged row bytes. The returned
     // value proves decoding consults the overlay instead of the base interner.
     let op2 = write::insert("t")
-        .row(mpack!({"name": "overlay-prev"}))
-        .on_conflict_select(["name"])
-        .returning_fields(["notes"])
-        .build();
+        .row(write::doc().set("name", "overlay-prev").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .returning_fields(&scope, ["notes"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let second = tbl
-        .execute_insert_tx(&op2, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op2, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(second.records[0].id, staged_id);
@@ -387,12 +496,16 @@ async fn on_conflict_select_returns_overlay_field_from_prior_staged_row() {
 #[tokio::test]
 async fn on_conflict_select_sees_previous_op_staged_row_in_same_tx() {
     let tbl = make_table_with_unique_name().await;
+    let scope = scope_of(&tbl).await;
     let mut tx = TxContext::new(TxId::new(11), 0, u64::MAX, IsolationLevel::Snapshot);
 
     // Op 1: a PLAIN insert staged earlier in the SAME tx.
-    let op1 = write::insert("t").row(mpack!({"name": "prev"})).build();
+    let op1 = write::insert("t")
+        .row(write::doc().set("name", "prev").unwrap())
+        .build(&scope)
+        .unwrap();
     let first = tbl
-        .execute_insert_tx(&op1, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op1, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     let staged_id = first.records[0].id;
@@ -401,11 +514,13 @@ async fn on_conflict_select_sees_previous_op_staged_row_in_same_tx() {
     // op 1's staged row via `tx.unique_guards` (the committed probe cannot
     // see it), staging NOTHING extra.
     let op2 = write::insert("t")
-        .row(mpack!({"name": "prev"}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("name", "prev").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let second = tbl
-        .execute_insert_tx(&op2, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op2, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -432,16 +547,19 @@ async fn on_conflict_select_sees_previous_op_staged_row_in_same_tx() {
 #[tokio::test]
 async fn on_conflict_rejects_target_backed_only_by_regular_index() {
     let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
     tbl.create_index("by_name_regular", &["name"])
         .await
         .unwrap();
     let op = write::insert("t")
-        .row(mpack!({"name": "a"}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("name", "a").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(31), 0, u64::MAX, IsolationLevel::Snapshot);
     let err = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap_err();
     assert!(
@@ -473,15 +591,18 @@ async fn on_conflict_rejects_target_backed_only_by_regular_index() {
 #[tokio::test]
 async fn on_conflict_stage_time_result_with_committed_plain_insert_of_same_key() {
     let tbl = std::sync::Arc::new(make_table_with_unique_name().await);
+    let scope = scope_of(&tbl).await;
 
     // Stage the on_conflict op FIRST: the probe sees no committed owner.
     let op = write::insert("t")
-        .row(mpack!({"name": "raced"}))
-        .on_conflict_select(["name"])
-        .build();
+        .row(write::doc().set("name", "raced").unwrap())
+        .on_conflict_select(&scope, ["name"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(32), 0, u64::MAX, IsolationLevel::Snapshot);
     let staged = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .expect("stage-time lookup proves the key absent; staging must succeed");
     assert_eq!(
@@ -540,6 +661,7 @@ async fn on_conflict_stage_time_result_with_committed_plain_insert_of_same_key()
 #[tokio::test]
 async fn on_conflict_rejects_target_matching_nested_composite_unique_index() {
     let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
     tbl.create_unique_index("by_profile_email", &["profile.email"])
         .await
         .unwrap();
@@ -556,12 +678,26 @@ async fn on_conflict_rejects_target_matching_nested_composite_unique_index() {
         .touch_ind("email")
         .unwrap();
     let op = write::insert("t")
-        .row(mpack!({"profile": {"email": "a@x"}, "email": "top@x"}))
-        .on_conflict_select(["profile", "email"])
-        .build();
+        .row(
+            write::doc()
+                .set_dval(
+                    "profile",
+                    write::doc()
+                        .set("email", "a@x")
+                        .unwrap()
+                        .build(&scope)
+                        .unwrap(),
+                )
+                .set("email", "top@x")
+                .unwrap(),
+        )
+        .on_conflict_select(&scope, ["profile", "email"])
+        .unwrap()
+        .build(&scope)
+        .unwrap();
     let mut tx = TxContext::new(TxId::new(33), 0, u64::MAX, IsolationLevel::Snapshot);
     let err = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap_err();
     assert!(

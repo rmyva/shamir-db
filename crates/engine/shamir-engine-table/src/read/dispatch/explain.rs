@@ -1,14 +1,16 @@
-use bytes::Bytes;
-
 use crate::read::vector::filtered_vector::try_extract_filtered_vector_query;
 use crate::table_manager::TableManager;
-use shamir_engine_query::query::filter::eval::intern_field_path;
+use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{
-    exec, CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, ReadQuery, SelectItem,
+    exec, AggregateField, CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, ReadQuery,
+    Select, SelectItem,
 };
+use shamir_query_types::read::{FieldTarget, IdPath};
+use shamir_types::core::interner::InternerKey;
+use shamir_types::types::common::TMap;
 
-use shamir_storage::error::DbResult;
+use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -45,14 +47,13 @@ impl TableManager {
                 ..
             } = &query.select.items[0]
             {
-                if let Some(fp) = intern_field_path(path, interner) {
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
-                        return ExplainPlan {
-                            plan_type: PlanType::MinMaxIndex,
-                            index_used: Some(format!("sorted_idx_{}_min", def.name_interned)),
-                            estimated_rows: Some(1),
-                        };
-                    }
+                let fp: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
+                    return ExplainPlan {
+                        plan_type: PlanType::MinMaxIndex,
+                        index_used: Some(format!("sorted_idx_{}_min", def.name_interned)),
+                        estimated_rows: Some(1),
+                    };
                 }
             }
         }
@@ -117,14 +118,13 @@ impl TableManager {
                 ..
             } = &query.select.items[0]
             {
-                if let Some(fp) = intern_field_path(path, interner) {
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
-                        return ExplainPlan {
-                            plan_type: PlanType::MinMaxIndex,
-                            index_used: Some(format!("sorted_idx_{}_max", def.name_interned)),
-                            estimated_rows: Some(1),
-                        };
-                    }
+                let fp: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
+                    return ExplainPlan {
+                        plan_type: PlanType::MinMaxIndex,
+                        index_used: Some(format!("sorted_idx_{}_max", def.name_interned)),
+                        estimated_rows: Some(1),
+                    };
                 }
             }
         }
@@ -435,4 +435,91 @@ pub(in crate::read) fn contains_vector_similarity(
         }
         _ => false,
     }
+}
+
+/// Derived output labels for every select item keyed by its output slot
+/// (`OutputSlot::get()`). Local twin of the grouped executor's label
+/// derivation: it resolves each default label through the repo dictionary
+/// (last path segment, dotted path for aggregates, function/expression
+/// names) so ORDER BY / HAVING can resolve a visible output slot against
+/// de-interned rows. Pure lookup — a missing spelling is a validation
+/// error, never an invented name.
+pub(crate) fn select_slot_keys(
+    select: &Select,
+    interner: &Interner,
+) -> DbResult<TMap<u64, String>> {
+    fn last_spelling(interner: &Interner, path: &IdPath) -> DbResult<String> {
+        path.segments()
+            .last()
+            .and_then(|&id| {
+                interner
+                    .get_str(&InternerKey::new(id.get()))
+                    .map(|spelling| spelling.to_string())
+            })
+            .ok_or_else(|| DbError::Validation("field_not_registered".into()))
+    }
+
+    fn path_spelling(interner: &Interner, path: &IdPath) -> DbResult<String> {
+        let mut out = String::new();
+        for (index, &id) in path.segments().iter().enumerate() {
+            if index > 0 {
+                out.push('.');
+            }
+            let spelling = interner
+                .get_str(&InternerKey::new(id.get()))
+                .ok_or_else(|| DbError::Validation("field_not_registered".into()))?;
+            out.push_str(&spelling);
+        }
+        Ok(out)
+    }
+
+    fn item_label(item: &SelectItem, interner: &Interner) -> DbResult<Option<(u64, String)>> {
+        let slot = match item {
+            SelectItem::Field { alias, .. }
+            | SelectItem::Aggregate { alias, .. }
+            | SelectItem::CountAll { alias }
+            | SelectItem::AggregateFn { alias, .. }
+            | SelectItem::Function { alias, .. }
+            | SelectItem::Expression { alias, .. } => *alias,
+            // `All` has no output slot and no label.
+            SelectItem::All => {
+                return Ok(None);
+            }
+        };
+        let label = match item {
+            SelectItem::CountAll { .. } => "count".to_string(),
+            SelectItem::Aggregate { func, field, .. } => match field {
+                AggregateField::Field(f) => {
+                    format!("{:?}_{}", func, path_spelling(interner, f)?).to_lowercase()
+                }
+                AggregateField::All => format!("{:?}", func).to_lowercase(),
+            },
+            SelectItem::Field {
+                path: FieldTarget::Source(id_path),
+                ..
+            } => last_spelling(interner, id_path)?,
+            // Output-slot / record-identity projections keep no label.
+            SelectItem::Field { .. } => {
+                return Ok(None);
+            }
+            SelectItem::AggregateFn { name, field, .. } => match field {
+                AggregateField::Field(f) => format!("{}_{}", name, path_spelling(interner, f)?),
+                AggregateField::All => name.clone(),
+            },
+            SelectItem::Function { name, .. } => name.clone(),
+            SelectItem::Expression { .. } => "expr".to_string(),
+            SelectItem::All => {
+                return Ok(None);
+            }
+        };
+        Ok(Some((slot.0, label)))
+    }
+
+    let mut keys: TMap<u64, String> = shamir_types::types::common::new_map_wc(select.items.len());
+    for item in &select.items {
+        if let Some((slot, label)) = item_label(item, interner)? {
+            keys.insert(slot, label);
+        }
+    }
+    Ok(keys)
 }

@@ -11,7 +11,6 @@ use crate::read::vector::filtered_vector::{
 };
 use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
-use shamir_engine_query::query::filter::eval::intern_field_path;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{
     exec, GroupBy, QueryResult, QueryStats, ReadQuery, Select, SelectItem, Temporal,
@@ -131,11 +130,12 @@ pub(crate) fn versions_from_matched(
 //   - the select is `SELECT *` (contains at least one `SelectItem::All`, or
 //     the items list is empty which defaults to all), AND no GROUP BY; OR
 //   - the select is a plain field projection: every item is
-//     `SelectItem::Field { alias: None }` — no aliases, no aggregates, no
-//     computed/Function/Expression items.
+//     `SelectItem::Field` (its `alias` is a request-local `OutputSlot`,
+//     not a rename — slots never disqualify id-nativeness), no aggregates,
+//     no computed/Function/Expression items.
 //   - AND group_by is None.
 //
-// Falls back (returns false) for GROUP BY, aggregates, aliases, Function,
+// Falls back (returns false) for GROUP BY, aggregates, Function,
 // Expression, CountAll — those need server-side de-interning or computation.
 // ============================================================================
 
@@ -145,10 +145,11 @@ pub(crate) fn versions_from_matched(
 /// Fallback triggers (returns `false`):
 /// - Any `SelectItem` that is not `Field` or `All`: aggregates (`Aggregate`,
 ///   `AggregateFn`, `CountAll`), `Function`, `Expression`.
-/// - Any `SelectItem::Field` that has an `alias` — the alias renames the
-///   output key, which cannot be represented in an id-keyed result without
-///   interning the alias.
 /// - `group_by.is_some()`.
+///
+/// Aliases are request-local `OutputSlot`s (FK1 §6), not renames: a plain
+/// `Field` item stays id-native regardless of its slot, so it no longer
+/// disqualifies the pass-through path.
 pub(crate) fn is_select_simple(select: &Select, group_by: Option<&GroupBy>) -> bool {
     if group_by.is_some() {
         return false;
@@ -156,11 +157,10 @@ pub(crate) fn is_select_simple(select: &Select, group_by: Option<&GroupBy>) -> b
     for item in &select.items {
         match item {
             SelectItem::All => {}
-            SelectItem::Field { alias, .. } => {
-                if alias.is_some() {
-                    return false;
-                }
-            }
+            // Output slots are request-declared, not renames: the id-keyed
+            // row keeps the raw id keys and the slot map is applied at the
+            // wire projection, so an aliased Field item stays simple.
+            SelectItem::Field { .. } => {}
             // Aggregates, computed, functions → fallback.
             SelectItem::Aggregate { .. }
             | SelectItem::AggregateFn { .. }
@@ -178,33 +178,34 @@ pub(crate) fn is_select_all(select: &Select) -> bool {
     select.items.is_empty() || select.items.iter().any(|i| matches!(i, SelectItem::All))
 }
 
-/// Intern the top-level field name (last path segment) of each plain
-/// `SelectItem::Field` item and return the resulting interned-key list.
-/// Called only when `is_select_simple` is true and `is_select_all` is false.
+/// Top-level `FieldId` of each plain `SelectItem::Field` item, returned as
+/// the stored-record lens-key list. Called only when `is_select_simple` is
+/// true and `is_select_all` is false.
 ///
-/// Returns `None` when any path is un-internable (miss in the interner) —
-/// that field does not exist in this table so the projection would silently
-/// drop it; we fall back to the Name path to preserve behaviour parity.
+/// Returns `None` unless EVERY item is a one-segment `FieldTarget::Source`:
+/// output-slot / record-identity targets and nested paths require
+/// hierarchical projection which `record_view_to_id_msgpack` does not
+/// support → fall back, preserving behaviour parity.
 pub(crate) fn intern_simple_projection_ids_with_context(
     select: &Select,
-    ctx: &FilterContext<'_>,
+    _ctx: &FilterContext<'_>,
 ) -> Option<Vec<InternerKey>> {
     let mut ids = Vec::with_capacity(select.items.len());
     for item in &select.items {
-        if let SelectItem::Field { path, .. } = item {
-            // For a simple field path `["a", "b"]` the stored id is the TOP-LEVEL
-            // key only (`a`). Nested fields are reached through the map hierarchy
-            // in the stored bytes — the projection copies the whole top-level value.
-            // For a single-segment path `["a"]`, the id is `a` directly.
-            // Multi-segment paths would require hierarchical projection which
-            // `record_view_to_id_msgpack` does not support → fall back.
-            if path.len() != 1 {
-                return None;
-            }
-            let key = path.first()?;
-            let k = ctx.resolve_interner_id(key).map(InternerKey::new)?;
-            ids.push(k);
+        // For a simple one-segment path the stored id is the TOP-LEVEL key;
+        // nested fields are reached through the map hierarchy in the stored
+        // bytes — the projection copies the whole top-level value.
+        let SelectItem::Field {
+            path: shamir_query_types::read::FieldTarget::Source(path),
+            ..
+        } = item
+        else {
+            return None;
+        };
+        if path.segments().len() != 1 {
+            return None;
         }
+        ids.push(InternerKey::new(path.segments()[0].get()));
     }
     Some(ids)
 }
@@ -230,7 +231,8 @@ impl TableManager {
     /// Like `read` but honours a client-requested [`ResultEncoding`].
     ///
     /// When `encoding == Id` and the query is "simple" (SELECT * or plain
-    /// field projection, no GROUP BY / aggregates / aliases / computed), rows
+    /// field projection — aliases are OutputSlots, not renames — no GROUP
+    /// BY / aggregates / computed), rows
     /// are returned as [`QueryRecord::IdBytes`](shamir_engine_query::query::read::QueryRecord::IdBytes) — raw id-keyed storage msgpack,
     /// no server de-interning.  For everything else falls back to
     /// [`ResultEncoding::Name`] (R5 de-intern path, fully intact).
@@ -367,10 +369,12 @@ impl TableManager {
             {
                 if query.pagination.keyset().is_some()
                     || query.order_by.as_ref().is_some_and(|order| {
-                        order
-                            .items
-                            .iter()
-                            .any(|item| item.field.len() == 1 && item.field[0] == "_id")
+                        order.items.iter().any(|item| {
+                            matches!(
+                                item.field,
+                                shamir_query_types::read::FieldTarget::RecordIdentity
+                            )
+                        })
                     })
                 {
                     return self
@@ -407,76 +411,81 @@ impl TableManager {
                 func: shamir_query_types::read::AggFunc::Min,
                 field: shamir_query_types::read::AggregateField::Field(path),
                 input: None,
-                alias,
+                alias: _,
                 ..
             } = &query.select.items[0]
             {
-                if let Some(field_path) = intern_field_path(path, interner) {
-                    // F-72 (#899, P0): state-filtered — a `Building` sorted
-                    // index (CREATE INDEX backfill in flight) must fall
-                    // through to the full scan below, not answer MIN from a
-                    // half-populated index.
-                    // P0-3a (#1037): IndexDrainInProgress also falls through.
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
-                        match self.sorted_indexes().lookup_min(def.name_interned).await {
-                            Err(DbError::IndexDrainInProgress(_)) => {
-                                // Index is in drain window — fall through to full scan.
-                            }
-                            Err(e) => return Err(e),
-                            Ok(Some(id)) => {
-                                // Load the record and extract the field value.
-                                let record = self.get(id).await?;
-                                let val = shamir_engine_query::query::filter::eval::resolve_field(
-                                    &record,
-                                    &field_path,
-                                );
-                                let qv_val = match val {
-                                    Some(v) => {
-                                        shamir_types::codecs::interned::inner_value_to_query_value(
-                                            &v, interner,
-                                        )?
-                                    }
-                                    None => QueryValue::Null,
-                                };
-                                let key = alias
-                                    .as_deref()
-                                    .unwrap_or_else(|| {
-                                        path.last().map(|s| s.as_str()).unwrap_or("min")
-                                    })
-                                    .to_string();
-                                let mut obj = new_map_wc(1);
-                                obj.insert(key, qv_val);
-                                return Ok(QueryResult::with_stats(
-                                    vec![shamir_engine_query::query::read::QueryRecord::Direct(
-                                        QueryValue::Map(obj),
-                                    )],
-                                    QueryStats {
-                                        index_used: Some(format!(
-                                            "sorted_idx_{}_min",
-                                            def.name_interned
-                                        )),
-                                        records_scanned: 1,
-                                        records_returned: 1,
-                                        execution_time_us: start.elapsed().as_micros() as u64,
-                                    },
-                                )
-                                .with_versions(collect_versions(
-                                    query.with_version,
-                                    self.mvcc_store_ref(),
-                                    std::slice::from_ref(&id),
-                                )));
-                            }
-                            Ok(None) => {
-                                // Index genuinely has no entries — fall through to full scan.
-                            }
+                let field_path: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                // F-72 (#899, P0): state-filtered — a `Building` sorted
+                // index (CREATE INDEX backfill in flight) must fall
+                // through to the full scan below, not answer MIN from a
+                // half-populated index.
+                // P0-3a (#1037): IndexDrainInProgress also falls through.
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
+                    match self.sorted_indexes().lookup_min(def.name_interned).await {
+                        Err(DbError::IndexDrainInProgress(_)) => {
+                            // Index is in drain window — fall through to full scan.
+                        }
+                        Err(e) => return Err(e),
+                        Ok(Some(id)) => {
+                            // Load the record and extract the field value.
+                            let record = self.get(id).await?;
+                            let val = shamir_engine_query::query::filter::eval::resolve_field(
+                                &record,
+                                &field_path,
+                            );
+                            let qv_val = match val {
+                                Some(v) => {
+                                    shamir_types::codecs::interned::inner_value_to_query_value(
+                                        &v, interner,
+                                    )?
+                                }
+                                None => QueryValue::Null,
+                            };
+                            // §6: default aggregate label is the last path
+                            // segment, spelled via the repo dictionary
+                            // (local display adapter only).
+                            let key = path
+                                .segments()
+                                .last()
+                                .and_then(|id| {
+                                    interner
+                                        .get_str(&InternerKey::new(id.get()))
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_else(|| "min".to_string());
+                            let mut obj = new_map_wc(1);
+                            obj.insert(key, qv_val);
+                            return Ok(QueryResult::with_stats(
+                                vec![shamir_engine_query::query::read::QueryRecord::Direct(
+                                    QueryValue::Map(obj),
+                                )],
+                                QueryStats {
+                                    index_used: Some(format!(
+                                        "sorted_idx_{}_min",
+                                        def.name_interned
+                                    )),
+                                    records_scanned: 1,
+                                    records_returned: 1,
+                                    execution_time_us: start.elapsed().as_micros() as u64,
+                                },
+                            )
+                            .with_versions(collect_versions(
+                                query.with_version,
+                                self.mvcc_store_ref(),
+                                std::slice::from_ref(&id),
+                            )));
+                        }
+                        Ok(None) => {
+                            // Index genuinely has no entries — fall through to full scan.
                         }
                     }
                 }
             }
 
-            if let SelectItem::CountAll { alias } = &query.select.items[0] {
+            if let SelectItem::CountAll { alias: _ } = &query.select.items[0] {
                 let count: u64 = self.counter().get().await?;
-                let key = alias.as_deref().unwrap_or("count").to_string();
+                let key = "count".to_string();
                 let mut obj = new_map_wc(1);
                 obj.insert(key, QueryValue::Int(count as i64));
                 return Ok(QueryResult::with_stats(
@@ -568,7 +577,7 @@ impl TableManager {
                     && query.pagination.is_none()
                     && query.select.items.len() == 1
                 {
-                    if let SelectItem::CountAll { alias } = &query.select.items[0] {
+                    if let SelectItem::CountAll { alias: _ } = &query.select.items[0] {
                         let mut total: u64 = 0;
                         let mut index_usable = true;
                         for values in &lookup_sets {
@@ -594,7 +603,7 @@ impl TableManager {
                             // call below (it would observe the same `None`): the
                             // DROP-window result must come from a full scan.
                         } else {
-                            let key = alias.as_deref().unwrap_or("count").to_string();
+                            let key = "count".to_string();
                             let mut obj = new_map_wc(1);
                             obj.insert(key, QueryValue::Int(total as i64));
                             return Ok(QueryResult::with_stats(
@@ -652,72 +661,77 @@ impl TableManager {
                 func: shamir_query_types::read::AggFunc::Max,
                 field: shamir_query_types::read::AggregateField::Field(path),
                 input: None,
-                alias,
+                alias: _,
                 ..
             } = &query.select.items[0]
             {
-                if let Some(field_path) = intern_field_path(path, interner) {
-                    // F-72 (#899, P0): state-filtered — see the MIN arm above.
-                    // P0-3a (#1037): IndexDrainInProgress also falls through.
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
-                        match self.sorted_indexes().lookup_max(def.name_interned).await {
-                            Err(DbError::IndexDrainInProgress(_)) => {
-                                // Index is in drain window — fall through to full scan.
-                            }
-                            Err(e) => return Err(e),
-                            Ok(Some(id)) => {
-                                let record = self.get(id).await?;
-                                let val = shamir_engine_query::query::filter::eval::resolve_field(
-                                    &record,
-                                    &field_path,
-                                );
-                                let qv_val = match val {
-                                    Some(v) => {
-                                        shamir_types::codecs::interned::inner_value_to_query_value(
-                                            &v, interner,
-                                        )?
-                                    }
-                                    None => QueryValue::Null,
-                                };
-                                let key = alias
-                                    .as_deref()
-                                    .unwrap_or_else(|| {
-                                        path.last().map(|s| s.as_str()).unwrap_or("max")
-                                    })
-                                    .to_string();
-                                let mut obj = new_map_wc(1);
-                                obj.insert(key, qv_val);
-                                return Ok(QueryResult {
-                                    records: vec![
-                                        shamir_engine_query::query::read::QueryRecord::Direct(
-                                            QueryValue::Map(obj),
-                                        ),
-                                    ],
-                                    stats: Some(QueryStats {
-                                        index_used: Some(format!(
-                                            "sorted_idx_{}_max",
-                                            def.name_interned
-                                        )),
-                                        records_scanned: 1,
-                                        records_returned: 1,
-                                        execution_time_us: start.elapsed().as_micros() as u64,
-                                    }),
-                                    pagination: None,
-                                    value: None,
-                                    explain: None,
-                                    skipped: false,
-                                    versions: collect_versions(
-                                        query.with_version,
-                                        self.mvcc_store_ref(),
-                                        std::slice::from_ref(&id),
+                let field_path: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                // F-72 (#899, P0): state-filtered — see the MIN arm above.
+                // P0-3a (#1037): IndexDrainInProgress also falls through.
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
+                    match self.sorted_indexes().lookup_max(def.name_interned).await {
+                        Err(DbError::IndexDrainInProgress(_)) => {
+                            // Index is in drain window — fall through to full scan.
+                        }
+                        Err(e) => return Err(e),
+                        Ok(Some(id)) => {
+                            let record = self.get(id).await?;
+                            let val = shamir_engine_query::query::filter::eval::resolve_field(
+                                &record,
+                                &field_path,
+                            );
+                            let qv_val = match val {
+                                Some(v) => {
+                                    shamir_types::codecs::interned::inner_value_to_query_value(
+                                        &v, interner,
+                                    )?
+                                }
+                                None => QueryValue::Null,
+                            };
+                            // §6: default aggregate label is the last path
+                            // segment, spelled via the repo dictionary
+                            // (local display adapter only).
+                            let key = path
+                                .segments()
+                                .last()
+                                .and_then(|id| {
+                                    interner
+                                        .get_str(&InternerKey::new(id.get()))
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_else(|| "max".to_string());
+                            let mut obj = new_map_wc(1);
+                            obj.insert(key, qv_val);
+                            return Ok(QueryResult {
+                                records: vec![
+                                    shamir_engine_query::query::read::QueryRecord::Direct(
+                                        QueryValue::Map(obj),
                                     ),
-                                    corrupt_records: Vec::new(),
-                                    ..Default::default()
-                                });
-                            }
-                            Ok(None) => {
-                                // Index genuinely has no entries — fall through to full scan.
-                            }
+                                ],
+                                stats: Some(QueryStats {
+                                    index_used: Some(format!(
+                                        "sorted_idx_{}_max",
+                                        def.name_interned
+                                    )),
+                                    records_scanned: 1,
+                                    records_returned: 1,
+                                    execution_time_us: start.elapsed().as_micros() as u64,
+                                }),
+                                pagination: None,
+                                value: None,
+                                explain: None,
+                                skipped: false,
+                                versions: collect_versions(
+                                    query.with_version,
+                                    self.mvcc_store_ref(),
+                                    std::slice::from_ref(&id),
+                                ),
+                                corrupt_records: Vec::new(),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(None) => {
+                            // Index genuinely has no entries — fall through to full scan.
                         }
                     }
                 }

@@ -24,8 +24,9 @@
 //! is forced through `read_collecting`'s in-memory heap path (`use_topk`),
 //! never an index-ordered scan.
 
-use std::sync::Arc;
-
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_query_types::read::{OrderBy, OrderByItem, ReadQuery};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
@@ -34,9 +35,7 @@ use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -119,7 +118,9 @@ async fn streaming_topk_single_key_asc_desc_matches_expected() {
     let ctx = FilterContext::new(interner, &refs);
 
     // ASC LIMIT 3 → [10, 20, 30].
-    let q_asc = ReadQuery::new("t").order_by(OrderBy::asc("score")).limit(3);
+    let q_asc = ReadQuery::new("t")
+        .order_by(OrderBy::asc(field_target(interner, "score")))
+        .limit(3);
     let res_asc = tbl.read(&q_asc, &ctx).await.unwrap();
     let asc: Vec<i64> = res_asc
         .records
@@ -130,7 +131,7 @@ async fn streaming_topk_single_key_asc_desc_matches_expected() {
 
     // DESC LIMIT 3 → [50, 40, 30].
     let q_desc = ReadQuery::new("t")
-        .order_by(OrderBy::desc("score"))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .limit(3);
     let res_desc = tbl.read(&q_desc, &ctx).await.unwrap();
     let desc: Vec<i64> = res_desc
@@ -158,7 +159,7 @@ async fn streaming_topk_offset_window_correct() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = ReadQuery::new("t")
-        .order_by(OrderBy::asc("score"))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .limit(2)
         .offset(2);
     let res = tbl.read(&q, &ctx).await.unwrap();
@@ -199,7 +200,10 @@ async fn streaming_topk_multi_key_mixed_direction() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let order = OrderBy::new(vec![OrderByItem::asc("active"), OrderByItem::desc("score")]);
+    let order = OrderBy::new(vec![
+        OrderByItem::asc(field_target(interner, "active")),
+        OrderByItem::desc(field_target(interner, "score")),
+    ]);
     let q = ReadQuery::new("t").order_by(order).limit(4);
     let res = tbl.read(&q, &ctx).await.unwrap();
 
@@ -242,7 +246,10 @@ async fn streaming_topk_nulls_first_and_last() {
 
     // NULLS FIRST ASC: [null, null, "a", "b", "c"], LIMIT 4 → [null, null, "a", "b"]
     let q_first = ReadQuery::new("t")
-        .order_by(OrderBy::new(vec![OrderByItem::asc("tag").nulls_first()]))
+        .order_by(OrderBy::new(vec![OrderByItem::asc(field_target(
+            interner, "tag",
+        ))
+        .nulls_first()]))
         .limit(4);
     let res_first = tbl.read(&q_first, &ctx).await.unwrap();
     let first_tags: Vec<Option<String>> = res_first
@@ -258,7 +265,10 @@ async fn streaming_topk_nulls_first_and_last() {
 
     // NULLS LAST ASC: ["a", "b", "c", null, null], LIMIT 4 → ["a", "b", "c", null]
     let q_last = ReadQuery::new("t")
-        .order_by(OrderBy::new(vec![OrderByItem::asc("tag").nulls_last()]))
+        .order_by(OrderBy::new(vec![OrderByItem::asc(field_target(
+            interner, "tag",
+        ))
+        .nulls_last()]))
         .limit(4);
     let res_last = tbl.read(&q_last, &ctx).await.unwrap();
     let last_tags: Vec<Option<String>> = res_last
@@ -293,7 +303,7 @@ async fn streaming_topk_count_total_is_full_match_count() {
     let ctx = FilterContext::new(interner, &refs);
 
     let mut q = ReadQuery::new("t")
-        .order_by(OrderBy::desc("score"))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .limit(2);
     q.count_total = true;
     let res = tbl.read(&q, &ctx).await.unwrap();
@@ -343,7 +353,9 @@ async fn streaming_topk_with_version_aligned_to_survivors() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let mut q = ReadQuery::new("t").order_by(OrderBy::asc("score")).limit(3);
+    let mut q = ReadQuery::new("t")
+        .order_by(OrderBy::asc(field_target(interner, "score")))
+        .limit(3);
     q.with_version = true;
     let res = tbl.read(&q, &ctx).await.unwrap();
 
@@ -395,7 +407,9 @@ async fn streaming_topk_count_total_and_with_version_compose() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let mut q = ReadQuery::new("t").order_by(OrderBy::asc("score")).limit(2);
+    let mut q = ReadQuery::new("t")
+        .order_by(OrderBy::asc(field_target(interner, "score")))
+        .limit(2);
     q.count_total = true;
     q.with_version = true;
     let res = tbl.read(&q, &ctx).await.unwrap();

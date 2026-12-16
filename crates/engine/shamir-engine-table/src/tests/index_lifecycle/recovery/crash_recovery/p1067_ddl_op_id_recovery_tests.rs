@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use shamir_query_types::read::{DdlOpKind, DdlOpState};
+use shamir_query_types::read::{DdlOpKind, DdlOpState, FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -39,6 +39,11 @@ use crate::index2_backfill_hook::BackfillPauseHook;
 use crate::TableManager;
 use shamir_index::base_index::ddl_op_log;
 use shamir_query_types::admin::types::CreateIndexOp;
+
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
 
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -54,11 +59,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 
 /// A functional `lower(<field>)` index create op (mirrors p1048's/p1066's
 /// own helper).
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -102,9 +107,13 @@ async fn p1067_index2_rename_crash_recovery_writes_succeeded_via_crash_recovery(
             .await
             .unwrap();
         mgr.interner().persist().await.unwrap();
-        mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-            .await
-            .unwrap();
+        mgr.create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(name_field),
+        ))
+        .await
+        .unwrap();
 
         // Install the MID pause hook: fires after rename_entry mutates the
         // registry, before save_index2_metadata persists it — the SAME
@@ -209,9 +218,13 @@ async fn p1067_index2_rename_recovery_skips_status_write_when_op_id_absent() {
             .await
             .unwrap();
         mgr.interner().persist().await.unwrap();
-        mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-            .await
-            .unwrap();
+        mgr.create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(name_field),
+        ))
+        .await
+        .unwrap();
 
         let hook = Arc::new(BackfillPauseHook::new());
         mgr.set_rename_index2_mid_pause_hook(Some(Arc::clone(&hook)));

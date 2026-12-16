@@ -8,7 +8,8 @@ use crate::batch::{
     QueryEntry, RequestDurability, ResultEncoding, SubBatchOp, TransactionInfo,
 };
 use crate::filter::FilterValue;
-use crate::read::OpSlot;
+use crate::read::{BindingSlot, OpSlot};
+use crate::wire::codec::{wire_decode, wire_encode};
 
 fn from_qv<T: serde::de::DeserializeOwned>(qv: QueryValue) -> T {
     let bytes = rmp_serde::to_vec_named(&qv).unwrap();
@@ -22,8 +23,8 @@ fn to_qv<T: serde::Serialize>(v: &T) -> QueryValue {
 
 pub(super) fn roundtrip_op(qv: QueryValue) -> BatchOp {
     let op: BatchOp = from_qv(qv);
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let op2: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&op).unwrap();
+    let op2: BatchOp = wire_decode(&bytes).unwrap();
     assert_eq!(op, op2);
     op
 }
@@ -164,73 +165,58 @@ fn batch_request_durability_not_serialized_when_none() {
 #[test]
 fn transaction_info_committed_roundtrip() {
     let info = TransactionInfo::committed(42, 100, 105, true);
-    assert!(info.is_committed());
-    assert_eq!(info.tx_id, 42);
-    assert_eq!(info.snapshot_version, Some(100));
-    assert_eq!(info.commit_version, Some(105));
-    assert!(info.materialized);
-
-    let qv = to_qv(&info);
-    assert_eq!(qv.get("status").and_then(QueryValue::as_i64), Some(0));
-    assert_eq!(
-        qv.get("materialized").and_then(QueryValue::as_bool),
-        Some(true)
-    );
-    assert!(qv.get("reason").is_none()); // skip_serializing_if
-    assert!(qv.get("error").is_none());
-    // Wire-format subject: exact v3 payload, including required visibility.
-    assert_eq!(
-        rmp_serde::to_vec_named(&info).unwrap(),
-        rmp_serde::to_vec_named(&mpack!({
-            "tx_id": 42_i64,
-            "status": 0_i64,
-            "snapshot_version": 100_i64,
-            "commit_version": 105_i64,
-            "materialized": true,
-            "visibility": { "state": "visible" }
-        }))
-        .unwrap(),
-    );
-    assert_eq!(from_qv::<TransactionInfo>(qv), info);
+    let bytes = wire_encode(&info).unwrap();
+    let back: TransactionInfo = wire_decode(&bytes).unwrap();
+    assert_eq!(back, info);
+    assert_eq!(back.status, info.status);
+    assert!(back.is_committed());
+    assert_eq!(back.abort_code, None);
+    assert_eq!(back.error, None);
+    assert_eq!(back.snapshot_version, Some(100));
+    assert_eq!(back.commit_version, Some(105));
+    assert!(back.materialized);
+    assert!(back.is_visible());
 }
 
 #[test]
 fn transaction_info_aborted_roundtrip() {
-    let info = TransactionInfo::aborted(7, "tx_conflict");
-    assert!(!info.is_committed());
+    let info = TransactionInfo::aborted(7, "tx_conflict").with_abort_code(23);
+    let bytes = wire_encode(&info).unwrap();
+    let back: TransactionInfo = wire_decode(&bytes).unwrap();
+    assert_eq!(back, info);
+    assert_eq!(back.status, info.status);
+    assert!(!back.is_committed());
+    assert_eq!(back.abort_code, Some(23));
     assert_eq!(
-        info.reason,
+        back.reason,
         Some(crate::wire::WireFault::code(
             crate::wire::WireFaultCode::Internal
         ))
     );
-
-    let qv = to_qv(&info);
-    assert_eq!(qv.get("status").and_then(QueryValue::as_i64), Some(1));
-    assert_eq!(qv.get("reason").and_then(QueryValue::as_i64), None);
-    assert!(info.error.is_none());
-    assert!(qv.get("error").is_none());
-    assert_eq!(from_qv::<TransactionInfo>(qv), info);
+    assert!(back.error.is_none());
+    assert_eq!(back.snapshot_version, None);
+    assert_eq!(back.commit_version, None);
+    assert!(back.visibility.is_none());
 }
 
 #[test]
 fn transaction_info_indeterminate_roundtrip() {
     let info = TransactionInfo::indeterminate(7, 100, 107);
-    assert!(info.is_indeterminate());
-    assert_eq!(info.validate(), Ok(()));
-
-    let qv = to_qv(&info);
-    assert_eq!(qv.get("status").and_then(QueryValue::as_i64), Some(2));
+    let bytes = wire_encode(&info).unwrap();
+    let back: TransactionInfo = wire_decode(&bytes).unwrap();
+    assert_eq!(back, info);
+    assert_eq!(back.status, info.status);
+    assert!(back.is_indeterminate());
+    assert_eq!(back.abort_code, None);
     assert_eq!(
-        qv.get("error")
-            .and_then(|v| v.get("0"))
-            .and_then(QueryValue::as_i64),
-        Some(10)
+        back.error.as_ref().map(|fault| fault.code),
+        Some(crate::wire::WireFaultCode::Internal)
     );
-    assert!(qv.get("reason").is_none());
-    assert!(qv.get("commit_version").is_some());
-    assert!(qv.get("visibility").is_none());
-    assert_eq!(from_qv::<TransactionInfo>(qv), info);
+    assert_eq!(back.snapshot_version, Some(100));
+    assert_eq!(back.commit_version, Some(107));
+    assert!(!back.materialized);
+    assert!(back.visibility.is_none());
+    assert_eq!(back.validate(), Ok(()));
 
     // Malformed indeterminate forms must fail validation.
     let with_reason = TransactionInfo {
@@ -252,20 +238,21 @@ fn transaction_info_committed_with_error_roundtrip() {
     for materialized in [true, false] {
         let info =
             TransactionInfo::committed_with_error(9, 200, 207, materialized, "wal_durability");
-        let qv = to_qv(&info);
-        assert_eq!(
-            qv.get("error")
-                .and_then(|v| v.get("0"))
-                .and_then(QueryValue::as_i64),
-            Some(10),
-        );
-        assert!(qv.get("reason").is_none());
-        let back: TransactionInfo = from_qv(qv);
+        let bytes = wire_encode(&info).unwrap();
+        let back: TransactionInfo = wire_decode(&bytes).unwrap();
         assert_eq!(back, info);
+        assert_eq!(back.status, info.status);
+        assert_eq!(back.abort_code, None);
+        assert_eq!(
+            back.error.as_ref().map(|fault| fault.code),
+            Some(crate::wire::WireFaultCode::Internal)
+        );
+        assert!(back.reason.is_none());
         assert!(back.is_committed());
         assert_eq!(back.snapshot_version, Some(200));
         assert_eq!(back.commit_version, Some(207));
         assert_eq!(back.materialized, materialized);
+        assert!(back.is_visible());
     }
 }
 
@@ -277,33 +264,21 @@ fn transaction_info_deferred_materialization_roundtrip() {
     assert!(info.is_committed());
     assert!(!info.materialized);
 
-    let qv = to_qv(&info);
-    assert_eq!(qv.get("status").and_then(QueryValue::as_i64), Some(0));
-    assert_eq!(
-        qv.get("materialized").and_then(QueryValue::as_bool),
-        Some(false)
-    );
-
-    let back: TransactionInfo = from_qv(qv);
+    let bytes = wire_encode(&info).unwrap();
+    let back: TransactionInfo = wire_decode(&bytes).unwrap();
     assert_eq!(back, info);
+    assert!(back.is_committed());
     assert!(!back.materialized);
 }
 
 #[test]
 fn transaction_info_missing_materialized_defaults_true() {
-    // Backward-compat: a payload serialized before `materialized`
-    // existed (field absent) must deserialize to the fully-applied
-    // common case (materialized=true), not a deferred commit.
-    let qv = mpack!({
-        "tx_id": 5_i64,
-        "status": 0_i64,
-        "snapshot_version": 100_i64,
-        "commit_version": 105_i64,
-        "visibility": {
-            "state": "visible"
-        }
-    });
-    let info: TransactionInfo = from_qv(qv);
+    // A numeric payload with the materialized member omitted defaults to true.
+    // TransactionInfo fields use numeric members 0..8; visibility Visible is tag 0.
+    let numeric_without_materialized = [
+        0x85, 0x00, 0x05, 0x01, 0x00, 0x05, 0x64, 0x06, 0x69, 0x08, 0x00,
+    ];
+    let info: TransactionInfo = wire_decode(&numeric_without_materialized).unwrap();
     assert_eq!(info.error, None);
     assert!(info.is_committed());
     assert!(
@@ -484,17 +459,9 @@ fn query_entry_after_nonempty_roundtrip() {
     let entry: QueryEntry = from_qv(qv);
     assert_eq!(entry.after, vec![OpSlot(1)]);
 
-    let back = to_qv(&entry);
-    let after_list = back.get("after").expect("after key present");
-    if let QueryValue::List(items) = after_list {
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].as_i64(), Some(1));
-    } else {
-        panic!("expected List for 'after', got {after_list:?}");
-    }
-
-    let bytes = rmp_serde::to_vec_named(&entry).unwrap();
-    let entry2: QueryEntry = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&entry).unwrap();
+    let entry2: QueryEntry = wire_decode(&bytes).unwrap();
+    assert_eq!(entry2.after, vec![OpSlot(1)]);
     assert_eq!(entry, entry2);
 }
 
@@ -507,11 +474,9 @@ fn query_entry_empty_after_omitted_from_wire() {
     let entry: QueryEntry = from_qv(qv);
     assert!(entry.after.is_empty());
 
-    let back = to_qv(&entry);
-    assert!(
-        back.get("after").is_none(),
-        "empty `after` must NOT appear in serialized output"
-    );
+    let bytes = wire_encode(&entry).unwrap();
+    let entry2: QueryEntry = wire_decode(&bytes).unwrap();
+    assert!(entry2.after.is_empty());
 }
 
 #[test]
@@ -592,22 +557,19 @@ fn nested_batch_serde_roundtrip() {
         FilterValue::String("u1".into()),
     );
     let sub = SubBatchOp { batch: inner, bind };
+
+    // Numeric wire round-trip through the SubBatchOp payload: member 0 is
+    // the nested batch, member 1 the bind map.
+    let payload = wire_encode(&sub).unwrap();
+    let back_sub: SubBatchOp = wire_decode(&payload).unwrap();
+    assert_eq!(
+        back_sub.bind.get(&BindingSlot(1)),
+        Some(&FilterValue::String("u1".into()))
+    );
+
     let op = BatchOp::Batch(sub);
-
-    // Verify the serialized output has the expected keys.
-    let qv = to_qv(&op);
-    assert!(
-        qv.get("batch").is_some(),
-        "serialized output must have 'batch' key"
-    );
-    assert!(
-        qv.get("bind").is_some(),
-        "serialized output must have 'bind' key"
-    );
-
-    // Round-trip through msgpack — the wire codec.
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let back: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&op).unwrap();
+    let back: BatchOp = wire_decode(&bytes).unwrap();
     assert_eq!(op, back);
 }
 
@@ -628,20 +590,18 @@ fn nested_batch_empty_bind_omitted() {
         interner_epochs: TMap::default(),
         result_encoding: ResultEncoding::default(),
     };
-    let op = BatchOp::Batch(SubBatchOp {
+    let sub = SubBatchOp {
         batch: inner,
         bind: TMap::default(),
-    });
+    };
+    let op = BatchOp::Batch(sub.clone());
 
-    let qv = to_qv(&op);
-    assert!(
-        qv.get("bind").is_none(),
-        "empty bind must NOT appear in serialized output"
-    );
+    let payload = wire_encode(&sub).unwrap();
+    let back_sub: SubBatchOp = wire_decode(&payload).unwrap();
+    assert!(back_sub.bind.is_empty());
 
-    // Verify msgpack round-trip also works for the empty-bind case.
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let back: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&op).unwrap();
+    let back: BatchOp = wire_decode(&bytes).unwrap();
     assert_eq!(op, back);
 }
 
@@ -678,16 +638,18 @@ fn empty_nested_batch_is_not_admin() {
 }
 
 #[test]
-fn filter_value_param_serde() {
+fn filter_value_param_numeric_wire() {
     let v = FilterValue::Param {
-        slot: crate::read::BindingSlot(1),
+        slot: BindingSlot(1),
     };
-    let bytes = rmp_serde::to_vec_named(&v).unwrap();
-    let qv: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(qv.get("$param").and_then(QueryValue::as_u64), Some(1));
-
-    let back: FilterValue = rmp_serde::from_slice(&bytes).unwrap();
+    // Hand-derived numeric form: payload 12 wrapping the binding slot map
+    // {0: slot}; the named `$param` channel is retired and must refuse.
+    let expected = [0x81, 0x0c, 0x81, 0x00, 0x01];
+    assert_eq!(wire_encode(&v).unwrap(), expected);
+    let back: FilterValue = wire_decode(&expected).unwrap();
     assert_eq!(v, back);
+
+    assert!(rmp_serde::to_vec_named(&v).is_err());
 }
 
 #[test]
@@ -873,13 +835,10 @@ fn batch_response_edge_provenance_omitted_when_empty() {
         transaction: None,
         interner_delta: TMap::default(),
     };
-    let qv = to_qv(&resp);
-    assert!(
-        qv.get("edge_provenance").is_none(),
-        "empty edge_provenance must be omitted: {qv:?}"
-    );
-    let back: BatchResponse = from_qv(qv);
-    assert_eq!(resp, back);
+    let bytes = wire_encode(&resp).unwrap();
+    let back: BatchResponse = wire_decode(&bytes).unwrap();
+    assert_eq!(back, resp);
+    assert!(back.edge_provenance.is_empty());
 }
 
 #[test]
@@ -905,12 +864,8 @@ fn batch_response_edge_provenance_roundtrip() {
         interner_delta: TMap::default(),
     };
 
-    let qv = to_qv(&resp);
-    assert!(
-        qv.get("edge_provenance").is_some(),
-        "non-empty edge_provenance must appear on the wire: {qv:?}"
-    );
-    let back: BatchResponse = from_qv(qv);
+    let bytes = wire_encode(&resp).unwrap();
+    let back: BatchResponse = wire_decode(&bytes).unwrap();
     assert_eq!(resp, back);
 
     let orders = back

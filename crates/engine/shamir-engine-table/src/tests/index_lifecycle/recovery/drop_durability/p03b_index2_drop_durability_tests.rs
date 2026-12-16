@@ -15,6 +15,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -31,6 +32,11 @@ use shamir_index::persistence;
 
 /// Fresh in-memory stores so that dropping a `TableManager` does NOT lose
 /// data — the reopen sees the same on-disk bytes the crashed process wrote.
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
+
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -51,11 +57,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 }
 
 /// A functional `lower(<field>)` index create op.
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -148,9 +154,13 @@ async fn seed_table_with_index(
     // Persist the interner so interned field-name ids survive reopen.
     mgr.interner().persist().await.unwrap();
 
-    mgr.create_index_v2(&functional_lower_op(index_name, "people", "name"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_lower_op(
+        index_name,
+        "people",
+        id_path(key_id(&mgr, "name").await),
+    ))
+    .await
+    .unwrap();
 
     // Look up the assigned descriptor id.
     let name_interned = key_id(&mgr, index_name).await;
@@ -343,9 +353,13 @@ async fn p03b_index2_live_drop_crash_at_post_sweep_hook() {
         .await
         .unwrap();
     mgr.interner().persist().await.unwrap();
-    mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        id_path(key_id(&mgr, "name").await),
+    ))
+    .await
+    .unwrap();
 
     let name_interned = key_id(&mgr, "lower_name").await;
     let backend = mgr
@@ -421,9 +435,13 @@ async fn p03b_index2_name_reuse_rejected_during_drop() {
         .await
         .unwrap();
     mgr.interner().persist().await.unwrap();
-    mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        id_path(key_id(&mgr, "name").await),
+    ))
+    .await
+    .unwrap();
 
     // Install the pre-sweep pause hook (fires after tombstone-write + retire,
     // before the sweep).
@@ -441,7 +459,11 @@ async fn p03b_index2_name_reuse_rejected_during_drop() {
 
     // Attempt create with the same name — MUST be rejected.
     let create_result = mgr
-        .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+        .create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(key_id(&mgr, "name").await),
+        ))
         .await;
     assert!(
         create_result.is_err(),
@@ -456,7 +478,11 @@ async fn p03b_index2_name_reuse_rejected_during_drop() {
     // After DROP completes (tombstone cleared), create with the same name
     // should succeed.
     let create_result = mgr
-        .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+        .create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(key_id(&mgr, "name").await),
+        ))
         .await;
     assert!(
         create_result.is_ok(),
@@ -485,9 +511,13 @@ async fn p03b_index2_normal_drop_still_works() {
         .await
         .unwrap();
     mgr.interner().persist().await.unwrap();
-    mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        id_path(key_id(&mgr, "name").await),
+    ))
+    .await
+    .unwrap();
 
     let name_interned = key_id(&mgr, "lower_name").await;
     let backend = mgr

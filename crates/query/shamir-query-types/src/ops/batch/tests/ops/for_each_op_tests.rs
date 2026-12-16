@@ -5,7 +5,8 @@ use shamir_types::mpack;
 
 use crate::batch::{BatchLimits, BatchOp, BatchRequest, ForEachOp, ResultEncoding};
 use crate::filter::FilterValue;
-use crate::read::BindingSlot;
+use crate::read::{BindingSlot, FieldId, NavStep, OpSlot};
+use crate::wire::codec::{wire_decode, wire_encode};
 
 fn empty_inner_batch() -> BatchRequest {
     BatchRequest {
@@ -25,35 +26,45 @@ fn empty_inner_batch() -> BatchRequest {
     }
 }
 
-#[test]
-fn for_each_serde_roundtrip() {
-    let op = BatchOp::ForEach(ForEachOp {
+fn loop_op() -> BatchOp {
+    BatchOp::ForEach(ForEachOp {
         over: FilterValue::query_ref_with_path(
-            crate::read::OpSlot(0),
-            vec![
-                crate::read::NavStep::All,
-                crate::read::NavStep::Field(crate::read::FieldId::new(1).unwrap()),
-            ],
+            OpSlot(0),
+            vec![NavStep::All, NavStep::Field(FieldId::new(1).unwrap())],
         ),
         bind_row: BindingSlot(0),
         batch: empty_inner_batch(),
-    });
+    })
+}
 
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let back: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+#[test]
+fn for_each_numeric_wire_roundtrip() {
+    let op = loop_op();
+    let bytes = wire_encode(&op).unwrap();
+    let back: BatchOp = wire_decode(&bytes).unwrap();
     assert_eq!(op, back);
 }
 
 #[test]
-fn for_each_dispatch_by_for_each_key() {
+fn for_each_numeric_dispatch_round_trips_the_variant() {
+    // Raw numeric dispatch: the produced op bytes are the wire shape under
+    // test, decoded back through the numeric BatchOp dispatcher.
+    let bytes = wire_encode(&loop_op()).unwrap();
+    let op: BatchOp = wire_decode(&bytes).unwrap();
+    assert!(matches!(op, BatchOp::ForEach(_)));
+}
+
+#[test]
+fn for_each_refuses_retired_named_wire_shape() {
+    // A loop body must never re-enter the named channel: the numeric query
+    // reference in `over` is refused on the named path.
     let request = mpack!({
         "over": {8_i64: {0_i64: 0_i64, 1_i64: [2_i64, {0_i64: 0_i64}]}},
         "bind_row": 0_i64,
         "for_each": { "id": 1_i64, "queries": {} }
     });
     let bytes = rmp_serde::to_vec_named(&request).unwrap();
-    let op: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert!(matches!(op, BatchOp::ForEach(_)));
+    assert!(rmp_serde::from_slice::<BatchOp>(&bytes).is_err());
 }
 
 #[test]
@@ -71,13 +82,12 @@ fn for_each_is_write_reflects_body() {
     // the runtime iteration count).
     let mut queries = TMap::default();
     queries.insert(
-        crate::read::OpSlot(1),
+        OpSlot(1),
         crate::batch::QueryEntry {
             op: BatchOp::Insert(crate::write::InsertOp {
                 insert_into: crate::TableRef::new("orders"),
                 records_idmsgpack: Vec::new(),
                 select: None,
-
                 on_conflict: None,
             }),
             return_result: true,

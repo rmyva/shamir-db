@@ -2,10 +2,17 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use shamir_collections::TMap;
 
 use super::{op_kind, OpKind, ALL};
 use crate::admin::shape_stats::{ListShapeStatsReq, ResetShapeStatsReq};
-use crate::batch::BatchOp;
+use crate::admin::CreateIndexOp;
+use crate::batch::{BatchLimits, BatchOp, BatchRequest, ForEachOp, ResultEncoding};
+use crate::filter::{FieldId, Filter, FilterValue};
+use crate::read::{BindingSlot, FieldTarget, IdPath, ReadQuery};
+use crate::wire::codec::{wire_decode, wire_encode};
+use crate::write::{DVal, DeleteOp, SetOp, UpdateOp};
+use crate::TableRef;
 
 // Wire-format round-trip test: a query builder would bypass the wire shapes under test.
 fn fixture(kind: OpKind, key: &str) -> Value {
@@ -416,23 +423,107 @@ fn variant_kind(op: &BatchOp) -> OpKind {
     }
 }
 
+/// Kinds whose payloads retired the named wire channel: their round trip is
+/// asserted on the numeric wire with typed ops instead of a raw named map.
+fn numeric_typed_fixture(kind: OpKind) -> Option<BatchOp> {
+    let id1 = FieldId::new(1).unwrap();
+    let mut value_map = TMap::default();
+    value_map.insert(id1, DVal::Int(1));
+    Some(match kind {
+        OpKind::Insert => BatchOp::Insert(crate::write::InsertOp {
+            insert_into: TableRef::new("x"),
+            records_idmsgpack: Vec::new(),
+            select: None,
+            on_conflict: None,
+        }),
+        OpKind::CreateIndex => BatchOp::CreateIndex(CreateIndexOp {
+            create_index: "idx".into(),
+            table: "users".into(),
+            fields: vec![IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap()],
+            unique: false,
+            sorted: false,
+            repo: String::new(),
+            index_type: None,
+            fts_tokenizer: None,
+            fts_language: None,
+            functional_op: None,
+            functional_args: None,
+            vector_dim: None,
+            vector_metric: None,
+            vector_quantization: None,
+            include: Vec::new(),
+            if_not_exists: false,
+        }),
+        OpKind::Read => BatchOp::Read(ReadQuery::new("x")),
+        OpKind::Update => BatchOp::Update(UpdateOp {
+            update: TableRef::new("x"),
+            where_clause: Some(Filter::Eq {
+                field: FieldTarget::Source(IdPath::new(vec![id1]).unwrap()),
+                value: FilterValue::Int(1),
+            }),
+            set: DVal::Map(value_map),
+            select: None,
+            expected_version: None,
+        }),
+        OpKind::Delete => BatchOp::Delete(DeleteOp {
+            delete_from: TableRef::new("x"),
+            where_clause: Filter::Eq {
+                field: FieldTarget::Source(IdPath::new(vec![id1]).unwrap()),
+                value: FilterValue::Int(1),
+            },
+            select: None,
+            expected_version: None,
+        }),
+        OpKind::Set => BatchOp::Set(SetOp {
+            set: TableRef::new("x"),
+            key: DVal::String("key".into()),
+            value: DVal::Map(value_map),
+        }),
+        OpKind::ForEach => BatchOp::ForEach(ForEachOp {
+            over: FilterValue::Array(vec![]),
+            bind_row: BindingSlot(0),
+            batch: BatchRequest {
+                id: 1,
+                name: None,
+                transactional: false,
+                isolation: None,
+                visibility_wait: None,
+                durability: None,
+                index_visibility: None,
+                queries: TMap::default(),
+                return_all: true,
+                return_only: None,
+                limits: BatchLimits::default(),
+                interner_epochs: TMap::default(),
+                result_encoding: ResultEncoding::default(),
+            },
+        }),
+        _ => return None,
+    })
+}
+
 #[test]
 fn every_discriminator_decodes_and_round_trips_its_variant() {
     for &(key, kind) in ALL {
         assert_eq!(op_kind(key), Some(kind), "lookup for {key}");
-        if kind == OpKind::Insert {
-            continue;
-        }
-        let wire = fixture(kind, key);
-        let bytes = rmp_serde::to_vec_named(&wire).unwrap();
-        let op: BatchOp =
-            rmp_serde::from_slice(&bytes).unwrap_or_else(|error| panic!("{key}: {error}"));
+        let op = if let Some(typed) = numeric_typed_fixture(kind) {
+            let bytes = wire_encode(&typed).unwrap();
+            let decoded: BatchOp = wire_decode(&bytes)
+                .unwrap_or_else(|error| panic!("numeric round-trip {key}: {error}"));
+            assert_eq!(decoded, typed, "numeric round-trip payload {key}");
+            decoded
+        } else {
+            let wire = fixture(kind, key);
+            let bytes = rmp_serde::to_vec_named(&wire).unwrap();
+            let op: BatchOp =
+                rmp_serde::from_slice(&bytes).unwrap_or_else(|error| panic!("{key}: {error}"));
+            let encoded = rmp_serde::to_vec_named(&op).unwrap();
+            let decoded: BatchOp = rmp_serde::from_slice(&encoded)
+                .unwrap_or_else(|error| panic!("round-trip {key}: {error}"));
+            assert_eq!(decoded, op, "round-trip payload {key}");
+            op
+        };
         assert_eq!(variant_kind(&op), kind, "wire discriminator {key}");
-        let encoded = rmp_serde::to_vec_named(&op).unwrap();
-        let decoded: BatchOp = rmp_serde::from_slice(&encoded)
-            .unwrap_or_else(|error| panic!("round-trip {key}: {error}"));
-        assert_eq!(variant_kind(&decoded), kind, "round-trip variant {key}");
-        assert_eq!(decoded, op, "round-trip payload {key}");
     }
 }
 

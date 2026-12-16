@@ -29,6 +29,7 @@ use bytes::Bytes;
 use futures::Stream;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -191,6 +192,11 @@ async fn key_id(tbl: &TableManager, name: &str) -> u64 {
     }
 }
 
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
+
 fn str_record(key: u64, val: &str) -> InnerValue {
     let mut m = new_map_wc(1);
     m.insert(InternerKey::new(key), InnerValue::Str(val.into()));
@@ -206,11 +212,11 @@ fn vec_record(key: u64, vec: &[f32]) -> InnerValue {
     InnerValue::Map(m)
 }
 
-fn fts_index_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn fts_index_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -227,11 +233,11 @@ fn fts_index_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
     }
 }
 
-fn vector_index_op(name: &str, table: &str, field: &str, dim: u32) -> CreateIndexOp {
+fn vector_index_op(name: &str, table: &str, field: IdPath, dim: u32) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -288,10 +294,11 @@ async fn failed_drop_all_during_building_self_heal_marks_failed_not_ready() {
     let hook = Arc::new(BackfillPauseHook::new());
     mgr1.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
 
+    let title_path = id_path(title_field);
     let mgr1c = mgr1.clone();
     let create = tokio::spawn(async move {
         mgr1c
-            .create_index_v2(&fts_index_op("title_fts", "docs", "title"))
+            .create_index_v2(&fts_index_op("title_fts", "docs", title_path))
             .await
     });
     hook.wait_until_parked().await;
@@ -370,7 +377,7 @@ async fn failed_restore_on_open_marks_vector_backend_failed() {
         .await
         .unwrap();
     mgr1.interner().persist().await.unwrap();
-    mgr1.create_index_v2(&vector_index_op("vec_idx", "vecs", "embedding", 3))
+    mgr1.create_index_v2(&vector_index_op("vec_idx", "vecs", id_path(emb_field), 3))
         .await
         .unwrap();
     drop(mgr1);

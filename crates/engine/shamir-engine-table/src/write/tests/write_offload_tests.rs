@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use shamir_funclib::registry::{FnEntry, ScalarError, ScalarRegistry};
 use shamir_query_types::filter::{FilterValue, FnCall};
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
@@ -47,7 +48,7 @@ async fn computed_write_argon_keeps_worker_live() {
         let expr = FilterValue::FnCall {
             call: FnCall::complex("crypto/argon2id", vec![]),
         };
-        eval_write_value(&expr, &new_map(), &registry)
+        eval_write_value(&expr, &new_map(), &registry, &Interner::new())
     })
     .await;
     ticker_task.abort();
@@ -66,7 +67,7 @@ async fn computed_write_argon_error_propagates() {
         call: FnCall::complex("crypto/argon2id", vec![]),
     };
     assert_eq!(
-        eval_write_value(&expr, &new_map(), &registry),
+        eval_write_value(&expr, &new_map(), &registry, &Interner::new()),
         Err("crypto/argon2id: probe_error".to_owned())
     );
 }

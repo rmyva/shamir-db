@@ -10,9 +10,7 @@ use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{
-    compile_filter_with_context, eval::intern_field_path, FilterNode,
-};
+use shamir_engine_query::query::filter::{compile_filter_with_context, FilterNode};
 use shamir_engine_query::query::read::{exec, CorruptRecordRef, QueryResult, ReadQuery};
 use shamir_index::backend::{IndexQuery, IndexResult};
 use shamir_index::vector::vector_backend::VectorBackend;
@@ -39,7 +37,12 @@ impl TableManager {
         tx: Option<&shamir_tx::TxContext>,
         start: Instant,
     ) -> DbResult<QueryResult> {
-        let path = intern_field_path(&fvq.field, interner);
+        let path = match &fvq.field {
+            shamir_query_types::read::FieldTarget::Source(p) => {
+                Some(p.segments().iter().map(|id| id.get()).collect::<Vec<u64>>())
+            }
+            _ => None,
+        };
         let lease = match path {
             Some(path) => {
                 self.index2_registry()
@@ -192,8 +195,12 @@ impl TableManager {
         start: Instant,
     ) -> DbResult<QueryResult> {
         // Resolve the vector backend by field path + "vector" kind.
-        let field_path =
-            shamir_engine_query::query::filter::eval::intern_field_path(&fvq.field, interner);
+        let field_path: Option<Vec<u64>> = match &fvq.field {
+            shamir_query_types::read::FieldTarget::Source(p) => {
+                Some(p.segments().iter().map(|id| id.get()).collect())
+            }
+            _ => None,
+        };
         let lease_result = match &field_path {
             Some(fp) => {
                 self.index2_registry()

@@ -108,9 +108,7 @@ fn decode_active_hex() -> Vec<u8> {
 }
 
 fn decode_cap_hex() -> Vec<u8> {
-    let mut bytes = hex(GRANT_CAP_PREFIX_HEX);
-    bytes.extend_from_slice(CAP_ERROR.as_bytes());
-    bytes
+    hex(GRANT_CAP_HEX)
 }
 
 fn decode_unsub_hex() -> Vec<u8> {
@@ -130,10 +128,11 @@ fn hex(s: &str) -> Vec<u8> {
 
 /// §2 active grant `{9: {0: true, 1: 1, 2: 7}}`.
 const GRANT_ACTIVE_HEX: &str = "81098300c301010207";
-/// §2 cap-refusal prefix (error follows).
-const GRANT_CAP_PREFIX_HEX: &str = "81098300c3010103d92d";
-/// §1 cap refusal text (45 bytes).
-const CAP_ERROR: &str = "subscription limit reached (1 per connection)";
+/// §2 cap refusal: `{9: {0: true, 1: 1, 3: {0: 10}}}` — the typed
+/// WireFault map (code 10, internal) of the committed
+/// `subresultvalue-grant-cap-refusal` vector; the string-error twin is
+/// refused by the typed reader (see `named_substitute_is_refused`).
+const GRANT_CAP_HEX: &str = "81098300c301010381000a";
 /// §2 unsubscribe 7.
 const UNSUBSCRIBE_GRANT_HEX: &str = "810a8200c30107";
 /// §2 unsubscribe u64::MAX.

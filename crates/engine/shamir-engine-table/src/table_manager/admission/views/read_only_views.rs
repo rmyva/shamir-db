@@ -35,10 +35,10 @@
 //!
 //! [`FilterContext`]: shamir_engine_query::query::filter::FilterContext
 
-use std::sync::Arc;
-
+use super::TableManager;
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use shamir_engine_query::query::filter::{compile_filter, FilterContext, FilterNode};
 use shamir_index::base_index::ddl_op_log;
 use shamir_index::base_index::index_definition::IndexDefinition;
 use shamir_index::base_index::sorted_index_definition::SortedIndexDefinition;
@@ -54,10 +54,8 @@ use shamir_types::record_view::{RecordRef, RecordView};
 use shamir_types::types::common::TMap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
+use std::sync::Arc;
 use tokio::sync::OnceCell;
-
-use super::TableManager;
-use shamir_engine_query::query::filter::{compile_filter, FilterContext, FilterNode};
 
 /// Read-only view over the table's sidecar metadata (`info`) store.
 ///
@@ -112,7 +110,7 @@ impl<'a> TableInfoStoreReadView<'a> {
     /// and with a caller-owned `resolved_refs` map.
     pub async fn filter_context(
         &self,
-        resolved_refs: &'a TMap<String, shamir_engine_query::query::read::QueryResult>,
+        resolved_refs: &'a TMap<u64, shamir_engine_query::query::read::QueryResult>,
     ) -> DbResult<FilterContext<'a>> {
         let interner = self.manager.interner.get().await?;
         Ok(FilterContext::new(interner, resolved_refs))
@@ -144,15 +142,15 @@ impl<'a> TableInfoStoreReadView<'a> {
         Ok(interner.get_ind(name).map(|key| key.id()))
     }
 
-    /// Resolve a `(String)` field path into interned `u64` ids — engine-side
-    /// twin of `query::filter::intern_field_path` (`get_ind` lookups), used
-    /// by the cursor keyset IndexSeek eligibility probe. `None` when any
-    /// segment was never interned.
-    pub async fn intern_field_path(&self, field: &[String]) -> DbResult<Option<Vec<u64>>> {
-        let interner = self.manager.interner.get().await?;
-        Ok(shamir_engine_query::query::filter::intern_field_path(
-            field, interner,
-        ))
+    /// Raw ids of an ID-native `IdPath` (no dictionary lookups at all —
+    /// segments ARE the published ids), used by the cursor keyset IndexSeek
+    /// eligibility probe. Always `Some` for a well-formed `IdPath`; `None`
+    /// for a malformed (empty) path.
+    pub async fn field_ids_of_path(
+        &self,
+        path: &shamir_query_types::read::IdPath,
+    ) -> DbResult<Option<Vec<u64>>> {
+        Ok(Some(path.segments().iter().map(|id| id.get()).collect()))
     }
 
     /// Reverse lookup: string for an interned id (`Interner::get_str`), used
@@ -330,7 +328,7 @@ impl InternerReadView {
     /// dictionary stays encapsulated.
     fn eval_context(&self) -> FilterContext<'_> {
         static EMPTY_REFS: std::sync::OnceLock<
-            TMap<String, shamir_engine_query::query::read::QueryResult>,
+            TMap<u64, shamir_engine_query::query::read::QueryResult>,
         > = std::sync::OnceLock::new();
         let refs = EMPTY_REFS.get_or_init(shamir_types::types::common::new_map);
         FilterContext::new(self.interner(), refs)

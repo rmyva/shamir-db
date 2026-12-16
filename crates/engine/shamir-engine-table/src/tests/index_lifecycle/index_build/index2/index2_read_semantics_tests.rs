@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{ddl, filter as qf, select, Query};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::filter::Filter;
+use shamir_query_types::read::FieldId;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -19,6 +21,22 @@ use shamir_index::backend::{FtsMode, IndexQuery, IndexResult};
 use crate::TableManager;
 use shamir_engine_query::query::filter::FilterContext;
 use shamir_engine_query::query::read::QueryResult;
+
+/// Builder scope over the fixture dictionary (body/title/amount/tag/embedding).
+async fn rows_scope(table: &TableManager) -> std::rc::Rc<LocalFieldDictionary> {
+    let interner = table.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = ["body", "title", "amount", "tag", "embedding"]
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(interner.get_ind(name).expect("fixture field interned").id())
+                    .expect("nonzero id"),
+            )
+        })
+        .collect();
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
 
 async fn fixture(indexed: bool, vector: bool, versioned: bool) -> TableManager {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -66,7 +84,8 @@ async fn fixture(indexed: bool, vector: bool, versioned: bool) -> TableManager {
         } else {
             builder.field("body").index_type("fts")
         };
-        let BatchOp::CreateIndex(op) = builder.build() else {
+        let scope = rows_scope(&table).await;
+        let BatchOp::CreateIndex(op) = builder.build(&*scope).unwrap() else {
             panic!("expected CREATE INDEX")
         };
         table.create_index_v2(&op).await.unwrap();
@@ -78,10 +97,18 @@ async fn read(table: &TableManager, query: Query, filter: Filter) -> QueryResult
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    table
-        .read(&query.build().filter(filter), &ctx)
-        .await
-        .unwrap()
+    let mut q = query.build().expect("fixture query lowers through scope");
+    q.r#where = Some(filter);
+    table.read(&q, &ctx).await.unwrap()
+}
+
+/// Rc scope view of the fixture dictionary for `Query::with_scope`.
+fn dict_rc(
+    d: &LocalFieldDictionary,
+) -> std::rc::Rc<dyn shamir_query_builder::write::field_dictionary::FieldResolver> {
+    let scope: std::rc::Rc<dyn shamir_query_builder::write::field_dictionary::FieldResolver> =
+        std::rc::Rc::new(d.clone());
+    scope
 }
 
 fn values(result: &QueryResult) -> Vec<QueryValue> {
@@ -92,11 +119,21 @@ fn values(result: &QueryResult) -> Vec<QueryValue> {
         .collect()
 }
 
-async fn differential(query: Query, filter: Filter, vector: bool, ordered: bool) -> QueryResult {
+async fn differential(
+    mk: impl Fn(&LocalFieldDictionary) -> (Query, Filter),
+    vector: bool,
+    ordered: bool,
+) -> QueryResult {
+    // Fixture dictionaries are deterministic (identical interning order), so
+    // one lowered plan serves both tables.
     let indexed = fixture(true, vector, false).await;
     let unindexed = fixture(false, vector, false).await;
+    let scope = rows_scope(&indexed).await;
+    let (query, filter) = mk(&scope);
     let actual = read(&indexed, query.clone(), filter.clone()).await;
-    let expected = read(&unindexed, query, filter).await;
+    let unindexed_scope = rows_scope(&unindexed).await;
+    let (unindexed_query, unindexed_filter) = mk(&unindexed_scope);
+    let expected = read(&unindexed, unindexed_query, unindexed_filter).await;
     let mut a = values(&actual);
     let mut b = values(&expected);
     if !ordered {
@@ -110,17 +147,17 @@ async fn differential(query: Query, filter: Filter, vector: bool, ordered: bool)
     actual
 }
 
-fn fts() -> Filter {
-    qf::fts("body", "hello", "and")
+fn fts(scope: &LocalFieldDictionary) -> Filter {
+    qf::fts(scope, "body", "hello", "and").unwrap()
 }
 
-fn vector(filtered: bool) -> Filter {
+fn vector(scope: &LocalFieldDictionary, filtered: bool) -> Filter {
     // Limitation: unindexed vector predicates are True, not ANN. Top-k selects
     // ALL qualifying fixture rows, so this oracle tests postprocessing only,
     // not ANN recall or equivalence for a strict top-k subset.
-    let v = qf::vector_similarity("embedding", vec![1.0, 0.0], 3);
+    let v = qf::vector_similarity(scope, "embedding", vec![1.0, 0.0], 3).unwrap();
     if filtered {
-        qf::and([v, qf::eq("tag", "yes")])
+        qf::and([v, qf::eq(scope, "tag", "yes").unwrap()])
     } else {
         v
     }
@@ -129,7 +166,19 @@ fn vector(filtered: bool) -> Filter {
 #[tokio::test]
 async fn fts_projection() {
     // Old shortcut returns entire records instead of SELECT title.
-    let r = differential(Query::from("rows").select(["title"]), fts(), false, false).await;
+    let r = differential(
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .select([select::field(d, "title").unwrap()]),
+                fts(d),
+            )
+        },
+        false,
+        false,
+    )
+    .await;
     for value in values(&r) {
         let QueryValue::Map(map) = value else {
             panic!("expected map")
@@ -141,17 +190,34 @@ async fn fts_projection() {
 #[tokio::test]
 async fn fts_count_and_sum() {
     // Old shortcut returns three raw rows, never reducing COUNT or SUM.
-    for (item, alias, expected) in [
-        (select::count_all("count"), "count", 3),
-        (select::sum("amount", "sum"), "sum", 60),
-    ] {
-        let r = differential(Query::from("rows").select([item]), fts(), false, true).await;
+    for (alias, expected) in [("count", 3), ("sum", 60)] {
+        let r = differential(
+            |d| {
+                let item = if alias == "count" {
+                    select::count_all(0)
+                } else {
+                    select::sum(d, "amount", 0).unwrap()
+                };
+                (
+                    Query::from("rows").with_scope(dict_rc(d)).select([item]),
+                    fts(d),
+                )
+            },
+            false,
+            true,
+        )
+        .await;
         let v = values(&r);
         assert_eq!(v.len(), 1);
-        let QueryValue::Map(map) = &v[0] else {
-            panic!("expected map")
-        };
-        assert_eq!(map[alias], QueryValue::Int(expected));
+        match &r.records[0] {
+            shamir_engine_query::query::read::QueryRecord::Projection(map, _) => {
+                assert_eq!(
+                    map[&shamir_query_types::read::OutputSlot(0)],
+                    shamir_query_types::write::DVal::Int(expected)
+                );
+            }
+            other => panic!("expected projection, got {other:?}"),
+        }
     }
 }
 
@@ -159,8 +225,15 @@ async fn fts_count_and_sum() {
 async fn fts_distinct() {
     // Old shortcut neither projects nor removes duplicate titles.
     let r = differential(
-        Query::from("rows").select(["title"]).distinct(),
-        fts(),
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .select([select::field(d, "title").unwrap()])
+                    .distinct(),
+                fts(d),
+            )
+        },
         false,
         false,
     )
@@ -174,19 +247,35 @@ async fn fts_order_limit_offset() {
     // even when all FTS scores tie. Use the same indexed fixture for the probe.
     let indexed = fixture(true, false, false).await;
     let unindexed = fixture(false, false, false).await;
-    let full = read(&indexed, Query::from("rows"), fts()).await;
+    let scope = rows_scope(&indexed).await;
+    let full = read(
+        &indexed,
+        Query::from("rows").with_scope(dict_rc(&scope)),
+        fts(&scope),
+    )
+    .await;
     let full_values = values(&full);
     let QueryValue::Map(last) = &full_values[2] else {
         panic!("expected map")
     };
     let (query, amount) = if last["amount"] == QueryValue::Int(30) {
-        (Query::from("rows").order_by_desc("amount"), 10)
+        (
+            Query::from("rows")
+                .with_scope(dict_rc(&scope))
+                .order_by_desc("amount"),
+            10,
+        )
     } else {
-        (Query::from("rows").order_by_asc("amount"), 30)
+        (
+            Query::from("rows")
+                .with_scope(dict_rc(&scope))
+                .order_by_asc("amount"),
+            30,
+        )
     };
     let query = query.offset(2).limit(1);
-    let actual = read(&indexed, query.clone(), fts()).await;
-    let expected = read(&unindexed, query, fts()).await;
+    let actual = read(&indexed, query.clone(), fts(&scope)).await;
+    let expected = read(&unindexed, query, fts(&scope)).await;
     assert_eq!(values(&actual), values(&expected));
     assert_eq!(actual.pagination, expected.pagination);
     let rows = values(&actual);
@@ -201,9 +290,10 @@ async fn fts_order_limit_offset() {
 async fn fts_plain_limit_metadata() {
     let indexed = fixture(true, false, false).await;
     let unindexed = fixture(false, false, false).await;
-    let query = Query::from("rows").limit(1);
-    let actual = read(&indexed, query.clone(), fts()).await;
-    let expected = read(&unindexed, query, fts()).await;
+    let scope = rows_scope(&indexed).await;
+    let query = Query::from("rows").with_scope(dict_rc(&scope)).limit(1);
+    let actual = read(&indexed, query.clone(), fts(&scope)).await;
+    let expected = read(&unindexed, query, fts(&scope)).await;
     // Unordered LIMIT need not select the same row; metadata must agree.
     assert_eq!(actual.records.len(), 1);
     assert_eq!(actual.records.len(), expected.records.len());
@@ -217,18 +307,29 @@ async fn fts_plain_limit_metadata() {
 async fn empty_fts_count() {
     // Old shortcut returns no rows instead of the aggregate identity count=0.
     let r = differential(
-        Query::from("rows").select([select::count_all("count")]),
-        qf::fts("body", "absent", "and"),
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .select([select::count_all(0)]),
+                qf::fts(d, "body", "absent", "and").unwrap(),
+            )
+        },
         false,
         true,
     )
     .await;
     let v = values(&r);
     assert_eq!(v.len(), 1);
-    let QueryValue::Map(map) = &v[0] else {
-        panic!("expected map")
-    };
-    assert_eq!(map["count"], QueryValue::Int(0));
+    match &r.records[0] {
+        shamir_engine_query::query::read::QueryRecord::Projection(map, _) => {
+            assert_eq!(
+                map[&shamir_query_types::read::OutputSlot(0)],
+                shamir_query_types::write::DVal::Int(0)
+            );
+        }
+        other => panic!("expected projection, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -238,7 +339,13 @@ async fn corrupt_fts_candidate() {
     let indexed = fixture(true, false, false).await;
     let unindexed = fixture(false, false, false).await;
     for table in [&indexed, &unindexed] {
-        let all = read(table, Query::from("rows"), fts()).await;
+        let scope = rows_scope(table).await;
+        let all = read(
+            table,
+            Query::from("rows").with_scope(dict_rc(&scope)),
+            fts(&scope),
+        )
+        .await;
         assert_eq!(all.records.len(), 3);
         let mut stream = Box::pin(table.list_stream(16));
         let batch = futures::StreamExt::next(&mut stream)
@@ -268,7 +375,14 @@ async fn corrupt_fts_candidate() {
             )
             .await
             .unwrap();
-        let r = read(table, Query::from("rows").select(["title"]), fts()).await;
+        let r = read(
+            table,
+            Query::from("rows")
+                .with_scope(dict_rc(&scope))
+                .select([select::field(scope.as_ref(), "title").unwrap()]),
+            fts(&scope),
+        )
+        .await;
         assert_eq!(r.corrupt_records.len(), 1);
         assert_eq!(r.corrupt_records[0].id, id);
         assert_eq!(r.records.len(), 2);
@@ -320,7 +434,13 @@ async fn rv_index_dc5c642e_fts_page_keeps_valid_rows_after_high_rank_candidates_
         .await
         .unwrap();
 
-    let result = read(&table, Query::from("rows").limit(2), fts()).await;
+    let scope = rows_scope(&table).await;
+    let result = read(
+        &table,
+        Query::from("rows").with_scope(dict_rc(&scope)).limit(2),
+        fts(&scope),
+    )
+    .await;
     assert_eq!(result.records.len(), 2);
     assert_eq!(result.corrupt_records.len(), 1);
     assert_eq!(result.corrupt_records[0].id, dropped_id);
@@ -332,7 +452,13 @@ async fn corrupt_fts_candidate_pagination() {
     for position in [0, 2] {
         let indexed = fixture(true, false, false).await;
         let unindexed = fixture(false, false, false).await;
-        let full = read(&indexed, Query::from("rows"), fts()).await;
+        let scope = rows_scope(&indexed).await;
+        let full = read(
+            &indexed,
+            Query::from("rows").with_scope(dict_rc(&scope)),
+            fts(&scope),
+        )
+        .await;
         let full_values = values(&full);
         let QueryValue::Map(row) = &full_values[position] else {
             panic!("expected map")
@@ -372,9 +498,13 @@ async fn corrupt_fts_candidate_pagination() {
         // count_total forces the unindexed oracle to scan all rows,
         // including corruption outside the page (streaming may stop early).
         for skip in [0, 1] {
-            let query = Query::from("rows").offset(skip).limit(1).count_total(true);
-            let actual = read(&indexed, query.clone(), fts()).await;
-            let expected = read(&unindexed, query, fts()).await;
+            let query = Query::from("rows")
+                .with_scope(dict_rc(&scope))
+                .offset(skip)
+                .limit(1)
+                .count_total(true);
+            let actual = read(&indexed, query.clone(), fts(&scope)).await;
+            let expected = read(&unindexed, query, fts(&scope)).await;
             assert_eq!(actual.records.len(), 1);
             assert_eq!(actual.records.len(), expected.records.len());
             assert_eq!(actual.pagination, expected.pagination);
@@ -391,8 +521,15 @@ async fn corrupt_fts_candidate_pagination() {
 async fn vector_explicit_order() {
     // Old shortcut preserves ANN rank even when explicit ORDER BY disagrees.
     differential(
-        Query::from("rows").order_by_asc("amount").limit(2),
-        vector(false),
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .order_by_asc("amount")
+                    .limit(2),
+                vector(d, false),
+            )
+        },
         true,
         true,
     )
@@ -404,25 +541,43 @@ async fn filtered_vector_count_distinct_and_page() {
     // Old filtered-vector builder projects COUNT without aggregation, leaves
     // duplicate titles, and reports pagination metadata without slicing rows.
     differential(
-        Query::from("rows").select([select::count_all("count")]),
-        vector(true),
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .select([select::count_all(0)]),
+                vector(d, true),
+            )
+        },
         true,
         true,
     )
     .await;
     differential(
-        Query::from("rows").select(["title"]).distinct(),
-        vector(true),
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .select([select::field(d, "title").unwrap()])
+                    .distinct(),
+                vector(d, true),
+            )
+        },
         true,
         false,
     )
     .await;
     differential(
-        Query::from("rows")
-            .order_by_asc("amount")
-            .offset(1)
-            .limit(1),
-        vector(true),
+        |d| {
+            (
+                Query::from("rows")
+                    .with_scope(dict_rc(d))
+                    .order_by_asc("amount")
+                    .offset(1)
+                    .limit(1),
+                vector(d, true),
+            )
+        },
         true,
         true,
     )
@@ -433,11 +588,22 @@ async fn filtered_vector_count_distinct_and_page() {
 async fn filtered_vector_offset_only_and_versions() {
     // Old filtered-vector path ignores OFFSET and always returns versions=None.
     let table = fixture(true, true, true).await;
-    let full = read(&table, Query::from("rows").with_version(), vector(true)).await;
+    let scope = rows_scope(&table).await;
+    let full = read(
+        &table,
+        Query::from("rows")
+            .with_scope(dict_rc(&scope))
+            .with_version(),
+        vector(&scope, true),
+    )
+    .await;
     let page = read(
         &table,
-        Query::from("rows").offset(1).with_version(),
-        vector(true),
+        Query::from("rows")
+            .with_scope(dict_rc(&scope))
+            .offset(1)
+            .with_version(),
+        vector(&scope, true),
     )
     .await;
     assert_eq!(values(&page), values(&full)[1..]);
@@ -458,8 +624,13 @@ async fn vector_lease_error_is_typed() {
         let interner = table.interner().get().await.unwrap();
         let refs = new_map();
         let ctx = FilterContext::new(interner, &refs);
+        let scope = rows_scope(&table).await;
+        let query = Query::from("rows")
+            .with_scope(dict_rc(&scope))
+            .build()
+            .unwrap();
         let result = table
-            .read(&Query::from("rows").build().filter(vector(filtered)), &ctx)
+            .read(&query.filter(vector(&scope, filtered)), &ctx)
             .await;
         drop(drain);
         assert!(

@@ -254,6 +254,14 @@ impl TableManager {
             && !query.select.distinct
             && !has_group_by
             && !has_agg;
+        let slot_keys = if use_topk {
+            Some(crate::read::dispatch::explain::select_slot_keys(
+                &query.select,
+                interner,
+            )?)
+        } else {
+            None
+        };
         let mut topk_heap: Option<exec::TopKHeap<'_>> = if use_topk {
             #[expect(
                 clippy::unwrap_used,
@@ -267,6 +275,12 @@ impl TableManager {
             let take = take_resolved.unwrap() as usize;
             Some(exec::TopKHeap::new(
                 order_by,
+                interner,
+                slot_keys.as_ref().ok_or_else(|| {
+                    shamir_storage::error::DbError::Validation(
+                        "top-K output slot keys are unavailable".to_string(),
+                    )
+                })?,
                 skip_resolved as usize,
                 take,
                 false,
@@ -449,7 +463,12 @@ impl TableManager {
             result_qv = exec::apply_distinct_qv(result_qv);
         }
         if let Some(ref order_by) = query.order_by {
-            exec::apply_order_by_qv(&mut result_qv, order_by);
+            exec::apply_order_by_qv(
+                &mut result_qv,
+                order_by,
+                interner,
+                &crate::read::dispatch::explain::select_slot_keys(&query.select, interner)?,
+            );
         }
 
         let (records_qv, pagination) =
