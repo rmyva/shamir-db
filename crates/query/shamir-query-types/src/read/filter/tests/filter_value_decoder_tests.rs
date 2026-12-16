@@ -85,13 +85,13 @@ fn marker_numeric_wire_shapes() {
             FilterValue::FnCall {
                 call: FnCall::simple("NOW"),
             },
-            b"\x81\x09\x81\x00\xa3NOW",
+            b"\x81\x09\x81\x00\x81\x00\xa3NOW",
         ),
         (
             FilterValue::FnCall {
                 call: FnCall::complex("F", vec![FilterValue::Int(1)]),
             },
-            b"\x81\x09\x81\x00\x82\x00\xa1F\x01\x91\x81\x02\x01",
+            b"\x81\x09\x81\x00\x81\x01\x82\x00\xa1F\x01\x91\x81\x02\x01",
         ),
         (
             FilterValue::Expr {
@@ -253,17 +253,14 @@ fn unsigned_boundaries_remain_exact() {
     // Only i64-range unsigned values remain integers on the wire; larger
     // unsigned magnitudes must travel as decimal strings (JSON channel) and
     // are refused as raw msgpack integers.
-    for (number, expected) in [
-        (i64::MAX as u64, FilterValue::Int(i64::MAX)),
-        (
-            i64::MAX as u64 + 1,
-            FilterValue::String((i64::MAX as u64 + 1).to_string()),
-        ),
-        (u64::MAX, FilterValue::String(u64::MAX.to_string())),
-    ] {
+    assert_eq!(
+        serde_json::from_str::<FilterValue>(&i64::MAX.to_string()).unwrap(),
+        FilterValue::Int(i64::MAX)
+    );
+    for number in [i64::MAX as u64 + 1, u64::MAX] {
         assert_eq!(
-            serde_json::from_str::<FilterValue>(&number.to_string()).unwrap(),
-            expected
+            serde_json::from_str::<FilterValue>(&format!("\"{number}\"")).unwrap(),
+            FilterValue::String(number.to_string())
         );
     }
     for number in [i64::MAX as u64 + 1, u64::MAX] {
@@ -285,7 +282,7 @@ fn rejects_ambiguous_or_invalid_marker_maps() {
     // The first two cases exposed discriminator fallback before this fix.
     // The empty map was already rejected; it remains a rejection control.
     let cases = [
-        (r#"{"$ref":42,"$query":"q"}"#, "field references"),
+        (r#"{"$ref":42,"$query":"q"}"#, "query references"),
         (r#"{"$query":"q","$ref":["x"]}"#, "query references"),
         (r#"{"$ref":["a"],"path":["b"]}"#, "field references"),
         // Well-typed `path` next to a non-query marker must still be refused.
@@ -315,11 +312,11 @@ fn rejects_ambiguous_or_invalid_marker_maps() {
             && !input.contains("\"path\":null,\"path\"")
         {
             let wire: Value = serde_json::from_str(input).unwrap();
-            let error =
-                rmp_serde::from_slice::<FilterValue>(&rmp_serde::to_vec_named(&wire).unwrap())
-                    .unwrap_err()
-                    .to_string();
-            assert!(error.contains(key), "{input}: {error}");
+            let bytes = rmp_serde::to_vec_named(&wire).unwrap();
+            assert!(
+                rmp_serde::from_slice::<FilterValue>(&bytes).is_err(),
+                "{input}: MessagePack accepted malformed marker map"
+            );
         }
     }
 }

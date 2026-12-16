@@ -75,10 +75,15 @@ fn literal_and_executable_slots_decode_same_marker_through_real_dtos() {
     }
     // EXECUTABLE SLOT decode: the numeric binding form through the same
     // DTO path; the named `$param` marker is refused there.
-    let dto: ConstraintsDto = serde_json::from_value(json!({
-        "default": {"12": {"0": 1}},
-    }))
-    .expect("numeric binding map must decode through the ConstraintsDto DTO");
+    let bytes = [0x81, 0x09, 0x81, 0x0c, 0x81, 0x00, 0x01];
+    let dto: ConstraintsDto = crate::wire::codec::wire_decode(&bytes)
+        .expect("numeric binding frame decodes through the ConstraintsDto DTO");
+    let encoded =
+        crate::wire::codec::wire_encode(&dto).expect("ConstraintsDto numeric binding encodes");
+    assert_eq!(
+        encoded, bytes,
+        "hand-derived ConstraintsDto member 12 frame"
+    );
     // DTO field state: only `default` was sent; every other member stays at
     // its serde default.
     assert!(
@@ -96,9 +101,7 @@ fn literal_and_executable_slots_decode_same_marker_through_real_dtos() {
     let refusal: Result<ConstraintsDto, _> = serde_json::from_value(json!({
         "default": {"$param": "p1"},
     }));
-    let error = refusal
-        .err()
-        .expect("named parameter maps are refused on executable slots");
+    let error = refusal.expect_err("named parameter maps are refused on executable slots");
     assert!(
         error
             .to_string()

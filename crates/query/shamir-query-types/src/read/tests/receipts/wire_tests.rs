@@ -73,7 +73,10 @@ fn dependency_failure_has_stable_code_and_lossless_positions() {
         visible_through: u64::MAX - 2,
     };
     let (_, wire) = numeric(&failure);
-    assert_eq!(wire[0].as_u64(), Some(0));
+    let fields = wire.as_map().expect("dependency encodes as a map");
+    assert!(fields
+        .iter()
+        .any(|(key, value)| { key.as_u64() == Some(0) && value.as_u64() == Some(0) }));
     let bytes = wire_encode(&failure).unwrap();
     let decoded: VisibilityDependencyPending = wire_decode(&bytes).unwrap();
     assert_eq!(decoded, failure);

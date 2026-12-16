@@ -149,6 +149,7 @@ const POPULATED_NUMERIC: &[u8] = &[
 fn read_query_fully_populated_uses_current_numeric_encoding() {
     let value = populated_query();
     let numeric = wire_encode(&value).unwrap();
+    assert_eq!(numeric, POPULATED_NUMERIC);
     assert_eq!(wire_decode::<ReadQuery>(&numeric).unwrap(), value);
     assert!(rmp_serde::to_vec_named(&value).is_err());
 }

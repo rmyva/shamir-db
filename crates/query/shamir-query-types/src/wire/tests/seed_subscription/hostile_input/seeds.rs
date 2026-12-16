@@ -30,7 +30,7 @@ pub(crate) enum Codec {
 }
 
 /// Which root type a seed targets.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootTy {
     Request,
     Response,

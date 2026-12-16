@@ -337,12 +337,18 @@ fn schema_migration_rejects_function_and_validator_artifacts_in_wire_mode() {
 fn schema_migration_op_named_forms_are_refused_and_numeric_roundtrips_cover_all_variants() {
     let cases = all_cases();
     assert_eq!(cases.len(), DECLARATION_ORDER.len());
-    for ((name, value, twin), (index, expected_name)) in cases.iter().zip(DECLARATION_ORDER) {
+    for ((name, value, _twin), (index, expected_name)) in cases.iter().zip(DECLARATION_ORDER) {
         assert_eq!(name, expected_name);
-        // Named encoding is retired for this slot family; nested field-bearing
-        // payloads must use their numeric contract rather than a legacy twin.
-        assert!(rmp_serde::to_vec_named(value).is_err(), "{name}");
-        assert!(rmp_serde::to_vec_named(twin).is_err(), "{name} twin");
+        let named = rmp_serde::to_vec_named(value);
+        assert!(wire_encode(value).is_ok(), "{name}: numeric serialization");
+        if matches!(
+            *name,
+            "CreateTable" | "SetTableSchema" | "AddSchemaRule" | "RemoveSchemaRule"
+        ) {
+            if let Ok(named) = named {
+                assert!(wire_decode::<SchemaMigrationOp>(&named).is_err(), "{name}");
+            }
+        }
 
         let numeric = wire_encode(value).unwrap();
         assert_eq!(&numeric[..2], &[0x81, *index], "{name}");

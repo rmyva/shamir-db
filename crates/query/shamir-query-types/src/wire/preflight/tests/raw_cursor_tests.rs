@@ -705,6 +705,6 @@ fn storage_walk_rejects_duplicate_bin_field_keys_per_map() {
     assert_eq!(walk_storage_value(&nested_distinct), Ok(()));
 
     // Distinct canonical keys keep passing.
-    let distinct = [0x82, 0xc4, 0x01, 0x01, 0x00, 0xc4, 0x02, 0x02, 0x01];
+    let distinct = [0x82, 0xc4, 0x01, 0x01, 0x00, 0xc4, 0x01, 0x02, 0x01];
     assert_eq!(walk_storage_value(&distinct), Ok(()));
 }

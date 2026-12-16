@@ -294,6 +294,26 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "crate::wire::scalars::checksum32",
         "SchemaMigrationAppliedEntry",
     ),
+    (
+        "admin::types::ddl::function_ops",
+        "serialize_artifact_refusal",
+        "CreateFunctionOp",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "deserialize_artifact_refusal",
+        "CreateFunctionOp",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "serialize_artifact_refusal",
+        "CheckFunctionSpec",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "deserialize_artifact_refusal",
+        "CheckFunctionSpec",
+    ),
 ];
 
 pub(in crate::wire::tests::wire_dictionary) fn snapshot_file() -> Result<PathBuf, String> {

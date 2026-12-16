@@ -105,7 +105,7 @@ fn delete_op_expected_version_boundaries_exact_frames_and_round_trips() {
         expected.extend_from_slice(&[0x03]);
         expected.extend_from_slice(suffix);
         assert_eq!(wire_encode(&value).unwrap(), &expected[..], "u64 {v}");
-        assert_eq!(expected.len(), 22 + suffix_len, "u64 {v} width");
+        assert_eq!(expected.len(), 21 + suffix_len, "u64 {v} width");
         // The frame decodes and re-encodes identically (canonical).
         assert_eq!(wire_decode::<DeleteOp>(&expected).unwrap(), value);
         assert_eq!(

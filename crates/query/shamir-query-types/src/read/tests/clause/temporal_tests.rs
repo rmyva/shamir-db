@@ -27,7 +27,7 @@ fn at_version_round_trip() {
 fn at_timestamp_round_trip() {
     let at = At::Timestamp(1_700_000_000_000);
     let bytes = wire_bytes(&at);
-    assert_eq!(bytes, b"\x81\x01\xcb\x00\x00\x00\x18\xbc\xfe\x5c\x80");
+    assert_eq!(bytes, b"\x81\x01\xcf\x00\x00\x01\x8b\xcf\xe5\x68\x00");
 
     let back: At = from_wire(&bytes);
     assert_eq!(back, at);
@@ -67,7 +67,7 @@ fn temporal_history_full_round_trip() {
     let bytes = wire_bytes(&t);
     assert_eq!(
         bytes,
-        b"\x81\x02\x84\x00\x81\x00\x01\x01\x81\x01\xc9\x07\xd0\x02\x64\x03\x01"
+        b"\x81\x02\x84\x00\x81\x00\x01\x01\x81\x01\xcd\x07\xd0\x02\x64\x03\x01"
     );
 
     let back: Temporal = from_wire(&bytes);

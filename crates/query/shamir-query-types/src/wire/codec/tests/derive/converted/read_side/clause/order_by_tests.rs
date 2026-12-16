@@ -26,8 +26,6 @@ const ITEM_ABSENT: &[u8] = &[0x81, 0x00, 0x91, 0x01, 0x01];
 // Missing required direction member 1, then present nulls member 2 with nil.
 // 6 bytes: map header + member 0 key + one-byte path + member 2 key + nil.
 const ITEM_DIRECTION_HOLE_NULL: &[u8] = &[0x82, 0x00, 0x91, 0x01, 0x01, 0x02, 0xc0];
-// Canonical re-encoding of a valid index-hole frame restores default direction 0 and omits nulls.
-const ITEM_HOLE_CANONICAL: &[u8] = &[0x82, 0x00, 0x91, 0x01, 0x01, 0x01, 0x00];
 
 fn source_field() -> FieldTarget {
     FieldTarget::Source(IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap())

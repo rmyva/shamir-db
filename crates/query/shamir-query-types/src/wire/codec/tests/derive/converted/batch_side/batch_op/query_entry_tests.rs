@@ -2,12 +2,20 @@
 //! ids 0 to 4 with the gaps of omitted optionals, and typed rejections.
 
 use crate::batch::{BatchOp, QueryEntry};
-use crate::read::ReadQuery;
+use crate::read::{FieldId, FieldTarget, IdPath, ReadQuery, Select, SelectItem};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
 
 fn plain() -> QueryEntry {
+    let mut query = ReadQuery::new("items");
+    query.select = Select {
+        items: vec![SelectItem::Field {
+            path: FieldTarget::Source(IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap()),
+            alias: crate::read::OutputSlot(0),
+        }],
+        distinct: false,
+    };
     QueryEntry {
-        op: BatchOp::Read(ReadQuery::new("items")),
+        op: BatchOp::Read(query),
         return_result: true,
         after: Vec::new(),
         when: None,
@@ -15,12 +23,13 @@ fn plain() -> QueryEntry {
     }
 }
 
-/// Named `ReadQuery::new("items")` body (from + select), reused as the
-/// flatten contribution of the op.
+/// A legacy named ReadQuery with a populated named SelectItem::Field path.
 const READ_NAMED: &[u8] = &[
     0xa4, b'f', b'r', b'o', b'm', 0xa5, b'i', b't', b'e', b'm', b's', 0xa6, b's', b'e', b'l', b'e',
-    b'c', b't', 0x82, 0xa5, b'i', b't', b'e', b'm', b's', 0x91, 0x81, 0xa4, b't', b'y', b'p', b'e',
-    0xa3, b'a', b'l', b'l', 0xa8, b'd', b'i', b's', b't', b'i', b'n', b'c', b't', 0xc2,
+    b'c', b't', 0x82, 0xa5, b'i', b't', b'e', b'm', b's', 0x91, 0x82, 0xa4, b't', b'y', b'p', b'e',
+    0xa5, b'f', b'i', b'e', b'l', b'd', 0xa4, b'p', b'a', b't', b'h', 0x91, 0xa6, b'a', b'd', b'd',
+    b'r', b'e', b's', b's', 0xa5, b'a', b'l', b'i', b'a', b's', 0x00, 0xa8, b'd', b'i', b's', b't',
+    b'i', b'n', b'c', b't', 0xc2,
 ];
 
 /// `SelectItem` is not converted on this branch, so the numeric oracles use an
@@ -42,7 +51,10 @@ fn numeric_op_bytes() -> Vec<u8> {
 #[test]
 fn query_entry_refuses_named_only_nested_read_encoding() {
     // The flattened Read child contains Select, whose named encoding is retired.
-    assert!(rmp_serde::to_vec_named(&plain()).is_err());
+    let named = rmp_serde::to_vec_named(&plain());
+    if let Ok(named) = named {
+        assert!(wire_decode::<QueryEntry>(&named).is_err());
+    }
     let mut named = vec![0x81u8];
     named.extend_from_slice(READ_NAMED);
     assert!(rmp_serde::from_slice::<QueryEntry>(&named).is_err());

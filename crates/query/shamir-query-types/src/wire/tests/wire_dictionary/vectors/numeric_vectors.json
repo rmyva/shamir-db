@@ -313,28 +313,28 @@
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e8100928100118101ff"
+    "hex": "810e81008100928101118101ff"
   },
   {
     "name": "filter-value-navigation-field-step",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e810091810008"
+    "hex": "810e8100810091810108"
   },
   {
     "name": "filter-value-navigation-positive-list-index-step",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e810091810103"
+    "hex": "810e8100810091810103"
   },
   {
     "name": "filter-value-navigation-empty",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810e810090"
+    "hex": "810e8100810090"
   },
   {
     "name": "filter-value-literal-document-map-f17-int1",
@@ -397,28 +397,28 @@
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810981008200a47069636b019191810d810002"
+    "hex": "8109810081018200a47069636b019191810d810002"
   },
   {
     "name": "filter-value-fn-call-has-key-literal-key",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810981008200a76861735f6b65790191810d810002"
+    "hex": "8109810081018200a76861735f6b65790191810d810002"
   },
   {
     "name": "filter-value-fn-call-exists-navigation-map-negative-list",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810981008200a66578697374730191810e8100928100118101ff"
+    "hex": "8109810081018200a66578697374730191810e81008100928101118101ff"
   },
   {
     "name": "filter-value-fn-call-exists-navigation-empty",
     "family": "read",
     "type": "FilterValue",
     "kind": "accept",
-    "hex": "810981008200a66578697374730191810e810090"
+    "hex": "8109810081018200a66578697374730191810e8100810090"
   },
   {
     "name": "reject-filter-value-fn-call-pick-bare-literal-key",
@@ -1490,7 +1490,7 @@
     "family": "root",
     "type": "DbResponse",
     "kind": "accept",
-    "hex": "81028500a774696d656f757401a6776169746564020503060407",
+    "hex": "8102840081000a012b02280329",
     "variant": "as_of_visibility_timeout"
   },
   {

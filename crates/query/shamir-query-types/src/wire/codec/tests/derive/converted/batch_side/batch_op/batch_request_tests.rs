@@ -53,6 +53,7 @@ fn batch_request_numeric_operation_slots_round_trip() {
 fn batch_request_refuses_local_name_on_wire() {
     let mut request = request_with(TMap::default());
     request.name = Some("debug-only".into());
+    assert!(wire_encode(&request).is_err());
     let named = rmp_serde::to_vec_named(&request).unwrap();
     assert!(!named.windows(10).any(|window| window == b"debug-only"));
     let with_local_name = [0x83, 0x00, 0x00, 0x01, 0xa1, b'x', 0x07, 0x80];

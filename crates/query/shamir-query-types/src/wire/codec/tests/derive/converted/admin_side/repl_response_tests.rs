@@ -186,7 +186,7 @@ fn repl_response_has_exact_numeric_and_named_bytes() {
     const NAMED_ERROR: &[u8] = &[
         0x83, 0xa9, b'r', b'e', b'p', b'l', b'_', b'k', b'i', b'n', b'd', 0xa5, b'e', b'r', b'r',
         b'o', b'r', 0xac, b'l', b'e', b'a', b'd', b'e', b'r', b'_', b'e', b'p', b'o', b'c', b'h',
-        0x01, 0xab, b'f', b'a', b'u', b'l', b't', b'_', b'c', b'o', b'd', b'e', 0x0a,
+        0x01, 0xaa, b'f', b'a', b'u', b'l', b't', b'_', b'c', b'o', b'd', b'e', 0x0a,
     ];
     let named = rmp_serde::to_vec_named(&error).unwrap();
     assert_eq!(named, NAMED_ERROR);
@@ -261,7 +261,9 @@ fn repl_response_has_manual_typed_error_cases() {
         (&[0xa1, b'x'], typed_error_contract::Expected::InvalidShape),
         (&[0x90], typed_error_contract::Expected::InvalidShape),
         (
-            &[0x81, 0x02, 0x83, 0x00, 0x01, 0x01, 0x00, 0x02, 0x01, 0xc0],
+            &[
+                0x82, 0x02, 0x82, 0x00, 0x01, 0x01, 0x0a, 0x01, 0x82, 0x00, 0x01, 0x01, 0x0a,
+            ],
             typed_error_contract::Expected::MultipleEntries,
         ),
         (

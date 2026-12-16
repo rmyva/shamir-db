@@ -421,7 +421,7 @@ fn db_request_numeric_oracle_exhaustive_all_23_variants() {
             Err(error) => failures.push(format!("[{name}/roundtrip] wire_decode error: {error:?}")),
         }
         if matches!(name, "Execute" | "TxExecute" | "CreateCursor") {
-            if !rmp_serde::from_slice::<DbRequest>(&numeric).is_err() {
+            if rmp_serde::from_slice::<DbRequest>(&numeric).is_ok() {
                 failures.push(format!(
                     "[{name}/named-refusal] numeric bytes accepted by named decoder"
                 ));
@@ -797,8 +797,6 @@ fn inner_batch_named() -> Vec<u8> {
 
 const ENTRY_B_LEN: usize = 286;
 const ENTRY_F_LEN: usize = 344;
-const OUTER_BATCH_NAMED_LEN: usize = 898;
-const TX_EXECUTE_NESTED_NAMED_LEN: usize = 952;
 fn tx_execute_nested_named() -> Vec<u8> {
     let inner = inner_batch_named();
     // Sub-batch entry: flatten(SubBatchOp) = `batch:` then return_result;

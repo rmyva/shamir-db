@@ -441,7 +441,8 @@ fn tx_committed_with_error_response_roundtrip() {
     assert_eq!(
         bytes,
         hex(concat!(
-            "8111", "81", "87", "0005", "0100", "04", "81000a", "0564", "066b", "07c2", "0800"
+            "8111", "81", "00", "87", "0005", "0100", "04", "81000a", "0564", "066b", "07c2",
+            "0800"
         )), // 8: visibility Visible
         "TxCommitted-with-error numeric frame must match the derived bytes",
     );
@@ -779,7 +780,7 @@ fn visibility_request_response_roundtrip_and_tags() {
             "8101850004",
             "01a3617070",
             "02a46d61696e",
-            "03cfffffffffffffff",
+            "03cfffffffffffffffff",
             "0400"
         )),
         "u64::MAX version must stay an unsigned 64-bit marker",

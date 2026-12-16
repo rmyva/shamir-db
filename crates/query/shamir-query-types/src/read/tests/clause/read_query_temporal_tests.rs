@@ -16,9 +16,9 @@ fn from_wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
 /// `temporal` or `with_version` slots.
 #[test]
 fn read_query_without_temporal_fields_is_unchanged() {
-    // {0:"users",1:Select::All} — slots 7 (temporal) and 8 (with_version)
-    // absent entirely.
-    let old_bytes = b"\x82\x00\xa5users\x01\x00";
+    // {0:"users",1:Select::All} — Select is {0:[All tag 0],1:false};
+    // slots 7 (temporal) and 8 (with_version) are absent entirely.
+    let old_bytes = b"\x82\x00\xa5users\x01\x82\x00\x91\x00\x01\xc2";
 
     let parsed: ReadQuery = from_wire(old_bytes);
     assert_eq!(parsed.temporal, Temporal::Latest);
@@ -33,7 +33,10 @@ fn read_query_without_temporal_fields_is_unchanged() {
 #[test]
 fn read_query_explicit_latest_and_false_with_version_omitted() {
     let rq = ReadQuery::new("orders");
-    assert_eq!(wire_bytes(&rq), b"\x82\x00\xa5orders\x01\x00");
+    assert_eq!(
+        wire_bytes(&rq),
+        b"\x82\x00\xa6orders\x01\x82\x00\x91\x00\x01\xc2"
+    );
 }
 
 /// A ReadQuery with `with_version: true` and a non-Latest temporal
@@ -47,10 +50,10 @@ fn read_query_with_version_and_as_of_serialized() {
     };
 
     let bytes = wire_bytes(&rq);
-    // {0:"events",1:0,7:{1:{0:{0:7}}},8:true}
+    // {0:"events",1:{0:[All tag 0],1:false},7:{1:{0:{0:7}}},8:true}
     assert_eq!(
         bytes,
-        b"\x83\x00\xa5events\x01\x00\x07\x81\x00\x81\x00\x07\x08\xc3"
+        b"\x84\x00\xa6events\x01\x82\x00\x91\x00\x01\xc2\x07\x81\x00\x81\x00\x07\x08\xc3"
     );
 
     // Round-trip back.

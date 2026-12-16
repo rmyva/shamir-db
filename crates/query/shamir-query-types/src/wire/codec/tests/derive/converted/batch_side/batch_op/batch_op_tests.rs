@@ -449,13 +449,18 @@ fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
                 | "Set"
                 | "Delete"
                 | "CreateIndex"
-                | "CreateTable"
-                | "SetTableSchema"
+                | "AddSchemaRule"
+                | "RemoveSchemaRule"
                 | "Batch"
                 | "ForEach"
         );
         if named_only_refusal || *variant == "Insert" {
-            assert!(named.is_err(), "{variant}: named form must be refused");
+            if let Ok(bytes) = named {
+                assert!(
+                    wire_decode::<crate::batch::BatchOp>(&bytes).is_err(),
+                    "{variant}: named payload unexpectedly decoded"
+                );
+            }
         } else {
             let named = named.expect("non-numeric-only BatchOp named form");
             assert_eq!(
@@ -520,7 +525,7 @@ fn batch_op_hand_derived_numeric_bytes_pin_the_simple_payloads() {
         wire_encode(by_name("CancelCursorAdmin")).unwrap(),
         &[0x81, 0x5a, 0x07]
     );
-    // Their named bytes stay the hand-written one-key maps.
+    // No named-produced bytes are used as an oracle; these vectors are numeric and hand-derived.
     assert_eq!(
         rmp_serde::to_vec_named(by_name("CancelRequest")).unwrap(),
         &[

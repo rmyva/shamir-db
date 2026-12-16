@@ -41,7 +41,6 @@ use super::runner::{sweep_summary, Case, Decode, DecoderRunner, Outcome};
 use super::seeds::{
     accept_seeds, deep_response_frames, encoder_seeds_named, encoder_seeds_numeric,
     execute_variant_byte, reject_vectors, root_vectors, valid_execute, Codec, RootTy, Seed,
-    TypedSeed,
 };
 
 // --- decoder entrypoints: each returns an OBSERVED outcome -----------------
@@ -355,36 +354,47 @@ fn shared_accept_vectors_route_and_round_trip() {
 #[test]
 fn encoder_seeds_round_trip_value_and_bytes() {
     let runner = DecoderRunner::new();
-    let mut seeds: Vec<TypedSeed> = encoder_seeds_numeric();
-    seeds.extend(encoder_seeds_named());
+    let seeds = encoder_seeds_numeric();
     for typed in &seeds {
         let decode = route_decode(&typed.seed);
         let (outcome, _) = runner.run_case(
             &named_case(&typed.seed.name, typed.seed.bytes.clone()),
             decode,
         );
-        let (variant, canonical, json) = outcome
-            .as_accepted()
-            .unwrap_or_else(|| panic!("`{}`: encoder seed did not decode", typed.seed.name));
+        let (variant, canonical, json) = outcome.as_accepted().unwrap_or_else(|| {
+            panic!("`{}`: numeric encoder seed did not decode", typed.seed.name)
+        });
         assert_eq!(
             canonical, typed.seed.bytes,
-            "`{}`: decode(encode(x)) is not byte-identical to x",
+            "`{}`: noncanonical numeric seed",
             typed.seed.name
         );
         let json = json
             .unwrap_or_else(|| panic!("`{}`: JSON snapshot oracle unavailable", typed.seed.name));
         assert_eq!(
             json, &typed.json,
-            "`{}`: decoded value differs from the original typed sample",
+            "`{}`: decoded value differs from original",
             typed.seed.name
         );
+        assert!(matches!(
+            variant,
+            "ping" | "status" | "pong" | "wait_for_visibility" | "batch"
+        ));
+    }
+    for typed in encoder_seeds_named() {
+        let decode: Decode = match typed.seed.root {
+            RootTy::Request => decode_request,
+            RootTy::Response => decode_numeric_response,
+        };
+        let (outcome, _) = runner.run_case(
+            &named_case(&typed.seed.name, typed.seed.bytes.clone()),
+            decode,
+        );
         assert!(
-            matches!(
-                variant,
-                "ping" | "status" | "pong" | "wait_for_visibility" | "batch"
-            ),
-            "`{}`: unexpected variant {variant} for a known encoder seed",
-            typed.seed.name
+            outcome.is_rejected(),
+            "`{}`: named {:?} bytes accepted by its numeric root decoder",
+            typed.seed.name,
+            typed.seed.root
         );
     }
 }

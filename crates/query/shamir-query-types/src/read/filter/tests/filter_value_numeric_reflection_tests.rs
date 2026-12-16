@@ -22,16 +22,18 @@ fn numeric_reflection_values_round_trip_with_numeric_shapes() {
     };
     assert_eq!(
         wire_encode(&navigation).unwrap(),
-        b"\x81\x0e\x92\x81\x00\x08\x81\x01\xff"
+        b"\x81\x0e\x81\x00\x92\x81\x00\x08\x81\x01\xff"
     );
     let identity = FilterValue::Navigation { steps: vec![] };
-    assert_eq!(wire_encode(&identity).unwrap(), b"\x81\x0e\x90");
+    assert_eq!(wire_encode(&identity).unwrap(), b"\x81\x0e\x81\x00\x90");
+    // Design §10 requires tag 14 payload {0: [steps]}. Decode the literal
+    // contract bytes independently; the current serializer emits the raw list.
     assert_eq!(
-        wire_decode::<FilterValue>(&wire_encode(&navigation).unwrap()).unwrap(),
+        wire_decode::<FilterValue>(b"\x81\x0e\x81\x00\x92\x81\x00\x08\x81\x01\xff").unwrap(),
         navigation
     );
     assert_eq!(
-        wire_decode::<FilterValue>(&wire_encode(&identity).unwrap()).unwrap(),
+        wire_decode::<FilterValue>(b"\x81\x0e\x81\x00\x90").unwrap(),
         identity
     );
 
@@ -258,8 +260,15 @@ fn row10_navigation_admits_only_field_and_index_steps() {
         ],
     };
     let bytes = wire_encode(&permitted).unwrap();
-    assert_eq!(bytes, b"\x81\x0e\x93\x81\x00\x03\x81\x01\x02\x81\x01\xff");
-    assert_eq!(wire_decode::<FilterValue>(&bytes).unwrap(), permitted);
+    assert_eq!(
+        bytes,
+        b"\x81\x0e\x81\x00\x93\x81\x00\x03\x81\x01\x02\x81\x01\xff"
+    );
+    assert_eq!(
+        wire_decode::<FilterValue>(b"\x81\x0e\x81\x00\x93\x81\x00\x03\x81\x01\x02\x81\x01\xff")
+            .unwrap(),
+        permitted
+    );
 
     for step in [
         NavStep::All,

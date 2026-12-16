@@ -221,8 +221,7 @@ fn vector_quantization_sq8_round_trip() {
     ];
     assert_eq!(numeric_bytes(&op), expected);
 
-    let back: CreateIndexOp =
-        crate::wire::codec::wire_decode(&numeric_bytes(&op).as_slice()).unwrap();
+    let back: CreateIndexOp = crate::wire::codec::wire_decode(&numeric_bytes(&op)).unwrap();
     assert_eq!(back.vector_quantization.as_deref(), Some("sq8"));
     assert_eq!(back, op);
 }
