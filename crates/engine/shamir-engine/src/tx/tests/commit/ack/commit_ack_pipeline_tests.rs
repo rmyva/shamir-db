@@ -5,11 +5,15 @@ use std::task::Poll;
 use std::time::Duration;
 
 use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{batch::Batch, write};
 use shamir_query_types::batch::{VisibilityPendingReason, VisibilityState, VisibilityWait};
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_storage::error::DbResult;
 use shamir_tx::{CommitVisibility, IsolationLevel};
 use shamir_types::access::Actor;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::value::InnerValue;
 use tokio::sync::Notify;
 
@@ -25,6 +29,29 @@ use crate::tx::tests::drain::orphans::post_wal_orphan_ordering_tests::fixture;
 use crate::tx::MaterializationState;
 
 const STATUS: VisibilityWait = VisibilityWait::Bounded { timeout_ms: 0 };
+
+async fn name_scope(repo: &RepoInstance, table: &str) -> LocalFieldDictionary {
+    let tbl = repo.get_table(table).await.unwrap();
+    let interner = tbl.interner().get().await.unwrap();
+    let id = match interner.touch_ind("name").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    };
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("name", FieldId::new(id).unwrap()).unwrap();
+    dict
+}
+
+/// Wire scope for the batch request: the repo's live dictionary-incarnation
+/// fence via the public admission path (ops spell plain table names, so the
+/// wire repo is the TableRef default "main").
+async fn wire_scope(repo: &RepoInstance) -> ScopeTable {
+    let permit = repo.write_domain().admit().await.unwrap();
+    let fence = repo.dictionary_incarnation_admitted(&permit).await.unwrap();
+    ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
+}
 
 struct Resolver(RepoInstance);
 
@@ -48,12 +75,17 @@ async fn transactional_batch_forwards_policy_and_retains_results() {
     let (repo, _) = fixture("ack_batch").await;
     let gate = repo.tx_gate().await.unwrap();
     let lower = gate.assign_next_version_guarded();
+    let scope = name_scope(&repo, "b").await;
     let mut batch = Batch::new();
     batch.transactional().visibility_wait(STATUS);
-    batch.insert(
-        "written",
-        write::insert("b").row(doc().set("name", "receipt").unwrap()),
-    );
+    batch.scopes([wire_scope(&repo).await]);
+    let written = batch
+        .try_insert(
+            "written",
+            write::insert("b").row(doc().set("name", "receipt").unwrap()),
+            &scope,
+        )
+        .unwrap();
     let request = batch.build();
     let resolver = Resolver(repo.clone());
     // Spawn the higher operation: never await another parked commit inline.
@@ -61,7 +93,7 @@ async fn transactional_batch_forwards_policy_and_retains_results() {
         execute_batch_unchecked(&request, &resolver, None, None, Actor::System, "test").await
     });
     let response = task.await.unwrap().unwrap();
-    assert!(response.results.contains_key("written"));
+    assert!(response.results.contains_key(&OpSlot(written.slot())));
     let info = response.transaction.unwrap();
     assert!(info.is_committed());
     assert_eq!(
@@ -322,7 +354,10 @@ async fn wal_durability_warning_and_pending_coexist_on_real_commit() {
     );
     let info = error.into_transaction_info(7, 0);
     assert!(info.is_committed());
-    assert_eq!(info.error.as_deref(), Some("wal_durability"));
+    assert_eq!(
+        info.error.as_ref().map(|fault| fault.code),
+        Some(WireFaultCode::Internal)
+    );
     assert_eq!(gate.visible_floor(), 0);
     lower.commit();
     assert_eq!(
@@ -412,18 +447,26 @@ async fn async_durability_error_tail_is_outside_acknowledgement_budget() {
 #[tokio::test(start_paused = true)]
 async fn nested_bounded_override_in_transactional_outer_rejected_before_any_write() {
     let (repo, _) = fixture("ack_nested_reject").await;
+    let inner_scope = name_scope(&repo, "b").await;
     let mut inner = Batch::new();
     inner.transactional().visibility_wait(STATUS);
-    inner.insert(
-        "inner",
-        write::insert("b").row(doc().set("name", "inner").unwrap()),
-    );
+    let _ = inner
+        .try_insert(
+            "inner",
+            write::insert("b").row(doc().set("name", "inner").unwrap()),
+            &inner_scope,
+        )
+        .unwrap();
+    let outer_scope = name_scope(&repo, "a").await;
     let mut outer = Batch::new();
     outer.transactional();
-    outer.insert(
-        "outer",
-        write::insert("a").row(doc().set("name", "outer").unwrap()),
-    );
+    let _ = outer
+        .try_insert(
+            "outer",
+            write::insert("a").row(doc().set("name", "outer").unwrap()),
+            &outer_scope,
+        )
+        .unwrap();
     outer.sub_batch_no_bind("nested", inner.build());
     let result = execute_batch_unchecked(
         &outer.build(),
@@ -452,17 +495,26 @@ async fn nested_bounded_override_in_transactional_outer_rejected_before_any_writ
 #[tokio::test(start_paused = true)]
 async fn nested_bounded_override_in_implicit_outer_commits_with_receipts() {
     let (repo, _) = fixture("ack_nested_implicit").await;
+    let inner_scope = name_scope(&repo, "b").await;
     let mut inner = Batch::new();
     inner.transactional().visibility_wait(STATUS);
-    inner.insert(
-        "inner",
-        write::insert("b").row(doc().set("name", "inner").unwrap()),
-    );
+    let _ = inner
+        .try_insert(
+            "inner",
+            write::insert("b").row(doc().set("name", "inner").unwrap()),
+            &inner_scope,
+        )
+        .unwrap();
+    let outer_scope = name_scope(&repo, "a").await;
     let mut outer = Batch::new();
-    outer.insert(
-        "outer",
-        write::insert("a").row(doc().set("name", "outer").unwrap()),
-    );
+    outer.scopes([wire_scope(&repo).await]);
+    let outer_op = outer
+        .try_insert(
+            "outer",
+            write::insert("a").row(doc().set("name", "outer").unwrap()),
+            &outer_scope,
+        )
+        .unwrap();
     outer.sub_batch_no_bind("nested", inner.build());
     let response = execute_batch_unchecked(
         &outer.build(),
@@ -474,7 +526,10 @@ async fn nested_bounded_override_in_implicit_outer_commits_with_receipts() {
     )
     .await
     .unwrap();
-    let receipt = response.results["outer"].receipt.as_ref().unwrap();
+    let receipt = &response.results[&OpSlot(outer_op.slot())]
+        .receipt
+        .as_ref()
+        .unwrap();
     assert!(receipt.is_committed(), "{receipt:?}");
     assert!(matches!(receipt.visibility, Some(VisibilityState::Visible)));
     assert!(
@@ -489,12 +544,17 @@ async fn nested_bounded_override_in_implicit_outer_commits_with_receipts() {
 #[tokio::test(start_paused = true)]
 async fn non_transactional_bounded_batch_returns_alias_receipt() {
     let (repo, _) = fixture("ack_batch_receipt").await;
+    let scope = name_scope(&repo, "b").await;
     let mut batch = Batch::new();
     batch.visibility_wait(STATUS);
-    batch.insert(
-        "written",
-        write::insert("b").row(doc().set("name", "implicit").unwrap()),
-    );
+    batch.scopes([wire_scope(&repo).await]);
+    let written = batch
+        .try_insert(
+            "written",
+            write::insert("b").row(doc().set("name", "implicit").unwrap()),
+            &scope,
+        )
+        .unwrap();
     let request = batch.build();
     let response = execute_batch_unchecked(
         &request,
@@ -506,7 +566,10 @@ async fn non_transactional_bounded_batch_returns_alias_receipt() {
     )
     .await
     .unwrap();
-    let receipt = response.results["written"].receipt.as_ref().unwrap();
+    let receipt = &response.results[&OpSlot(written.slot())]
+        .receipt
+        .as_ref()
+        .unwrap();
     assert!(receipt.is_committed(), "{receipt:?}");
     assert!(matches!(receipt.visibility, Some(VisibilityState::Visible)));
     assert!(

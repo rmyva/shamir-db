@@ -47,9 +47,10 @@
 //!   union interior.
 //!
 //! Types here are strict codecs and DTOs only — no live writer, no
-//! network emission. The named formats are unchanged; named grant
-//! projections are exact via `to_named_value` /
-//! `to_named_value`-equivalent bytes.
+//! network emission. Grant handling is numeric-only: there is no named
+//! grant projection (the former `to_named_value` methods were removed
+//! from `grant.rs`), so named-format grant bytes are never produced or
+//! compared here.
 
 pub mod context;
 pub mod data;

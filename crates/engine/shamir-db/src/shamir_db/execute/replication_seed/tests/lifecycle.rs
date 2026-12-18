@@ -16,7 +16,7 @@ use shamir_query_types::admin::{
 };
 use shamir_query_types::batch::{BatchOp, ExecPolicy};
 use shamir_query_types::read::query_record::QueryRecord;
-use shamir_query_types::read::TypedReplyDto;
+use shamir_query_types::read::{OpSlot, TypedReplyDto};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::repl::ReplResponse;
 use shamir_types::types::value::QueryValue;
@@ -460,7 +460,7 @@ async fn builder_result_value(home: &ShamirDb, alias: &str, op: BatchOp) -> Quer
         .expect("builder batch executes");
     let result = response
         .results
-        .get(alias)
+        .get(&OpSlot(0))
         .unwrap_or_else(|| panic!("batch lost alias {alias}"));
     assert!(!result.skipped, "batch alias {alias} was skipped");
     let [record] = result.records.as_slice() else {
@@ -814,7 +814,7 @@ async fn codec_record(
         .await?;
     let result = response
         .results
-        .get(alias)
+        .get(&OpSlot(0))
         .unwrap_or_else(|| panic!("batch lost alias {alias}"));
     let [record] = result.records.as_slice() else {
         panic!("expected exactly one record for alias {alias}");
@@ -832,10 +832,13 @@ async fn numeric_status(home: &ShamirDb) -> SeedSubscriptionLiveStatus {
     )
     .await
     .expect("numeric status executes");
-    let QueryRecord::TypedReply(TypedReplyDto::SeedRepositoryStatusLive(envelope)) = record else {
+    let QueryRecord::TypedReply(reply) = record else {
         panic!("the numeric status arm must emit the typed reply-record ID 8");
     };
-    envelope
+    let TypedReplyDto::SeedRepositoryStatusLive(envelope) = reply.as_ref() else {
+        panic!("the typed reply record must carry the seed-status envelope");
+    };
+    envelope.clone()
 }
 
 /// The NUMERIC arm emits the typed slot record: the empty envelope

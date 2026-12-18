@@ -6,6 +6,8 @@
 
 use async_trait::async_trait;
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::IdPath;
+use shamir_query_types::wire::WireFaultCode;
 use smallvec::SmallVec;
 
 use crate::validator::encode::Validation;
@@ -51,7 +53,7 @@ impl SchemaValidator {
     /// Returns `(field_path, fk_ref)` for every rule that has a
     /// `constraints.foreign_key` set. Used by Phase D reverse-FK
     /// discovery (the RESTRICT gate).
-    pub fn collect_fk_refs(&self) -> Vec<(Vec<String>, super::ForeignKeyRef)> {
+    pub fn collect_fk_refs(&self) -> Vec<(IdPath, super::ForeignKeyRef)> {
         self.rules
             .iter()
             .filter_map(|r| {
@@ -77,7 +79,7 @@ impl SchemaValidator {
     /// validation, so the stamped value is what gets stored AND validated.
     /// Present fields (including explicit `Null`) are never touched —
     /// replay-safe by construction (see DDL-EVOLUTION-PLAN §②.4a variant B).
-    pub fn collect_defaults(&self) -> Vec<(Vec<String>, QueryValue)> {
+    pub fn collect_defaults(&self) -> Vec<(IdPath, QueryValue)> {
         self.rules
             .iter()
             .filter_map(|r| {
@@ -102,7 +104,7 @@ impl SchemaValidator {
     /// through `builtin_scalars()` at admission-time (same boundary as
     /// inline `$fn` fields in `resolve_computed_record`).  User-registered
     /// scalars are NOT available in computed-defaults (future work).
-    pub fn collect_computed_defaults(&self) -> Vec<(Vec<String>, crate::validator::TransformSpec)> {
+    pub fn collect_computed_defaults(&self) -> Vec<(IdPath, crate::validator::TransformSpec)> {
         self.rules
             .iter()
             .filter_map(|r| {
@@ -137,19 +139,21 @@ impl RecordValidator for SchemaValidator {
         };
 
         let mut v = Validation::accept();
+        let repo = ctx.repo;
 
         for (idx, rule) in self.rules.iter().enumerate() {
-            // SmallVec avoids the heap allocation `Vec<&str>` paid on every
-            // rule/record for the common short-path case (audit group 25 /
-            // defect 3); 4 inline segments covers the overwhelming majority
-            // of field paths without spilling.
-            let path_refs: SmallVec<[&str; 4]> = rule.path.iter().map(String::as_str).collect();
+            // SmallVec avoids the heap allocation paid on every rule/record
+            // for the common short-path case (audit group 25 / defect 3);
+            // 4 inline segments covers the overwhelming majority of field
+            // paths without spilling.
+            let path_refs: SmallVec<[shamir_query_types::read::FieldId; 4]> =
+                SmallVec::from_slice(rule.path.segments());
             let one_of_set = self.one_of_sets[idx].as_ref();
 
             match fields.present(&path_refs) {
                 // Field absent.
                 None if rule.constraints.required => {
-                    v.field_error(rule.path.clone(), "missing_required");
+                    v.field_error(repo, &rule.path, WireFaultCode::Validation);
                 }
                 None => {
                     // Absent and not required — skip.
@@ -160,11 +164,11 @@ impl RecordValidator for SchemaValidator {
                     // semantics: a NULL foreign key is always valid).
                 }
                 Some(shamir_types::record_view::Kind::Null) => {
-                    v.field_error(rule.path.clone(), "null_not_allowed");
+                    v.field_error(repo, &rule.path, WireFaultCode::Validation);
                 }
                 // Field present with a value — run type + constraint checks.
                 Some(_) => {
-                    rule.check_extended(fields, &path_refs, Some(ctx), one_of_set, &mut v);
+                    rule.check_extended(fields, &path_refs, repo, Some(ctx), one_of_set, &mut v);
 
                     // Phase C2 — foreign_key existence check (async DB read).
                     // Runs whenever ctx.db() is Some AND a cross-table resolver
@@ -181,12 +185,12 @@ impl RecordValidator for SchemaValidator {
                             // FK lookup.
                             if let Some(field_qv) = rule.materialize_as_qv(fields, &path_refs) {
                                 let table_ref = TableRef::new(&fk.ref_table);
-                                match db.exists_in(&table_ref, &fk.ref_field, &field_qv).await {
+                                match db.exists_in(&table_ref, fk.ref_field, &field_qv).await {
                                     Ok(true) => {
                                         // Referenced value exists — FK satisfied.
                                     }
                                     Ok(false) => {
-                                        v.field_error(rule.path.clone(), "fk_violation");
+                                        v.field_error(repo, &rule.path, WireFaultCode::FkViolation);
                                     }
                                     Err(e) => {
                                         // DB read error — fail closed.
@@ -195,7 +199,7 @@ impl RecordValidator for SchemaValidator {
                                             rule.path,
                                             e
                                         );
-                                        v.field_error(rule.path.clone(), "fk_violation");
+                                        v.field_error(repo, &rule.path, WireFaultCode::FkViolation);
                                     }
                                 }
                             }
@@ -270,15 +274,19 @@ impl RecordValidator for SchemaValidator {
                                     .unwrap_or(false);
 
                                 if !skip {
-                                    let field_name = &rule.path[0];
+                                    let field_id = rule.path.segments()[0];
                                     // exclude_rid: None for INSERT (no old record);
                                     // for UPDATE the old_value != new_value case means
                                     // the committed record still holds the old value,
                                     // so exists_in_self for the NEW value won't
                                     // self-match.
-                                    match db.exists_in_self(field_name, &field_qv, None).await {
+                                    match db.exists_in_self(field_id, &field_qv, None).await {
                                         Ok(true) => {
-                                            v.field_error(rule.path.clone(), "unique_violation");
+                                            v.field_error(
+                                                repo,
+                                                &rule.path,
+                                                WireFaultCode::UniqueViolation,
+                                            );
                                         }
                                         Ok(false) => {
                                             // No duplicate — unique satisfied.
@@ -291,7 +299,11 @@ impl RecordValidator for SchemaValidator {
                                                 rule.path,
                                                 e
                                             );
-                                            v.field_error(rule.path.clone(), "unique_violation");
+                                            v.field_error(
+                                                repo,
+                                                &rule.path,
+                                                WireFaultCode::UniqueViolation,
+                                            );
                                         }
                                     }
                                 }
@@ -313,11 +325,11 @@ impl RecordValidator for SchemaValidator {
         v
     }
 
-    fn fk_refs(&self) -> Vec<(Vec<String>, super::ForeignKeyRef)> {
+    fn fk_refs(&self) -> Vec<(IdPath, super::ForeignKeyRef)> {
         self.collect_fk_refs()
     }
 
-    fn defaults(&self) -> Vec<(Vec<String>, QueryValue)> {
+    fn defaults(&self) -> Vec<(IdPath, QueryValue)> {
         self.collect_defaults()
     }
 
@@ -331,7 +343,7 @@ impl RecordValidator for SchemaValidator {
     ///   (③.2d — stamp `created_at` on INSERT when field is absent).
     /// - `(path, AutoNow)` for every rule with `constraints.auto_now = true`
     ///   (③.2d — stamp `updated_at` unconditionally on every write).
-    fn transforms(&self) -> Vec<(Vec<String>, crate::validator::TransformSpec)> {
+    fn transforms(&self) -> Vec<(IdPath, crate::validator::TransformSpec)> {
         let mut out = self.collect_computed_defaults();
         for rule in &self.rules {
             if rule.constraints.auto_now_add {
@@ -347,11 +359,11 @@ impl RecordValidator for SchemaValidator {
         out
     }
 
-    fn nullable_for_field(&self, field: &str) -> Option<bool> {
-        // Match single-segment fields directly; for multi-segment paths,
-        // compare the dot-joined form.
+    fn nullable_for_field(&self, field: shamir_query_types::read::FieldId) -> Option<bool> {
+        // Only single-segment rule paths can match a bare field id.
         self.rules.iter().find_map(|r| {
-            let matches = r.path.len() == 1 && r.path[0] == field;
+            let segments = r.path.segments();
+            let matches = segments.len() == 1 && segments[0] == field;
             if matches {
                 Some(r.constraints.nullable)
             } else {

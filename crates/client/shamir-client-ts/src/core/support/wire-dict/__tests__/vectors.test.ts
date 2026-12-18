@@ -176,16 +176,42 @@ describe('shared numeric vectors: fixture integrity', () => {
     // `ReplicatedEvent` frame (string keys where the slice struct grammar
     // wants unsigned member ids), the exact Rust `InvalidIdentifier` class
     // of the oracle (`vector_tests.rs`
-    // `observe_reject::<ReplicatedEvent>`) = 214.
+    // `observe_reject::<ReplicatedEvent>`) = 214. The numeric-fk merge then
+    // appends the 24 QueryRecord rejects of the moved Rust oracle
+    // (`read/tests/core/results/query_record_unit_tests.rs`: the full /
+    // projection / result / raw / named-tag / direct-trailing /
+    // duplicate-outer-entry families) plus the replication-frame rejects,
+    // taking the fixture to its current size.
     expect(rejects.map((vector) => vector.name).filter((name) => name.startsWith('queryrecord-reject-')).sort()).toEqual([
+      'queryrecord-reject-direct-trailing',
+      'queryrecord-reject-duplicate-outer-entry',
+      'queryrecord-reject-full-bin-non-map',
+      'queryrecord-reject-full-bin-trailing',
+      'queryrecord-reject-full-duplicate-member',
+      'queryrecord-reject-full-named-slot',
+      'queryrecord-reject-full-unknown-member',
       'queryrecord-reject-infinity',
+      'queryrecord-reject-named-tag22',
+      'queryrecord-reject-named-tag23',
+      'queryrecord-reject-named-tag24',
       'queryrecord-reject-nan',
       'queryrecord-reject-negative-infinity',
+      'queryrecord-reject-projection-duplicate-member',
+      'queryrecord-reject-projection-scalar',
+      'queryrecord-reject-projection-unknown-member',
+      'queryrecord-reject-raw-outer-bin',
       'queryrecord-reject-reserved-id-3',
+      'queryrecord-reject-result-duplicate-member',
+      'queryrecord-reject-result-map',
+      'queryrecord-reject-result-trailing',
+      'queryrecord-reject-result-unknown-member',
+      'queryrecord-reject-tag22-raw-bin-value',
+      'queryrecord-reject-tag23-bin-value',
+      'queryrecord-reject-tag24-binary-map-row',
       'queryrecord-reject-typed-plan-empty-map',
       'queryrecord-reject-unknown-id-8',
     ]);
-    expect(rejects.length).toBe(214);
+    expect(rejects.length).toBe(369);
   });
 
   it('every vector name is unique', () => {
@@ -249,14 +275,23 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       (vector) => isSliceAdapter(vector.type) || vector.type === 'serde_bytes::ByteBuf',
     );
     expect(adapterAccepts.map((vector) => vector.name).sort()).toEqual([
-      // Round C4hi: the raw-bin serde_bytes `ByteBuf` adapter vector,
-      // APPENDED (round C4f cheap-union adapter names may append after it).
+      // Regenerated from the shared JSON against the committed SLICE_ADAPTERS
+      // table (round C4m adapter membership + the serde_bytes::ByteBuf spell).
+      'batch-op-cancel-cursor-admin',
+      'batch-op-cancel-request',
+      'batch-op-cancel-tx',
+      'batch-op-create-db',
+      'batch-op-drop-db',
+      'batch-op-get-buffer-config',
+      'batch-response-minimal',
+      'bytebuf-bin8-len2',
+      'delivermode-batch',
+      'delivermode-keys',
+      'delivermode-records',
       'durability-override-empty',
       'durability-override-full',
       'durability-override-retention-u64max',
-      // Round C4e: the Filter component is adapter-owned. The list is the 18
-      // pre-existing component accept vectors (12 `FilterValue` + 6 `Filter`)
-      // plus 8 new C4e vectors whose family is now `Filter`/`FilterValue`.
+      'field-rule-full-numeric',
       'filter-and-or-not-is-null',
       'filter-between-ints',
       'filter-computed-lower-eq',
@@ -266,6 +301,7 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'filter-in',
       'filter-is-null',
       'filter-like',
+      'filter-nested-field-id',
       'filter-not',
       'filter-or',
       'filter-value-array-null',
@@ -276,109 +312,80 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'filter-value-expr-add',
       'filter-value-field-ref',
       'filter-value-float-1-5',
+      'filter-value-fn-call-exists-navigation-empty',
+      'filter-value-fn-call-exists-navigation-map-negative-list',
+      'filter-value-fn-call-has-key-literal-key',
       'filter-value-fn-call-now',
+      'filter-value-fn-call-pick-literal-key-array',
       'filter-value-int-7',
+      'filter-value-literal-document-map-f17-int1',
+      'filter-value-literal-key-f42',
+      'filter-value-navigation-empty',
+      'filter-value-navigation-field-step',
+      'filter-value-navigation-map-negative-list-step',
+      'filter-value-navigation-positive-list-index-step',
       'filter-value-null',
-      'filter-value-param',
+      'filter-value-param-slot-one',
+      'filter-value-param-slot-zero',
       'filter-value-query-ref',
+      'filter-value-query-ref-projected-column',
+      'filter-value-query-ref-slot-zero',
       'filter-value-string-x',
       'filter-vector-similarity',
-      // Round C4d: the three hand-derived `ListActivityReq` goldens.
+      'foreachop-loop',
+      'insertedrecord-map',
+      'insertedrecord-scalar',
       'list-activity-scope-all-kind-all',
       'list-activity-with-options',
       'list-activity-without-options',
-      // Round C4d: the shared `admin`-family goldens of the other two
-      // request adapters.
       'list-shape-stats-req-with-limit',
       'list-shape-stats-req-without-limit',
-      'record-id-bin16',
-      'reset-shape-stats-req',
-      'table-ref-main',
-      'table-ref-pair',
-      'transaction-info-committed-pending',
-      'transaction-info-committed-visible',
-      'transaction-info-indeterminate',
-      'transaction-info-minimal',
-      'transaction-info-populated',
-      // Round C4hi: the raw-bin serde_bytes `ByteBuf` adapter vector,
-      // APPENDED at the END (per append-only merge; later rounds may
-      // append adapter names after it).
-      'bytebuf-bin8-len2',
-      // The four pre-existing `scalar` boundary vectors of the same
-      // `serde_bytes::ByteBuf` type (bin8/bin16 length grid) are classified
-      // adapter-owned by the same filter.
-      'scalar-bin-len-0',
-      'scalar-bin-len-1',
-      'scalar-bin-len-255',
-      'scalar-bin-len-256',
-      // Round C4j: the two data-terminal adapters — the eight adapter-owned
-      // accept vectors (6 QueryValue — the 4 pre-existing goldens plus the 2
-      // appended C4j numeric vectors `query-value-bin-010203` and
-      // `query-value-f64-1-5` — and the 2 pre-existing InsertedRecord
-      // goldens the round makes TypeScript-owned), APPENDED at the END.
-      'insertedrecord-map',
-      'insertedrecord-scalar',
+      'query-entry-plain',
+      'query-entry-populated',
       'query-value-bin-010203',
       'query-value-f64-1-5',
       'query-value-int-one',
       'query-value-map-qty',
       'query-value-null',
       'query-value-str-k',
-      // Round C4k: the four hand-derived `FieldRuleDto` goldens
-      // (`field_rule_tests.rs` MINIMAL/SIMPLE/KEYSET_MIN/FULL_NUMERIC),
-      // the `QueryRecord` goldens — the Direct passthrough slots, the
-      // Inserted map (including the oracle-backed
-      // `queryrecord-inserted-id-map-b-seven` `Inserted(Some(id))` vector)
-      // and the bin `IdBytes` routing frame — APPENDED at the END.
-      'field-rule-full',
-      'field-rule-keyset-min',
-      'field-rule-minimal',
-      'field-rule-simple',
-      'queryrecord-direct-int-seven',
-      'queryrecord-direct-null',
-      'queryrecord-direct-str-x',
-      'queryrecord-direct-f64-two',
-      'queryrecord-direct-list-null',
-      'queryrecord-direct-map-a-one',
-      'queryrecord-inserted-id-map-b-seven',
-      'queryrecord-inserted-map-b-seven',
-      'queryrecord-bin-idbytes',
-      // Round C4l: shared ReplRequest and SchemaMigrationMetadata accept vectors
-      // are adapter-owned and round-trip through the registered codecs.
+      'queryrecord-full-map-absent-id',
+      'queryrecord-full-map-present-id',
+      'queryrecord-projection-absent-slot',
+      'queryrecord-projection-nested-reflective-key',
+      'queryrecord-projection-present-id',
+      'queryrecord-projection-present-nil',
+      'queryrecord-result-binary-scalar',
+      'queryrecord-result-nested-reflective-key',
+      'queryrecord-result-scalar-absent-id',
+      'queryrecord-result-scalar-present-id',
+      'queryrecord-typed-apply-result',
+      'queryrecord-typed-plan-result',
+      'queryrecord-typed-status-result',
+      'record-id-bin16',
+      'repl-error-numeric-code',
       'repl-request-hello',
       'repl-request-hello-capabilities',
+      'repl-request-hello-proto-ver-max',
       'repl-request-pull-both-optionals',
       'repl-request-pull-capabilities',
       'repl-request-pull-integer-boundaries',
       'repl-request-pull-minimal',
-      'repl-request-hello-proto-ver-max',
       'repl-request-pull-wait-ms',
+      'reset-shape-stats-req',
+      'scalar-bin-len-0',
+      'scalar-bin-len-1',
+      'scalar-bin-len-255',
+      'scalar-bin-len-256',
       'schema-migration-metadata-canonical',
-      // Round C4m: the batch request graph joined the slice as adapter-owned
-      // types, so the shared `batch`-family and family==type rows of
-      // `BatchOp`, `QueryEntry`, `DeliverMode`, `ForEachOp` and `SubscribeOp`
-      // are adapter-owned too — APPENDED at the END.
-      'batch-op-cancel-cursor-admin',
-      'batch-op-cancel-request',
-      'batch-op-cancel-tx',
-      'batch-op-create-db',
-      'batch-op-drop-db',
-      'batch-op-get-buffer-config',
-      'delivermode-batch',
-      'delivermode-keys',
-      'delivermode-records',
-      'foreachop-loop',
-      'query-entry-plain',
-      'query-entry-populated',
       'subscribeop-full',
       'subscribeop-minimal',
-      // The wn8 merge: the typed reply family — the three schema-migration
-      // result vectors ride the QueryRecord adapter's typed reply readers
-      // (ids 5/6/7) — APPENDED at the END.
-      'queryrecord-typed-apply-result',
-      'queryrecord-typed-plan-result',
-      'queryrecord-typed-status-result',
-    ].sort());
+      'table-ref-main',
+      'table-ref-pair',
+      'transaction-info-committed-pending',
+      'transaction-info-committed-visible',
+      'transaction-info-indeterminate',
+      'transaction-info-minimal',
+      'transaction-info-populated',].sort());
     const failures: string[] = [];
     const budget = sliceDepthBudget();
     for (const vector of adapterAccepts) {
@@ -468,13 +475,16 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
       throw new WireStrictError('multiple-entries', 'TypedReplyDto envelope must contain exactly one entry');
     }
     const id = reader.readIdentifier('TypedReplyDto reply_type_id');
-    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id > 8 || id === 3) {
+    const LIVE_REPLY_IDS = [0, 1, 2, 4, 5, 6, 7, 8, 13, 18, 25];
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || !LIVE_REPLY_IDS.includes(id)) {
       throw new WireStrictError('invalid-identifier', 'no typed reply owns this reply_type_id');
     }
     // Reply id 8 rides the REAL seed-status reader (the production typed
     // reply path): the generic carrier would classify the seed-status
     // payload shapes `positional-struct`, but the shared rows pin
-    // `decode` / `invalid-identifier` through the row reader.
+    // `decode` / `invalid-identifier` through the row reader. Ids 13/18/25
+    // (list-indexes / schema-receipt / describe-table) ride the SAME
+    // production QueryRecord typed-reply readers.
     const value = id === 8
       ? readSeedStatusReply(reader, 5)
       : QUERY_RECORD_ADAPTER.read(reader, 5);

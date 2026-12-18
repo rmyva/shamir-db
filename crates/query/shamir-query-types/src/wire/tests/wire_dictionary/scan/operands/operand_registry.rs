@@ -62,9 +62,9 @@ const ROWS: &[(&str, SlotClass)] = &[
     // Executable slots — operands decoded as filter grammar. QueryValue
     // write slots first (same classes as before), then every reachable
     // FilterValue-typed edge.
-    ("InsertOp.values", SlotClass::Executable),
+    // The C2 write slots are explicit DVal extension contexts; do not expand
+    // this into a classification of every reachable DVal graph edge.
     ("UpdateOp.set", SlotClass::Executable),
-    ("SetOp.key", SlotClass::Executable),
     ("SetOp.value", SlotClass::Executable),
     // FilterValue-typed edges — grammar by construction, all Executable.
     ("ConstraintsDto.default", SlotClass::Executable),

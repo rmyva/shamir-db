@@ -115,6 +115,49 @@ fn scan_repeated(
     Some(offset)
 }
 
+/// Typed `WireFault` rendering (FK1 §15): the SDK renders prose locally
+/// from the structured fault — no persisted server text travels. Returns
+/// the stable `(code, message)` pair the public `ClientError::Db` shape
+/// has always carried; the numeric code value is unchanged.
+pub(crate) fn render_fault(fault: &shamir_query_types::wire::WireFault) -> (String, String) {
+    let code = fault.code.label();
+    let mut detail = String::new();
+    if let Some(repo) = fault.repo {
+        detail.push_str(&format!(" repo={repo}"));
+    }
+    if let Some(path) = &fault.path {
+        let segments: Vec<String> = path
+            .segments()
+            .iter()
+            .map(|id| id.get().to_string())
+            .collect();
+        detail.push_str(&format!(" path=[{}]", segments.join(",")));
+    }
+    if let Some(trace) = &fault.op_trace {
+        let slots: Vec<String> = trace.iter().map(|slot| slot.0.to_string()).collect();
+        detail.push_str(&format!(" ops=[{}]", slots.join(",")));
+    }
+    if let Some(row) = fault.row_index {
+        detail.push_str(&format!(" row={row}"));
+    }
+    if let Some(column) = fault.column {
+        detail.push_str(&format!(" column={}", column.0));
+    }
+    if let Some(iteration) = fault.iteration_index {
+        detail.push_str(&format!(" iteration={iteration}"));
+    }
+    if let Some(member) = fault.grammar_member {
+        detail.push_str(&format!(" member={member}"));
+    }
+    if let Some(limit) = fault.numeric_limit {
+        detail.push_str(&format!(" limit={limit}"));
+    }
+    if let Some(leaves) = &fault.faults {
+        detail.push_str(&format!(" leaves={}", leaves.len()));
+    }
+    (code.to_owned(), detail)
+}
+
 fn refuse_decode(reason: &str) -> ClientError {
     <rmp_serde::decode::Error as serde::de::Error>::custom(reason).into()
 }

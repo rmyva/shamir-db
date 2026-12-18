@@ -2,18 +2,21 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use shamir_query_builder::ddl::{create_index, Metric, Quantization, Tokenizer};
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::FieldId;
 
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::{ChangeOp, ChangelogEvent, RecordChange};
 use shamir_types::access::Actor;
+use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
 use crate::repo::{BoxRepo, RepoInstance};
 use crate::table::table_manager::table_token_for;
-use crate::table::TableConfig;
+use crate::table::{TableConfig, TableManager};
 use crate::tx::apply_replicated::ApplyRejectReason;
 use crate::tx::{apply_replicated_batch, ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 
@@ -42,6 +45,25 @@ fn follower() -> RepoInstance {
         BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
         vec![TableConfig::new("items")],
     )
+}
+
+struct TblScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+async fn scope_of(tbl: &TableManager) -> TblScope<'_> {
+    TblScope {
+        interner: tbl.interner().get().await.unwrap(),
+    }
 }
 
 async fn assert_refused(repo: &RepoInstance, event: &ChangelogEvent, reason: ApplyRejectReason) {
@@ -123,6 +145,14 @@ async fn every_index_family_is_named_and_rejects_the_entire_event() {
             vec![TableConfig::new("items"), TableConfig::new("indexed")],
         );
         let table = repo.get_table("indexed").await.unwrap();
+        table
+            .interner()
+            .get()
+            .await
+            .unwrap()
+            .touch_ind("name")
+            .unwrap();
+        let scope = scope_of(&table).await;
         match family {
             "hash" => table.create_index("by_name", &["name"]).await.unwrap(),
             "unique" => table
@@ -137,11 +167,14 @@ async fn every_index_family_is_named_and_rejects_the_entire_event() {
                 let builder = create_index("by_name", "indexed");
                 let op = match family {
                     "fts" => builder
-                        .fts(vec!["name".into()], Tokenizer::Whitespace)
+                        .fts(&scope, vec!["name".into()], Tokenizer::Whitespace)
                         .unwrap(),
-                    "functional" => builder.functional(vec!["name".into()], "lower").unwrap(),
+                    "functional" => builder
+                        .functional(&scope, vec!["name".into()], "lower")
+                        .unwrap(),
                     "vector" => builder
                         .vector(
+                            &scope,
                             vec!["name".into()],
                             NonZeroU32::new(2).unwrap(),
                             Metric::Cosine,

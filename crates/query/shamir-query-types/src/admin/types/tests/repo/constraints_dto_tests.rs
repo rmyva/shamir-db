@@ -22,6 +22,9 @@ use shamir_types::types::value::QueryValue;
 
 #[test]
 fn field_rule_rejects_unknown_constraint() {
+    // The numeric contract admits only declaration-slot keys; a payload
+    // spelling constraints by name (including the typo'd `requird`) is
+    // refused outright instead of being matched as an unknown field.
     let value = mpack!({
         "add_schema_rule": "users",
         "rule": {
@@ -31,14 +34,14 @@ fn field_rule_rejects_unknown_constraint() {
         }
     });
     let bytes = rmp_serde::to_vec_named(&value).unwrap();
-    let error = rmp_serde::from_slice::<crate::batch::BatchOp>(&bytes).unwrap_err();
-    assert!(error.to_string().contains("requird"));
+    assert!(crate::wire::codec::wire_decode::<crate::batch::BatchOp>(&bytes).is_err());
+    assert!(rmp_serde::from_slice::<crate::batch::BatchOp>(&bytes).is_err());
 }
 
 #[test]
-fn field_rule_keeps_flat_serialization_bytes() {
+fn field_rule_requires_numeric_serialization() {
     let rule = FieldRuleDto {
-        path: vec!["name".to_string()],
+        path: crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
         r#type: "string".to_string(),
         constraints: ConstraintsDto {
             required: Some(true),
@@ -47,13 +50,16 @@ fn field_rule_keeps_flat_serialization_bytes() {
         },
         keyset_safe: false,
     };
-    let expected: &[u8] =
-        b"\x84\xa4path\x91\xa4name\xa4type\xa6string\xa8required\xc3\xa7min_len\x02";
-    let bytes = rmp_serde::to_vec_named(&rule).unwrap();
+    assert!(rmp_serde::to_vec_named(&rule).is_err());
+    assert!(rmp_serde::from_slice::<FieldRuleDto>(
+        b"\x84\xa4path\x91\x01\xa4type\xa6string\xa8required\xc3\xa7min_len\x02"
+    )
+    .is_err());
+    let expected: &[u8] = b"\x84\x00\x91\x01\x01\xa6string\x03\xc3\x0a\x02";
+    let bytes = crate::wire::codec::wire_encode(&rule).unwrap();
     assert_eq!(bytes, expected);
-    let decoded: FieldRuleDto = rmp_serde::from_slice(expected).unwrap();
+    let decoded: FieldRuleDto = crate::wire::codec::wire_decode(expected).unwrap();
     assert_eq!(decoded, rule);
-    assert_eq!(rmp_serde::to_vec_named(&decoded).unwrap(), expected);
 }
 
 /// Serialize → decode to `QueryValue` (the wire-level view).
@@ -66,6 +72,29 @@ fn wire(c: &ConstraintsDto) -> QueryValue {
 fn round_trip(c: &ConstraintsDto) -> ConstraintsDto {
     let bytes = rmp_serde::to_vec_named(c).expect("serialize");
     rmp_serde::from_slice(&bytes).expect("deserialize")
+}
+
+#[test]
+fn constraints_one_of_uses_literal_dval_numeric_values() {
+    let field = crate::read::FieldId::new(300).unwrap();
+    let mut document = shamir_types::types::common::TMap::default();
+    document.insert(field, crate::ops::write::DVal::Int(42));
+    let c = ConstraintsDto {
+        one_of: Some(vec![
+            crate::ops::write::DVal::Int(1),
+            crate::ops::write::DVal::Map(document),
+        ]),
+        ..ConstraintsDto::default()
+    };
+    let bytes = crate::wire::codec::wire_encode(&c).expect("numeric DVal one_of encoding");
+    assert!(bytes
+        .windows(4)
+        .any(|window| window == [0xc4, 0x02, 0x2c, 0x01]));
+    assert_eq!(
+        crate::wire::codec::wire_decode::<ConstraintsDto>(&bytes).unwrap(),
+        c
+    );
+    assert!(rmp_serde::to_vec_named(&c).is_err());
 }
 
 // ── default round-trip + wire shape (literal defaults, ②.4b regression) ─────

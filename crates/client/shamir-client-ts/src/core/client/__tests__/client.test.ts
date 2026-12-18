@@ -300,7 +300,8 @@ describe('ShamirClient request envelopes carry CURRENT_QUERY_LANG_VERSION', () =
       tx_id: 7,
       status: 'committed',
       materialized: false,
-      error: 'wal_durability',
+      // Numeric WireFault on the wire: code 14 = wal_durability.
+      error: { code: 14 },
       visibility: {
         variant: 'pending',
         visible_through: 9007199254740992n,
@@ -311,6 +312,8 @@ describe('ShamirClient request envelopes carry CURRENT_QUERY_LANG_VERSION', () =
     pushDbResponse(socket, 1, { kind: 'tx_committed', transaction });
     expect(await pending).toEqual({
       ...transaction,
+      // The decoded WireFault {code:14} folds to its stable public label.
+      error: 'wal_durability',
       tx_id: 7n,
       visibility: {
         state: 'pending',
@@ -416,7 +419,8 @@ describe('ShamirClient — typed DbResponse::Error surface (Finding 2.1)', () =>
     const pending = client.txCommit('mydb', 7);
     pushDbResponse(socket, 1, {
       kind: 'tx_committed',
-      transaction: { tx_id: 7, status: 'aborted', reason: 'wal_retention_exceeded', materialized: false },
+      // Numeric WireFault on the wire: code 19 = wal_retention_exceeded.
+      transaction: { tx_id: 7, status: 'aborted', reason: { code: 19 }, materialized: false },
     });
     await expect(pending).resolves.toMatchObject({
       status: 'aborted',

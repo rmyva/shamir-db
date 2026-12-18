@@ -18,10 +18,10 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationPlanResult, SchemaMigrationStatusResult, SchemaMigrationTarget,
 };
 use shamir_query_types::batch::{BatchOp, BatchResponse, QueryEntry};
-use shamir_query_types::read::{QueryRecord, QueryResult, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, QueryResult, TypedReplyDto};
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::{decode_db_request, BodyCodec};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFault, WireFaultCode};
 use shamir_transport_tcp::framing::write_frame;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
@@ -75,9 +75,9 @@ pub(crate) async fn read_request<R: AsyncReadExt + Unpin>(
 }
 
 /// Extract the single typed `application_schema` admin operation of a
-/// scripted request together with its alias — the ACTUAL wire shape the
-/// client emitted (assertions decode this; nothing hand-written).
-pub(crate) fn single_admin_op(request: &DbRequest) -> (String, SchemaMigrationAdminOp) {
+/// scripted request together with its assigned op slot — the ACTUAL wire
+/// shape the client emitted (assertions decode this; nothing hand-written).
+pub(crate) fn single_admin_op(request: &DbRequest) -> (OpSlot, SchemaMigrationAdminOp) {
     let DbRequest::Execute { batch, .. } = request else {
         panic!("expected DbRequest::Execute, got {request:?}")
     };
@@ -86,12 +86,12 @@ pub(crate) fn single_admin_op(request: &DbRequest) -> (String, SchemaMigrationAd
         1,
         "each migration call sends exactly one admin operation"
     );
-    let (alias, entry): (&String, &QueryEntry) =
+    let (slot, entry): (&OpSlot, &QueryEntry) =
         batch.queries.iter().next().expect("single query entry");
     let BatchOp::ApplicationSchema(op) = &entry.op else {
         panic!("expected a typed ApplicationSchema op, got {:?}", entry.op)
     };
-    (alias.clone(), op.clone())
+    (*slot, op.clone())
 }
 
 /// True when the scripted request is the typed status operation.
@@ -113,7 +113,7 @@ pub(crate) async fn respond<W: AsyncWriteExt + Unpin>(
 }
 
 /// The real old-server refusal: decode-level rejection surfaced as
-/// `DbResponse::Error` with the wire code and the old decoder's text.
+/// `DbResponse::Error` with the typed `invalid_request` fault.
 pub(crate) async fn respond_old_server_decoder_refusal<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     rid: Option<u32>,
@@ -122,47 +122,42 @@ pub(crate) async fn respond_old_server_decoder_refusal<W: AsyncWriteExt + Unpin>
         writer,
         rid,
         DbResponse::Error {
-            code: String::from("invalid_request"),
-            message: String::from("Unknown operation type"),
+            fault: Box::new(WireFault::code(WireFaultCode::InvalidRequest)),
         },
     )
     .await;
 }
 
-/// A general server-level `DbResponse::Error` with an exact code and
-/// message (e.g. the `query`-coded `BatchError::QueryError` Display, or
-/// the post-execution `result_too_large` response replacement).
+/// A general server-level `DbResponse::Error` with the typed fault code
+/// and the fault's structured detail rendered as the client's message.
 pub(crate) async fn respond_db_error<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     rid: Option<u32>,
-    code: &str,
-    message: &str,
+    code: WireFaultCode,
 ) {
     respond(
         writer,
         rid,
         DbResponse::Error {
-            code: code.to_string(),
-            message: message.to_string(),
+            fault: Box::new(WireFault::code(code)),
         },
     )
     .await;
 }
 
-/// A `BatchResponse` in the server's `admin_result` convention: one direct
-/// record under `alias`, nothing else (named-body old-server probes read the
-/// direct record by alias).
-pub(crate) fn admin_batch_response(alias: &str, payload: QueryValue) -> BatchResponse {
+/// A `BatchResponse` in the server's admin convention: one direct record
+/// under `slot`, nothing else.
+pub(crate) fn admin_batch_response(slot: OpSlot, payload: QueryValue) -> BatchResponse {
     let mut results = shamir_collections::new_map();
     results.insert(
-        alias.to_string(),
+        slot,
         QueryResult {
             records: vec![QueryRecord::Direct(payload)],
             ..QueryResult::default()
         },
     );
     BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results,
         execution_plan: Vec::new(),
         edge_provenance: shamir_collections::new_map(),
@@ -175,30 +170,36 @@ pub(crate) fn admin_batch_response(alias: &str, payload: QueryValue) -> BatchRes
 pub(crate) async fn respond_admin_payload<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     rid: Option<u32>,
-    alias: &str,
+    slot: OpSlot,
+    op: &SchemaMigrationAdminOp,
     payload: QueryValue,
 ) {
     let bytes = rmp_serde::to_vec_named(&payload).expect("encode admin fixture payload");
-    let reply = match alias {
-        "application_schema_status" => TypedReplyDto::SchemaMigrationStatusResult(
-            rmp_serde::from_slice::<SchemaMigrationStatusResult>(&bytes)
-                .expect("decode status fixture DTO"),
-        ),
-        "application_schema_plan" => TypedReplyDto::SchemaMigrationPlanResult(
-            rmp_serde::from_slice::<SchemaMigrationPlanResult>(&bytes)
-                .expect("decode plan fixture DTO"),
-        ),
-        "apply_application_schema_migration" => TypedReplyDto::SchemaMigrationApplyResult(
-            rmp_serde::from_slice::<SchemaMigrationApplyResult>(&bytes)
-                .expect("decode apply fixture DTO"),
-        ),
-        _ => panic!("unknown schema-migration admin alias {alias}"),
+    let reply = match op {
+        SchemaMigrationAdminOp::ApplicationSchemaStatus(_) => {
+            TypedReplyDto::SchemaMigrationStatusResult(
+                rmp_serde::from_slice::<SchemaMigrationStatusResult>(&bytes)
+                    .expect("decode status fixture DTO"),
+            )
+        }
+        SchemaMigrationAdminOp::ApplicationSchemaPlan(_) => {
+            TypedReplyDto::SchemaMigrationPlanResult(
+                rmp_serde::from_slice::<SchemaMigrationPlanResult>(&bytes)
+                    .expect("decode plan fixture DTO"),
+            )
+        }
+        SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_) => {
+            TypedReplyDto::SchemaMigrationApplyResult(
+                rmp_serde::from_slice::<SchemaMigrationApplyResult>(&bytes)
+                    .expect("decode apply fixture DTO"),
+            )
+        }
     };
     let mut results = shamir_collections::new_map();
     results.insert(
-        alias.to_string(),
+        slot,
         QueryResult {
-            records: vec![QueryRecord::TypedReply(reply)],
+            records: vec![QueryRecord::TypedReply(Box::new(reply))],
             ..QueryResult::default()
         },
     );
@@ -207,7 +208,7 @@ pub(crate) async fn respond_admin_payload<W: AsyncWriteExt + Unpin>(
         rid,
         DbResponse::Batch {
             response: BatchResponse {
-                id: QueryValue::Null,
+                id: 0,
                 results,
                 execution_plan: Vec::new(),
                 edge_provenance: shamir_collections::new_map(),
@@ -224,12 +225,12 @@ pub(crate) async fn respond_admin_payload<W: AsyncWriteExt + Unpin>(
 pub(crate) async fn respond_named_admin_payload<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     rid: Option<u32>,
-    alias: &str,
+    slot: OpSlot,
     payload: QueryValue,
 ) {
     let mut results = shamir_collections::new_map();
     results.insert(
-        alias.to_string(),
+        slot,
         QueryResult {
             records: vec![QueryRecord::Direct(payload)],
             ..QueryResult::default()
@@ -237,7 +238,7 @@ pub(crate) async fn respond_named_admin_payload<W: AsyncWriteExt + Unpin>(
     );
     let response = DbResponse::Batch {
         response: BatchResponse {
-            id: QueryValue::Null,
+            id: 0,
             results,
             execution_plan: Vec::new(),
             edge_provenance: shamir_collections::new_map(),
@@ -533,9 +534,26 @@ pub(crate) fn predecessor_value(
 /// One valid version-1 body built from the typed DDL builders (an admitted
 /// `create_index` operation).
 pub(crate) fn body(id: &str, ordinal: u64) -> SchemaMigrationBody {
+    // Local lowering scope: the migration body builder is pure, so field
+    // spellings resolve against a deterministic in-test dictionary
+    // (each name maps to a distinct nonzero id derived from its length).
+    struct LenScope;
+    impl shamir_query_builder::dict::FieldResolver for LenScope {
+        fn field(
+            &self,
+            name: &str,
+        ) -> Result<shamir_query_types::read::FieldId, shamir_query_builder::dict::DictError>
+        {
+            let id = name.len() as u64 + 1;
+            shamir_query_types::read::FieldId::new(id)
+                .ok_or(shamir_query_builder::dict::DictError::InvalidFieldId(id))
+        }
+    }
     SchemaMigration::new(id, ordinal, format!("migration {ordinal}"))
-        .op(ddl::create_index(format!("ix_{id}"), "t").build())
-        .expect("create_index is an admitted migration operation")
+        .op(ddl::create_index(format!("ix_{id}"), "t")
+            .build(&LenScope)
+            .expect("create_index is an admitted migration operation"))
+        .expect("typed body validates")
         .build()
         .expect("typed body validates")
 }

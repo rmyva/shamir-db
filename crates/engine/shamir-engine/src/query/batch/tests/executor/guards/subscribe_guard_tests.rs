@@ -1,11 +1,15 @@
 //! Tests for subscription feature-gate rejections (Etap 2, Live Subscriptions v1.1).
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use shamir_query_builder::batch::subscribe::{SourceBuilder, Subscribe};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::filter;
 use shamir_query_builder::query::Query;
-use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_builder::write::LocalFieldDictionary;
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::FieldId;
 use shamir_query_types::TableRef;
 
 use crate::db_instance::db_instance::DbInstance;
@@ -18,6 +22,7 @@ use crate::repo::RepoConfig;
 use crate::table::{TableConfig, TableManager};
 use shamir_storage::error::DbResult;
 use shamir_types::access::{AccessError, Action, Actor, ResourcePath};
+use shamir_types::core::interner::TouchInd;
 
 /// Every awaited call in this module is bounded, so a regression that parks
 /// a call can never hang the suite.
@@ -127,14 +132,43 @@ impl AccessGate for ClosedSourceGate {
     }
 }
 
-fn skipped_nested_source_request(table: &str) -> shamir_query_types::batch::BatchRequest {
+/// Interner-backed dictionary for the REAL `users` table of the default
+/// repo: touch/persist the spellings the test filters reference and publish
+/// their interner key ids as the [`FieldId`] scope. `never_present` is a
+/// guard-only spelling that never matches any record; it is interned in the
+/// same real interner so no fake ids are needed.
+async fn interner_scope(db: &DbInstance, fields: &[&str]) -> Rc<LocalFieldDictionary> {
+    let tbl = db.get_table("default", "users").await.unwrap();
+    let interner = tbl.interner().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    for name in fields {
+        match interner.touch_ind(name).unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => {
+                dict.touch(
+                    name,
+                    FieldId::new(k.id()).expect("interner ids are nonzero"),
+                )
+                .expect("valid field id");
+            }
+        }
+    }
+    tbl.interner().persist().await.unwrap();
+    Rc::new(dict)
+}
+
+fn skipped_nested_source_request(
+    scope: &Rc<LocalFieldDictionary>,
+    table: &str,
+) -> shamir_query_types::batch::BatchRequest {
     let mut child = Batch::new();
-    let source = child.query("inner_read", Query::from(table));
+    // The nested read names only a table — no field paths — so it binds no
+    // dictionary scope; the `when` filter below uses the interner-backed one.
+    let source = child
+        .try_query("inner_read", Query::from(table))
+        .expect("inner read lowered");
     child.when(
         &source,
-        Filter::IsNotNull {
-            field: vec!["never_present".to_string()],
-        },
+        filter::is_not_null(scope.as_ref(), "never_present").expect("field resolved"),
     );
 
     let mut outer = Batch::new();
@@ -149,8 +183,10 @@ fn skipped_nested_source_request(table: &str) -> shamir_query_types::batch::Batc
 /// and lets the absent source through instead of producing the same refusal.
 #[tokio::test]
 async fn absent_and_closed_reads_in_skipped_nested_batch_refuse_identically() {
-    let closed_req = skipped_nested_source_request("closed_items");
-    let absent_req = skipped_nested_source_request("absent_items");
+    let resolver = setup_resolver().await;
+    let scope = interner_scope(&resolver.db, &["never_present"]).await;
+    let closed_req = skipped_nested_source_request(&scope, "closed_items");
+    let absent_req = skipped_nested_source_request(&scope, "absent_items");
 
     let closed = Authorized::authorize(&closed_req, Actor::User(7), "test", &ClosedSourceGate)
         .await
@@ -334,12 +370,17 @@ async fn subscribe_multi_repo_rejected() {
 #[tokio::test]
 async fn subscribe_with_filter_accepted() {
     let resolver = setup_resolver().await;
+    let scope = interner_scope(&resolver.db, &["name"]).await;
 
     let src = SourceBuilder::table(TableRef::with_repo("default", "users"))
-        .filter(Filter::Eq {
-            field: vec!["name".to_string()],
-            value: FilterValue::String("alice".to_string()),
-        })
+        .filter(
+            filter::eq(
+                scope.as_ref(),
+                "name",
+                FilterValue::String("alice".to_string()),
+            )
+            .expect("field resolved"),
+        )
         .build();
     let sub_op = Subscribe::source(src).build();
 
@@ -348,12 +389,13 @@ async fn subscribe_with_filter_accepted() {
     b.subscribe("sub1", sub_op);
     let req = b.build();
 
-    let result = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
-    assert!(
-        result.is_ok(),
-        "subscribe with filter should succeed: {:?}",
-        result.err()
-    );
+    // The engine no longer emits subscribe grants (the server-side activation
+    // handler owns the decision — `SubscribeGrant` requires exactly one of
+    // `sub`/`error`, neither of which the engine may synthesize).
+    let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
+        .await
+        .expect_err("subscribe must be refused in-engine");
+    assert_eq!(err.code(), Some("unsupported_operation"));
 }
 
 #[tokio::test]
@@ -369,12 +411,13 @@ async fn subscribe_with_initial_accepted() {
     b.subscribe("sub1", sub_op);
     let req = b.build();
 
-    let result = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
-    assert!(
-        result.is_ok(),
-        "subscribe with initial should succeed: {:?}",
-        result.err()
-    );
+    // The engine no longer emits subscribe grants (the server-side activation
+    // handler owns the decision — `SubscribeGrant` requires exactly one of
+    // `sub`/`error`, neither of which the engine may synthesize).
+    let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
+        .await
+        .expect_err("subscribe (with initial) must be refused in-engine");
+    assert_eq!(err.code(), Some("unsupported_operation"));
 }
 
 #[tokio::test]
@@ -388,10 +431,11 @@ async fn subscribe_single_repo_no_filter_no_initial_succeeds() {
     b.subscribe("sub1", sub_op);
     let req = b.build();
 
-    let result = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
-    assert!(
-        result.is_ok(),
-        "simple subscribe should succeed: {:?}",
-        result.err()
-    );
+    // The engine no longer emits subscribe grants (the server-side activation
+    // handler owns the decision — `SubscribeGrant` requires exactly one of
+    // `sub`/`error`, neither of which the engine may synthesize).
+    let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
+        .await
+        .expect_err("simple subscribe must be refused in-engine");
+    assert_eq!(err.code(), Some("unsupported_operation"));
 }

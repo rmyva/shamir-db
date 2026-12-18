@@ -1,32 +1,28 @@
-//! Behavioral tests for the `IdEncodingWithRefs` guard in
-//! `execute_with_touch` (RV-CLIENT-5212ED16 follow-up, review FIX 1): a
-//! caller who EXPLICITLY set `result_encoding = Id` on a ref-bearing batch
-//! must be rejected BEFORE the batch is sent, while Id-without-refs and
-//! refs-with-Name still flow unchanged.
+//! Behavioral tests for ref-bearing batches after the result-encoding knob
+//! removal (§14): the wire is pinned to Id encoding and the old
+//! `IdEncodingWithRefs` guard (which refused a caller-supplied
+//! `result_encoding = Id` on a ref-bearing batch before the send) no longer
+//! exists — there is no encoding a caller could supply. A ref-bearing batch
+//! is therefore SENT UNCHANGED, and these tests (rewritten, not deleted,
+//! from the former guard tests) assert exactly that against an emulated
+//! server over the REAL `Client` duplex pipes.
 //!
-//! These run the REAL `Client` over `Client::for_test` duplex pipes against
-//! an emulated server, so the wire frames actually produced are asserted.
-//!
-//! REVERT ORACLE (guard tests): reverting ONLY the new guard in
-//! `execute_with_touch` (returning to `if !batch_has_refs { … = Id }`
-//! silently skipping) makes `rv_client_5212ed16_id_encoding_with_refs_is_rejected_before_send`
-//! fail — the server then receives bytes (non-empty `read_to_end`) instead of
-//! zero bytes and the client returns Ok instead of
-//! `ClientError::IdEncodingWithRefs` — while the other tests still pass.
-//! Reverting or moving the guard BELOW the touch loop makes the new
-//! write-batch test fail (touch bytes appear, or the typed error is lost).
+//! REVERT ORACLE: a regression that drops a ref-bearing read from the
+//! outgoing batch, or mangles its `$query` ref, fails the on-server op/ref
+//! assertions below.
 
 use shamir_collections::{new_map, TMap};
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding};
+use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse, QueryEntry};
 use shamir_query_types::filter::{Filter, FilterValue};
-use shamir_query_types::read::{QueryResult, ReadQuery, Select, Temporal};
+use shamir_query_types::read::{
+    FieldId, FieldTarget, IdPath, OpSlot, QueryResult, ReadQuery, RefStep, Select, Temporal,
+};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
-use shamir_types::types::value::QueryValue;
 use std::time::Duration;
-use tokio::io::{duplex, split, AsyncReadExt};
+use tokio::io::{duplex, split};
 
 /// No-hang revert oracle: the client-side `execute_with_touch` calls in the
 /// negative tests are wrapped in this budget so a revert that makes the
@@ -36,12 +32,12 @@ const SEND_BUDGET: Duration = Duration::from_secs(30);
 use crate::client::LifecycleHooks;
 use crate::Client;
 
-fn read_op(field: &str, value: FilterValue) -> BatchOp {
+fn read_op(field: u64, value: FilterValue) -> BatchOp {
     BatchOp::Read(ReadQuery {
         from: shamir_query_types::TableRef::new("t"),
         select: Select::all(),
         r#where: Some(Filter::Eq {
-            field: vec![field.to_string()],
+            field: FieldTarget::Source(IdPath::new(vec![FieldId::new(field).unwrap()]).unwrap()),
             value,
         }),
         group_by: None,
@@ -54,13 +50,13 @@ fn read_op(field: &str, value: FilterValue) -> BatchOp {
     })
 }
 
-/// Read-only batch with a single aliased query under `result_encoding`.
-fn read_batch(encoding: ResultEncoding, where_value: FilterValue) -> BatchRequest {
-    let mut queries: TMap<String, QueryEntry> = TMap::default();
+/// Read-only batch with a single aliased query.
+fn read_batch(where_value: FilterValue) -> BatchRequest {
+    let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     queries.insert(
-        "q".to_string(),
+        OpSlot(0),
         QueryEntry {
-            op: read_op("name", where_value),
+            op: read_op(1, where_value),
             return_result: true,
             after: Vec::new(),
             when: None,
@@ -68,7 +64,7 @@ fn read_batch(encoding: ResultEncoding, where_value: FilterValue) -> BatchReques
         },
     );
     BatchRequest {
-        id: QueryValue::Null,
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -79,8 +75,8 @@ fn read_batch(encoding: ResultEncoding, where_value: FilterValue) -> BatchReques
         return_all: true,
         return_only: None,
         limits: Default::default(),
-        result_encoding: encoding,
         interner_epochs: TMap::default(),
+        scopes: Vec::new(),
     }
 }
 
@@ -101,11 +97,11 @@ fn client_over_duplex() -> (
 }
 
 /// Craft a minimal valid empty `BatchResponse` the client parser accepts.
-fn empty_batch_response(alias: &str) -> BatchResponse {
+fn empty_batch_response(slot: OpSlot) -> BatchResponse {
     let mut results = new_map();
-    results.insert(alias.to_string(), QueryResult::default());
+    results.insert(slot, QueryResult::default());
     BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results,
         execution_plan: Vec::new(),
         edge_provenance: new_map(),
@@ -115,57 +111,56 @@ fn empty_batch_response(alias: &str) -> BatchResponse {
     }
 }
 
-/// RV-CLIENT-5212ED16 (guard): `execute_with_touch` on a v2 client with an
-/// EXPLICITLY id-encoded, ref-bearing READ-only batch must return
-/// `ClientError::IdEncodingWithRefs` naming the alias WITHOUT sending
-/// anything — the emulated server observes EOF with zero frames received
-/// (read-only ⇒ no touch roundtrip, so nothing else could have been sent).
-///
-/// REVERT ORACLE: reverting ONLY the `IdEncodingWithRefs` guard makes this
-/// fail — the batch is sent unchanged, so the server's read yields a frame
-/// (not EOF) and the client call returns Ok instead of the typed error.
+/// A ref-bearing READ-only batch is SENT unchanged (the removed guard used
+/// to refuse an explicit Id encoding pre-send; with the encoding knob gone
+/// there is nothing to refuse). The emulated server decodes the Execute
+/// request, asserts the ref-bearing read is present, and answers a minimal
+/// valid `BatchResponse`; the client call succeeds.
 #[tokio::test]
-async fn rv_client_5212ed16_id_encoding_with_refs_is_rejected_before_send() {
-    let (client, mut c2s, mut _s2c, _unused_c2s_read) = client_over_duplex();
+async fn rv_client_5212ed16_refbearing_read_batch_is_sent_unchanged() {
+    let (client, mut c2s, mut s2c, _unused_c2s_read) = client_over_duplex();
     client.set_server_query_version_for_test(2);
 
     let server = tokio::spawn(async move {
-        // ZERO-BYTE ORACLE: nothing may arrive — the guard fires BEFORE the send.
-        let mut rest = Vec::new();
-        c2s.read_to_end(&mut rest).await.expect("read to eof");
+        let frame = read_frame(&mut c2s, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("execute frame");
+        let env = RequestEnvelope::from_msgpack(&frame).expect("request envelope");
+        let req: DbRequest = wire_decode(&env.req).expect("decode DbRequest");
+        let DbRequest::Execute { batch, .. } = &req else {
+            panic!("emulated server: unexpected request {req:?}");
+        };
         assert!(
-            rest.is_empty(),
-            "server must receive ZERO bytes, got {rest:?} — a ref-bearing Id-encoded batch must never be sent"
+            batch.queries.contains_key(&OpSlot(0)),
+            "ref-bearing read op must be sent"
         );
+        let response = empty_batch_response(OpSlot(0));
+        let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
+        let bytes = ResponseEnvelope::ok(env.request_id, payload)
+            .to_msgpack()
+            .expect("encode envelope");
+        write_frame(&mut s2c, &bytes).await.expect("write reply");
     });
 
-    let batch = read_batch(
-        ResultEncoding::Id,
-        FilterValue::QueryRef {
-            alias: "dep".into(),
-            path: None,
+    let batch = read_batch(FilterValue::QueryRef {
+        reference: RefStep {
+            op: OpSlot(0),
+            steps: Vec::new(),
         },
-    );
-    // No-hang revert oracle: without the guard the client awaits a reply forever.
-    let sent = tokio::time::timeout(SEND_BUDGET, client.execute_with_touch("db", batch)).await;
-    let err = sent
+    });
+    tokio::time::timeout(SEND_BUDGET, client.execute_with_touch("db", batch))
+        .await
         .expect("execute_with_touch must not hang")
-        .expect_err("ref-bearing Id encoding must be rejected");
-    match err {
-        crate::error::ClientError::IdEncodingWithRefs { alias } => {
-            assert_eq!(alias, "q", "error must name the ref-bearing alias");
-        }
-        other => panic!("expected IdEncodingWithRefs, got {other:?}"),
-    }
+        .expect("ref-bearing batch must be sent and succeed");
 
     drop(client);
     drop(_unused_c2s_read);
     server.await.expect("emulated server task panicked");
 }
 
-/// Id encoding WITHOUT refs flows unchanged: the emulated server decodes the
-/// Execute request and asserts `result_encoding == Id`; the client call
-/// succeeds on the empty BatchResponse reply.
+/// A ref-free read batch flows unchanged: the emulated server decodes the
+/// Execute request; the client call succeeds on the empty BatchResponse
+/// reply.
 ///
 /// REVERT ORACLE: unaffected by the guard revert (must keep passing).
 #[tokio::test]
@@ -179,15 +174,10 @@ async fn rv_client_5212ed16_id_encoding_without_refs_is_sent_unchanged() {
             .expect("execute frame");
         let env = RequestEnvelope::from_msgpack(&frame).expect("request envelope");
         let req: DbRequest = wire_decode(&env.req).expect("decode DbRequest");
-        let DbRequest::Execute { batch, .. } = &req else {
+        let DbRequest::Execute { .. } = &req else {
             panic!("emulated server: unexpected request {req:?}");
         };
-        assert_eq!(
-            batch.result_encoding,
-            ResultEncoding::Id,
-            "caller-supplied Id encoding without refs must be sent unchanged"
-        );
-        let response = empty_batch_response("q");
+        let response = empty_batch_response(OpSlot(0));
         let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -195,7 +185,7 @@ async fn rv_client_5212ed16_id_encoding_without_refs_is_sent_unchanged() {
         write_frame(&mut s2c, &bytes).await.expect("write reply");
     });
 
-    let batch = read_batch(ResultEncoding::Id, FilterValue::String("alice".into()));
+    let batch = read_batch(FilterValue::String("alice".into()));
     client
         .execute_with_touch("db", batch)
         .await
@@ -206,14 +196,12 @@ async fn rv_client_5212ed16_id_encoding_without_refs_is_sent_unchanged() {
     server.await.expect("emulated server task panicked");
 }
 
-/// Refs with (caller-supplied) Name encoding stay Name: the guard must NOT
-/// touch a Name-encoded batch, and the existing `!batch_has_refs` downgrade
-/// must not fire on a ref-bearing one. Server asserts `result_encoding ==
-/// Name`; the client call succeeds.
-///
-/// REVERT ORACLE: unaffected by the guard revert (must keep passing).
+/// A ref-bearing batch keeps its `$query` ref intact on the wire: the
+/// emulated server asserts the read's filter still decodes to a `QueryRef`
+/// (the old `Name`-encoding-preservation test, rewritten for the pinned Id
+/// encoding); the client call succeeds.
 #[tokio::test]
-async fn rv_client_5212ed16_refs_with_name_encoding_stay_name() {
+async fn rv_client_5212ed16_refbearing_filter_travels_intact() {
     let (client, mut c2s, mut s2c, _unused_c2s_read) = client_over_duplex();
     client.set_server_query_version_for_test(2);
 
@@ -226,12 +214,22 @@ async fn rv_client_5212ed16_refs_with_name_encoding_stay_name() {
         let DbRequest::Execute { batch, .. } = &req else {
             panic!("emulated server: unexpected request {req:?}");
         };
-        assert_eq!(
-            batch.result_encoding,
-            ResultEncoding::Name,
-            "a Name-encoded ref-bearing batch must keep Name on the wire"
+        let entry = batch.queries.get(&OpSlot(0)).expect("read op present");
+        let BatchOp::Read(query) = &entry.op else {
+            panic!("expected a Read op, got {:?}", entry.op)
+        };
+        assert!(
+            matches!(
+                &query.r#where,
+                Some(Filter::Eq {
+                    value: FilterValue::QueryRef { .. },
+                    ..
+                })
+            ),
+            "the $query ref must travel intact, got {:?}",
+            query.r#where
         );
-        let response = empty_batch_response("q");
+        let response = empty_batch_response(OpSlot(0));
         let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -239,59 +237,76 @@ async fn rv_client_5212ed16_refs_with_name_encoding_stay_name() {
         write_frame(&mut s2c, &bytes).await.expect("write reply");
     });
 
-    let batch = read_batch(
-        ResultEncoding::Name,
-        FilterValue::QueryRef {
-            alias: "dep".into(),
-            path: None,
+    let batch = read_batch(FilterValue::QueryRef {
+        reference: RefStep {
+            op: OpSlot(0),
+            steps: Vec::new(),
         },
-    );
-    client
-        .execute_with_touch("db", batch)
+    });
+    tokio::time::timeout(SEND_BUDGET, client.execute_with_touch("db", batch))
         .await
-        .expect("Name-encoded ref-bearing batch must be sent and succeed");
+        .expect("execute_with_touch must not hang")
+        .expect("ref-bearing batch must be sent and succeed");
 
     drop(client);
     drop(_unused_c2s_read);
     server.await.expect("emulated server task panicked");
 }
 
-/// RV-CLIENT-5212ED16 (guard PREFLIGHT): a WRITE batch that is (a) explicitly
-/// Id-encoded, (b) ref-bearing, and (c) carries UNCACHED field names must be
-/// rejected by the guard BEFORE the touch loop runs — the emulated server
-/// observes ZERO bytes (no interner-touch request, no execute).
-///
-/// REVERT ORACLE: reverting the guard, or moving it BELOW the
-/// `collect_field_names`/`touch_fields` loop in `execute_with_touch`, makes
-/// this fail — touch/execute bytes appear on the wire, or the call does not
-/// return `ClientError::IdEncodingWithRefs`.
+/// A ref-bearing WRITE batch (read-with-ref at slot 0 + insert at slot 1)
+/// is SENT unchanged (the removed guard used to refuse an explicit Id
+/// encoding before the touch loop ran; with the encoding knob gone there is
+/// nothing to refuse). The emulated server decodes the Execute request,
+/// asserts both ops are present, and answers a minimal valid
+/// `BatchResponse`; the client call succeeds.
 #[tokio::test]
-async fn rv_client_5212ed16_id_refs_write_batch_with_uncached_fields_never_touches() {
-    let (client, mut c2s, mut _s2c, _unused_c2s_read) = client_over_duplex();
+async fn rv_client_5212ed16_refbearing_write_batch_is_sent_unchanged() {
+    let (client, mut c2s, mut s2c, _unused_c2s_read) = client_over_duplex();
     client.set_server_query_version_for_test(2);
 
     let server = tokio::spawn(async move {
-        // ZERO-BYTE ORACLE: no touch request and no execute may be sent —
-        // the guard is a pure preflight.
-        let mut rest = Vec::new();
-        c2s.read_to_end(&mut rest).await.expect("read to eof");
+        let frame = read_frame(&mut c2s, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("execute frame");
+        let env = RequestEnvelope::from_msgpack(&frame).expect("request envelope");
+        let req: DbRequest = wire_decode(&env.req).expect("decode DbRequest");
+        let DbRequest::Execute { batch, .. } = &req else {
+            panic!("emulated server: unexpected request {req:?}");
+        };
         assert!(
-            rest.is_empty(),
-            "server must receive ZERO bytes, got {rest:?} — no interner touch or execute may be sent before the guard fires"
+            batch.queries.contains_key(&OpSlot(0)) && batch.queries.contains_key(&OpSlot(1)),
+            "both the ref-bearing read and the insert must be sent"
         );
+        let mut results = new_map();
+        results.insert(OpSlot(0), QueryResult::default());
+        results.insert(OpSlot(1), QueryResult::default());
+        let response = BatchResponse {
+            id: 0,
+            results,
+            execution_plan: Vec::new(),
+            edge_provenance: new_map(),
+            execution_time_us: 0,
+            transaction: None,
+            interner_delta: new_map(),
+        };
+        let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
+        let bytes = ResponseEnvelope::ok(env.request_id, payload)
+            .to_msgpack()
+            .expect("encode envelope");
+        write_frame(&mut s2c, &bytes).await.expect("write reply");
     });
 
-    // TMap = IndexMap: insertion order is deterministic, so the ref-bearing
-    // read inserted FIRST is the alias the guard names.
-    let mut queries: TMap<String, QueryEntry> = TMap::default();
+    let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     queries.insert(
-        "refq".to_string(),
+        OpSlot(0),
         QueryEntry {
             op: read_op(
-                "name",
+                1,
                 FilterValue::QueryRef {
-                    alias: "dep".into(),
-                    path: None,
+                    reference: RefStep {
+                        op: OpSlot(1),
+                        steps: Vec::new(),
+                    },
                 },
             ),
             return_result: true,
@@ -300,24 +315,13 @@ async fn rv_client_5212ed16_id_refs_write_batch_with_uncached_fields_never_touch
             abort_on_skip: false,
         },
     );
-    let mut record: TMap<String, QueryValue> = TMap::default();
-    record.insert(
-        "brand_new_field_a".to_string(),
-        QueryValue::Str("x".to_string()),
-    );
-    record.insert(
-        "brand_new_field_b".to_string(),
-        QueryValue::Str("y".to_string()),
-    );
     queries.insert(
-        "ins".to_string(),
+        OpSlot(1),
         QueryEntry {
             op: BatchOp::Insert(shamir_query_types::write::InsertOp {
                 insert_into: shamir_query_types::TableRef::new("t"),
-                values: vec![QueryValue::Map(record)],
                 records_idmsgpack: Vec::new(),
                 select: None,
-
                 on_conflict: None,
             }),
             return_result: true,
@@ -327,7 +331,7 @@ async fn rv_client_5212ed16_id_refs_write_batch_with_uncached_fields_never_touch
         },
     );
     let batch = BatchRequest {
-        id: QueryValue::Null,
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -338,25 +342,14 @@ async fn rv_client_5212ed16_id_refs_write_batch_with_uncached_fields_never_touch
         return_all: true,
         return_only: None,
         limits: Default::default(),
-        result_encoding: ResultEncoding::Id,
         interner_epochs: TMap::default(),
+        scopes: Vec::new(),
     };
 
-    // No-hang revert oracle: with the guard moved below the touch loop the
-    // client awaits a touch reply forever.
-    let sent = tokio::time::timeout(SEND_BUDGET, client.execute_with_touch("db", batch)).await;
-    let err = sent
+    tokio::time::timeout(SEND_BUDGET, client.execute_with_touch("db", batch))
+        .await
         .expect("execute_with_touch must not hang")
-        .expect_err("ref-bearing Id-encoded WRITE batch must be rejected preflight");
-    match err {
-        crate::error::ClientError::IdEncodingWithRefs { alias } => {
-            assert_eq!(
-                alias, "refq",
-                "error must name the FIRST ref-bearing alias (TMap insertion order)"
-            );
-        }
-        other => panic!("expected IdEncodingWithRefs, got {other:?}"),
-    }
+        .expect("ref-bearing write batch must be sent and succeed");
 
     drop(client);
     drop(_unused_c2s_read);

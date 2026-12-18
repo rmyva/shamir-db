@@ -4,18 +4,45 @@ use shamir_funclib::scalar_resolver::ScalarResolver;
 
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::FilterValue;
+use crate::query::read::aggregate::validate_aggregate_select;
 use crate::query::read::exec::*;
 use crate::query::read::tests::query_results::select_order_page::helpers::{
-    intern, make_records, to_bytes_records,
+    field_path, intern, make_records, sel_agg_fn, sel_agg_fn_with_args, sel_count_all, sel_field,
+    to_bytes_records,
 };
 use crate::query::read::*;
-use shamir_query_builder::select;
-use shamir_query_builder::val::lit;
+use shamir_query_types::read::{AggregateField, FieldId, IdPath, OutputSlot};
 use shamir_storage::error::DbError;
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
+
+/// Numeric field id of a test field name.
+fn fid_of(interner: &Interner, name: &str) -> u64 {
+    intern(interner, name)
+}
+
+/// Numeric one-segment aggregate-field path.
+fn agg_field(interner: &Interner, name: &str) -> AggregateField {
+    AggregateField::Field(IdPath::new(vec![FieldId::new(intern(interner, name)).unwrap()]).unwrap())
+}
+
+/// Local copy of the filter test-tree `fv_field_ref` helper (kept here because
+/// the filter test tree is not visible across module roots).
+fn fv_field_ref(interner: &Interner, names: &[&str]) -> FilterValue {
+    FilterValue::FieldRef {
+        path: shamir_query_types::read::FieldTarget::Source(
+            IdPath::new(
+                names
+                    .iter()
+                    .map(|n| FieldId::new(intern(interner, n)).expect("nonzero test id"))
+                    .collect(),
+            )
+            .expect("nonempty test path"),
+        ),
+    }
+}
 
 // ============================================================================
 // funclib aggregate dispatch (SelectItem::AggregateFn -> funclib AggRegistry)
@@ -28,12 +55,16 @@ fn aggregate_fn_median_per_group() {
     // SELECT city, median(age) AS med_age GROUP BY city
     let select = Select {
         items: vec![
-            select::field("city"),
-            select::agg_fn("median", "age", "med_age"),
+            sel_field(fid_of(&interner, "city"), 0),
+            sel_agg_fn("median", fid_of(&interner, "age"), 0),
         ],
         distinct: false,
     };
-    let group_by = GroupBy::new(["city"]);
+    let group_by = GroupBy {
+        fields: vec![field_path(&interner, &["city"])],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    };
 
     let refs = new_map();
     let ctx = FilterContext::new(&interner, &refs);
@@ -50,10 +81,10 @@ fn aggregate_fn_median_per_group() {
     assert_eq!(result.len(), 2);
     assert_eq!(result[0]["city"], "LA");
     // LA ages [25, 25] -> lower-median = 25.
-    assert_eq!(result[0]["med_age"], 25_i64);
+    assert_eq!(result[0]["median_age"], 25_i64);
     assert_eq!(result[1]["city"], "NYC");
     // NYC ages [30, 35] -> lower-median (even n) = 30.
-    assert_eq!(result[1]["med_age"], 30_i64);
+    assert_eq!(result[1]["median_age"], 30_i64);
 }
 
 #[test]
@@ -62,7 +93,7 @@ fn aggregate_fn_count_distinct_all_rows() {
     let records = make_records(&interner);
     // SELECT count_distinct(city) AS cities  (no GROUP BY)
     let select = Select {
-        items: vec![select::agg_fn("count_distinct", "city", "cities")],
+        items: vec![sel_agg_fn("count_distinct", fid_of(&interner, "city"), 1)],
         distinct: false,
     };
     assert!(has_aggregates(&select));
@@ -76,7 +107,7 @@ fn aggregate_fn_count_distinct_all_rows() {
     .unwrap();
     assert_eq!(result.len(), 1);
     // Distinct cities across the four rows: NYC, LA -> 2.
-    assert_eq!(result[0]["cities"], 2_i64);
+    assert_eq!(result[0]["count_distinct_city"], 2_i64);
 }
 
 #[test]
@@ -84,7 +115,7 @@ fn aggregate_fn_unknown_name_is_null() {
     let interner = Interner::default();
     let records = make_records(&interner);
     let select = Select {
-        items: vec![select::agg_fn("does_not_exist", "age", "x")],
+        items: vec![sel_agg_fn("does_not_exist", fid_of(&interner, "age"), 2)],
         distinct: false,
     };
 
@@ -97,7 +128,7 @@ fn aggregate_fn_unknown_name_is_null() {
     .unwrap();
     assert_eq!(result.len(), 1);
     // An unregistered aggregate yields a null cell, never a panic.
-    assert!(result[0]["x"].is_null());
+    assert!(result[0]["does_not_exist_age"].is_null());
 }
 
 // ============================================================================
@@ -135,8 +166,8 @@ fn aggregate_all_user_scalar_resolves() {
     let select = Select {
         items: vec![SelectItem::Function {
             name: "my_double".to_string(),
-            args: vec![FilterValue::field_ref("age")],
-            alias: Some("doubled_age".to_string()),
+            args: vec![fv_field_ref(&interner, &["age"])],
+            alias: OutputSlot(0),
         }],
         distinct: false,
     };
@@ -146,7 +177,7 @@ fn aggregate_all_user_scalar_resolves() {
         apply_aggregate_all(&to_bytes_records(&records), &select, &interner, resolver).unwrap();
     assert_eq!(result.len(), 1);
     // The first record's age is 30 (from make_records), so my_double(30) = 60.
-    assert_eq!(result[0]["doubled_age"], 60_i64);
+    assert_eq!(result[0]["my_double"], 60_i64);
 }
 
 // ============================================================================
@@ -190,11 +221,11 @@ fn percentile_with_args_p90() {
     let interner = Interner::default();
     let records = make_score_records(&interner);
     let select = Select {
-        items: vec![select::agg_fn_with_args(
+        items: vec![sel_agg_fn_with_args(
             "percentile",
-            "score",
-            "p90",
-            [lit(0.9)],
+            fid_of(&interner, "score"),
+            vec![FilterValue::Float(0.9)],
+            0,
         )],
         distinct: false,
     };
@@ -207,7 +238,7 @@ fn percentile_with_args_p90() {
     .unwrap();
     // p=0.9, n=10 → idx = ceil(9.0)-1 = 8 → sorted[8] = 90.
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["p90"], 90_i64);
+    assert_eq!(result[0]["percentile_score"], 90_i64);
 }
 
 #[test]
@@ -216,7 +247,7 @@ fn percentile_default_is_median() {
     let interner = Interner::default();
     let records = make_score_records(&interner);
     let select = Select {
-        items: vec![select::agg_fn("percentile", "score", "p50")],
+        items: vec![sel_agg_fn("percentile", fid_of(&interner, "score"), 3)],
         distinct: false,
     };
     let result = apply_aggregate_all(
@@ -228,7 +259,7 @@ fn percentile_default_is_median() {
     .unwrap();
     // p=0.5, n=10 → idx = ceil(5.0)-1 = 4 → sorted[4] = 50.
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["p50"], 50_i64);
+    assert_eq!(result[0]["percentile_score"], 50_i64);
 }
 
 #[test]
@@ -237,11 +268,11 @@ fn string_agg_with_custom_sep() {
     let interner = Interner::default();
     let records = make_records(&interner);
     let select = Select {
-        items: vec![select::agg_fn_with_args(
+        items: vec![sel_agg_fn_with_args(
             "string_agg",
-            "name",
-            "joined",
-            [lit("; ")],
+            fid_of(&interner, "name"),
+            vec![FilterValue::String("; ".to_string())],
+            0,
         )],
         distinct: false,
     };
@@ -253,7 +284,7 @@ fn string_agg_with_custom_sep() {
     )
     .unwrap();
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["joined"], "Alice; Bob; Carol; Dave");
+    assert_eq!(result[0]["string_agg_name"], "Alice; Bob; Carol; Dave");
 }
 
 #[test]
@@ -262,7 +293,7 @@ fn string_agg_default_sep() {
     let interner = Interner::default();
     let records = make_records(&interner);
     let select = Select {
-        items: vec![select::agg_fn("string_agg", "name", "joined")],
+        items: vec![sel_agg_fn("string_agg", fid_of(&interner, "name"), 4)],
         distinct: false,
     };
     let result = apply_aggregate_all(
@@ -273,17 +304,18 @@ fn string_agg_default_sep() {
     )
     .unwrap();
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["joined"], "Alice,Bob,Carol,Dave");
+    assert_eq!(result[0]["string_agg_name"], "Alice,Bob,Carol,Dave");
 }
 
 #[test]
 fn validate_rejects_percentile_p_out_of_range() {
+    let interner = Interner::default();
     let select = Select {
-        items: vec![select::agg_fn_with_args(
+        items: vec![sel_agg_fn_with_args(
             "percentile",
-            "score",
-            "p",
-            [lit(1.5)],
+            fid_of(&interner, "score"),
+            vec![FilterValue::Float(1.5)],
+            0,
         )],
         distinct: false,
     };
@@ -297,13 +329,14 @@ fn validate_rejects_percentile_p_out_of_range() {
 #[test]
 fn validate_rejects_dynamic_arg_to_percentile() {
     // A $ref (field reference) is NOT a literal → rejected.
+    let interner = Interner::default();
     let select = Select {
         items: vec![SelectItem::AggregateFn {
             name: "percentile".into(),
-            field: AggregateField::Field(vec!["score".into()]),
+            field: agg_field(&interner, "score"),
             input: None,
-            args: vec![FilterValue::field_ref("some_field")],
-            alias: Some("p".into()),
+            args: vec![fv_field_ref(&interner, &["some_field"])],
+            alias: OutputSlot(0),
             distinct: false,
         }],
         distinct: false,
@@ -320,8 +353,14 @@ fn validate_rejects_dynamic_arg_to_percentile() {
 #[test]
 fn validate_rejects_args_on_unsupported_aggregate() {
     // "median" does not accept params → rejected.
+    let interner = Interner::default();
     let select = Select {
-        items: vec![select::agg_fn_with_args("median", "age", "m", [lit(0.5)])],
+        items: vec![sel_agg_fn_with_args(
+            "median",
+            fid_of(&interner, "age"),
+            vec![FilterValue::Float(0.5)],
+            0,
+        )],
         distinct: false,
     };
     let err = validate_aggregate_select(&select).unwrap_err();
@@ -342,12 +381,12 @@ fn validate_accepts_select_expression_mixed_into_aggregate_select() {
     // just the plain-projection path.
     let select = Select {
         items: vec![
-            select::count_all("cnt"),
+            sel_count_all(0),
             SelectItem::Expression {
                 expr: shamir_query_types::read::SelectExpr::Literal {
                     value: shamir_query_types::read::SelectExprValue::Int(1),
                 },
-                alias: Some("computed".into()),
+                alias: OutputSlot(0),
             },
         ],
         distinct: false,

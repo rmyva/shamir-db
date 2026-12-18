@@ -1,27 +1,19 @@
 //! HIGH-6: base_index `IndexManager` + `SortedIndexManager` tx hooks.
 //!
 //! `TableManager::insert_tx` / `update_tx` / `delete_tx` now stage base_index
-//! secondary-index and sorted-index posting writes into
-//! `tx.index_write_set`, alongside the index2 ops. The planners emit
-//! `IndexWriteOp`s carrying the *exact* physical key layout the non-tx
-//! readers expect (`lookup_by_index`, `check_unique_constraint`,
-//! `lookup_range`), so:
+//! secondary-index and sorted-index posting writes into `tx.index_write_set`,
+//! alongside the index2 ops. The planners emit `IndexWriteOp`s carrying the
+//! *exact* physical key layout the non-tx readers expect (`lookup_by_index`,
+//! `check_unique_constraint`, `lookup_range`), so a committed tx, once its
+//! `index_write_set` lands in `info_store`, produces postings
+//! indistinguishable from the non-tx `on_record_created` path, while a
+//! dropped tx never applies those ops (rollback safety).
 //!
-//! * a committed tx, once its `index_write_set` lands in `info_store`,
-//!   produces postings indistinguishable from the non-tx
-//!   `on_record_created` path — the base_index reader finds the record;
-//! * a dropped tx never applies those ops, so the base_index reader finds
-//!   nothing (rollback safety).
-//!
-//! Scope note — the happy-path commit applies `index_write_set` to
-//! `info_store` in `commit.rs::commit_tx_inner` Phase 5c-d, which is
-//! owned by a separate workstream. To assert the *staging-side* contract
-//! (the key scheme HIGH-6 is responsible for) independently of that
-//! pipeline, these tests drain `tx.index_write_set` and apply the ops to
-//! the table's `info_store` directly — the same store the base_index
-//! managers read through. This proves the posting keys match the reader,
-//! which is the load-bearing correctness property: a posting written
-//! with the wrong key scheme would be silent corruption.
+//! The happy-path commit applies `index_write_set` in
+//! `commit.rs::commit_tx_inner` Phase 5c-d, owned by a separate workstream.
+//! These tests drain `tx.index_write_set` and apply the ops to the table's
+//! `info_store` directly, proving the posting keys match the reader: a
+//! posting with the wrong key scheme would be silent corruption.
 
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
@@ -29,12 +21,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use shamir_collections::TFxSet;
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::Store;
 use shamir_tx::{IndexWriteOp, IsolationLevel, TxContext};
-use shamir_types::core::interner::{InternerKey, TouchInd};
+use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
 use shamir_types::core::sort_codec;
-use shamir_types::mpack;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
 
@@ -56,6 +49,25 @@ async fn key_id(tbl: &TableManager, name: &str) -> u64 {
     }
 }
 
+struct TblScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| shamir_query_types::read::FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+async fn scope_of(tbl: &TableManager) -> TblScope<'_> {
+    TblScope {
+        interner: tbl.interner().get().await.unwrap(),
+    }
+}
+
 fn record_with_str(key: u64, val: &str) -> InnerValue {
     let mut m = new_map_wc(1);
     m.insert(InternerKey::new(key), InnerValue::Str(val.into()));
@@ -68,10 +80,9 @@ fn record_with_int(key: u64, val: i64) -> InnerValue {
     InnerValue::Map(m)
 }
 
-/// Apply the staged index ops to `info_store`, simulating what the
-/// commit pipeline's Phase 5c-d does on a successful commit. Used so the
-/// staging-side key-scheme contract is testable independently of the
-/// (separately-owned) commit-apply wiring.
+/// Apply the staged index ops to `info_store`, simulating what the commit
+/// pipeline's Phase 5c-d does on a successful commit, so the staging-side
+/// key-scheme contract is testable independently of the commit-apply wiring.
 async fn apply_staged_index_ops(info_store: &Arc<dyn Store>, tx: &TxContext) {
     for (_token, op) in &tx.index_write_set {
         match op {
@@ -89,8 +100,8 @@ async fn apply_staged_index_ops(info_store: &Arc<dyn Store>, tx: &TxContext) {
     }
 }
 
-/// A committed `insert_tx` (with its staged index ops applied) populates
-/// the base_index secondary index so `lookup_by_index` finds the record.
+/// A committed `insert_tx` (with its staged ops applied) populates the
+/// base_index secondary index so `lookup_by_index` finds the record.
 #[tokio::test]
 async fn committed_tx_populates_secondary_index() {
     let repo = make_repo();
@@ -166,7 +177,7 @@ async fn committed_tx_populates_sorted_index() {
 }
 
 /// A dropped (rolled-back) `insert_tx` leaves no base_index secondary-index
-/// postings — the staged ops are never applied to `info_store`.
+/// postings — the staged ops never reach `info_store`.
 #[tokio::test]
 async fn dropped_tx_no_secondary_postings() {
     let repo = make_repo();
@@ -197,10 +208,10 @@ async fn dropped_tx_no_secondary_postings() {
     );
 }
 
-/// `insert_tx` stages unique-index postings using the exact physical key
-/// layout `check_unique_constraint` reads (25-byte index key → record id
-/// value). Once applied, `lookup_by_unique_index` resolves the record;
-/// and stage-time validation rejects a committed duplicate.
+/// `insert_tx` stages unique-index postings using the exact physical key layout
+/// `check_unique_constraint` reads (25-byte index key → record id value). Once
+/// applied, `lookup_by_unique_index` resolves the record and stage-time checks
+/// reject a committed duplicate.
 #[tokio::test]
 async fn committed_tx_populates_unique_index_and_rejects_duplicate() {
     let repo = make_repo();
@@ -243,10 +254,9 @@ async fn committed_tx_populates_unique_index_and_rejects_duplicate() {
     );
 }
 
-/// Posting-key scheme confirmation: the bytes `insert_tx` stages are
-/// *byte-for-byte identical* to what the non-tx `IndexManager` /
-/// `SortedIndexManager` planners produce. This is the load-bearing
-/// guard — a divergent key scheme would be silent corruption.
+/// Posting-key confirmation: the bytes `insert_tx` stages are *byte-for-byte identical*
+/// to what the non-tx `IndexManager` / `SortedIndexManager` planners produce. This is
+/// the load-bearing guard — a divergent key scheme would be silent corruption.
 #[tokio::test]
 async fn staged_keys_match_non_tx_planner_output() {
     let repo = make_repo();
@@ -312,16 +322,13 @@ async fn staged_keys_match_non_tx_planner_output() {
     );
 }
 
-/// THE decisive test: two SI txs claim the SAME unique value. Both pass
-/// stage-time `validate_unique_for_create` (neither has committed, so the
-/// committed posting does not exist for either). We then commit tx_a (Ok)
-/// and commit tx_b — the commit_lock Phase 2.6 re-validation sees tx_a's
-/// posting and aborts tx_b with `UniqueViolation`. Exactly one record ends
-/// up owning the unique value.
-///
-/// Ordering is load-bearing: stage_a, stage_b, commit_a, commit_b. If we
-/// committed a BEFORE staging b, b's stage-time check would already catch
-/// it — that would not exercise the commit-time guard at all.
+/// THE decisive test: two SI txs claim the SAME unique value. Both pass stage-time
+/// `validate_unique_for_create` (neither has committed, so the committed posting does
+/// not exist for either). We then commit tx_a (Ok) and commit tx_b — the commit_lock
+/// Phase 2.6 re-validation sees tx_a's posting and aborts tx_b with `UniqueViolation`;
+/// exactly one record ends up owning the unique value. Ordering is load-bearing:
+/// stage_a, stage_b, commit_a, commit_b — committing a before staging b would let b's
+/// stage-time check catch it, never exercising the commit-time guard.
 #[tokio::test]
 async fn concurrent_tx_unique_violation_one_aborts() {
     let repo = make_repo();
@@ -426,8 +433,8 @@ async fn tx_update_to_own_unique_value_is_not_violation() {
 }
 
 /// #1039 — two operations within the SAME transaction claiming the SAME
-/// unique-index key must abort with UniqueViolation. Fixed by intra-tx
-/// dedup in Phase 2.6 of pre_commit.rs using O(1) TFxMap lookup.
+/// unique-index key must abort with UniqueViolation. Fixed by intra-tx dedup in
+/// Phase 2.6 of pre_commit.rs using O(1) TFxMap lookup.
 #[tokio::test]
 async fn intra_tx_unique_collision_silently_overwrites() {
     let repo = make_repo();
@@ -483,8 +490,7 @@ async fn intra_tx_unique_collision_silently_overwrites() {
 }
 
 /// #1039 — same as above, but with two SEPARATE Batch ops (not just two
-/// sequential insert_tx calls). Tests the broader case across distinct
-/// insert_tx_many_bytes calls.
+/// sequential insert_tx calls). Tests the broader case across distinct calls.
 #[tokio::test]
 async fn intra_tx_unique_collision_across_two_batches() {
     let repo = make_repo();
@@ -654,14 +660,14 @@ async fn intra_tx_two_different_unique_indexes_no_collision() {
 /// record within the same transaction must commit successfully. Before #1074,
 /// the #1039 claims-only intra-tx check false-rejected this pattern: it saw
 /// `(K_x, A)` then `(K_x, B)` (different owners) and aborted, even though A
-/// had legitimately moved off `x` before B claimed it.
+/// had legitimately moved off `x` before B claimed it. Final state
+/// `K_x -> B`, `K_z -> A` is completely valid.
 ///
 /// ```text
 /// INSERT A {email: "x"}   → guard (K_x, A), SetPosting(K_x, A)
 /// UPDATE A SET email = "z" → guard (K_z, A), RemovePosting(K_x), SetPosting(K_z, A)
 /// INSERT B {email: "x"}   → guard (K_x, B), SetPosting(K_x, B)
 /// ```
-/// Final state `K_x -> B`, `K_z -> A` is completely valid.
 #[tokio::test]
 async fn intra_tx_update_off_then_reclaim_same_key() {
     let repo = make_repo();
@@ -718,8 +724,8 @@ async fn intra_tx_update_off_then_reclaim_same_key() {
 /// #1074 — a key released via DELETE and then reclaimed by a DIFFERENT record
 /// within the same transaction must commit successfully. DELETE pushes no
 /// UniqueGuard at all, so the #1039 check saw only `(K_x, A)` then `(K_x, B)`
-/// (from the two inserts) and false-rejected — the delete's RemovePosting was
-/// invisible to the claims-only check.
+/// (from the two inserts) and false-rejected — the delete's RemovePosting
+/// was invisible to the claims-only check.
 ///
 /// ```text
 /// INSERT A {email: "x"} → guard (K_x, A), SetPosting(K_x, A)
@@ -783,15 +789,18 @@ async fn implicit_stale_snapshot_on_conflict_returns_committed_owner() {
 
     // The winner stages and commits after that snapshot was captured.
     let (mut winner_tx, _winner_guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = scope_of(&tbl).await;
     let winner = tbl
         .execute_insert_tx(
             &write::insert("t")
-                .row(mpack!({"name": "stale-owner"}))
-                .build(),
+                .row(doc().set("name", "stale-owner").unwrap())
+                .build(&scope)
+                .unwrap(),
             &mut winner_tx,
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -801,13 +810,16 @@ async fn implicit_stale_snapshot_on_conflict_returns_committed_owner() {
     let result = tbl
         .execute_insert_tx(
             &write::insert("t")
-                .row(mpack!({"name": "stale-owner"}))
-                .on_conflict_select(["name"])
-                .build(),
+                .row(doc().set("name", "stale-owner").unwrap())
+                .on_conflict_select(&scope, ["name"])
+                .unwrap()
+                .build(&scope)
+                .unwrap(),
             &mut stale_tx,
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -820,9 +832,8 @@ async fn implicit_stale_snapshot_on_conflict_returns_committed_owner() {
     );
 }
 
-/// #2196 regression: the prelock Phase 1 overlay merge must NOT leak a
-/// genuinely-new overlay field name into the shared repo base interner when
-/// the same tx loses the Phase 2.6 unique re-validation.
+/// #2196 regression: the prelock Phase 1 overlay merge must NOT leak a new overlay field
+/// name into the shared repo base interner when this tx loses the Phase 2.6 re-validation.
 #[tokio::test]
 async fn unique_violation_loser_does_not_merge_new_overlay_name_into_base() {
     let repo = make_repo();
@@ -839,7 +850,6 @@ async fn unique_violation_loser_does_not_merge_new_overlay_name_into_base() {
     tbl.insert_tx(&record_with_str(email_field, "taken"), Some(&mut winner_tx))
         .await
         .unwrap();
-
     // Loser tx: a duplicate unique email claim + a genuinely-new overlay
     // field name, staged as raw bytes through insert_tx_many_bytes.
     let (mut tx, _g) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
@@ -906,17 +916,16 @@ async fn unique_violation_loser_does_not_merge_new_overlay_name_into_base() {
     );
 }
 
-/// #2196: a staged on_conflict get-or-create transaction whose target key
-/// is committed by a plain insert AFTER the stage-time lookup must lose at
-/// the commit-time unique re-validation with the TYPED
+/// #2196: a staged on_conflict get-or-create transaction whose target key is
+/// committed by a plain insert AFTER the stage-time lookup must lose at the
+/// commit-time unique re-validation with the TYPED
 /// `CommitError::UniqueViolation`. Deterministic interleaving (the
 /// stage-vs-plain-commit race, resolved by ordering): stage first — the
 /// Phase-A probe sees no committed owner (`affected = 1`, one record with
 /// an id, resolved `name`) — then the plain insert of the SAME indexed key
-/// commits, then the staged transaction commits and must abort. Exactly one
-/// committed row survives. The table-level half of this contract lives in
-/// `shamir-engine-table` `write/tests/insert_on_conflict_tests.rs::
-/// on_conflict_stage_time_result_with_committed_plain_insert_of_same_key`.
+/// commits, then the staged transaction commits and must abort; exactly one
+/// committed row survives. The table-level half lives in `shamir-engine-table`
+/// `insert_on_conflict_tests.rs::on_conflict_stage_time_result_with_...`.
 #[tokio::test]
 async fn on_conflict_commit_races_plain_insert_without_duplicate_rows() {
     let repo = make_repo();
@@ -927,16 +936,20 @@ async fn on_conflict_commit_races_plain_insert_without_duplicate_rows() {
     // 1) Stage the on_conflict op: the stage-time probe sees no committed
     //    owner, so the op stages a FRESH insert.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = scope_of(&tbl).await;
     let staged = tbl
         .execute_insert_tx(
             &write::insert("t")
-                .row(mpack!({"name": "raced"}))
-                .on_conflict_select(["name"])
-                .build(),
+                .row(doc().set("name", "raced").unwrap())
+                .on_conflict_select(&scope, ["name"])
+                .unwrap()
+                .build(&scope)
+                .unwrap(),
             &mut tx,
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .expect("stage-time lookup proves the key absent; staging must succeed");

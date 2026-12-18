@@ -16,11 +16,12 @@ use shamir_query_builder::ddl::{
     alter_subscription, drop_subscription, list_subscriptions, repl_scope, replication_profile,
     subscription,
 };
-use shamir_query_builder::doc;
-use shamir_query_builder::write::insert;
-use shamir_query_builder::Query;
+use shamir_query_builder::{doc, write::insert, Query};
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::batch::{BatchError, BatchResponse};
+use shamir_query_types::read::OpSlot;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 /// In-memory ShamirDb with db "testdb", repos "main" + "side" (each with a
 /// "users" table).
@@ -46,21 +47,22 @@ async fn setup() -> ShamirDb {
 async fn seed_row(shamir: &ShamirDb) {
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
-        "ins",
-        insert("users").row(doc! { "name" => "Alice", "age" => 30 }),
-    );
-    shamir
-        .execute("testdb", &b.to_request_via_msgpack().unwrap())
-        .await
-        .unwrap();
+    let rs = field_scope(shamir, "testdb", "main", &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    let ins = insert("users").row(doc! { "name" => "Alice", "age" => 30 });
+    b.insert("ins", ins.build(&*rs.resolver).unwrap());
+    let req = b.to_request_via_msgpack().unwrap();
+    shamir.execute("testdb", &req).await.unwrap();
 }
 
 /// Plain SELECT against `testdb/{repo}.users`.
 async fn read_users(shamir: &ShamirDb, repo: &str) -> Result<BatchResponse, BatchError> {
     let mut b = Batch::new();
     b.id(9);
-    b.query("r", Query::with_repo(repo, "users"));
+    let rs = field_scope(shamir, "testdb", repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    let q = Query::with_repo(repo, "users").with_scope(rs.resolver);
+    b.query("r", q.unwrap_build());
     shamir
         .execute("testdb", &b.to_request_via_msgpack().unwrap())
         .await
@@ -166,7 +168,7 @@ async fn t3_describe_and_status_stay_readable() {
         .execute("testdb", &b.to_request_via_msgpack().unwrap())
         .await
         .unwrap();
-    let val = resp.results["ls"].records[0].as_value().into_owned();
+    let val = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let subs = val.get("subscriptions").and_then(|v| v.as_array()).unwrap();
     assert_eq!(subs.len(), 1);
     let row = &subs[0];
@@ -346,7 +348,7 @@ async fn t7_negative_control_seam_serves_stale_reads() {
     SKIP_READ_QUARANTINE_FOR_TEST
         .scope(true, async {
             let resp = read_users(&shamir, "main").await.unwrap();
-            assert_eq!(resp.results["r"].records.len(), 1);
+            assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
         })
         .await;
 }
@@ -361,11 +363,10 @@ async fn t8_temporal_as_of_read_refused_while_quarantined() {
 
     let mut b = Batch::new();
     b.id(8);
-    b.query("r", Query::with_repo("main", "users").as_of_version(1));
-    let Err(err) = shamir
-        .execute("testdb", &b.to_request_via_msgpack().unwrap())
-        .await
-    else {
+    let q = Query::with_repo("main", "users").as_of_version(1);
+    b.query("r", q.unwrap_build());
+    let req = b.to_request_via_msgpack().unwrap();
+    let Err(err) = shamir.execute("testdb", &req).await else {
         panic!("temporal AsOf read of a quarantined repo must be refused");
     };
     assert!(matches!(err, BatchError::ResyncRequired { .. }));
@@ -398,10 +399,10 @@ async fn t9_changelog_read_entries_refused_while_quarantined() {
     assert!(matches!(err, DbError::ResyncRequired { .. }));
     assert_eq!(err.code(), Some("resync_required"));
 
-    let Err(err) = shamir
+    let journal = shamir
         .read_changelog_from_journal("testdb", "main", 1, 10)
-        .await
-    else {
+        .await;
+    let Err(err) = journal else {
         panic!("read_changelog_from_journal of a quarantined repo must be refused");
     };
     assert!(matches!(err, DbError::ResyncRequired { .. }));
@@ -440,11 +441,9 @@ async fn t10_tx_reads_refused_while_quarantined() {
     // EXECUTE on the pre-quarantine tx is refused too (fail closed on use).
     let mut b = Batch::new();
     b.id(10);
-    b.query("r", Query::with_repo("main", "users"));
-    let Err(err) = shamir
-        .tx_execute("testdb", &b.to_request_via_msgpack().unwrap(), &mut tx)
-        .await
-    else {
+    b.query("r", Query::with_repo("main", "users").unwrap_build());
+    let pre_req = b.to_request_via_msgpack().unwrap();
+    let Err(err) = shamir.tx_execute("testdb", &pre_req, &mut tx).await else {
         panic!("tx_execute on a quarantined repo must be refused");
     };
     assert_eq!(err.code(), Some("resync_required"));
@@ -454,15 +453,12 @@ async fn t10_tx_reads_refused_while_quarantined() {
         shamir.tx_begin("testdb", "side", "snapshot").await.unwrap();
     let mut b_side = Batch::new();
     b_side.id(11);
-    b_side.query("r", Query::with_repo("side", "users"));
+    b_side.query("r", Query::with_repo("side", "users").unwrap_build());
+    let side_req = b_side
+        .to_request_via_msgpack()
+        .expect("batch request encoding");
     shamir
-        .tx_execute(
-            "testdb",
-            &b_side
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
-            &mut tx_side,
-        )
+        .tx_execute("testdb", &side_req, &mut tx_side)
         .await
         .unwrap();
 }
@@ -535,7 +531,6 @@ pub(crate) mod recovery {
     use async_trait::async_trait;
     use shamir_engine::meta::repo_identity::RepoIdentity;
     use shamir_engine::repo::{SeedImageWriter, SeedReceipt, SeedTable};
-    use shamir_query_builder::doc;
     use shamir_query_types::admin::{
         CreatePublicationOp, CreateSubscriptionOp, ReplDirection, ReplMode, ReplScope, ReplStream,
     };
@@ -544,6 +539,7 @@ pub(crate) mod recovery {
     use shamir_types::codecs::CodecError;
     use shamir_types::core::interner::InternerKey;
     use shamir_types::types::record_id::RecordId;
+    use shamir_types::types::value::QueryValue;
 
     use crate::{ResumeProbe, SeedRefusal, ShamirDb};
 
@@ -629,16 +625,19 @@ pub(crate) mod recovery {
         .unwrap();
         writer.binding(NAME_SOURCE_ID, "name").await.unwrap();
         writer.binding(AGE_SOURCE_ID, "age").await.unwrap();
-        let row = query_value_to_inner_with(
-            &doc! { "name" => "replacement", "age" => 1 }.into(),
-            &|key| match key {
-                "name" => Ok(InternerKey::new(NAME_SOURCE_ID)),
-                "age" => Ok(InternerKey::new(AGE_SOURCE_ID)),
-                other => Err(CodecError::Decode(format!(
-                    "unexpected replacement row field: {other}"
-                ))),
-            },
-        )
+        let mut row = crate::types::common::new_map();
+        row.insert(
+            "name".to_string(),
+            QueryValue::Str("replacement".to_string()),
+        );
+        row.insert("age".to_string(), QueryValue::Int(1));
+        let row = query_value_to_inner_with(&QueryValue::Map(row), &|key| match key {
+            "name" => Ok(InternerKey::new(NAME_SOURCE_ID)),
+            "age" => Ok(InternerKey::new(AGE_SOURCE_ID)),
+            other => Err(CodecError::Decode(format!(
+                "unexpected replacement row field: {other}"
+            ))),
+        })
         .unwrap();
         writer
             .row(
@@ -776,8 +775,8 @@ async fn t13_replacement_seed_rebinds_quarantined_row_then_resume() {
     shamir.set_replication_resume_probe(recovery::probe());
     resume_subscription(&shamir, 6, "sub").await.unwrap();
     let resp = read_users(&shamir, "main").await.unwrap();
-    assert_eq!(resp.results["r"].records.len(), 1);
-    let served = resp.results["r"].records[0].as_value().into_owned();
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
+    let served = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(
         served.get("name").and_then(|v| v.as_str()),
         Some("replacement")

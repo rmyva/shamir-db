@@ -14,7 +14,7 @@ use shamir_query_types::admin::{
     SeedInstallationState, SeedRepositoryLiveStatus, SeedStatusRow, SeedSubscriptionLiveStatus,
 };
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::read::{QueryRecord, QueryResult, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, QueryResult, TypedReplyDto};
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
@@ -57,11 +57,11 @@ fn envelope(rows: Vec<SeedStatusRow>) -> SeedSubscriptionLiveStatus {
     }
 }
 
-fn results(entries: Vec<(&str, Vec<QueryRecord>)>) -> TMap<String, QueryResult> {
+fn results(entries: Vec<(OpSlot, Vec<QueryRecord>)>) -> TMap<OpSlot, QueryResult> {
     let mut results = TMap::default();
-    for (alias, records) in entries {
+    for (slot, records) in entries {
         results.insert(
-            alias.to_string(),
+            slot,
             QueryResult {
                 records,
                 ..QueryResult::default()
@@ -71,9 +71,9 @@ fn results(entries: Vec<(&str, Vec<QueryRecord>)>) -> TMap<String, QueryResult> 
     results
 }
 
-fn batch_response(entries: Vec<(&str, Vec<QueryRecord>)>) -> BatchResponse {
+fn batch_response(entries: Vec<(OpSlot, Vec<QueryRecord>)>) -> BatchResponse {
     BatchResponse {
-        id: shamir_types::types::value::QueryValue::Null,
+        id: 0,
         results: results(entries),
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),
@@ -98,22 +98,22 @@ fn named_payload() -> shamir_types::types::value::QueryValue {
 #[test]
 fn numeric_slot_requires_typed_reply_id_8() {
     let typed = batch_response(vec![(
-        ALIAS,
-        vec![QueryRecord::TypedReply(
+        OpSlot(0),
+        vec![QueryRecord::TypedReply(Box::new(
             TypedReplyDto::SeedRepositoryStatusLive(envelope(vec![SeedStatusRow::Repository(
                 Box::new(ordinary_row()),
             )])),
-        )],
+        ))],
     )]);
-    let decoded =
-        decode_replication_status(&typed, BodyCodec::Numeric, ALIAS).expect("typed slot decodes");
+    let decoded = decode_replication_status(&typed, BodyCodec::Numeric, OpSlot(0), ALIAS)
+        .expect("typed slot decodes");
     assert_eq!(decoded.subscriptions.len(), 1);
 }
 
 #[test]
 fn numeric_slot_refuses_a_direct_substitute_and_other_typed_ids() {
-    let substitute = batch_response(vec![(ALIAS, vec![direct_payload(named_payload())])]);
-    let result = decode_replication_status(&substitute, BodyCodec::Numeric, ALIAS);
+    let substitute = batch_response(vec![(OpSlot(0), vec![direct_payload(named_payload())])]);
+    let result = decode_replication_status(&substitute, BodyCodec::Numeric, OpSlot(0), ALIAS);
     assert!(
         matches!(
             result,
@@ -123,17 +123,17 @@ fn numeric_slot_refuses_a_direct_substitute_and_other_typed_ids() {
         "a Direct numeric substitute is not this slot",
     );
     let wrong_id = batch_response(vec![(
-        ALIAS,
-        vec![QueryRecord::TypedReply(
+        OpSlot(0),
+        vec![QueryRecord::TypedReply(Box::new(
             TypedReplyDto::ChangesSinceResponse(shamir_query_types::admin::ChangesSinceResponse {
                 changes_since: 41,
                 events: Vec::new(),
                 gap_at: None,
                 visible_through: None,
             }),
-        )],
+        ))],
     )]);
-    let result = decode_replication_status(&wrong_id, BodyCodec::Numeric, ALIAS);
+    let result = decode_replication_status(&wrong_id, BodyCodec::Numeric, OpSlot(0), ALIAS);
     assert!(
         matches!(result, Err(ClientError::Protocol(message)) if message.contains("expected typed reply record")),
         "a wrong typed reply id is refused",
@@ -142,9 +142,9 @@ fn numeric_slot_refuses_a_direct_substitute_and_other_typed_ids() {
 
 #[test]
 fn named_slot_decodes_the_strict_envelope() {
-    let named = batch_response(vec![(ALIAS, vec![direct_payload(named_payload())])]);
-    let decoded =
-        decode_replication_status(&named, BodyCodec::Named, ALIAS).expect("named slot decodes");
+    let named = batch_response(vec![(OpSlot(0), vec![direct_payload(named_payload())])]);
+    let decoded = decode_replication_status(&named, BodyCodec::Named, OpSlot(0), ALIAS)
+        .expect("named slot decodes");
     assert_eq!(decoded.subscriptions.len(), 1);
 }
 
@@ -155,8 +155,8 @@ fn named_slot_refuses_empty_map_string_and_foreign_records() {
         empty,
         shamir_types::types::value::QueryValue::Str(String::from("0")),
     ] {
-        let response = batch_response(vec![(ALIAS, vec![direct_payload(payload)])]);
-        let result = decode_replication_status(&response, BodyCodec::Named, ALIAS);
+        let response = batch_response(vec![(OpSlot(0), vec![direct_payload(payload)])]);
+        let result = decode_replication_status(&response, BodyCodec::Named, OpSlot(0), ALIAS);
         assert!(
             matches!(result, Err(ClientError::Protocol(message)) if message.contains("payload decode")),
             "neither {{}} nor the string \"0\" is this slot"
@@ -185,9 +185,13 @@ fn named_slot_refuses_empty_map_string_and_foreign_records() {
         );
         map
     });
-    let list_subscriptions =
-        batch_response(vec![("subscriptions", vec![direct_payload(list_payload)])]);
-    let result = decode_replication_status(&list_subscriptions, BodyCodec::Named, "subscriptions");
+    let list_subscriptions = batch_response(vec![(OpSlot(1), vec![direct_payload(list_payload)])]);
+    let result = decode_replication_status(
+        &list_subscriptions,
+        BodyCodec::Named,
+        OpSlot(0),
+        "subscriptions",
+    );
     assert!(result.is_err(), "the alias must correlate with the request");
 }
 
@@ -200,8 +204,8 @@ fn slot_requires_exactly_one_record() {
             direct_payload(named_payload()),
         ],
     ] {
-        let response = batch_response(vec![(ALIAS, records)]);
-        let result = decode_replication_status(&response, BodyCodec::Named, ALIAS);
+        let response = batch_response(vec![(OpSlot(0), records)]);
+        let result = decode_replication_status(&response, BodyCodec::Named, OpSlot(0), ALIAS);
         assert!(
             matches!(result, Err(ClientError::Protocol(message))
                 if message.contains("exactly one payload record")),
@@ -222,18 +226,18 @@ fn mixed_generic_data_in_other_aliases_is_untouched() {
     });
     let response = batch_response(vec![
         (
-            ALIAS,
-            vec![QueryRecord::TypedReply(
+            OpSlot(0),
+            vec![QueryRecord::TypedReply(Box::new(
                 TypedReplyDto::SeedRepositoryStatusLive(envelope(Vec::new())),
-            )],
+            ))],
         ),
-        ("data", vec![direct_payload(user_data.clone())]),
+        (OpSlot(1), vec![direct_payload(user_data.clone())]),
     ]);
-    let decoded =
-        decode_replication_status(&response, BodyCodec::Numeric, ALIAS).expect("typed slot");
+    let decoded = decode_replication_status(&response, BodyCodec::Numeric, OpSlot(0), ALIAS)
+        .expect("typed slot");
     assert!(decoded.subscriptions.is_empty());
     // The other alias is untouched: the reader never consumes it.
-    let QueryRecord::Direct(row) = &response.results.get("data").unwrap().records[0] else {
+    let QueryRecord::Direct(row) = &response.results.get(&OpSlot(1)).unwrap().records[0] else {
         panic!("generic data stays a direct record");
     };
     assert_eq!(row, &user_data);
@@ -246,16 +250,16 @@ async fn via_builds_the_builder_op_and_correlates_the_alias() {
     let request = batch.try_build().unwrap();
     assert_eq!(request.queries.len(), 1);
     assert!(matches!(
-        request.queries.get(ALIAS).unwrap().op,
+        request.queries.get(&OpSlot(0)).unwrap().op,
         shamir_query_types::batch::BatchOp::ReplicationStatus(_)
     ));
 
     let typed = envelope(vec![SeedStatusRow::Repository(Box::new(ordinary_row()))]);
     let response = batch_response(vec![(
-        ALIAS,
-        vec![QueryRecord::TypedReply(
+        OpSlot(0),
+        vec![QueryRecord::TypedReply(Box::new(
             TypedReplyDto::SeedRepositoryStatusLive(typed.clone()),
-        )],
+        ))],
     )]);
     let (observed_request, decoded) = {
         let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -286,6 +290,6 @@ async fn via_builds_the_builder_op_and_correlates_the_alias() {
         let sent = observed.lock().unwrap().take().expect("request observed");
         (sent, outcome)
     };
-    assert!(observed_request.queries.contains_key(ALIAS));
+    assert!(observed_request.queries.contains_key(&OpSlot(0)));
     assert_eq!(decoded, typed);
 }

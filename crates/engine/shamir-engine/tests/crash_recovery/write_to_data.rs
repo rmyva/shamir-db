@@ -5,7 +5,8 @@ use super::*;
 
 // ---------------------------------------------------------------------------
 // W2d write-cutover crash-seam: prove the lens-driven insert path
-// (execute_insert_tx → insert_tx_many_bytes → RecordView) survives a crash
+// (implicit: execute_insert_tx → insert_tx_many_bytes → RecordView;
+// interactive: insert_tx_many_bytes → RecordView directly) survives a crash
 // at phase4 and recovery produces the correct data. Two variants:
 //
 // 1. IMPLICIT-tx: tx.implicit=true → base-intern → zero InnerValue on insert,
@@ -24,7 +25,9 @@ const CHILD_SENTINEL_W2D: &str = "SHAMIR_TEST_CRASH_CHILD_W2D";
 const W2D_IMPLICIT_FLAG: &str = "SHAMIR_TEST_CRASH_W2D_IMPLICIT";
 
 /// The W2d child scenario: insert a diverse record (int/f64/str/bin/nested-map/
-/// list) via `execute_insert_tx` — the W2d cutover path — then commit. The
+/// list) via the lens-driven insert path — implicit tx through
+/// `execute_insert_tx`, interactive tx staged directly via
+/// `insert_tx_many_bytes` — then commit. The
 /// crash seam fires inside `commit_tx`. On the implicit path (flag=1) the
 /// insert builds ZERO InnerValue; on the interactive path (flag=0) it uses
 /// the overlay for a brand-new field name, exercising remap-on-bytes at commit.
@@ -34,10 +37,10 @@ async fn run_child_scenario_w2d(path: PathBuf) {
 
     let implicit = std::env::var(W2D_IMPLICIT_FLAG).unwrap_or("1".into()) == "1";
 
-    // Build an InsertOp with diverse field types. On the interactive path
-    // we use a brand-new field name ("w2d_new_field") that has never been
-    // interned before — this triggers the overlay-id → remap-on-bytes path
-    // at commit. On the implicit path field names go straight to base.
+    // Build one diverse QueryValue record (int/f64/str/bin/nested-map/list).
+    // The record stays NAME-KEYED here; it is encoded to id-keyed storage
+    // bytes AFTER the tx begins (see below) so the interning route can be
+    // chosen per-tx-mode.
     let record = if implicit {
         mpack!({
             "int_field": 42,
@@ -58,26 +61,85 @@ async fn run_child_scenario_w2d(path: PathBuf) {
         })
     };
 
-    let op = shamir_query_types::write::InsertOp {
-        insert_into: shamir_query_types::TableRef::new(TABLE),
-        values: vec![record],
-        records_idmsgpack: Vec::new(),
-        select: None,
-
-        on_conflict: None,
-    };
-
     let (mut tx, guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     tx.set_implicit(implicit);
-    tbl.execute_insert_tx(
-        &op,
-        &mut tx,
-        false,
-        None,
-        &shamir_types::access::Actor::System,
-    )
-    .await
-    .unwrap();
+
+    // Encode the name-keyed record into id-keyed storage MessagePack via
+    // `query_value_to_storage_bytes`, interning every map key. The interning
+    // ROUTE preserves the original two scenarios:
+    //
+    // * implicit (flag=1) → `LayeredInterner::Direct` — field names intern
+    //   straight into the BASE interner; zero overlay ids, zero remap.
+    //
+    // * interactive (flag=0) → `LayeredInterner::Layered` over the tx
+    //   overlay — "w2d_new_field" has never been interned before, so it
+    //   lands in the OVERLAY with an id >= OVERLAY_ID_BASE, triggering the
+    //   overlay-id → remap_inner_value_bytes path at commit. The field is
+    //   NOT pre-registered anywhere; the overlay introduction happens here,
+    //   inside the staging closure, exactly as the `values` path used to.
+    let interner = tbl.interner().get().await.expect("interner handle");
+    let layered = if implicit {
+        shamir_tx::LayeredInterner::Direct(interner)
+    } else {
+        shamir_tx::LayeredInterner::Layered {
+            base: interner,
+            overlay: &tx.interner_overlay,
+            next_overlay_id: &tx.next_overlay_id,
+        }
+    };
+    let intern_fn = |key: &str| -> Result<InternerKey, shamir_types::codecs::CodecError> {
+        layered
+            .try_touch_sync(key)
+            .map(InternerKey::new)
+            .map_err(shamir_types::codecs::CodecError::from)
+    };
+    let records_idmsgpack = vec![serde_bytes::ByteBuf::from(
+        shamir_types::codecs::interned::query_value_to_storage_bytes(&record, &intern_fn)
+            .expect("encode record to id-keyed storage bytes")
+            .to_vec(),
+    )];
+
+    // IMPLICIT: route through `execute_insert_tx` — the full W2d cutover
+    // path (preflight → RecordView lens → `insert_tx_many_bytes`). The
+    // bytes are base-interned, so its security-spine preflight resolves.
+    //
+    // INTERACTIVE: stage the overlay-keyed bytes DIRECTLY via
+    // `insert_tx_many_bytes`. `execute_insert_tx`'s preflight
+    // (`validate_keys_resolve_interner`) resolves every key id against the
+    // BASE interner snapshot, so bytes carrying the overlay-only
+    // `w2d_new_field` id (>= OVERLAY_ID_BASE, never in the base snapshot)
+    // are rejected there. `insert_tx_many_bytes` performs no base-interner
+    // key resolution — the overlay introduction stays inside the staging
+    // closure and the commit-time `remap_inner_value_bytes` (driven by the
+    // tx overlay in `commit_tx`) converts the bytes to base ids, exactly as
+    // before; no field is pre-registered.
+    if implicit {
+        let op = shamir_query_types::write::InsertOp {
+            insert_into: shamir_query_types::TableRef::new(TABLE),
+            records_idmsgpack,
+            select: None,
+            on_conflict: None,
+        };
+        // Repo scope slot: numeric main slot (single-repo test harness).
+        tbl.execute_insert_tx(
+            &op,
+            &mut tx,
+            false,
+            None,
+            &shamir_types::access::Actor::System,
+            0,
+        )
+        .await
+        .unwrap();
+    } else {
+        let staged_bytes: Vec<bytes::Bytes> = records_idmsgpack
+            .into_iter()
+            .map(|buf| bytes::Bytes::from(buf.into_vec()))
+            .collect();
+        tbl.insert_tx_many_bytes(&staged_bytes, &mut tx)
+            .await
+            .unwrap();
+    }
 
     // commit_tx reads SHAMIR_TEST_CRASH_AFTER and aborts at the seam.
     let _ = repo.commit_tx(tx).await;

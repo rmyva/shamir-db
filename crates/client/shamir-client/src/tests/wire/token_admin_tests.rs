@@ -9,7 +9,7 @@ use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::token_admin::{
     ApiTokenChannels, ApiTokenMode, ApiTokenView, CreatedApiToken,
 };
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFault, WireFaultCode};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use tokio::io::{duplex, split, AsyncRead, AsyncWrite};
 
@@ -243,26 +243,14 @@ async fn revoke_user_tokens_returns_count_and_accepts_targets() {
 
 #[tokio::test]
 async fn section_twelve_errors_map_to_exact_database_codes() {
-    let codes = [
-        "permission_denied",
-        "token_not_found",
-        "token_browser_session",
-        "token_request_denied",
-        "token_self_service_disabled",
-        "read_only_replica",
-        "hmac_required",
-        "hmac_mismatch",
-        "session_invalidated",
-        "invalid_username",
-        "not_found",
-        "not_supported",
-        "internal",
-        "token_label_exists",
-        "token_limit_reached",
-        "token_ttl_invalid",
-    ];
     for operation in 0..4 {
-        for code in codes {
+        for (fault, code) in [
+            (WireFaultCode::AccessDenied, "access_denied"),
+            (WireFaultCode::Validation, "validation"),
+            (WireFaultCode::Internal, "internal"),
+            (WireFaultCode::UnsupportedOperation, "unsupported_operation"),
+            (WireFaultCode::UniqueViolation, "unique_violation"),
+        ] {
             let (client, mut writer, mut reader) = setup();
             let task = tokio::spawn(async move {
                 match operation {
@@ -282,8 +270,7 @@ async fn section_twelve_errors_map_to_exact_database_codes() {
                 &mut writer,
                 id,
                 DbResponse::Error {
-                    code: code.into(),
-                    message: "fixed".into(),
+                    fault: Box::new(WireFault::code(fault)),
                 },
             )
             .await;

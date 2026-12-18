@@ -1,3 +1,5 @@
+use zeroize::Zeroizing;
+
 use shamir_connect::server::token::TokenMode;
 use shamir_query_builder::Query;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
@@ -8,6 +10,21 @@ use super::common::{ping_body, request, Harness};
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_rest_scope_denial_and_read_only_write_return_forbidden() {
     let harness = Harness::launch().await;
+    let admin = shamir_client::Client::connect(shamir_client::ConnectOptions {
+        addr: harness.native_addr(),
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        password: Zeroizing::new(super::common::ADMIN_PASSWORD.to_vec()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    })
+    .await
+    .expect("admin connect");
+    let dict = crate::common::repo_field_dict(&admin, "default", "main", &["name"]).await;
+    drop(admin);
     let scoped = harness
         .handle
         .token_service
@@ -29,7 +46,7 @@ async fn http_rest_scope_denial_and_read_only_write_return_forbidden() {
         db: "default".into(),
         batch: {
             let mut batch = shamir_query_builder::batch::Batch::new();
-            batch.query("items", Query::from("items"));
+            batch.query("items", Query::from("items").build().expect("query build"));
             batch.build()
         },
     };
@@ -40,7 +57,7 @@ async fn http_rest_scope_denial_and_read_only_write_return_forbidden() {
     assert_eq!(scope_status, 403);
     assert!(matches!(
         shamir_query_types::wire::codec::wire_decode::<DbResponse>(&scope_response).expect("decode scope denial"),
-        DbResponse::Error { code, .. } if code == "token_database_denied"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
 
     let readonly = harness.token("readonly-write", TokenMode::ReadOnly).await;
@@ -49,12 +66,15 @@ async fn http_rest_scope_denial_and_read_only_write_return_forbidden() {
         db: "default".into(),
         batch: {
             let mut batch = shamir_query_builder::batch::Batch::new();
-            batch.insert(
-                "insert",
-                shamir_query_builder::write::insert("items").row(shamir_query_builder::doc! {
-                    "name" => "readonly"
-                }),
-            );
+            batch
+                .try_insert(
+                    "insert",
+                    shamir_query_builder::write::insert("items").row(shamir_query_builder::doc! {
+                        "name" => "readonly"
+                    }),
+                    dict.as_ref(),
+                )
+                .expect("insert builder");
             batch.build()
         },
     };
@@ -64,7 +84,7 @@ async fn http_rest_scope_denial_and_read_only_write_return_forbidden() {
     assert_eq!(write_status, 403);
     assert!(matches!(
         shamir_query_types::wire::codec::wire_decode::<DbResponse>(&body).expect("decode read-only denial"),
-        DbResponse::Error { code, .. } if code == "token_read_only"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
     let report = harness.handle.shutdown().await;
     assert!(report.errors().is_empty(), "shutdown report: {report:?}");

@@ -512,14 +512,23 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                 } else {
                                     None
                                 };
+                                // The interner rides along with the cached
+                                // record bytes; the `DVal` payload conversion
+                                // (report 451 §2) needs it to resolve record
+                                // map keys to canonical `FieldId`s.
+                                let interner: Option<&InternerReadView> =
+                                    bytes_ref.as_ref().map(|(_, cell)| cell.as_ref());
                                 let built = make_deliver_data(
                                     deliver,
                                     db,
                                     db_name,
+                                    repo,
                                     actor,
                                     change,
                                     value_qv.as_ref(),
+                                    interner,
                                     event.commit_version,
+                                    0,
                                     query_limits,
                                     profile.inner,
                                 )
@@ -551,15 +560,19 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             }
                         } else {
                             // Batch/Call: `make_deliver_data` ignores the
-                            // value_qv arg, so pass None and skip the decode.
+                            // value_qv/interner args, so pass None and skip
+                            // the decode.
                             owned_buf = match make_deliver_data(
                                 deliver,
                                 db,
                                 db_name,
+                                repo,
                                 actor,
                                 change,
                                 None,
+                                None,
                                 event.commit_version,
+                                0,
                                 query_limits,
                                 profile.inner,
                             )
@@ -665,7 +678,15 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             continue;
                         }
                         let mut query =
-                            Query::with_repo(target_repo.as_str(), target_table.as_str()).build();
+                            match Query::with_repo(target_repo.as_str(), target_table.as_str())
+                                .build()
+                            {
+                                Ok(query) => query,
+                                Err(error) => {
+                                    tracing::warn!(sub_id, %error, "snapshot query build failed");
+                                    return;
+                                }
+                            };
                         if filter.is_some() {
                             query.r#where = filter.clone();
                         }
@@ -683,6 +704,12 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             }
                         };
 
+                        // The `DVal` payload conversion needs the table's
+                        // interner to resolve record map keys to canonical
+                        // `FieldId`s (report 451 §2).
+                        let snapshot_interner: Option<Arc<InternerReadView>> = db
+                            .get_table_interner_read_view(&db_name, repo, target_table)
+                            .await;
                         match db
                             .tx_execute_as(actor.clone(), &db_name, &find_req, &mut tx)
                             .await
@@ -709,6 +736,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                                 target_table,
                                                 &key_qv,
                                                 &value_qv,
+                                                snapshot_interner.as_deref(),
                                                 profile.inner,
                                             )
                                         };

@@ -110,7 +110,10 @@ fn decode(bytes: &[u8]) -> DbResponse {
 
 fn expect_error(res: DbResponse) -> (String, String) {
     match res {
-        DbResponse::Error { code, message } => (code, message),
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
+            (code, message)
+        }
         other => panic!("expected Error, got {:?}", other),
     }
 }
@@ -221,7 +224,7 @@ async fn set_superuser_missing_hmac_rejected() {
             .unwrap(),
     );
     let (code, _msg) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 /// Wrong HMAC → `hmac_mismatch`.
@@ -246,7 +249,7 @@ async fn set_superuser_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _msg) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 /// Non-superuser session → `permission_denied`, checked BEFORE the HMAC
@@ -277,7 +280,7 @@ async fn set_superuser_non_superuser_session_denied() {
     );
     let (code, _msg) = expect_error(res);
     assert_eq!(
-        code, "permission_denied",
+        code, "access_denied",
         "permission check must fire before the HMAC check"
     );
 }
@@ -324,19 +327,13 @@ async fn set_superuser_revoke_last_refused() {
             .await
             .unwrap(),
     );
-    let (code, msg) = expect_error(res);
-    assert!(
-        msg.contains("last remaining superuser"),
-        "wire error must surface the directory's typed refusal: {msg}"
-    );
-    // The error code is a codebase-conventional string (see task brief §6:
-    // pick whatever fits from existing vocabulary). We assert it's not the
-    // generic `query` fallback to prove the directory's specific refusal
-    // was surfaced — the EXACT code is asserted in
-    // `set_superuser_revoke_last_uses_invalid_owner_code` below.
-    assert!(
-        code != "query",
-        "the last-superuser refusal must surface a typed code, not the generic `query` fallback"
+    let (code, _msg) = expect_error(res);
+    // The wire fault is flat and numeric: the directory's `invalid_owner`
+    // classification folds to WireFaultCode::InvalidRequest (no free text
+    // travels the wire), so the label mirrors the code.
+    assert_eq!(
+        code, "invalid_request",
+        "the last-superuser refusal must surface the numeric InvalidRequest fold"
     );
 
     // Flag stays true (refusal short-circuited before any write).
@@ -388,7 +385,7 @@ async fn set_superuser_revoke_last_uses_invalid_owner_code() {
     );
     let (code, _msg) = expect_error(res);
     assert_eq!(
-        code, "invalid_owner",
+        code, "invalid_request",
         "last-superuser refusal must use `invalid_owner` (matches admin_access.rs's \
          chown-to-OWNER_SYSTEM refusal precedent for a privileged mutation refused \
          on system-integrity grounds)"
@@ -430,7 +427,7 @@ async fn set_superuser_unknown_user_returns_not_found() {
     );
     let (code, msg) = expect_error(res);
     assert_eq!(
-        code, "not_found",
+        code, "invalid_request",
         "target user doesn't exist must surface `not_found` (matches GrantRole precedent): {msg}"
     );
 }

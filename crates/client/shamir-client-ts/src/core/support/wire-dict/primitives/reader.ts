@@ -103,8 +103,9 @@ function isNonIdKeyMarker(marker: number | undefined): boolean {
 
 // ── generic value representation ─────────────────────────────────────────────
 
-/** A generic map key: integers survive as integers, strings as strings. */
-export type WireKey = number | bigint | string;
+/** A generic map key: integers survive as integers, strings as strings and
+ * bin keys stay raw bytes (the Rust canonical re-encode keeps the bin tag). */
+export type WireKey = number | bigint | string | Uint8Array;
 
 /** A generic map: ordered entries, duplicates preserved exactly as on the wire. */
 export interface WireMap {
@@ -759,7 +760,7 @@ export class StrictReader {
     return { entries };
   }
 
-  /** Map entry key: unsigned/signed integer or string (bin keys are latin-1 decoded); anything else is a `decode` error. */
+  /** Map entry key: unsigned/signed integer, string or raw bin; anything else is a `decode` error. */
   readKey(): WireKey {
     const marker = this.peekByte();
     if (marker === undefined) {
@@ -772,12 +773,7 @@ export class StrictReader {
       return this.readStr();
     }
     if (marker === BIN8 || marker === BIN16 || marker === BIN32) {
-      const bin = this.readBin();
-      let key = '';
-      for (const byte of bin) {
-        key += String.fromCharCode(byte);
-      }
-      return key;
+      return this.readBin();
     }
     decodeFail('unsupported MessagePack map key marker');
   }

@@ -21,10 +21,11 @@ use crate::query::batch::result_size::ResultSize;
 use crate::query::batch::QueryEntry;
 use crate::query::batch::{BatchError, BatchOp, BatchPlan, BatchRequest, BatchResponse};
 use crate::query::read::QueryResult;
-use shamir_collections::TFxSet;
 use shamir_query_types::batch::RequestDurability;
 #[cfg(test)]
 use shamir_query_types::batch::ResultEncoding;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_types::access::Actor;
 #[cfg(test)]
 use shamir_types::types::common::new_map_wc;
@@ -180,7 +181,7 @@ async fn plan_and_validate_with_metadata(
             )
         {
             return Err(BatchError::QueryError {
-                alias: visit.alias.to_owned(),
+                alias: visit.op.0.to_string(),
                 message: "bounded visibility is unsupported by nested batch bodies".into(),
                 code: Some("validation".into()),
             });
@@ -306,7 +307,7 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
     actor: Actor,
     db_name: &'a str,
     depth: usize,
-    params: &'a TMap<String, QueryValue>,
+    params: &'a TMap<u64, QueryValue>,
     scope: &'a ExecScope,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<BatchResponse, BatchError>> + Send + 'a>,
@@ -330,17 +331,7 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
         // 3. Execute — branch on transactional.
         let (mut all_results, mut tx_info) = if request.transactional {
             execute_transactional_impl(
-                request,
-                &mut plan,
-                resolver,
-                admin,
-                invoker,
-                &actor,
-                db_name,
-                depth,
-                params,
-                request.result_encoding,
-                scope,
+                request, &mut plan, resolver, admin, invoker, &actor, db_name, depth, params, scope,
             )
             .await?
         } else {
@@ -354,7 +345,6 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
                 db_name,
                 depth,
                 params,
-                request.result_encoding,
                 scope,
                 request.visibility_wait,
             )
@@ -371,7 +361,7 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
             if request.transactional {
                 if let Some(info) = tx_info.as_mut() {
                     if info.error.is_none() {
-                        info.error = Some(flush_error.to_string());
+                        info.error = Some(WireFault::code(WireFaultCode::WalDurability));
                     }
                 } else {
                     return Err(flush_error);
@@ -390,7 +380,7 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
         let elapsed = start.elapsed();
 
         Ok(BatchResponse {
-            id: request.id.clone(),
+            id: request.id,
             results,
             execution_plan: std::mem::take(&mut plan.stages),
             edge_provenance: std::mem::take(&mut plan.edge_provenance),
@@ -411,7 +401,7 @@ type PlannedBatchResultFuture<'a> = std::pin::Pin<
         dyn std::future::Future<
                 Output = Result<
                     (
-                        TMap<String, QueryResult>,
+                        TMap<OpSlot, QueryResult>,
                         Option<shamir_query_types::batch::TransactionInfo>,
                     ),
                     BatchError,
@@ -447,7 +437,7 @@ pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
     actor: Actor,
     db_name: &'a str,
     depth: usize,
-    params: &'a TMap<String, QueryValue>,
+    params: &'a TMap<u64, QueryValue>,
     scope: &'a ExecScope,
 ) -> PlannedBatchResultFuture<'a> {
     Box::pin(async move {
@@ -460,17 +450,7 @@ pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
         // 3. Execute — branch on transactional.
         let (mut all_results, mut tx_info) = if request.transactional {
             execute_transactional_impl(
-                request,
-                plan,
-                resolver,
-                admin,
-                invoker,
-                &actor,
-                db_name,
-                depth,
-                params,
-                request.result_encoding,
-                scope,
+                request, plan, resolver, admin, invoker, &actor, db_name, depth, params, scope,
             )
             .await?
         } else {
@@ -484,7 +464,6 @@ pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
                 db_name,
                 depth,
                 params,
-                request.result_encoding,
                 scope,
                 request.visibility_wait,
             )
@@ -505,7 +484,7 @@ pub(in crate::query::batch) fn execute_planned_batch_impl<'a>(
             if request.transactional {
                 if let Some(info) = tx_info.as_mut() {
                     if info.error.is_none() {
-                        info.error = Some(flush_error.to_string());
+                        info.error = Some(WireFault::code(WireFaultCode::WalDurability));
                     }
                 } else {
                     return Err(flush_error);
@@ -546,10 +525,11 @@ pub async fn execute_batch_with_permissions(
     db_name: &str,
 ) -> Result<BatchResponse, BatchError> {
     // 0. Permission check — fail fast before any work
+    // `check_batch` takes the OpSlot-keyed query map directly.
     permissions
         .check_batch(&request.queries, db_name)
         .map_err(|(alias, action, resource)| BatchError::QueryError {
-            alias,
+            alias: alias.0.to_string(),
             message: format!("Permission denied: {:?} on {:?}", action, resource),
             code: None,
         })?;
@@ -623,18 +603,18 @@ fn and_combine(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::query::batch) async fn execute_plan_impl(
     plan: &mut BatchPlan,
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     resolver: &dyn BatchResolver,
     admin: Option<&dyn AdminExecutor>,
     invoker: Option<&dyn FunctionInvoker>,
     actor: &Actor,
     db_name: &str,
     depth: usize,
-    params: &TMap<String, QueryValue>,
+    params: &TMap<u64, QueryValue>,
     result_encoding: ResultEncoding,
     scope: &ExecScope,
-) -> Result<TMap<String, QueryResult>, BatchError> {
-    let mut all_results: TMap<String, QueryResult> = new_map_wc(queries.len());
+) -> Result<TMap<OpSlot, QueryResult>, BatchError> {
+    let mut all_results: TMap<OpSlot, QueryResult> = new_map_wc(queries.len());
 
     for stage in &plan.stages {
         for alias in stage {
@@ -643,9 +623,10 @@ pub(in crate::query::batch) async fn execute_plan_impl(
             // further unit of work; the error propagates through the normal
             // `?` return path like any other op failure.
             scope.check()?;
+            let alias_str = alias.0.to_string();
 
             let entry = queries.get(alias).ok_or_else(|| BatchError::QueryError {
-                alias: alias.clone(),
+                alias: alias_str.clone(),
                 message: "Query entry not found".to_string(),
                 code: None,
             })?;
@@ -668,15 +649,15 @@ pub(in crate::query::batch) async fn execute_plan_impl(
                 if scope.enforce_result_size() {
                     scope.charge_bytes(ResultSize::result(&result))?;
                 }
-                all_results.insert(alias.clone(), result);
+                all_results.insert(*alias, result);
                 continue;
             }
 
             scope.charge_work(1)?;
             let op_started = Instant::now();
-            let _guard = register_op_watchdog(alias);
+            let _guard = register_op_watchdog(&alias_str);
             let result = execute_single_impl(
-                alias,
+                &alias_str,
                 entry,
                 resolver,
                 admin,
@@ -690,7 +671,7 @@ pub(in crate::query::batch) async fn execute_plan_impl(
                 scope,
             )
             .await?;
-            warn_if_op_slow(alias, op_started.elapsed());
+            warn_if_op_slow(&alias_str, op_started.elapsed());
             if scope.enforce_result_size() {
                 // Reads finish their own per-read meter in QueryRunner;
                 // containers pay incrementally there as well. Their payloads
@@ -702,7 +683,7 @@ pub(in crate::query::batch) async fn execute_plan_impl(
                     scope.charge_bytes(ResultSize::result(&result))?;
                 }
             }
-            all_results.insert(alias.clone(), result);
+            all_results.insert(*alias, result);
         }
     }
 
@@ -711,13 +692,12 @@ pub(in crate::query::batch) async fn execute_plan_impl(
 
 /// Filter results based on return_all / return_only / return_result flags.
 pub(in crate::query::batch) fn filter_results(
-    mut all_results: TMap<String, QueryResult>,
+    mut all_results: TMap<OpSlot, QueryResult>,
     request: &BatchRequest,
-) -> TMap<String, QueryResult> {
-    if let Some(ref only) = request.return_only {
-        let keep: TFxSet<String> = only.iter().cloned().collect();
+) -> TMap<OpSlot, QueryResult> {
+    if let Some(only) = &request.return_only {
         all_results.retain(|alias, result| {
-            crate::query::batch::receipts::has_receipt(result) || keep.contains(alias)
+            crate::query::batch::receipts::has_receipt(result) || only.contains(alias)
         });
         return all_results;
     }

@@ -1,5 +1,6 @@
 use crate::admin::types::schema_ops::{FieldRuleDto, NumDto};
 use crate::filter::FilterValue;
+use crate::ops::write::DVal;
 use shamir_types::types::value::QueryValue;
 
 use super::SchemaMigrationError;
@@ -29,7 +30,7 @@ pub fn validate_schema_rules(rules: &[FieldRuleDto]) -> Result<(), SchemaMigrati
             &mut default_nodes,
         )?;
         if let Some(values) = &rule.constraints.one_of {
-            validate_query_values(values)?;
+            validate_dval_values(values)?;
         }
         validate_num(rule.constraints.min.as_ref())?;
         validate_num(rule.constraints.max.as_ref())?;
@@ -83,9 +84,71 @@ fn validate_filter_value(
         | FilterValue::FnCall { .. }
         | FilterValue::Expr { .. }
         | FilterValue::Cond { .. }
-        | FilterValue::Param { .. } => Err(SchemaMigrationError::UnsafeOperation(
+        | FilterValue::Param { .. }
+        | FilterValue::LiteralKey { .. }
+        | FilterValue::Navigation { .. }
+        | FilterValue::LiteralDocument { .. }
+        | FilterValue::Reactive { .. } => Err(SchemaMigrationError::UnsafeOperation(
             "schema defaults must be literal values; dynamic expressions are not admitted",
         )),
+    }
+}
+
+pub fn validate_dval_values(values: &[DVal]) -> Result<(), SchemaMigrationError> {
+    let mut nodes = 0_usize;
+    let mut bytes = 0_usize;
+    for value in values {
+        validate_dval_inner(value, 0, &mut nodes, &mut bytes)?;
+    }
+    Ok(())
+}
+
+fn validate_dval_inner(
+    value: &DVal,
+    depth: usize,
+    nodes: &mut usize,
+    bytes: &mut usize,
+) -> Result<(), SchemaMigrationError> {
+    *nodes = nodes
+        .checked_add(1)
+        .ok_or(SchemaMigrationError::UnsafeOperation(
+            "DVal node count overflow",
+        ))?;
+    if *nodes > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
+        return Err(SchemaMigrationError::UnsafeOperation(
+            "DVal exceeds canonical nesting or node bound",
+        ));
+    }
+    match value {
+        DVal::Null | DVal::Bool(_) | DVal::Int(_) => Ok(()),
+        DVal::Uint(value) if *value > i64::MAX as u64 => Ok(()),
+        DVal::Uint(_) => Err(SchemaMigrationError::UnsafeOperation(
+            "DVal::Uint must hold a value greater than i64::MAX; use DVal::Int",
+        )),
+        DVal::Float(number) if number.is_finite() => Ok(()),
+        DVal::Float(_) => Err(SchemaMigrationError::UnsafeOperation(
+            "non-finite DVal float is not canonical",
+        )),
+        DVal::String(value) => check_value_bytes(bytes, value.len()),
+        DVal::Binary(value) => check_value_bytes(bytes, value.len()),
+        DVal::Array(values) => {
+            for nested in values {
+                validate_dval_inner(nested, depth + 1, nodes, bytes)?;
+            }
+            Ok(())
+        }
+        DVal::Map(values) => {
+            for (field, nested) in values {
+                check_value_bytes(bytes, field.get().to_be_bytes().len())?;
+                validate_dval_inner(nested, depth + 1, nodes, bytes)?;
+            }
+            Ok(())
+        }
+        DVal::Executable(_) | DVal::ReflectiveKey { .. } => {
+            Err(SchemaMigrationError::UnsafeOperation(
+                "nonliteral DVal is not admitted in schema migrations",
+            ))
+        }
     }
 }
 

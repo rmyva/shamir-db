@@ -8,14 +8,14 @@ use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_db::access::{Action, Actor, ResourcePath};
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor};
-use shamir_query_types::read::QueryResult;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{OpSlot, QueryResult};
 use shamir_query_types::subscription_wire::{
     SubscribeGrant, SubscriptionResultValue, UnsubscribeGrant,
 };
 use shamir_query_types::wire::codec::serialize_indexed_struct;
 use shamir_query_types::wire::preflight::{encode_reply, BodyCodec, ReplyEncodeError};
-use shamir_query_types::wire::DbResponse;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 
 use crate::subscriptions::{bridge, BridgeProfile, SubscriptionRegistry};
 
@@ -98,7 +98,7 @@ pub(crate) struct ActivationRequest<'a> {
 pub(crate) struct SubscriptionActivation {
     failed: bool,
     numeric_selected: bool,
-    grants: Vec<(String, SubscriptionResultValue)>,
+    grants: Vec<(OpSlot, SubscriptionResultValue)>,
     registry: Option<Arc<SubscriptionRegistry>>,
     reserved: Vec<u64>,
     gate: Arc<bridge::RequestActivationGate>,
@@ -120,7 +120,7 @@ impl SubscriptionActivation {
     }
 
     /// The request's typed grant leaves, in request alias order.
-    pub(crate) fn grants(&self) -> &[(String, SubscriptionResultValue)] {
+    pub(crate) fn grants(&self) -> &[(OpSlot, SubscriptionResultValue)] {
         &self.grants
     }
 
@@ -312,39 +312,37 @@ pub(crate) async fn activate_subscriptions(
     let mut ready_waiters = Vec::new();
     let mut own_reservations: Vec<u64> = Vec::new();
     // Subscription ids minted by THIS batch (see the Unsubscribe arm).
-    let mut grants: Vec<(String, SubscriptionResultValue)> = Vec::new();
-    for (alias, entry) in &batch.queries {
+    let mut grants: Vec<(OpSlot, SubscriptionResultValue)> = Vec::new();
+    for (slot, entry) in &batch.queries {
         // Executed = the engine produced a non-skipped result for the
-        // alias (a `when=false` / cascade-skipped op did NOT run).
-        let executed = response.results.get(alias).is_some_and(|qr| !qr.skipped);
+        // slot (a `when=false` / cascade-skipped op did NOT run).
+        let executed = response.results.get(slot).is_some_and(|qr| !qr.skipped);
         // Returned = the result survived the request's return filters.
-        let returned = response.results.get(alias).and_then(|qr| qr.value.as_ref());
+        let returned = response.results.get(slot).and_then(|qr| qr.value.as_ref());
         match &entry.op {
             BatchOp::Subscribe(op) => {
-                // Register only an EXECUTED, RETURNED live subscribe.
+                // Register only an EXECUTED live subscribe. The engine
+                // refuses a Subscribe op before producing any result (no
+                // valid pre-activation representation exists in the grant
+                // DTO), so a result reaching this arm is refused here: no
+                // bridge is spawned and the slot carries the typed refusal.
                 if !executed {
                     continue;
                 }
-                let Some(QueryValue::Map(_)) = returned else {
+                if returned.is_none() {
                     continue;
-                };
+                }
                 // Per-connection subscription cap (finding 2b-i). Reserve a
                 // slot BEFORE spawning the bridge; if the connection is
                 // already at its cap, reject this Subscribe (surface the
-                // rejection in the alias result) instead of spawning an
-                // unbounded bridge task + broadcast receiver.
+                // rejection in the slot's typed grant) instead of spawning
+                // an unbounded bridge task + broadcast receiver.
                 if let Err(cap) = registry.try_reserve() {
-                    let refusal = format!("subscription limit reached ({cap} per connection)");
-                    if let Some(qr) = response.results.get_mut(alias) {
-                        if let Some(QueryValue::Map(map)) = &mut qr.value {
-                            map.insert("error".to_string(), QueryValue::Str(refusal.clone()));
-                        }
-                    }
                     grants.push((
-                        alias.clone(),
+                        *slot,
                         SubscriptionResultValue::Subscribe(SubscribeGrant::refused(
                             op.subscribe.len() as u64,
-                            refusal,
+                            WireFault::code(WireFaultCode::UnsupportedOperation),
                         )),
                     ));
                     tracing::warn!(cap, "subscription rejected: per-connection limit reached");
@@ -385,13 +383,8 @@ pub(crate) async fn activate_subscriptions(
                     Arc::clone(&request_activation_gate),
                 ));
                 registry.attach_handle(sub_id, handle);
-                if let Some(qr) = response.results.get_mut(alias) {
-                    if let Some(QueryValue::Map(map)) = &mut qr.value {
-                        map.insert("sub".to_string(), QueryValue::Int(sub_id as i64));
-                    }
-                }
                 grants.push((
-                    alias.clone(),
+                    *slot,
                     SubscriptionResultValue::Subscribe(SubscribeGrant::granted(
                         op.subscribe.len() as u64,
                         sub_id,
@@ -422,7 +415,7 @@ pub(crate) async fn activate_subscriptions(
                 // the accepted ack or this request's abort cleanup.
                 if own_reservations.contains(&op.unsubscribe) {
                     grants.push((
-                        alias.clone(),
+                        *slot,
                         SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(op.unsubscribe)),
                     ));
                     tracing::info!(
@@ -433,7 +426,7 @@ pub(crate) async fn activate_subscriptions(
                 }
                 let removed = registry.remove(op.unsubscribe);
                 grants.push((
-                    alias.clone(),
+                    *slot,
                     SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(op.unsubscribe)),
                 ));
                 if removed {
@@ -539,36 +532,30 @@ fn grant_slot_compatible(result: &QueryResult) -> bool {
         && result.corrupt_records.is_empty()
         && result.op_id.is_none()
         && result.ddl_status.is_none()
-        && match &result.value {
-            Some(QueryValue::Map(map)) => {
-                map.get("subscription_grant") == Some(&QueryValue::Bool(true))
-                    || map.get("unsubscribe_grant") == Some(&QueryValue::Bool(true))
-            }
-            _ => false,
-        }
+        && matches!(&result.value, Some(QueryResultValue::Grant(_)))
 }
 
 /// Serialize the alias results map, substituting the typed grant union at
 /// each designated grant leaf and delegating every other entry (and every
 /// other `QueryResult` field) to the existing codecs byte-identically.
 struct GrantProjectedResults<'a> {
-    results: &'a shamir_collections::TMap<String, QueryResult>,
-    grants: &'a [(String, SubscriptionResultValue)],
+    results: &'a shamir_collections::TMap<OpSlot, QueryResult>,
+    grants: &'a [(OpSlot, SubscriptionResultValue)],
 }
 
 impl Serialize for GrantProjectedResults<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.results.len()))?;
-        for (alias, result) in self.results {
+        for (slot, result) in self.results {
             let grant = self
                 .grants
                 .iter()
-                .find(|(grant_alias, _)| grant_alias == alias)
+                .find(|(grant_slot, _)| grant_slot == slot)
                 .filter(|_| grant_slot_compatible(result))
                 .map(|(_, grant)| grant);
             match grant {
-                Some(grant) => map.serialize_entry(alias, &GrantSlotResult { result, grant })?,
-                None => map.serialize_entry(alias, result)?,
+                Some(grant) => map.serialize_entry(slot, &GrantSlotResult { result, grant })?,
+                None => map.serialize_entry(slot, result)?,
             }
         }
         map.end()
@@ -690,13 +677,13 @@ pub(crate) fn finalize_reply(
                     held.abort();
                 }
                 drop(budget_guard);
-                return Some(DbResponse::Error {
-                    code: "result_too_large".to_string(),
-                    message: format!(
+                return Some(crate::db_handler::db_error_response(
+                    "result_too_large".to_string(),
+                    format!(
                         "encoded response is {} bytes; maximum is {size_cap}",
-                        bytes.len(),
+                        bytes.len()
                     ),
-                });
+                ));
             }
             let mut guard = budget_guard;
             if let Some(guard) = guard.as_mut() {
@@ -747,13 +734,13 @@ pub(crate) fn failed_projection_reply(error: &ReplyEncodeError) -> DbResponse {
     // unrecoverable internal failures (`repo_admin/execute.rs`); there is
     // no constant for it in `wire::error_code` (only `CANCELLED`), so the
     // established literal is reused — no new wire code is introduced.
-    DbResponse::Error {
-        code: "internal_error".to_string(),
-        message: format!(
+    crate::db_handler::db_error_response(
+        "internal_error".to_string(),
+        format!(
             "failed to encode the subscription-projected reply: {}",
             error.source
         ),
-    }
+    )
 }
 
 /// The reply bytes for one batch with the typed grant unions substituted
@@ -766,7 +753,7 @@ pub(crate) fn failed_projection_reply(error: &ReplyEncodeError) -> DbResponse {
 /// byte-identical to the legacy producer).
 pub(crate) fn project_reply_bytes(
     response: &BatchResponse,
-    grants: &[(String, SubscriptionResultValue)],
+    grants: &[(OpSlot, SubscriptionResultValue)],
     _codec: BodyCodec,
 ) -> Result<Vec<u8>, ReplyEncodeError> {
     encode_reply(
@@ -797,7 +784,7 @@ impl Serialize for ProjectedBatchReply<'_> {
 
 struct GrantProjectedBatch<'a> {
     response: &'a BatchResponse,
-    grants: &'a [(String, SubscriptionResultValue)],
+    grants: &'a [(OpSlot, SubscriptionResultValue)],
 }
 
 impl Serialize for GrantProjectedBatch<'_> {

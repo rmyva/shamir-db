@@ -19,16 +19,22 @@
 //! INTENDED, canonical scenario directly — no workaround needed.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
-use shamir_client::builder::val::{func, lit, param};
-use shamir_client::builder::write::{doc, insert};
+use shamir_client::builder::dict::{FieldResolver, LocalFieldDictionary};
+use shamir_client::builder::val::{func, lit, param, NavStepInput};
+use shamir_client::builder::write::insert;
 use shamir_client::builder::Query;
 use shamir_client::{BatchRequest, Client, ConnectOptions};
+use shamir_query_builder::doc;
+use shamir_query_types::batch::TransactionStatus;
+use shamir_query_types::read::query_result::{QueryResultValue, QueryResultValueKind};
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -126,11 +132,43 @@ async fn boot() -> (
     (handle, client, Zeroizing::new(password))
 }
 
+/// Mints the repo's REAL `(name, id)` field dictionary through the client's
+/// `touch_fields` interner op, plus the §B.6 scope entry every field-bearing
+/// batch must stamp.
+///
+/// OWNER DECISION PENDING (field-id wire program): the client has no
+/// plumbing to learn the server-issued 16-byte dictionary incarnation, so
+/// the scope's incarnation is an EMPTY placeholder — consistent with the
+/// migrated sibling client-driven tests. Never invent an incarnation.
+async fn repo_scope(
+    client: &Client,
+    db: &str,
+    repo: &str,
+    fields: &[&str],
+) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let mappings = client
+        .touch_fields(db, repo, fields)
+        .await
+        .expect("interner touch");
+    let mut dict = LocalFieldDictionary::new();
+    for (name, id) in mappings {
+        let fid = FieldId::new(id).expect("interner issued a zero field id");
+        dict.touch(&name, fid).expect("dictionary touch");
+    }
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: repo.to_string(),
+            incarnation: Vec::new(),
+        },
+    )
+}
+
 /// Creates db `db` with repo `main` / tables `orders` (seed with order rows)
 /// and `audit_log` (empty), ready for DML.
 async fn make_db(client: &Client, db: &str) {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("mk", ddl::create_db(db));
     client
         .execute("default", mk_db.build())
@@ -138,7 +176,7 @@ async fn make_db(client: &Client, db: &str) {
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb-orders", ddl::create_table("orders").repo("main"));
     mk_table.create_table("tb-audit", ddl::create_table("audit_log").repo("main"));
@@ -149,24 +187,25 @@ async fn make_db(client: &Client, db: &str) {
 }
 
 /// Builds the inner loop body: insert one row into `audit_log`, with
-/// `order_id` bound to the current loop element (`$param <bind_row>`) and a
-/// fixed `note`.
-fn audit_insert_body(bind_row: &str) -> BatchRequest {
+/// `order_id` bound to the current loop element (`param(0)` — binding slot 0
+/// is `for_each`'s `bind_row`) and a fixed `note`.
+fn audit_insert_body(dict: &dyn FieldResolver) -> BatchRequest {
     let mut inner = Batch::new();
-    inner.insert(
-        "audit",
-        insert("audit_log").rows([doc()
-            .set("order_id", param(bind_row))
-            .unwrap()
-            .set("note", "audited")
-            .unwrap()
-            .build()]),
-    );
+    inner
+        .try_insert(
+            "audit",
+            insert("audit_log").rows([doc! {
+                "order_id" => param(0),
+                "note" => "audited",
+            }]),
+            dict,
+        )
+        .expect("audit insert registers");
     inner.build()
 }
 
 /// Like [`audit_insert_body`], but with an EXTRA `guard` field computed via
-/// `$fn: math/mod(1, $param <bind_row>)` (`crates/query/shamir-funclib/src/math.rs`'s
+/// `$fn: math/mod(1, param(0))` (`crates/query/shamir-funclib/src/math.rs`'s
 /// `"mod"` entry, dispatch name `"math/mod"`). `math/mod` errors with
 /// `div_by_zero` when its divisor argument is zero — a genuine, PURE,
 /// data-dependent function of the current iteration's own bind_row value,
@@ -203,31 +242,55 @@ fn audit_insert_body(bind_row: &str) -> BatchRequest {
 /// open transaction. This `math/mod` workaround is retained for historical
 /// compatibility — the div-by-zero technique is self-contained to the failing
 /// iteration's own insert (no cross-iteration durable-state check involved).
-fn audit_insert_body_with_div_guard(bind_row: &str) -> BatchRequest {
+fn audit_insert_body_with_div_guard(dict: &dyn FieldResolver) -> BatchRequest {
     let mut inner = Batch::new();
-    inner.insert(
-        "audit",
-        insert("audit_log").rows([doc()
-            .set("order_id", param(bind_row))
-            .unwrap()
-            .set("note", "audited")
-            .unwrap()
-            .set("guard", func("math/mod", [lit(1_i64), param(bind_row)]))
-            .unwrap()
-            .build()]),
-    );
+    inner
+        .try_insert(
+            "audit",
+            insert("audit_log").rows([doc! {
+                "order_id" => param(0),
+                "note" => "audited",
+                "guard" => func("math/mod", [lit(1_i64), param(0)]),
+            }]),
+            dict,
+        )
+        .expect("guarded audit insert registers");
     inner.build()
+}
+
+/// Unwraps the loop op's `QueryResultValue` into its ordered iteration list
+/// and returns the iteration count.
+fn loop_iteration_count(loop_result: &shamir_query_types::read::QueryResult) -> usize {
+    let value = loop_result
+        .value
+        .as_ref()
+        .expect("loop must carry a value")
+        .clone();
+    let QueryResultValue::Loop(iterations) = value
+        .resolve(QueryResultValueKind::Loop)
+        .expect("loop value must resolve as Loop")
+    else {
+        panic!("loop value must be a Loop iteration list");
+    };
+    iterations.len()
 }
 
 /// Scenario 1 (canonical): read all order ids for a customer via a real
 /// `$query` column ref, then for_each-insert one `audit_log` row per order,
 /// each row referencing that order's REAL id — proving real cross-query
-/// data flows through `over` and `bind_row` over the wire.
+/// data flows through `over` and the loop bind slot over the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn for_each_over_query_column_ref_inserts_one_audit_row_per_order_over_real_wire() {
     let (handle, client, _password) = boot().await;
     let db = "fedb_basic";
     make_db(&client, db).await;
+    let (dict, scope) = repo_scope(
+        &client,
+        db,
+        "main",
+        &["order_id", "customer_id", "amount", "note"],
+    )
+    .await;
 
     // Seed 3 orders for "alice" (with explicit, distinct `order_id`
     // values — the field the loop's `over` column-ref reads), 1 for "bob"
@@ -235,88 +298,95 @@ async fn for_each_over_query_column_ref_inserts_one_audit_row_per_order_over_rea
     // orders).
     let expected_ids: Vec<i64> = vec![1001, 1002, 1003];
     let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
+    seed.id(3);
+    seed.scopes([scope.clone()]);
+    seed.try_insert(
         "o1",
-        insert("orders").rows([doc()
-            .set("order_id", expected_ids[0])
-            .unwrap()
-            .set("customer_id", "alice")
-            .unwrap()
-            .set("amount", 10_i64)
-            .unwrap()
-            .build()]),
-    );
-    seed.insert(
+        insert("orders").rows([doc! {
+            "order_id" => expected_ids[0],
+            "customer_id" => "alice",
+            "amount" => 10_i64,
+        }]),
+        dict.as_ref(),
+    )
+    .expect("seed o1");
+    seed.try_insert(
         "o2",
-        insert("orders").rows([doc()
-            .set("order_id", expected_ids[1])
-            .unwrap()
-            .set("customer_id", "alice")
-            .unwrap()
-            .set("amount", 20_i64)
-            .unwrap()
-            .build()]),
-    );
-    seed.insert(
+        insert("orders").rows([doc! {
+            "order_id" => expected_ids[1],
+            "customer_id" => "alice",
+            "amount" => 20_i64,
+        }]),
+        dict.as_ref(),
+    )
+    .expect("seed o2");
+    seed.try_insert(
         "o3",
-        insert("orders").rows([doc()
-            .set("order_id", expected_ids[2])
-            .unwrap()
-            .set("customer_id", "alice")
-            .unwrap()
-            .set("amount", 30_i64)
-            .unwrap()
-            .build()]),
-    );
-    seed.insert(
+        insert("orders").rows([doc! {
+            "order_id" => expected_ids[2],
+            "customer_id" => "alice",
+            "amount" => 30_i64,
+        }]),
+        dict.as_ref(),
+    )
+    .expect("seed o3");
+    seed.try_insert(
         "o4",
-        insert("orders").rows([doc()
-            .set("order_id", 2001_i64)
-            .unwrap()
-            .set("customer_id", "bob")
-            .unwrap()
-            .set("amount", 99_i64)
-            .unwrap()
-            .build()]),
-    );
+        insert("orders").rows([doc! {
+            "order_id" => 2001_i64,
+            "customer_id" => "bob",
+            "amount" => 99_i64,
+        }]),
+        dict.as_ref(),
+    )
+    .expect("seed o4");
     client.execute(db, seed.build()).await.expect("seed");
 
     // Transactional batch: read alice's orders -> for_each-insert one
     // audit_log row per order id.
     let mut b = Batch::new();
-    b.id("txn-basic");
+    b.id(4);
+    b.scopes([scope.clone()]);
     b.transactional();
-    let orders_q = b.query(
-        "orders_q",
-        Query::from("orders").where_eq("customer_id", "alice"),
-    );
-    let over_ref = orders_q.column("order_id");
-    let inner = audit_insert_body("order_id");
-    b.for_each("loop", over_ref, "order_id", inner);
+    let orders_q = b
+        .try_query(
+            "orders_q",
+            Query::from("orders")
+                .with_scope(dict.clone())
+                .where_eq("customer_id", "alice"),
+        )
+        .expect("orders query registers");
+    let over_ref = orders_q
+        .column(dict.as_ref(), [NavStepInput::Key("order_id".to_string())])
+        .expect("over column resolves");
+    let inner = audit_insert_body(dict.as_ref());
+    let loop_op = b.for_each("loop", over_ref, 0, inner);
 
     let resp = client.execute(db, b.build()).await.expect("txn-basic");
 
-    let loop_result = resp.results.get("loop").expect("loop alias");
+    let loop_result = resp
+        .results
+        .get(&OpSlot(loop_op.slot()))
+        .expect("loop slot");
     assert!(!loop_result.skipped, "loop must run: {loop_result:?}");
-    let list = loop_result
-        .value
-        .as_ref()
-        .expect("loop must carry a value")
-        .as_array()
-        .expect("loop value must be a List");
+    let list_len = loop_iteration_count(loop_result);
     assert_eq!(
-        list.len(),
-        3,
-        "loop result must have exactly 3 elements, one per seeded order: {list:?}"
+        list_len, 3,
+        "loop result must have exactly 3 elements, one per seeded order: {loop_result:?}"
     );
 
     // Cross-check: audit_log must have exactly 3 rows, one per real order id.
     let mut q = Batch::new();
-    q.id("verify");
-    q.query("audit_rows", Query::from("audit_log"));
+    q.id(5);
+    q.scopes([scope.clone()]);
+    q.try_query("audit_rows", Query::from("audit_log"))
+        .expect("audit read registers");
     let vresp = client.execute(db, q.build()).await.expect("verify read");
-    let rows = &vresp.results.get("audit_rows").expect("audit_rows").records;
+    let rows = &vresp
+        .results
+        .get(&OpSlot(0))
+        .expect("audit_rows slot")
+        .records;
     assert_eq!(
         rows.len(),
         3,
@@ -352,61 +422,74 @@ async fn rv_client_2d08f353_smart_for_each_over_query_ref() {
     let (handle, client, _password) = boot().await;
     let db = "fedb_smart_query_ref";
     make_db(&client, db).await;
+    let (dict, scope) = repo_scope(
+        &client,
+        db,
+        "main",
+        &["order_id", "customer_id", "amount", "note"],
+    )
+    .await;
     let expected_ids = [1001_i64, 1002, 1003];
     let mut seed = Batch::new();
-    seed.id("seed");
+    seed.id(1);
+    seed.scopes([scope.clone()]);
     for (index, order_id) in expected_ids.into_iter().enumerate() {
-        seed.insert(
+        seed.try_insert(
             format!("o{index}"),
-            insert("orders").rows([doc()
-                .set("order_id", order_id)
-                .unwrap()
-                .set("customer_id", "alice")
-                .unwrap()
-                .set("amount", (index as i64 + 1) * 10)
-                .unwrap()
-                .build()]),
-        );
+            insert("orders").rows([doc! {
+                "order_id" => order_id,
+                "customer_id" => "alice",
+                "amount" => (index as i64 + 1) * 10,
+            }]),
+            dict.as_ref(),
+        )
+        .expect("seed order");
     }
     client.execute(db, seed.build()).await.expect("seed");
     let mut b = Batch::new();
-    b.id("txn-basic");
+    b.id(2);
+    b.scopes([scope.clone()]);
     b.transactional();
-    let orders_q = b.query(
-        "orders_q",
-        Query::from("orders").where_eq("customer_id", "alice"),
-    );
-    b.for_each(
-        "loop",
-        orders_q.column("order_id"),
-        "order_id",
-        audit_insert_body("order_id"),
-    );
+    let orders_q = b
+        .try_query(
+            "orders_q",
+            Query::from("orders")
+                .with_scope(dict.clone())
+                .where_eq("customer_id", "alice"),
+        )
+        .expect("orders query registers");
+    let over_ref = orders_q
+        .column(dict.as_ref(), [NavStepInput::Key("order_id".to_string())])
+        .expect("over column resolves");
+    let loop_op = b.for_each("loop", over_ref, 0, audit_insert_body(dict.as_ref()));
     let resp = client
         .execute_with_touch(db, b.build())
         .await
         .expect("txn-basic");
-    let loop_result = resp.results.get("loop").expect("loop alias");
+    let loop_result = resp
+        .results
+        .get(&OpSlot(loop_op.slot()))
+        .expect("loop slot");
     assert!(!loop_result.skipped, "loop must run: {loop_result:?}");
-    let list = loop_result
-        .value
-        .as_ref()
-        .expect("loop must carry a value")
-        .as_array()
-        .expect("loop value must be a List");
+    let list_len = loop_iteration_count(loop_result);
     assert_eq!(
-        list.len(),
-        3,
-        "loop result must have exactly 3 elements, one per seeded order: {list:?}"
+        list_len, 3,
+        "loop result must have exactly 3 elements, one per seeded order: {loop_result:?}"
     );
     let mut q = Batch::new();
-    q.id("verify");
-    q.query("audit_rows", Query::from("audit_log"));
+    q.id(3);
+    q.scopes([scope.clone()]);
+    q.try_query("audit_rows", Query::from("audit_log"))
+        .expect("audit read registers");
     let vresp = client
         .execute_with_touch(db, q.build())
         .await
         .expect("verify read");
-    let rows = &vresp.results.get("audit_rows").expect("audit_rows").records;
+    let rows = &vresp
+        .results
+        .get(&OpSlot(0))
+        .expect("audit_rows slot")
+        .records;
     assert_eq!(
         rows.len(),
         3,
@@ -440,54 +523,72 @@ async fn for_each_zero_matching_orders_produces_empty_list_and_no_audit_rows_ove
     let (handle, client, _password) = boot().await;
     let db = "fedb_zero";
     make_db(&client, db).await;
+    let (dict, scope) = repo_scope(
+        &client,
+        db,
+        "main",
+        &["id", "order_id", "customer_id", "amount", "note"],
+    )
+    .await;
 
     // Seed an order for a DIFFERENT customer — "carol"'s query below will
     // match zero rows.
     let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
+    seed.id(1);
+    seed.scopes([scope.clone()]);
+    seed.try_insert(
         "o1",
-        insert("orders").rows([doc()
-            .set("customer_id", "dave")
-            .unwrap()
-            .set("amount", 5_i64)
-            .unwrap()
-            .build()]),
-    );
+        insert("orders").rows([doc! {
+            "customer_id" => "dave",
+            "amount" => 5_i64,
+        }]),
+        dict.as_ref(),
+    )
+    .expect("seed o1");
     client.execute(db, seed.build()).await.expect("seed");
 
     let mut b = Batch::new();
-    b.id("txn-zero");
+    b.id(2);
+    b.scopes([scope.clone()]);
     b.transactional();
-    let orders_q = b.query(
-        "orders_q",
-        Query::from("orders").where_eq("customer_id", "carol"),
-    );
-    let over_ref = orders_q.column("id");
-    let inner = audit_insert_body("order_id");
-    b.for_each("loop", over_ref, "order_id", inner);
+    let orders_q = b
+        .try_query(
+            "orders_q",
+            Query::from("orders")
+                .with_scope(dict.clone())
+                .where_eq("customer_id", "carol"),
+        )
+        .expect("orders query registers");
+    let over_ref = orders_q
+        .column(dict.as_ref(), [NavStepInput::Key("id".to_string())])
+        .expect("over column resolves");
+    let inner = audit_insert_body(dict.as_ref());
+    let loop_op = b.for_each("loop", over_ref, 0, inner);
 
     let resp = client.execute(db, b.build()).await.expect("txn-zero");
 
-    let loop_result = resp.results.get("loop").expect("loop alias");
+    let loop_result = resp
+        .results
+        .get(&OpSlot(loop_op.slot()))
+        .expect("loop slot");
     assert!(!loop_result.skipped, "loop must run: {loop_result:?}");
-    let list = loop_result
-        .value
-        .as_ref()
-        .expect("loop must carry a value")
-        .as_array()
-        .expect("loop value must be a List");
+    let list_len = loop_iteration_count(loop_result);
     assert_eq!(
-        list.len(),
-        0,
-        "zero matching orders must produce zero iterations: {list:?}"
+        list_len, 0,
+        "zero matching orders must produce zero iterations: {loop_result:?}"
     );
 
     let mut q = Batch::new();
-    q.id("verify");
-    q.query("audit_rows", Query::from("audit_log"));
+    q.id(3);
+    q.scopes([scope.clone()]);
+    q.try_query("audit_rows", Query::from("audit_log"))
+        .expect("audit read registers");
     let vresp = client.execute(db, q.build()).await.expect("verify read");
-    let rows = &vresp.results.get("audit_rows").expect("audit_rows").records;
+    let rows = &vresp
+        .results
+        .get(&OpSlot(0))
+        .expect("audit_rows slot")
+        .records;
     assert_eq!(
         rows.len(),
         0,
@@ -515,35 +616,46 @@ async fn for_each_over_literal_array_inserts_one_audit_row_per_literal_over_real
     let (handle, client, _password) = boot().await;
     let db = "fedb_literal";
     make_db(&client, db).await;
+    let (dict, scope) = repo_scope(
+        &client,
+        db,
+        "main",
+        &["order_id", "customer_id", "amount", "note"],
+    )
+    .await;
 
     let mut b = Batch::new();
-    b.id("txn-literal");
+    b.id(1);
+    b.scopes([scope.clone()]);
     b.transactional();
     let over_literal = vec![lit(101_i64), lit(202_i64), lit(303_i64)];
-    let inner = audit_insert_body("order_id");
-    b.for_each("loop", over_literal, "order_id", inner);
+    let inner = audit_insert_body(dict.as_ref());
+    let loop_op = b.for_each("loop", over_literal, 0, inner);
 
     let resp = client.execute(db, b.build()).await.expect("txn-literal");
 
-    let loop_result = resp.results.get("loop").expect("loop alias");
+    let loop_result = resp
+        .results
+        .get(&OpSlot(loop_op.slot()))
+        .expect("loop slot");
     assert!(!loop_result.skipped, "loop must run: {loop_result:?}");
-    let list = loop_result
-        .value
-        .as_ref()
-        .expect("loop must carry a value")
-        .as_array()
-        .expect("loop value must be a List");
+    let list_len = loop_iteration_count(loop_result);
     assert_eq!(
-        list.len(),
-        3,
-        "literal-array over with 3 elements must produce 3 iterations: {list:?}"
+        list_len, 3,
+        "literal-array over with 3 elements must produce 3 iterations: {loop_result:?}"
     );
 
     let mut q = Batch::new();
-    q.id("verify");
-    q.query("audit_rows", Query::from("audit_log"));
+    q.id(2);
+    q.scopes([scope.clone()]);
+    q.try_query("audit_rows", Query::from("audit_log"))
+        .expect("audit read registers");
     let vresp = client.execute(db, q.build()).await.expect("verify read");
-    let rows = &vresp.results.get("audit_rows").expect("audit_rows").records;
+    let rows = &vresp
+        .results
+        .get(&OpSlot(0))
+        .expect("audit_rows slot")
+        .records;
     assert_eq!(rows.len(), 3, "exactly 3 audit rows must exist: {rows:?}");
     let mut actual_ids: Vec<i64> = rows
         .iter()
@@ -587,20 +699,28 @@ async fn for_each_iteration_error_mid_loop_rolls_back_whole_tx_over_real_wire() 
     let (handle, client, _password) = boot().await;
     let db = "fedb_txabort";
     make_db(&client, db).await;
+    let (dict, scope) = repo_scope(
+        &client,
+        db,
+        "main",
+        &["order_id", "customer_id", "amount", "note"],
+    )
+    .await;
 
     let mut b = Batch::new();
-    b.id("txn-abort");
+    b.id(1);
+    b.scopes([scope.clone()]);
     b.transactional();
     // A "good" write that must be rolled back too when the loop fails.
-    b.insert(
+    b.try_insert(
         "good",
-        insert("orders").rows([doc()
-            .set("customer_id", "erin")
-            .unwrap()
-            .set("amount", 1_i64)
-            .unwrap()
-            .build()]),
-    );
+        insert("orders").rows([doc! {
+            "customer_id" => "erin",
+            "amount" => 1_i64,
+        }]),
+        dict.as_ref(),
+    )
+    .expect("good insert registers");
     // over: [301, 0, 303] -- iteration 0 inserts order_id=301 (ok: a real
     // row is written, math/mod(1, 301) succeeds), iteration 1 has
     // order_id=0, so its `guard` field's math/mod(1, 0) div-by-zero fails
@@ -610,44 +730,44 @@ async fn for_each_iteration_error_mid_loop_rolls_back_whole_tx_over_real_wire() 
     // trigger it; 0 alone, mixed with >=128 values, is safe since the
     // ambiguity requires the WHOLE array to be byte-shaped).
     let over_literal = vec![lit(301_i64), lit(0_i64), lit(303_i64)];
-    let inner = audit_insert_body_with_div_guard("order_id");
-    b.for_each("loop", over_literal, "order_id", inner);
+    let inner = audit_insert_body_with_div_guard(dict.as_ref());
+    b.for_each("loop", over_literal, 0, inner);
 
     let resp = client.execute(db, b.build()).await;
     // Depending on how the client surfaces a mid-batch failure inside a
     // transactional batch, either `execute` itself errors, or it succeeds
-    // with a TransactionInfo reporting "aborted". Handle both shapes.
-    match resp {
-        Ok(resp) => {
-            let tx_info = resp
-                .transaction
-                .as_ref()
-                .expect("transactional batch must carry TransactionInfo");
-            assert_eq!(
-                tx_info.status, "aborted",
-                "a for_each iteration failure must abort the whole tx batch: {tx_info:?}"
-            );
-        }
-        Err(e) => {
-            // The transport-level error itself is proof the batch did not
-            // commit; the row-count assertions below confirm no partial
-            // writes survived.
-            let _ = e;
-        }
+    // with a TransactionInfo reporting `Aborted`. Handle both shapes.
+    if let Ok(resp) = resp {
+        let tx_info = resp
+            .transaction
+            .as_ref()
+            .expect("transactional batch must carry TransactionInfo");
+        assert_eq!(
+            tx_info.status,
+            TransactionStatus::Aborted,
+            "a for_each iteration failure must abort the whole tx batch: {tx_info:?}"
+        );
     }
 
     // Neither the "good" order insert nor any audit_log row must survive.
     let mut q = Batch::new();
-    q.id("verify");
-    q.query("orders_rows", Query::from("orders"));
-    q.query("audit_rows", Query::from("audit_log"));
+    q.id(2);
+    q.scopes([scope.clone()]);
+    q.try_query("orders_rows", Query::from("orders"))
+        .expect("orders read registers");
+    q.try_query("audit_rows", Query::from("audit_log"))
+        .expect("audit read registers");
     let vresp = client.execute(db, q.build()).await.expect("verify read");
     let order_rows = &vresp
         .results
-        .get("orders_rows")
-        .expect("orders_rows")
+        .get(&OpSlot(0))
+        .expect("orders_rows slot")
         .records;
-    let audit_rows = &vresp.results.get("audit_rows").expect("audit_rows").records;
+    let audit_rows = &vresp
+        .results
+        .get(&OpSlot(1))
+        .expect("audit_rows slot")
+        .records;
     assert_eq!(
         order_rows.len(),
         0,

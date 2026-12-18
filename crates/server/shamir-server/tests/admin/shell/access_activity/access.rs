@@ -229,7 +229,7 @@ fn group_tree_db_filter_does_not_narrow_permission() {
             !run.contains_canary(user_password.as_str()),
             "the restricted user's secret leaked"
         );
-        refusal(&run, "group", "permission_denied", 4);
+        refusal(&run, "group", "access_denied", 4);
     }
 
     use_admin_profile(fixture);

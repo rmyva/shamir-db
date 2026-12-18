@@ -1,91 +1,79 @@
-//! `FieldPathCache` — pre-interned `FieldRef` path cache (F1).
+//! `FieldPathCache` — prebuilt numeric `FieldRef` path keys (F1).
 //!
-//! `resolve_filter_query`'s `FilterValue::FieldRef` arm used to call
-//! `intern_field_path(path, ctx.interner)` on EVERY evaluation — i.e. once
-//! per record in a per-row hot loop — even though `path` (a `Vec<String>`)
-//! is static per query: identical on every call for the SAME `FieldRef`
-//! node. This is exactly the shape task #643 already fixed for `$cond`'s
-//! condition compilation (one layer up) via `CondCache`, and this module
-//! mirrors that mechanism.
+//! Paths are ID-native: an `IdPath`'s segments are repository-published
+//! `FieldId`s and the record lens keys are the same numbers wrapped as
+//! `InternerKey` (`InternerKey::new(field_id.get())`). No interning exists
+//! on this path any more; the cache now only pre-allocates the compact key
+//! path (`SmallVec<[InternerKey; 4]>`) once per `FieldRef` so the per-row
+//! hit path reuses the allocation instead of rebuilding it per record.
 //!
-//! This module provides an opt-in cache keyed by the *content* of the
-//! `FieldRef` path. Callers that build a
+//! The mechanism mirrors the original F1 shape: callers that build a
 //! `FieldPathCache` once (e.g. `SelectProjection::new`) and thread it
-//! through `FilterContext::field_path_cache` get pre-interned
-//! `SmallVec<InternerKey>` paths for every `FieldRef` in the tree; callers
-//! that never populate `field_path_cache` (the overwhelming majority —
-//! WHERE, `when`, `for_each`'s `over`, write-value resolution) are
-//! completely unaffected — `resolve_filter_query` falls back to
-//! `intern_field_path` exactly as before.
+//! through `FilterContext::field_path_cache` reuse prebuilt paths for every
+//! `FieldRef`; callers that never populate it are unaffected —
+//! `resolve_filter_query` builds the identical path from the ids directly.
 
-use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::TMap;
 use smallvec::SmallVec;
 
-use crate::query::filter::evaluation::semantics::resolve::intern_field_path;
+use shamir_query_types::read::{FieldTarget, IdPath};
+use shamir_types::core::interner::InternerKey;
+
 use crate::query::filter::{Filter, FilterValue};
 
-/// Cache of owned field paths and their interned representations.
-pub type FieldPathCache = TMap<Vec<String>, SmallVec<[InternerKey; 4]>>;
+/// Cache of numeric field paths and their prebuilt lens-key representations.
+pub type FieldPathCache = TMap<IdPath, SmallVec<[InternerKey; 4]>>;
 
-/// Recursively walk a `FilterValue` tree, interning and caching every
-/// nested `FieldRef`'s `path` (at ANY nesting depth — inside `FnCall` args,
-/// `Expr` operands, `Cond` `then`/`or_else` branches, `Array` elements, and
-/// inside the condition `Filter` trees themselves, which may embed further
-/// `FilterValue`s — e.g. an `Eq`'s `value` — that in turn contain nested
-/// `FieldRef`s).
-///
-/// Mirrors `resolve_filter_query`'s own dispatch structure (and
-/// `prescan_cond_cache`'s recursion shape) so every `FilterValue` shape
-/// capable of containing a `FieldRef` is visited.
-///
-/// If `intern_field_path` returns `None` for a given `FieldRef` (an unknown
-/// field name — can happen if the interner hasn't seen this string yet at
-/// prescan time, e.g. a brand-new field only ever referenced dynamically),
-/// the insert is skipped silently: `resolve_filter_query`'s `FieldRef` arm
-/// already handles a cache miss correctly by falling back to
-/// `intern_field_path` per row, so this is not an error, just a soft miss
-/// exactly like `CondCache`'s own documented soft-miss behaviour.
-pub fn prescan_field_path_cache(fv: &FilterValue, interner: &Interner, cache: &mut FieldPathCache) {
+/// Prebuilt lens keys for a source path: same numbers, wrapped once.
+#[inline]
+fn path_keys(path: &IdPath) -> SmallVec<[InternerKey; 4]> {
+    path.segments()
+        .iter()
+        .map(|&id| InternerKey::new(id.get()))
+        .collect()
+}
+
+/// Recursively walk a `FilterValue` tree, prebuilding the lens-key path for
+/// every nested `FieldRef` **source** path (at ANY nesting depth — inside
+/// `FnCall` args, `Expr` operands, `Cond` branches, `Array` elements, and
+/// inside the condition `Filter` trees themselves). Output-slot and
+/// record-identity targets are not field paths and are skipped, as are all
+/// literal/reflective variants.
+pub fn prescan_field_path_cache(
+    fv: &FilterValue,
+    _interner: &shamir_types::core::interner::Interner,
+    cache: &mut FieldPathCache,
+) {
     match fv {
-        FilterValue::Null
-        | FilterValue::Bool(_)
-        | FilterValue::Int(_)
-        | FilterValue::Float(_)
-        | FilterValue::String(_)
-        | FilterValue::Binary(_)
-        | FilterValue::QueryRef { .. }
-        | FilterValue::Param { .. } => {}
-        FilterValue::FieldRef { path } => {
-            if let Some(keys) = intern_field_path(path, interner) {
-                let ipath: SmallVec<[InternerKey; 4]> =
-                    keys.iter().map(|&id| InternerKey::new(id)).collect();
-                cache.entry(path.clone()).or_insert(ipath);
-            }
+        FilterValue::FieldRef {
+            path: FieldTarget::Source(path),
+        } => {
+            cache.entry(path.clone()).or_insert_with(|| path_keys(path));
         }
         FilterValue::Array(items) => {
             for item in items {
-                prescan_field_path_cache(item, interner, cache);
+                prescan_field_path_cache(item, _interner, cache);
             }
         }
         FilterValue::FnCall { call } => {
             for arg in call.args() {
-                prescan_field_path_cache(arg, interner, cache);
+                prescan_field_path_cache(arg, _interner, cache);
             }
         }
         FilterValue::Expr { expr } => {
             for arg in &expr.args {
-                prescan_field_path_cache(arg, interner, cache);
+                prescan_field_path_cache(arg, _interner, cache);
             }
         }
         FilterValue::Cond { cond } => {
             // The condition's `Filter` tree may itself embed `FilterValue`s
             // (e.g. `Filter::Eq { value, .. }`) that contain further nested
             // `FieldRef`s — walk it too so those get cached.
-            prescan_filter(&cond.condition, interner, cache);
-            prescan_field_path_cache(&cond.then, interner, cache);
-            prescan_field_path_cache(&cond.or_else, interner, cache);
+            prescan_filter(&cond.condition, _interner, cache);
+            prescan_field_path_cache(&cond.then, _interner, cache);
+            prescan_field_path_cache(&cond.or_else, _interner, cache);
         }
+        _ => {}
     }
 }
 
@@ -93,7 +81,11 @@ pub fn prescan_field_path_cache(fv: &FilterValue, interner: &Interner, cache: &m
 /// membership lists, etc.) looking for further nested `FieldRef`s, and
 /// recurse into logical combinators (`And`/`Or`/`Not`). Mirrors
 /// `cond_cache.rs`'s `prescan_filter` dispatch shape.
-fn prescan_filter(filter: &Filter, interner: &Interner, cache: &mut FieldPathCache) {
+fn prescan_filter(
+    filter: &Filter,
+    interner: &shamir_types::core::interner::Interner,
+    cache: &mut FieldPathCache,
+) {
     match filter {
         Filter::Eq { value, .. }
         | Filter::Ne { value, .. }

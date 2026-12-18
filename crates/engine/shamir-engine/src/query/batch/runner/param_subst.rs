@@ -42,8 +42,9 @@
 //! established and that OQL relies on throughout (WHERE, `when`, `for_each`'s
 //! `over`).
 
-use shamir_types::types::common::TMap;
-use shamir_types::types::value::{InnerValue, QueryValue, Value};
+use serde_bytes::ByteBuf;
+use shamir_query_types::write::DVal;
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::query::filter::{resolve_filter_query, FilterContext, FilterValue};
 
@@ -84,9 +85,6 @@ fn filter_value_contains_field_ref(fv: &FilterValue) -> bool {
     }
 }
 
-/// The reserved marker keys this resolver recognizes.
-const RESERVED_MARKER_KEYS: [&str; 5] = ["$param", "$query", "$fn", "$cond", "$expr"];
-
 /// `true` iff `map` is a marker node: it carries EXACTLY ONE of the reserved
 /// marker keys (`$param`/`$query`/`$fn`/`$cond`/`$expr`), plus — for
 /// `$query` only — its own optional companion `path` key.
@@ -109,12 +107,15 @@ const RESERVED_MARKER_KEYS: [&str; 5] = ["$param", "$query", "$fn", "$cond", "$e
 /// (extremely unlikely, but not disallowed) doesn't accidentally trip
 /// resolution when it also happens to carry unrelated sibling keys.
 #[inline]
-fn is_marker_map(map: &TMap<String, QueryValue>) -> bool {
-    match map.len() {
-        1 => RESERVED_MARKER_KEYS.iter().any(|k| map.contains_key(*k)),
-        2 => map.contains_key("$query") && map.contains_key("path"),
-        _ => false,
-    }
+fn filter_value_is_marker(fv: &FilterValue) -> bool {
+    matches!(
+        fv,
+        FilterValue::QueryRef { .. }
+            | FilterValue::FnCall { .. }
+            | FilterValue::Expr { .. }
+            | FilterValue::Cond { .. }
+            | FilterValue::Param { .. }
+    )
 }
 
 /// Return `true` if `value` contains any reserved marker node
@@ -124,10 +125,11 @@ fn is_marker_map(map: &TMap<String, QueryValue>) -> bool {
 /// `Set` in `query_runner.rs`) calls first: the overwhelming common case
 /// (plain literal document writes) has zero marker nodes, so callers skip
 /// the per-node resolution walk entirely and pay only a cheap clone.
-pub(in crate::query::batch) fn contains_param_ref(value: &QueryValue) -> bool {
+pub(in crate::query::batch) fn contains_param_ref(value: &DVal) -> bool {
     match value {
-        Value::Map(map) => is_marker_map(map) || map.values().any(contains_param_ref),
-        Value::List(arr) => arr.iter().any(contains_param_ref),
+        DVal::Map(map) => map.values().any(contains_param_ref),
+        DVal::Array(arr) => arr.iter().any(contains_param_ref),
+        DVal::Executable(fv) => filter_value_is_marker(fv),
         _ => false,
     }
 }
@@ -144,15 +146,15 @@ const DUMMY_RECORD: InnerValue = InnerValue::Null;
 /// Error detail for a write-value marker that failed to resolve.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub(in crate::query::batch) enum WriteValueError {
-    /// `$param '<name>'` is not bound in this sub-batch (unchanged from the
-    /// pre-existing `$param`-only behavior).
-    #[error("$param '{0}' is not bound in this sub-batch")]
-    UnboundParam(String),
     /// A `$query`/`$fn`/`$cond`/`$expr` marker failed to resolve (malformed
     /// payload, unknown alias/function, etc). Carries a human-readable
     /// description of the offending marker for the error message.
     #[error("{0}")]
     MalformedMarker(String),
+    /// An unbound `$param` slot in a write value. Distinct from a
+    /// malformed `$query`/`$fn` marker: it classifies as `unbound_param`.
+    #[error("$param slot {0} is not bound in the current scope")]
+    UnboundParam(u64),
 }
 
 /// Recursively resolve ALL reserved markers (`$param`/`$query`/`$fn`/`$cond`/
@@ -193,9 +195,9 @@ pub(in crate::query::batch) enum WriteValueError {
 /// mistake, matching `$param`'s pre-existing "error on unbound" philosophy.
 /// See [`WriteValueError`].
 pub(in crate::query::batch) fn resolve_write_value(
-    value: &QueryValue,
+    value: &DVal,
     ctx: &FilterContext,
-) -> Result<QueryValue, WriteValueError> {
+) -> Result<DVal, WriteValueError> {
     // Fast path: if the tree has no marker nodes at all, skip the walk
     // entirely (the overwhelming common case: plain literal document writes).
     if !contains_param_ref(value) {
@@ -204,10 +206,102 @@ pub(in crate::query::batch) fn resolve_write_value(
     resolve_write_value_inner(value, ctx)
 }
 
-fn validate_marker_guards(
-    marker: &FilterValue,
-    original: &QueryValue,
-) -> Result<(), WriteValueError> {
+fn dval_contains_executable(value: &DVal) -> bool {
+    match value {
+        DVal::Executable(_) => true,
+        DVal::Map(map) => map.values().any(dval_contains_executable),
+        DVal::Array(values) => values.iter().any(dval_contains_executable),
+        _ => false,
+    }
+}
+
+fn resolve_insert_dval(value: &DVal, ctx: &FilterContext) -> Result<DVal, WriteValueError> {
+    match value {
+        DVal::Map(map) => {
+            let mut new_map = shamir_types::types::common::new_map();
+            for (k, v) in map {
+                new_map.insert(*k, resolve_insert_dval(v, ctx)?);
+            }
+            Ok(DVal::Map(new_map))
+        }
+        DVal::Array(values) => values
+            .iter()
+            .map(|v| resolve_insert_dval(v, ctx))
+            .collect::<Result<Vec<_>, _>>()
+            .map(DVal::Array),
+        DVal::Executable(fv) => {
+            if let FilterValue::Param { slot } = fv {
+                return match ctx.params.get(&slot.0) {
+                    Some(v) => query_value_to_dval(v, ctx),
+                    None => Err(WriteValueError::UnboundParam(slot.0)),
+                };
+            }
+            validate_marker_guards(fv, value)?;
+            resolve_filter_query(fv, &DUMMY_RECORD, ctx)
+                .ok_or_else(|| {
+                    WriteValueError::MalformedMarker(format!(
+                        "insert record operand {value:?} failed to resolve (unknown \
+                         alias/function, or a nested reference that itself did not resolve)"
+                    ))
+                })
+                .and_then(|qv| query_value_to_dval(&qv, ctx))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Resolve INSERT record templates (wire §8–§9) BEFORE staging.
+///
+/// Each element of `InsertOp::records_idmsgpack` is one BIN holding one
+/// record. A record that contains any EXT +1 executable operand (a
+/// "template") must be resolved against the current scope's
+/// [`FilterContext`] and re-encoded as a literal id-keyed row: the table
+/// layer's INSERT preflight admits only literal storage rows and refuses
+/// executable operands. Literal records keep their original bytes verbatim
+/// (§8: stage literal bytes only when validation/transforms leave the row
+/// unchanged).
+///
+/// Resolution reuses the exact marker machinery of
+/// [`resolve_write_value`]: a strict numeric `DVal` decode (canonical BIN
+/// field keys, unsigned-integer strictness), per-marker
+/// `resolve_filter_query` evaluation against the dummy record (no per-row
+/// context exists before staging), and a canonical re-encode. Errors are
+/// HARD failures — an unresolvable operand can never be staged.
+///
+/// Returns `None` when NO record is a template (the overwhelming common
+/// case): callers keep the original op untouched. `Some(records)` carries
+/// the row sequence in the original declaration order with only the
+/// template rows replaced — never partitioned or reordered (§8).
+pub(in crate::query::batch) fn resolve_insert_records(
+    records: &[ByteBuf],
+    ctx: &FilterContext,
+) -> Result<Option<Vec<ByteBuf>>, WriteValueError> {
+    let mut resolved: Option<Vec<ByteBuf>> = None;
+    for (index, record) in records.iter().enumerate() {
+        // Literal fast path: a record that is not a strict numeric DVal
+        // (or carries no EXT +1 operand) cannot be a template — keep the
+        // original bytes verbatim; the table layer's own preflight
+        // validates them.
+        let Ok(dval) = shamir_query_types::wire::codec::wire_decode::<DVal>(record.as_slice())
+        else {
+            continue;
+        };
+        if !dval_contains_executable(&dval) {
+            continue;
+        }
+        let resolved_record = resolve_insert_dval(&dval, ctx)?;
+        let bytes =
+            shamir_query_types::wire::codec::wire_encode(&resolved_record).map_err(|error| {
+                WriteValueError::MalformedMarker(format!(
+                    "resolved insert record {index} failed to re-encode: {error}"
+                ))
+            })?;
+        resolved.get_or_insert_with(|| records.to_vec())[index] = ByteBuf::from(bytes);
+    }
+    Ok(resolved)
+}
+
+fn validate_marker_guards(marker: &FilterValue, original: &DVal) -> Result<(), WriteValueError> {
     shamir_query_types::filter::check_filter_value_depth(marker)
         .and_then(|()| crate::query::filter::check_filter_value_patterns(marker))
         .map_err(|message| {
@@ -217,72 +311,140 @@ fn validate_marker_guards(
             ))
         })
 }
-fn resolve_write_value_inner(
-    value: &QueryValue,
-    ctx: &FilterContext,
-) -> Result<QueryValue, WriteValueError> {
-    match value {
-        Value::Map(map) => {
-            if is_marker_map(map) {
-                // `$param` keeps the original cheap, context-free path (no
-                // msgpack round-trip / FilterContext needed for a bare
-                // name→value lookup).
-                if let Some(Value::Str(name)) = map.get("$param") {
-                    return match ctx.params.get(name.as_str()) {
-                        Some(qv) => Ok(qv.clone()),
-                        None => Err(WriteValueError::UnboundParam(name.clone())),
-                    };
+fn query_value_to_dval(qv: &QueryValue, ctx: &FilterContext) -> Result<DVal, WriteValueError> {
+    let not_representable = |value: &QueryValue| {
+        WriteValueError::MalformedMarker(format!(
+            "resolved value {value:?} cannot be embedded in a write operand"
+        ))
+    };
+    match qv {
+        QueryValue::Null => Ok(DVal::Null),
+        QueryValue::Bool(v) => Ok(DVal::Bool(*v)),
+        QueryValue::Int(v) => Ok(DVal::Int(*v)),
+        QueryValue::F64(v) => Ok(DVal::Float(*v)),
+        QueryValue::Str(v) => Ok(DVal::String(v.clone())),
+        QueryValue::Bin(v) => Ok(DVal::Binary(v.clone())),
+        QueryValue::Big(v) => {
+            // Big scalars embed only as canonical DVal numerics:
+            // - zero becomes DVal::Int(0);
+            // - any magnitude within the signed range (<= i64::MAX)
+            //   becomes DVal::Int (signed values round-trip as Int);
+            // - the special negative magnitude i64::MAX + 1 becomes
+            //   DVal::Int(i64::MIN) exactly;
+            // - a positive value strictly above i64::MAX with an exact
+            //   u64 conversion becomes DVal::Uint (DVal's Uint invariant
+            //   requires > i64::MAX).
+            // Anything else (positive above u64::MAX, negative below
+            // i64::MIN) has NO exact DVal representation — fail closed
+            // rather than truncate or wrap (`DVal::Float` would silently
+            // lose precision).
+            // `iter_u64_digits` is an inherent `BigInt` API (no
+            // `num_traits::ToPrimitive` needed): at most one limb means
+            // the magnitude fits `u64` exactly.
+            if v.sign() == num_bigint::Sign::NoSign {
+                return Ok(DVal::Int(0));
+            }
+            let mut digits = v.iter_u64_digits();
+            let lo = digits.next().unwrap_or(0);
+            if digits.next().is_none() {
+                if lo <= i64::MAX as u64 {
+                    // Signed range (positive or negative magnitude):
+                    // exact via i64 cast; the sign direction is the only
+                    // remaining choice.
+                    return Ok(DVal::Int(if v.sign() == num_bigint::Sign::Minus {
+                        -(lo as i64)
+                    } else {
+                        lo as i64
+                    }));
                 }
-                // `$query`/`$fn`/`$cond`/`$expr`: msgpack round-trip into a
-                // `FilterValue`, then resolve via `resolve_filter_query`
-                // against the dummy record + current `FilterContext`.
-                let fv: FilterValue = rmp_serde::to_vec_named(value)
-                    .ok()
-                    .and_then(|bytes| rmp_serde::from_slice(&bytes).ok())
+                if lo == i64::MAX as u64 + 1 && v.sign() == num_bigint::Sign::Minus {
+                    // Exactly i64::MAX + 1 as a negative magnitude is
+                    // i64::MIN — representable in Int despite the
+                    // magnitude exceeding i64::MAX.
+                    return Ok(DVal::Int(i64::MIN));
+                }
+                if v.sign() == num_bigint::Sign::Plus {
+                    // Positive strictly above i64::MAX and within u64.
+                    return Ok(DVal::Uint(lo));
+                }
+            }
+            Err(not_representable(qv))
+        }
+        QueryValue::List(items) => items
+            .iter()
+            .map(|item| query_value_to_dval(item, ctx))
+            .collect::<Result<Vec<_>, _>>()
+            .map(DVal::Array),
+        QueryValue::Map(map) => {
+            // A resolved marker can legitimately return a document (or an
+            // array of documents): these are valid DVal literals. Every key
+            // is a USER field spelling (`QueryValue::Map` keys are strings),
+            // while a `DVal::Map` is keyed by `FieldId` — so each key must
+            // be looked up through the current table's interner. There is NO
+            // interning here: a key that is not already registered fails
+            // closed (`resolve_interner_id` returns `None`), because a
+            // dynamic, query-returned key must never silently mint a new
+            // field identity. Existing ids pass through unchanged.
+            let mut new_map = shamir_types::types::common::new_map();
+            for (key, value) in map {
+                let field_id = ctx
+                    .resolve_interner_id(key)
+                    .and_then(shamir_query_types::read::FieldId::new)
                     .ok_or_else(|| {
                         WriteValueError::MalformedMarker(format!(
-                            "marker {:?} could not be decoded as a filter expression",
-                            value
+                            "resolved document field {key:?} is not registered in the current \
+                         table's interner (dynamic keys must already exist; refusing to \
+                         intern/guess)"
                         ))
                     })?;
-                validate_marker_guards(&fv, value)?;
-                // `$fn` calls whose args contain a `$ref` (anywhere, at any
-                // depth) are explicitly out of scope for THIS resolver (see
-                // the module doc comment's "$ref is explicitly OUT OF SCOPE"
-                // section) — resolving `$ref` needs the real per-row record,
-                // which only exists at the table layer. Pass the marker
-                // through COMPLETELY UNCHANGED so it reaches
-                // `write_helpers::resolve_computed_record`, the existing
-                // mechanism that already knows how to resolve `$fn`+`$ref`
-                // against the row's own literal sibling fields. Every other
-                // marker kind (`$query`/`$cond`/`$expr`, and a `$fn` with no
-                // `$ref` in its args) keeps resolving here exactly as before.
-                if let FilterValue::FnCall { call } = &fv {
-                    if call.args().iter().any(filter_value_contains_field_ref) {
-                        return Ok(value.clone());
-                    }
-                }
-                return resolve_filter_query(&fv, &DUMMY_RECORD, ctx).ok_or_else(|| {
-                    WriteValueError::MalformedMarker(format!(
-                        "marker {:?} failed to resolve (unknown alias/function, or a nested \
-                         reference that itself did not resolve)",
-                        value
-                    ))
-                });
+                new_map.insert(field_id, query_value_to_dval(value, ctx)?);
             }
-            // Not a marker itself — recurse into fields.
+            Ok(DVal::Map(new_map))
+        }
+        other => Err(not_representable(other)),
+    }
+}
+
+fn resolve_write_value_inner(value: &DVal, ctx: &FilterContext) -> Result<DVal, WriteValueError> {
+    match value {
+        DVal::Map(map) => {
             let mut new_map = shamir_types::types::common::new_map();
             for (k, v) in map {
-                new_map.insert(k.clone(), resolve_write_value_inner(v, ctx)?);
+                new_map.insert(*k, resolve_write_value_inner(v, ctx)?);
             }
-            Ok(Value::Map(new_map))
+            Ok(DVal::Map(new_map))
         }
-        Value::List(arr) => {
+        DVal::Array(arr) => {
             let mut new_arr = Vec::with_capacity(arr.len());
             for v in arr {
                 new_arr.push(resolve_write_value_inner(v, ctx)?);
             }
-            Ok(Value::List(new_arr))
+            Ok(DVal::Array(new_arr))
+        }
+        DVal::Executable(fv) => {
+            if let FilterValue::FnCall { call } = fv {
+                if call.args().iter().any(filter_value_contains_field_ref) {
+                    return Ok(value.clone());
+                }
+            }
+            if let FilterValue::Param { slot } = fv {
+                return match ctx.params.get(&slot.0) {
+                    Some(v) => query_value_to_dval(v, ctx),
+                    None => Err(WriteValueError::UnboundParam(slot.0)),
+                };
+            }
+            if filter_value_is_marker(fv) {
+                validate_marker_guards(fv, value)?;
+                return resolve_filter_query(fv, &DUMMY_RECORD, ctx)
+                    .ok_or_else(|| {
+                        WriteValueError::MalformedMarker(format!(
+                            "marker {value:?} failed to resolve (unknown alias/function, or a nested \
+                             reference that itself did not resolve)"
+                        ))
+                    })
+                    .and_then(|qv| query_value_to_dval(&qv, ctx));
+            }
+            Ok(value.clone())
         }
         other => Ok(other.clone()),
     }

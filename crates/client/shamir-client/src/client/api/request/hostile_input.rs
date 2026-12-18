@@ -3,7 +3,7 @@
 //! at `request.rs:683`).
 //!
 //! Every wire seed here is PRODUCER-encoded: the peer builds a real
-//! `DbResponse` and serializes it with `rmp_serde::to_vec_named`, then the
+//! `DbResponse` and serializes it with the numeric `wire_encode`, then the
 //! frame is wrapped in a typed `ResponseEnvelope` exactly like the
 //! server-faithful migration harness does. Nothing is hand-typed.
 //!
@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_transport_tcp::framing::write_frame;
 use tokio::io::AsyncWriteExt as _;
@@ -62,7 +63,7 @@ async fn respond_envelope(
     rid: Option<u32>,
     response: &DbResponse,
 ) {
-    let payload = rmp_serde::to_vec_named(response).expect("encode DbResponse");
+    let payload = wire_encode(response).expect("encode DbResponse");
     let envelope = ResponseEnvelope::ok(rid, payload);
     write_frame(
         server_writer,
@@ -293,20 +294,20 @@ async fn named_error_refusal_is_typed_and_ping_recovers() {
             &mut to_server,
             rid,
             &DbResponse::Error {
-                code: String::from("maintenance"),
-                message: String::from("draining"),
+                fault: Box::new(shamir_query_types::wire::WireFault::code(
+                    shamir_query_types::wire::WireFaultCode::Internal,
+                )),
             },
         )
         .await;
     });
-    let err = first.expect_err("a named Error must refuse the ping");
-    // `maintenance` carries none of the mapped special codes, so
-    // `visibility/error_mapping.rs` routes it through the generic
-    // `ClientError::Db` arm — never `Protocol`.
+    let err = first.expect_err("a typed Error must refuse the ping");
+    // The generic fault routes through the `ClientError::Db` arm with the
+    // locally rendered stable code — never `Protocol`.
     match err {
         ClientError::Db { code, message } => {
-            assert_eq!(code, "maintenance");
-            assert_eq!(message, "draining");
+            assert_eq!(code, "internal");
+            assert_eq!(message, "");
         }
         other => panic!("expected Db, got {other}"),
     }
@@ -332,7 +333,7 @@ async fn named_error_refusal_is_typed_and_ping_recovers() {
 /// must be reproduced exactly.
 #[tokio::test]
 async fn mutated_pong_payloads_are_typed_refusals() {
-    let seed = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode Pong seed");
+    let seed = wire_encode(&DbResponse::Pong).expect("encode Pong seed");
     let mut mutations: Vec<(String, Vec<u8>)> = Vec::new();
     // Every proper prefix (including the empty payload).
     for end in 0..seed.len() {
@@ -379,45 +380,61 @@ async fn mutated_pong_payloads_are_typed_refusals() {
 }
 
 /// Alternate encodings of the response DTO's discriminator, enumerated as
-/// producer-derived per-byte replacements of the Pong seed: every CHANGED
-/// replacement must either refuse to decode or decode to a value DIFFERENT
-/// from the seed Pong — the helper must never silently accept a byte
-/// mutation that still decodes to `DbResponse::Pong`. The numeric-tag alias
-/// `{kind: 0}` is exercised with a PRODUCER-serialized mirror struct: the
-/// spec (`CURSORS.md` §5.1) defines the discriminator as a string, so the
-/// production helper refuses it (`ClientError::Decode`) even though plain
-/// `rmp_serde::from_slice` still decodes it as `Pong` (variant index 0).
-/// The canonical producer Pong remains the acceptance control. Pure
-/// decode-level oracle: no client peer, no hand-typed MessagePack bytes.
+/// producer-derived per-byte replacements of the Pong/Error seeds: every
+/// CHANGED replacement must either refuse to decode or decode to a value
+/// DIFFERENT from the seed Pong — the helper must never silently accept a
+/// byte mutation that still decodes to `DbResponse::Pong`. The named-kind
+/// alias `{kind: "Pong"}` is exercised with a PRODUCER-serialized mirror
+/// struct: the numeric contract (field-id wire §A) defines the
+/// discriminator as an unsigned id, so the strict helper refuses the
+/// retired string tag (`ClientError::Decode`). The canonical producer Pong
+/// remains the acceptance control. Pure decode-level oracle: no client
+/// peer, no hand-typed MessagePack bytes.
 #[test]
 fn pong_aliases_from_byte_replacements_are_narrowly_refused() {
     // Control: the canonical producer Pong is accepted by the helper.
-    let seed = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode Pong seed");
+    let seed = wire_encode(&DbResponse::Pong).expect("encode Pong seed");
     assert!(
         matches!(decode_db_response_strict(&seed), Ok(DbResponse::Pong)),
         "canonical producer Pong must decode"
     );
 
-    // Per-byte replacement enumeration over the producer seed.
+    // Per-byte replacement enumeration over a multi-byte producer frame
+    // (the canonical Error seed; the oracle only forbids silent `Pong`).
+    let error_seed = wire_encode(&DbResponse::Error {
+        fault: Box::new(shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::Validation,
+        )),
+    })
+    .expect("encode Error seed");
+    assert!(
+        matches!(
+            decode_db_response_strict(&error_seed),
+            Ok(DbResponse::Error { .. })
+        ),
+        "canonical producer Error must decode"
+    );
     let mut checked = 0usize;
-    for (offset, original) in seed.iter().enumerate() {
-        for byte in [0x00u8, 0xff, 0x7f, 0x80] {
-            let case = format!("replace_{offset:02x}_with_{byte:02x}");
-            if *original == byte {
-                continue; // unchanged replacement: not an alias candidate
-            }
-            let mut payload = seed.clone();
-            payload[offset] = byte;
-            checked += 1;
-            match decode_db_response_strict(&payload) {
-                Err(_) => {} // refuses to decode: fine
-                Ok(decoded) => {
-                    assert!(
-                        !matches!(decoded, DbResponse::Pong),
-                        "alternate encoding still decodes to Pong \
-                         case={case} offset={offset} replacement={byte:02x} input={}",
-                        hex(&payload)
-                    );
+    for seed_frame in [&seed, &error_seed] {
+        for (offset, original) in seed_frame.iter().enumerate() {
+            for byte in [0x00u8, 0xff, 0x7f, 0x80] {
+                let case = format!("replace_{offset:02x}_with_{byte:02x}");
+                if *original == byte {
+                    continue; // unchanged replacement: not an alias candidate
+                }
+                let mut payload = seed_frame.clone();
+                payload[offset] = byte;
+                checked += 1;
+                match decode_db_response_strict(&payload) {
+                    Err(_) => {} // refuses to decode: fine
+                    Ok(decoded) => {
+                        assert!(
+                            !matches!(decoded, DbResponse::Pong),
+                            "alternate encoding still decodes to Pong \
+                             case={case} offset={offset} replacement={byte:02x} input={}",
+                            hex(&payload)
+                        );
+                    }
                 }
             }
         }
@@ -427,30 +444,21 @@ fn pong_aliases_from_byte_replacements_are_narrowly_refused() {
         "the producer seed must yield changed replacements"
     );
 
-    // Numeric-tag alias: producer-serialized `{kind: 0}` map (the mirror
-    // struct is a serde Serialize mirror of the out-of-contract frame, so
-    // the wire bytes come from a real serializer, never hand-assembled).
+    // Named-kind alias: producer-serialized `{kind: "Pong"}` map (the
+    // mirror struct is a serde Serialize mirror of the out-of-contract
+    // frame, so the wire bytes come from a real serializer, never
+    // hand-assembled). §14 removed the named surface: the strict reader
+    // must refuse the retired string discriminator.
     #[derive(serde::Serialize)]
-    struct NumericKindPong {
-        kind: u32,
+    struct NamedKindPong {
+        kind: &'static str,
     }
-    let alias = rmp_serde::to_vec_named(&NumericKindPong { kind: 0 })
-        .expect("serialize numeric-kind mirror");
-    // The plain decoder (what the helper's shape scan guards against)
-    // DOES accept the numeric variant index as Pong — the claimed alias.
-    assert!(
-        matches!(
-            rmp_serde::from_slice::<DbResponse>(&alias),
-            Ok(DbResponse::Pong)
-        ),
-        "plain from_slice must exhibit the numeric-tag Pong alias, input={}",
-        hex(&alias)
-    );
-    // Production refuses it as the exact typed decode error.
+    let alias = rmp_serde::to_vec_named(&NamedKindPong { kind: "Pong" })
+        .expect("serialize named-kind mirror");
     match decode_db_response_strict(&alias) {
         Err(ClientError::Decode(_)) => {}
         other => panic!(
-            "numeric kind tag must refuse as ClientError::Decode, got {other:?} input={}",
+            "named kind tag must refuse as ClientError::Decode, got {other:?} input={}",
             hex(&alias)
         ),
     }
@@ -466,7 +474,7 @@ async fn truncated_frame_resolves_as_typed_close() {
         mut to_server,
         mut from_client,
     } = peer().await;
-    let seed = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode Pong seed");
+    let seed = wire_encode(&DbResponse::Pong).expect("encode Pong seed");
     let (outcome, ()) = tokio::join!(bound(client.ping()), async {
         let Some((rid, _)) = bound(read_request(&mut from_client)).await else {
             panic!("peer hit EOF before the ping request arrived");
@@ -519,10 +527,10 @@ async fn trailing_bytes_after_pong_are_refused() {
         mut to_server,
         mut from_client,
     } = peer().await;
-    let mut payload = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode Pong seed");
+    let mut payload = wire_encode(&DbResponse::Pong).expect("encode Pong seed");
     // Hostile trailing bytes are a REPEAT of the producer seed itself —
     // derived, never hand-typed wire bytes.
-    payload.extend_from_slice(&rmp_serde::to_vec_named(&DbResponse::Pong).expect("re-encode seed"));
+    payload.extend_from_slice(&wire_encode(&DbResponse::Pong).expect("re-encode seed"));
     let (outcome, ()) = tokio::join!(bound(client.ping()), async {
         let Some((rid, _)) = bound(read_request(&mut from_client)).await else {
             panic!("peer hit EOF before the ping request arrived");
@@ -642,7 +650,7 @@ async fn run_send_error_case(payload: &[u8]) -> Result<(), ClientError> {
 async fn send_error_after_dispatched_response_decodes_delivered_payload() {
     // Site 1: the unchanged, producer-encoded Pong must still be ACCEPTED
     // through the same `removed.is_none()` decode path.
-    let clean = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode Pong seed");
+    let clean = wire_encode(&DbResponse::Pong).expect("encode Pong seed");
     match run_send_error_case(&clean).await {
         Ok(()) => {}
         other => panic!("clean Pong through removed.is_none() must be Ok(()), got {other:?}"),
@@ -650,7 +658,7 @@ async fn send_error_after_dispatched_response_decodes_delivered_payload() {
 
     // Site 2: the same producer bytes plus exactly one hostile trailing
     // byte must be refused with the exact `ClientError::Decode`.
-    let mut payload = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode Pong seed");
+    let mut payload = wire_encode(&DbResponse::Pong).expect("encode Pong seed");
     payload.push(0xc0); // one hostile trailing byte: msgpack nil
     match run_send_error_case(&payload).await {
         Err(ClientError::Decode(_)) => {}

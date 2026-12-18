@@ -6,6 +6,7 @@ use napi_derive::napi;
 use tokio::sync::{watch, RwLock};
 
 use shamir_client as core;
+use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::repl::ReplRequest;
 use shamir_query_types::wire::DbResponse;
 
@@ -17,7 +18,7 @@ use crate::request_state::State;
 use crate::secrets::{self, Snapshots};
 use crate::token::{self, CreateApiTokenOptions, TokenWsOptions};
 use crate::{
-    checked_port, encode_buffer, encode_db_error, infra_error, millis, optional_pin,
+    checked_port, encode_db_error, encode_wire_buffer, infra_error, millis, optional_pin,
     request_timeout_error, run_request, snapshot_bytes, unresolved_addr,
 };
 
@@ -342,9 +343,9 @@ impl ShamirClient {
         // this call returns but before the worker reads it (067017c8).
         let batch = snapshot_bytes(&batch);
         env.spawn_future(async move {
-            // Sanctioned FFI boundary: deserialize caller-supplied wire bytes,
-            // rather than constructing a query in the binding.
-            let request: core::BatchRequest = rmp_serde::from_slice(&batch)
+            // Strict numeric acceptor: the FFI boundary admits the numeric
+            // grammar only — no named decode, no sniff fallback (FK1 §D).
+            let request: core::BatchRequest = wire_decode(&batch)
                 .map_err(|error| Error::from_reason(format!("invalid batch payload: {error}")))?;
             let result: std::result::Result<core::BatchResponse, core::ClientError> =
                 run_request(&state, &mut shutdown, deadline, timeout, |client| {
@@ -352,7 +353,7 @@ impl ShamirClient {
                 })
                 .await?;
             match result {
-                Ok(response) => encode_buffer(&response, "encode response"),
+                Ok(response) => encode_wire_buffer(&response, "encode response"),
                 Err(core::ClientError::Db { code, message }) => encode_db_error(code, message),
                 Err(error) => Err(infra_error(error)),
             }
@@ -373,15 +374,16 @@ impl ShamirClient {
         let mut shutdown = self.shutdown.subscribe();
         env.spawn_future(async move {
             // Sanctioned FFI boundary: deserialize caller-supplied wire bytes,
-            // rather than constructing a query in the binding.
-            let request: ReplRequest = rmp_serde::from_slice(&req)
+            // rather than constructing a query in the binding. Strict numeric
+            // acceptor — no named decode, no sniff fallback (FK1 §D).
+            let request: ReplRequest = wire_decode(&req)
                 .map_err(|error| Error::from_reason(format!("invalid repl payload: {error}")))?;
             let result = run_request(&state, &mut shutdown, deadline, timeout, |client| {
                 Box::pin(async move { client.repl(request).await })
             })
             .await?;
             match result {
-                Ok(response) => encode_buffer(&response, "encode repl response"),
+                Ok(response) => encode_wire_buffer(&response, "encode repl response"),
                 Err(core::ClientError::Db { code, message }) => encode_db_error(code, message),
                 Err(error) => Err(infra_error(error)),
             }
@@ -460,10 +462,8 @@ impl ShamirClient {
                         user: user_for_echo,
                         on,
                     };
-                    let bytes = rmp_serde::to_vec_named(&resp).map_err(|e| {
-                        Error::from_reason(format!("encode set_replicator response: {e}"))
-                    })?;
-                    Ok(Buffer::from(bytes))
+                    let bytes = encode_wire_buffer(&resp, "encode set_replicator response")?;
+                    Ok(bytes)
                 }
                 Err(core::ClientError::Db { code, message }) => encode_db_error(code, message),
                 Err(error) => Err(infra_error(error)),

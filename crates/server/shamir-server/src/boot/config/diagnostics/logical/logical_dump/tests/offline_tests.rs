@@ -18,6 +18,50 @@ fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
 }
 
+/// System-setting payload for the dump fixture (plain string-keyed values;
+/// the system store is not field-intered).
+fn setting_value(mode: i64) -> QueryValue {
+    let mut map = shamir_types::types::common::new_map();
+    map.insert("owner".to_string(), QueryValue::Int(0));
+    map.insert("mode".to_string(), QueryValue::Int(mode));
+    QueryValue::Map(map)
+}
+
+/// Live dictionary resolver (`main.rows` fields) and scope fence for the
+/// fixture repo, built the public write-admission way.
+async fn main_scope(
+    home: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let db = home.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in ["value", "list", "live"] {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
+}
+
 fn args(output: &Path) -> LogicalExportArgs {
     LogicalExportArgs {
         db: "app".into(),
@@ -35,17 +79,11 @@ async fn fixture(root: &Path, strings: bool) {
         .unwrap();
     home.create_db("app").await.unwrap();
     home.system_store()
-        .save_setting(
-            "root_meta",
-            &doc! { "owner" => 0_i64, "mode" => 0o700_i64 }.into(),
-        )
+        .save_setting("root_meta", &setting_value(0o700))
         .await
         .unwrap();
     home.system_store()
-        .save_setting(
-            "fn_namespace_meta",
-            &doc! { "owner" => 0_i64, "mode" => 0o750_i64 }.into(),
-        )
+        .save_setting("fn_namespace_meta", &setting_value(0o750))
         .await
         .unwrap();
     home.add_repo(
@@ -55,37 +93,50 @@ async fn fixture(root: &Path, strings: bool) {
     .await
     .unwrap();
     home.add_table("app", "main", "rows", false).await.unwrap();
+    let scope = main_scope(&home).await;
     let mut batch = Batch::new();
+    batch.scopes([scope.1.clone()]);
     if strings {
-        let mut row = shamir_types::types::common::new_map();
-        row.insert("value".to_string(), QueryValue::Str("ambiguous".into()));
-        row.insert(
-            "list".to_string(),
-            QueryValue::List(vec![QueryValue::Int(1), QueryValue::Str("two".into())]),
-        );
-        batch.op(
-            "put",
-            write::Insert::with_repo("main", "rows").row(QueryValue::Map(row)),
-        );
+        batch
+            .try_insert(
+                "put",
+                write::Insert::with_repo("main", "rows").row(doc! {
+                    "value" => "ambiguous",
+                    "list" => vec![
+                        shamir_query_types::filter::FilterValue::Int(1),
+                        shamir_query_types::filter::FilterValue::String("two".into()),
+                    ],
+                }),
+                scope.0.as_ref(),
+            )
+            .expect("insert builder");
     } else {
-        batch.op(
-            "put",
-            write::Insert::with_repo("main", "rows")
-                .row(doc! { "value" => 42_i64, "live" => true }),
-        );
+        batch
+            .try_insert(
+                "put",
+                write::Insert::with_repo("main", "rows")
+                    .row(doc! { "value" => 42_i64, "live" => true }),
+                scope.0.as_ref(),
+            )
+            .expect("insert builder");
     }
     home.execute("app", &batch.build()).await.unwrap();
     let mut deleted = Batch::new();
-    deleted.op(
-        "put_deleted",
-        write::Insert::with_repo("main", "rows").row(doc! { "value" => 99_i64 }),
-    );
+    deleted.scopes([scope.1.clone()]);
+    deleted
+        .try_insert(
+            "put_deleted",
+            write::Insert::with_repo("main", "rows").row(doc! { "value" => 99_i64 }),
+            scope.0.as_ref(),
+        )
+        .expect("insert builder");
     home.execute("app", &deleted.build()).await.unwrap();
     let mut deletion = Batch::new();
+    deletion.scopes([scope.1.clone()]);
     deletion.op(
         "delete",
         write::Delete::with_repo("main", "rows")
-            .where_(filter::eq("value", 99_i64))
+            .where_(filter::eq(scope.0.as_ref(), "value", 99_i64).expect("filter"))
             .build()
             .unwrap(),
     );

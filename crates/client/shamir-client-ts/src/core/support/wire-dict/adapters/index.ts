@@ -45,5 +45,5 @@ export { QUERY_ENTRY_ADAPTER } from './c4m/query-entry.js';
 export { SUB_BATCH_OP_ADAPTER } from './c4m/sub-batch-op.js';
 export { FOR_EACH_OP_ADAPTER } from './c4m/for-each-op.js';
 export { BATCH_OP_ADAPTER } from './c4m/batch-op.js';
-export { DELIVER_MODE_ADAPTER } from './c4m/deliver-mode.js';
-export { SUBSCRIBE_OP_ADAPTER } from './c4m/subscribe-op.js';
+export { DELIVER_MODE_ADAPTER } from './c4m/subscribe/deliver-mode.js';
+export { SUBSCRIBE_OP_ADAPTER } from './c4m/subscribe/subscribe-op.js';

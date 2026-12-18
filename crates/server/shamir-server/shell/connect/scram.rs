@@ -381,7 +381,10 @@ fn server_code(code: &str) -> ShellError {
         "token_request_denied" => ShellError::TokenRequestDenied,
         // Typed P2 point-read miss (`DbResponse::Error` code `not_found`).
         "not_found" => ShellError::NotFound,
-        "not_supported" => ShellError::Unsupported,
+        // Unsupported-operation refusals render as the canonical numeric
+        // label (FK1 §15): the SDK folds `not_supported` to
+        // `unsupported_operation`.
+        "not_supported" | "unsupported_operation" => ShellError::Unsupported,
         // Typed ACL-mutation refusals (§4.5/§5): each keeps its own stable
         // code and a fixed local message; the server text is never echoed.
         "invalid_owner" => ShellError::InvalidOwner,

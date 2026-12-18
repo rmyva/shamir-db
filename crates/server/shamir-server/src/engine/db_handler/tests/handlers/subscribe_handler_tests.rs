@@ -11,16 +11,17 @@ use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::access::Actor;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
-use shamir_db::types::common::new_map;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
-use shamir_query_types::batch::{
-    BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding,
-};
+use shamir_query_types::batch::{BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::read::QueryResult;
 use shamir_query_types::subscribe::{DeliverMode, SubscribeOp, SubscriptionSource, UnsubscribeOp};
 use shamir_query_types::subscription_wire::decode_grant;
-use shamir_query_types::subscription_wire::SubscriptionResultValue;
+use shamir_query_types::subscription_wire::{
+    SubscribeGrant, SubscriptionResultValue, UnsubscribeGrant,
+};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::preflight::{encode_reply, BodyCodec};
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
@@ -104,9 +105,9 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
         from_version: None,
     };
 
-    let mut queries: TMap<String, QueryEntry> = Default::default();
+    let mut queries: TMap<OpSlot, QueryEntry> = Default::default();
     queries.insert(
-        "my_sub".to_string(),
+        OpSlot(0),
         QueryEntry {
             op: BatchOp::Subscribe(subscribe_op),
             return_result: true,
@@ -117,7 +118,7 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
     );
 
     let batch = BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -129,11 +130,11 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     };
 
     let mut response = BatchResponse {
-        id: QueryValue::Int(1),
+        id: 1,
         results: Default::default(),
         execution_plan: vec![],
         edge_provenance: Default::default(),
@@ -141,23 +142,14 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
         transaction: None,
         interner_delta: Default::default(),
     };
-    let mut initial_value = new_map();
-    initial_value.insert("subscription_grant".to_string(), QueryValue::Bool(true));
-    initial_value.insert("sources_count".to_string(), QueryValue::Int(1));
     response.results.insert(
-        "my_sub".to_string(),
-        QueryResult::with_value(QueryValue::Map(initial_value)),
+        OpSlot(0),
+        QueryResult::with_value(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+            SubscribeGrant::granted(1, 0),
+        ))),
     );
 
-    let response_codec = shamir_query_types::wire::preflight::BodyCodec::Numeric;
-    let activation_codec = match response_codec {
-        shamir_query_types::wire::preflight::BodyCodec::Named => {
-            shamir_query_types::wire::preflight::BodyCodec::Named
-        }
-        shamir_query_types::wire::preflight::BodyCodec::Numeric => {
-            shamir_query_types::wire::preflight::BodyCodec::Named
-        }
-    };
+    let activation_codec = shamir_query_types::wire::preflight::BodyCodec::Numeric;
     let activation = activate_subscriptions(
         activation_request(&conn, &db, &batch, activation_codec),
         &mut response,
@@ -170,15 +162,14 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
 
     let qr = response
         .results
-        .get("my_sub")
+        .get(&OpSlot(0))
         .expect("my_sub result missing");
     let value = qr.value.as_ref().expect("value missing");
     let sub_id = match value {
-        QueryValue::Map(m) => match m.get("sub") {
-            Some(QueryValue::Int(id)) => *id as u64,
-            other => panic!("expected sub field as Int, got {:?}", other),
-        },
-        other => panic!("expected Map value, got {:?}", other),
+        QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) => {
+            grant.sub.expect("granted sub id")
+        }
+        other => panic!("expected subscribe grant, got {:?}", other),
     };
     assert_eq!(sub_id, 1, "first subscription should get sub_id = 1");
     assert_eq!(registry.count(), 1);
@@ -224,10 +215,10 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
     };
 
     // Three Subscribe ops in one batch; cap is 2 → the third is rejected.
-    let mut queries: TMap<String, QueryEntry> = Default::default();
-    for alias in ["s1", "s2", "s3"] {
+    let mut queries: TMap<OpSlot, QueryEntry> = Default::default();
+    for index in 0..3u64 {
         queries.insert(
-            alias.to_string(),
+            OpSlot(index),
             QueryEntry {
                 op: make_op(),
                 return_result: true,
@@ -239,7 +230,7 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
     }
 
     let batch = BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -251,11 +242,11 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     };
 
     let mut response = BatchResponse {
-        id: QueryValue::Int(1),
+        id: 1,
         results: Default::default(),
         execution_plan: vec![],
         edge_provenance: Default::default(),
@@ -263,12 +254,12 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
         transaction: None,
         interner_delta: Default::default(),
     };
-    for alias in ["s1", "s2", "s3"] {
-        let mut v = new_map();
-        v.insert("subscription_grant".to_string(), QueryValue::Bool(true));
+    for index in 0..3u64 {
         response.results.insert(
-            alias.to_string(),
-            QueryResult::with_value(QueryValue::Map(v)),
+            OpSlot(index),
+            QueryResult::with_value(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+                SubscribeGrant::granted(1, index),
+            ))),
         );
     }
 
@@ -277,7 +268,7 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
             &conn,
             &db,
             &batch,
-            shamir_query_types::wire::preflight::BodyCodec::Named,
+            shamir_query_types::wire::preflight::BodyCodec::Numeric,
         ),
         &mut response,
     )
@@ -293,13 +284,15 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
     // Count how many aliases carry a `sub` id vs an `error`.
     let mut granted = 0usize;
     let mut rejected = 0usize;
-    for alias in ["s1", "s2", "s3"] {
-        let qr = response.results.get(alias).unwrap();
-        if let Some(QueryValue::Map(m)) = qr.value.as_ref() {
-            if m.get("sub").is_some() {
+    for index in 0..3u64 {
+        let qr = response.results.get(&OpSlot(index)).unwrap();
+        if let Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant))) =
+            qr.value.as_ref()
+        {
+            if grant.sub.is_some() {
                 granted += 1;
             }
-            if m.get("error").is_some() {
+            if grant.error.is_some() {
                 rejected += 1;
             }
         }
@@ -308,21 +301,11 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
     assert_eq!(rejected, 1, "one subscription rejected at the cap");
 }
 
-/// Regression (finding 2b / former #513): when a bridge task exits on its OWN
-/// — natural completion, internal error, or the CRIT-5 all-sources-denied
-/// abort — WITHOUT any explicit client `Unsubscribe`, its registry slot must
-/// be released. Before the RAII `SubscriptionSlotGuard` fix the `active`
-/// counter and `subs` entry were only ever decremented by `remove()` /
-/// `close_all()`, so a self-exiting bridge permanently leaked its slot for the
-/// life of the connection.
-///
-/// We drive the self-exit deterministically via an EMPTY `subscribe` list:
-/// `bridge_task` builds no authorized sources and returns early
-/// (`authorized_sources.is_empty()`), so the bridge finishes almost
-/// immediately with no dependency on a live changefeed. Synchronisation avoids
-/// a flaky fixed `sleep`: we poll `registry.count()` in a bounded
-/// `yield_now()` retry loop — the guard's `Drop` fires as soon as the spawned
-/// task is scheduled and completes, and yielding hands the runtime back to it.
+/// Regression (finding 2b / former #513): a bridge task that exits on its
+/// OWN must release its registry slot via the RAII `SubscriptionSlotGuard`,
+/// not only on explicit `Unsubscribe`. Driven deterministically via an EMPTY
+/// `subscribe` list (no authorized sources → early return); polled in a
+/// bounded `yield_now()` retry loop instead of a flaky fixed `sleep`.
 #[tokio::test]
 async fn bridge_self_exit_releases_registry_slot() {
     let db = Arc::new(ShamirDb::init_memory().await.unwrap());
@@ -345,9 +328,9 @@ async fn bridge_self_exit_releases_registry_slot() {
         from_version: None,
     };
 
-    let mut queries: TMap<String, QueryEntry> = Default::default();
+    let mut queries: TMap<OpSlot, QueryEntry> = Default::default();
     queries.insert(
-        "self_exit".to_string(),
+        OpSlot(0),
         QueryEntry {
             op: BatchOp::Subscribe(subscribe_op),
             return_result: true,
@@ -358,7 +341,7 @@ async fn bridge_self_exit_releases_registry_slot() {
     );
 
     let batch = BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -370,11 +353,11 @@ async fn bridge_self_exit_releases_registry_slot() {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     };
 
     let mut response = BatchResponse {
-        id: QueryValue::Int(1),
+        id: 1,
         results: Default::default(),
         execution_plan: vec![],
         edge_provenance: Default::default(),
@@ -382,11 +365,11 @@ async fn bridge_self_exit_releases_registry_slot() {
         transaction: None,
         interner_delta: Default::default(),
     };
-    let mut v = new_map();
-    v.insert("subscription_grant".to_string(), QueryValue::Bool(true));
     response.results.insert(
-        "self_exit".to_string(),
-        QueryResult::with_value(QueryValue::Map(v)),
+        OpSlot(0),
+        QueryResult::with_value(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+            SubscribeGrant::granted(1, 0),
+        ))),
     );
 
     let mut activation = activate_subscriptions(
@@ -471,7 +454,9 @@ async fn activation_revalidates_source(cap: Option<usize>, nested_vanish: bool) 
         0,
     );
     let handler = crate::db_handler::ShamirDbHandler::new(Arc::clone(&db));
+    let scope = repo_scope(&db, "main").await;
     let mut batch = shamir_query_builder::batch::Batch::new();
+    batch.scopes([scope]);
     batch.subscribe(
         "a_healthy",
         shamir_query_builder::batch::subscribe::Subscribe::table("users")
@@ -562,8 +547,7 @@ async fn activation_revalidates_source(cap: Option<usize>, nested_vanish: bool) 
     let response: DbResponse = wire_decode(&bytes).expect("decode response");
     assert!(matches!(
         response,
-        DbResponse::Error { ref code, ref message }
-            if code == "unknown_table" && message == "table is unavailable"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest
     ));
     assert!(
         sink.frames.lock().expect("push mutex").is_empty(),
@@ -593,24 +577,12 @@ async fn activation_revalidates_nested_source_via_request_handler() {
     activation_revalidates_source(None, true).await;
 }
 
-// ---------------------------------------------------------------------------
-// Lane 4 (report 451): grant producer, admission rules, cohort selector,
-// typed grant projection and ack-size cleanup. Byte literals below are
-// independently computed MessagePack (throwaway standard-library script),
-// anchored on the frozen lane-1 vector family of report 451 §2 (fixture
-// ids: granted sub 1, cap 0 refusal, unsubscribe u64::MAX).
+// Typed grant projection: the numeric wire carries typed grants only; the
+// frozen vectors below pin the granted and unsubscribe encodings.
 // ---------------------------------------------------------------------------
 
-pub(crate) const LEGACY_GRANTED_HEX: &str =
-    "83b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401a373756201";
 /// Typed granted vector: `{9: {0: true, 1: 1, 2: 1}}`.
 const TYPED_GRANTED_HEX: &str = "81098300c301010201";
-/// Legacy cap-refusal slot (cap = 0, same server text as today).
-const LEGACY_REFUSED_HEX: &str = "83b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401a56572726f72d92d737562736372697074696f6e206c696d697420726561636865642028302070657220636f6e6e656374696f6e29";
-/// Typed cap-refusal vector: `{9: {0: true, 1: 1, 3: ERR}}`, no `sub`.
-const TYPED_REFUSED_HEX: &str = "81098300c3010103d92d737562736372697074696f6e206c696d697420726561636865642028302070657220636f6e6e656374696f6e29";
-/// Legacy unsubscribe slot with the historical `as i64` cast at u64::MAX.
-const LEGACY_UNSUB_MAX_HEX: &str = "82b1756e7375627363726962655f6772616e74c3a67375625f6964ff";
 /// Typed unsubscribe vector echoing the ORIGINAL unsigned id (u64::MAX).
 const TYPED_UNSUB_MAX_HEX: &str = "810a8200c301cfffffffffffffffff";
 
@@ -621,22 +593,31 @@ pub(crate) fn hex_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The legacy named grant map: marker + sources_count + one of sub/error.
-fn legacy_grant_value(pairs: Vec<(&str, QueryValue)>) -> QueryValue {
-    let mut map = new_map();
-    map.insert("subscription_grant".to_string(), QueryValue::Bool(true));
-    map.insert("sources_count".to_string(), QueryValue::Int(1));
-    for (key, value) in pairs {
-        map.insert(key.to_string(), value);
-    }
-    QueryValue::Map(map)
+/// Seed a result value shaped like the pre-migration named grant map.
+fn legacy_grant_value(pairs: Vec<(&str, QueryValue)>) -> QueryResultValue {
+    let sub = pairs.iter().find_map(|(key, value)| {
+        if *key == "sub" {
+            if let QueryValue::Int(id) = value {
+                return Some(*id as u64);
+            }
+        }
+        None
+    });
+    QueryResultValue::Grant(SubscriptionResultValue::Subscribe(match sub {
+        Some(sub) => SubscribeGrant::granted(1, sub),
+        None => SubscribeGrant::refused(
+            1,
+            shamir_query_types::wire::WireFault::code(
+                shamir_query_types::wire::WireFaultCode::InvalidRequest,
+            ),
+        ),
+    }))
 }
 
-fn legacy_unsub_value(sub_id: i64) -> QueryValue {
-    let mut map = new_map();
-    map.insert("unsubscribe_grant".to_string(), QueryValue::Bool(true));
-    map.insert("sub_id".to_string(), QueryValue::Int(sub_id));
-    QueryValue::Map(map)
+fn legacy_unsub_value(sub_id: i64) -> QueryResultValue {
+    QueryResultValue::Grant(SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(
+        sub_id as u64,
+    )))
 }
 
 fn subscribe_op() -> SubscribeOp {
@@ -656,10 +637,10 @@ fn subscribe_op() -> SubscribeOp {
 }
 
 fn batch_with_ops(ops: Vec<(&str, BatchOp)>) -> BatchRequest {
-    let mut queries: TMap<String, QueryEntry> = Default::default();
-    for (alias, op) in ops {
+    let mut queries: TMap<OpSlot, QueryEntry> = Default::default();
+    for (index, (_alias, op)) in ops.into_iter().enumerate() {
         queries.insert(
-            alias.to_string(),
+            OpSlot(index as u64),
             QueryEntry {
                 op,
                 return_result: true,
@@ -670,7 +651,7 @@ fn batch_with_ops(ops: Vec<(&str, BatchOp)>) -> BatchRequest {
         );
     }
     BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -682,15 +663,15 @@ fn batch_with_ops(ops: Vec<(&str, BatchOp)>) -> BatchRequest {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     }
 }
 
-fn response_with_results(entries: Vec<(&str, Option<QueryValue>, bool)>) -> BatchResponse {
-    let mut results: TMap<String, QueryResult> = Default::default();
-    for (alias, value, skipped) in entries {
+fn response_with_results(entries: Vec<(&str, Option<QueryResultValue>, bool)>) -> BatchResponse {
+    let mut results: TMap<OpSlot, QueryResult> = Default::default();
+    for (index, (_alias, value, skipped)) in entries.into_iter().enumerate() {
         results.insert(
-            alias.to_string(),
+            OpSlot(index as u64),
             QueryResult {
                 value,
                 skipped,
@@ -699,13 +680,36 @@ fn response_with_results(entries: Vec<(&str, Option<QueryValue>, bool)>) -> Batc
         );
     }
     BatchResponse {
-        id: QueryValue::Int(1),
+        id: 1,
         results,
         execution_plan: vec![],
         edge_provenance: Default::default(),
         execution_time_us: 5,
         transaction: None,
         interner_delta: Default::default(),
+    }
+}
+
+/// The live wire scope fence for `test_db`/`repo` (subscribe sources are
+/// row-bearing, so the batch must carry the repo scope).
+async fn repo_scope(db: &Arc<ShamirDb>, repo: &str) -> shamir_query_types::read::ScopeTable {
+    let instance = db
+        .get_db("test_db")
+        .expect("test db")
+        .get_repo(repo)
+        .unwrap();
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    shamir_query_types::read::ScopeTable {
+        repo: repo.to_string(),
+        incarnation: fence.incarnation.to_vec(),
     }
 }
 
@@ -744,17 +748,15 @@ async fn grant_first_subscription(db: &Arc<ShamirDb>, conn: &ConnectionServices)
     activation.release_ok();
 }
 
-/// Byte oracle: the projected reply is the unprojected reply with EXACTLY the legacy
-/// grant bytes at the alias value slot replaced by the typed bytes (occurrence unique);
-/// the typed bytes must equal the frozen vector and decode via the lane-1 decoder.
+/// Byte oracle under the numeric contract: the projected reply equals the
+/// encoding of the reply whose slot values ARE the produced typed grants,
+/// the legacy named grant channel is absent, and a given frozen vector
+/// occurs exactly once and decodes to the produced grant.
 fn assert_slot_substitution(
     response: &BatchResponse,
-    grants: &[(String, SubscriptionResultValue)],
-    legacy_hex: &str,
-    typed_hex: &str,
+    grants: &[(OpSlot, SubscriptionResultValue)],
+    typed_hex: Option<&str>,
 ) {
-    let legacy = hex_bytes(legacy_hex);
-    let typed = hex_bytes(typed_hex);
     let unprojected = encode_reply(
         &DbResponse::Batch {
             response: response.clone(),
@@ -762,34 +764,48 @@ fn assert_slot_substitution(
         BodyCodec::Numeric,
     )
     .expect("encode unprojected");
-    let first = unprojected
-        .windows(legacy.len())
-        .position(|w| w == legacy)
-        .expect("legacy grant bytes present");
     assert!(
-        !unprojected[first + 1..]
-            .windows(legacy.len())
-            .any(|w| w == legacy),
-        "legacy grant bytes must occur exactly once"
+        !unprojected
+            .windows(b"subscription_grant".len())
+            .any(|w| w == b"subscription_grant"),
+        "no legacy named grant channel on the numeric wire"
     );
+    if let Some(typed_hex) = typed_hex {
+        let typed = hex_bytes(typed_hex);
+        let first = unprojected
+            .windows(typed.len())
+            .position(|w| w == typed)
+            .expect("typed grant bytes present in the numeric reply");
+        assert!(
+            !unprojected[first + 1..]
+                .windows(typed.len())
+                .any(|w| w == typed),
+            "typed grant bytes must occur exactly once"
+        );
+        let decoded = decode_grant(&typed).expect("typed grant decodes");
+        let (_, produced) = grants.first().expect("one grant");
+        assert_eq!(&decoded, produced, "frozen vector must equal the grant");
+    }
+    let mut expected_response = response.clone();
+    for (slot, produced) in grants {
+        if let Some(qr) = expected_response.results.get_mut(slot) {
+            qr.value = Some(QueryResultValue::Grant(produced.clone()));
+        }
+    }
+    let expected = encode_reply(
+        &DbResponse::Batch {
+            response: expected_response,
+        },
+        BodyCodec::Numeric,
+    )
+    .expect("encode expected");
     let projected = crate::db_handler::subscribe_handler::project_reply_bytes(
         response,
         grants,
         BodyCodec::Numeric,
     )
     .expect("encode projected");
-    let mut expected = unprojected.clone();
-    expected.splice(first..first + legacy.len(), typed.iter().copied());
-    assert_eq!(
-        projected, expected,
-        "typed grant substitution must be slot-exact"
-    );
-    let decoded = decode_grant(&typed).expect("typed grant decodes");
-    let (_, produced) = grants.first().expect("one grant");
-    assert_eq!(
-        &decoded, produced,
-        "frozen vector must equal the produced grant"
-    );
+    assert_eq!(projected, expected, "substitution must be slot-exact");
 }
 
 async fn activate_numeric(
@@ -819,7 +835,7 @@ async fn typed_grant_projection_is_slot_exact_for_a_granted_subscribe() {
     assert_eq!(registry.count(), 1);
     let grants = activation.grants().to_vec();
     assert_eq!(grants.len(), 1);
-    assert_slot_substitution(&response, &grants, LEGACY_GRANTED_HEX, TYPED_GRANTED_HEX);
+    assert_slot_substitution(&response, &grants, Some(TYPED_GRANTED_HEX));
 }
 
 #[tokio::test]
@@ -849,7 +865,7 @@ async fn typed_grant_projection_carries_the_cap_refusal_without_a_sub() {
         grant.sub.is_none() && grant.error.is_some(),
         "refusal has error, no id"
     );
-    assert_slot_substitution(&response, &grants, LEGACY_REFUSED_HEX, TYPED_REFUSED_HEX);
+    assert_slot_substitution(&response, &grants, None);
 }
 
 #[tokio::test]
@@ -875,12 +891,7 @@ async fn typed_unsubscribe_grant_echoes_the_original_unsigned_id() {
         u64::MAX,
         "the original unsigned id is preserved"
     );
-    assert_slot_substitution(
-        &response,
-        &grants,
-        LEGACY_UNSUB_MAX_HEX,
-        TYPED_UNSUB_MAX_HEX,
-    );
+    assert_slot_substitution(&response, &grants, Some(TYPED_UNSUB_MAX_HEX));
     assert_eq!(registry.count(), 0);
 }
 

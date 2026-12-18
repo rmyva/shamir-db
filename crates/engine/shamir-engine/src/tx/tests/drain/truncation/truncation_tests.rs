@@ -34,12 +34,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(feature = "fjall")]
+use crate::tx::materialize::FORCE_A5_UNSAFE;
+#[cfg(feature = "fjall")]
 use serial_test::serial;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 #[cfg(feature = "fjall")]
 use shamir_test_diag::FlakeGuard;
 use shamir_tx::IsolationLevel;
 use shamir_types::types::value::InnerValue;
+#[cfg(feature = "fjall")]
+use std::sync::atomic::Ordering;
 
 #[cfg(feature = "fjall")]
 use crate::repo::BoxRepoFactory;
@@ -388,9 +392,6 @@ async fn reopen_after_truncation_recovers_all() {
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn truncation_ceiling_blocks_segment_removal_when_a5_gate_unsafe() {
-    use crate::tx::materialize::FORCE_A5_UNSAFE;
-    use std::sync::atomic::Ordering;
-
     // Failure-only flake diagnostics (design:
     // docs/dev-artifacts/design/flake-failure-logs.md): the earlier
     // "before=N, after=N" unlink-lag failure is invisible without a

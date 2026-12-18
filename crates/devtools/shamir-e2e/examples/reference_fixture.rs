@@ -20,12 +20,14 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl::{self, GroupRef};
+use shamir_client::builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_client::builder::val::lit;
 use shamir_client::builder::write::{doc, insert};
 use shamir_client::builder::Query;
@@ -34,6 +36,9 @@ use shamir_connect::common::crypto::derive_session_hmac_key;
 use shamir_query_types::admin::{AddGroupMemberOp, ChmodOp, ChownOp, CreateGroupOp};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{FieldId, OpSlot};
+use shamir_query_types::write::DVal;
 use shamir_types::access::principal64;
 use shamir_types::types::value::QueryValue;
 
@@ -83,28 +88,56 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|e| format!("connect failed: {e}"))?;
 
-    apply_ddl(&client).await?;
+    let dict = field_dict(&client).await?;
+    apply_ddl(&client, &dict).await?;
     apply_admin(&client).await?;
-    verify(&client).await?;
+    verify(&client, &dict).await?;
     client.close().await;
 
-    verify_ref_user(args.addr).await
+    verify_ref_user(args.addr, &dict).await
+}
+
+/// FK1 — lower the fixture's field spellings through the server's repo
+/// interner: touch once (BatchOp 61), then resolve each spelling into a
+/// local dictionary for the builders' explicit scopes. Ids come only from
+/// the server.
+async fn field_dict(client: &Client) -> Result<Rc<dyn FieldResolver>, String> {
+    const FIELDS: [&str; 4] = ["k", "n", "vec", "note"];
+    client
+        .touch_fields(DB, REPO, &FIELDS)
+        .await
+        .map_err(|e| format!("interner touch failed: {e}"))?;
+    let mut dict = LocalFieldDictionary::new();
+    for name in FIELDS {
+        let raw = client
+            .resolve_field(DB, REPO, name)
+            .ok_or_else(|| format!("field {name:?} missing from the {DB}.{REPO} dictionary"))?;
+        let id =
+            FieldId::new(raw).ok_or_else(|| format!("interner issued a zero id for {name:?}"))?;
+        dict.touch(name, id).map_err(|e| e.to_string())?;
+    }
+    Ok(Rc::new(dict))
 }
 
 /// The compatibility test reads `ref_schema_basic` as `ref_user`; prove
 /// the rights allow it before the directory is captured.
-async fn verify_ref_user(addr: SocketAddr) -> Result<(), String> {
+async fn verify_ref_user(addr: SocketAddr, dict: &Rc<dyn FieldResolver>) -> Result<(), String> {
     let client = connect_ref_user(addr).await?;
     let mut batch = Batch::new();
-    batch.id("fixture-ref-user");
-    batch.query("read-basic", Query::from(BASIC_TABLE).order_by_asc("n"));
+    batch.id(1);
+    let query = Query::from(BASIC_TABLE)
+        .with_scope(dict.clone())
+        .order_by_asc("n")
+        .build()
+        .map_err(|e| format!("ref_user query build failed: {e}"))?;
+    batch.query("read-basic", query);
     let resp = client
         .execute(DB, batch.build())
         .await
         .map_err(|e| format!("ref_user read of {BASIC_TABLE} failed: {e}"))?;
     let rows = resp
         .results
-        .get("read-basic")
+        .get(&OpSlot(0))
         .map(|result| result.records.len())
         .unwrap_or(0);
     client.close().await;
@@ -256,24 +289,37 @@ async fn execute(client: &Client, batch: Batch, what: &'static str) -> Result<()
     Ok(())
 }
 
-async fn apply_ddl(client: &Client) -> Result<(), String> {
+async fn apply_ddl(client: &Client, dict: &Rc<dyn FieldResolver>) -> Result<(), String> {
     // ── tables + schema version bump ─────────────────────────────
     let mut batch = Batch::new();
-    batch.id("fixture-tables");
+    batch.id(1);
+    // Field rules lower textual spellings through the dictionary scope;
+    // these spellings are pre-touched, so a refusal is a programmer error.
+    let scope = dict.as_ref();
+    let rule = |r: Result<shamir_query_types::admin::FieldRuleDto, _>| {
+        r.expect("field rule lowers: spellings pre-touched")
+    };
+    let basic_rules = [
+        rule(ddl::field(["k"]).string().required().build(scope)),
+        rule(ddl::field(["n"]).int().build(scope)),
+        rule(ddl::field(["vec"]).list().array_of("f64").build(scope)),
+    ];
+    let versioned_rules = [
+        rule(ddl::field(["k"]).string().required().build(scope)),
+        rule(ddl::field(["n"]).int().build(scope)),
+        rule(ddl::field(["note"]).string().build(scope)),
+    ];
     batch.create_table(
         "create-basic",
-        ddl::create_table(BASIC_TABLE).repo(REPO).schema([
-            ddl::field(["k"]).string().required().build(),
-            ddl::field(["n"]).int().build(),
-            ddl::field(["vec"]).list().array_of("f64").build(),
-        ]),
+        ddl::create_table(BASIC_TABLE)
+            .repo(REPO)
+            .schema(basic_rules.iter().cloned()),
     );
     batch.create_table(
         "create-versioned",
-        ddl::create_table(VERSIONED_TABLE).repo(REPO).schema([
-            ddl::field(["k"]).string().required().build(),
-            ddl::field(["n"]).int().build(),
-        ]),
+        ddl::create_table(VERSIONED_TABLE)
+            .repo(REPO)
+            .schema(versioned_rules[..2].iter().cloned()),
     );
     // `create_table` stores the schema at version 0; each `set_table_schema`
     // bumps it by one. The compatibility test expects basic >= 1, versioned > 1.
@@ -281,32 +327,21 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         "bump-basic",
         ddl::set_table_schema(BASIC_TABLE)
             .repo(REPO)
-            .rules([
-                ddl::field(["k"]).string().required().build(),
-                ddl::field(["n"]).int().build(),
-                ddl::field(["vec"]).list().array_of("f64").build(),
-            ])
+            .rules(basic_rules.iter().cloned())
             .expected_version(0),
     );
     batch.set_table_schema(
         "bump-versioned-1",
         ddl::set_table_schema(VERSIONED_TABLE)
             .repo(REPO)
-            .rules([
-                ddl::field(["k"]).string().required().build(),
-                ddl::field(["n"]).int().build(),
-            ])
+            .rules(versioned_rules[..2].iter().cloned())
             .expected_version(0),
     );
     batch.set_table_schema(
         "bump-versioned-2",
         ddl::set_table_schema(VERSIONED_TABLE)
             .repo(REPO)
-            .rules([
-                ddl::field(["k"]).string().required().build(),
-                ddl::field(["n"]).int().build(),
-                ddl::field(["note"]).string().build(),
-            ])
+            .rules(versioned_rules.iter().cloned())
             .expected_version(1),
     );
     execute(client, batch, "table DDL").await?;
@@ -320,42 +355,60 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         ("r3", 30, [1.0, 0.75, 0.5, 0.25]),
     ];
     let mut batch = Batch::new();
-    batch.id("fixture-rows");
-    batch.insert(
-        "insert-basic",
-        insert(BASIC_TABLE).rows(rows.iter().map(|(k, n, vec)| {
-            doc()
-                .set_value("k", *k)
-                .set_value("n", *n)
-                .set_value("vec", vec_of(vec))
-                .build()
-        })),
-    );
-    batch.insert(
-        "insert-versioned",
-        insert(VERSIONED_TABLE).rows([
-            doc().set_value("k", "v1").set_value("n", 7i64).build(),
-            doc().set_value("k", "v2").set_value("n", 8i64).build(),
-        ]),
-    );
+    batch.id(2);
+    let doc_row = |row: (&str, i64, &[f64; 4])| {
+        let (k, n, vec) = row;
+        doc()
+            .set("k", k)
+            .expect("literal doc field")
+            .set("n", n)
+            .expect("literal doc field")
+            .set("vec", vec_of(vec))
+            .expect("literal doc field")
+    };
+    batch
+        .try_insert(
+            "insert-basic",
+            insert(BASIC_TABLE).rows(rows.iter().map(|(k, n, vec)| doc_row((*k, *n, vec)))),
+            dict.as_ref(),
+        )
+        .map_err(|e| format!("insert-basic lowers failed: {e}"))?;
+    batch
+        .try_insert(
+            "insert-versioned",
+            insert(VERSIONED_TABLE).rows([
+                doc()
+                    .set("k", "v1")
+                    .expect("literal doc field")
+                    .set("n", 7i64)
+                    .expect("literal doc field"),
+                doc()
+                    .set("k", "v2")
+                    .expect("literal doc field")
+                    .set("n", 8i64)
+                    .expect("literal doc field"),
+            ]),
+            dict.as_ref(),
+        )
+        .map_err(|e| format!("insert-versioned lowers failed: {e}"))?;
     execute(client, batch, "row inserts").await?;
 
     // ── indexes ──────────────────────────────────────────────────
     use ddl::{Metric, Quantization, Tokenizer};
     let mut batch = Batch::new();
-    batch.id("fixture-indexes");
+    batch.id(3);
     batch.create_index(
         "idx-hash",
         ddl::create_index("ref_hash_idx", BASIC_TABLE)
             .repo(REPO)
-            .hash(vec![vec!["k".into()]])
+            .hash(dict.as_ref(), vec![vec!["k".into()]])
             .map_err(|e| format!("hash index spec invalid: {e}"))?,
     );
     batch.create_index(
         "idx-sorted",
         ddl::create_index("ref_sorted_idx", BASIC_TABLE)
             .repo(REPO)
-            .sorted_index(vec!["n".into()])
+            .sorted_index(dict.as_ref(), vec!["n".into()])
             .map_err(|e| format!("sorted index spec invalid: {e}"))?,
     );
     batch.create_index(
@@ -363,6 +416,7 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         ddl::create_index("ref_vector_idx", BASIC_TABLE)
             .repo(REPO)
             .vector(
+                dict.as_ref(),
                 vec!["vec".into()],
                 std::num::NonZeroU32::new(4).expect("dim 4"),
                 Metric::Cosine,
@@ -374,14 +428,14 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         "idx-fulltext",
         ddl::create_index("ref_fulltext_idx", BASIC_TABLE)
             .repo(REPO)
-            .fts(vec!["k".into()], Tokenizer::Whitespace)
+            .fts(dict.as_ref(), vec!["k".into()], Tokenizer::Whitespace)
             .map_err(|e| format!("fts index spec invalid: {e}"))?,
     );
     execute(client, batch, "index DDL").await?;
 
     // ── functions ────────────────────────────────────────────────
     let mut batch = Batch::new();
-    batch.id("fixture-functions");
+    batch.id(4);
     batch.create_function(
         "create-lang-fn",
         ddl::create_function(LANG_FN)
@@ -425,7 +479,7 @@ async fn apply_admin(client: &Client) -> Result<(), String> {
     let owner = principal64(user_id);
 
     let mut batch = Batch::new();
-    batch.id("fixture-admin");
+    batch.id(1);
 
     // chmod database default → 0o755 (493): ref_user reads through it.
     let database = ddl::res::database(DB);
@@ -550,13 +604,24 @@ const BASIC_ROWS: [(&str, i64, [f64; 4]); 3] = [
     ("r3", 30, [1.0, 0.75, 0.5, 0.25]),
 ];
 
-async fn verify(client: &Client) -> Result<(), String> {
+async fn verify(client: &Client, dict: &Rc<dyn FieldResolver>) -> Result<(), String> {
     let mut batch = Batch::new();
-    batch.id("fixture-verify");
-    batch.query("read-basic", Query::from(BASIC_TABLE).order_by_asc("n"));
+    batch.id(2);
+    batch.query(
+        "read-basic",
+        Query::from(BASIC_TABLE)
+            .with_scope(dict.clone())
+            .order_by_asc("n")
+            .build()
+            .map_err(|e| format!("read-basic query build failed: {e}"))?,
+    );
     batch.query(
         "read-versioned",
-        Query::from(VERSIONED_TABLE).order_by_asc("n"),
+        Query::from(VERSIONED_TABLE)
+            .with_scope(dict.clone())
+            .order_by_asc("n")
+            .build()
+            .map_err(|e| format!("read-versioned query build failed: {e}"))?,
     );
     batch.call("call-lang-fn", LANG_FN, [lit(41i64)]);
     batch.describe_table(
@@ -577,8 +642,8 @@ async fn verify(client: &Client) -> Result<(), String> {
     // ── rows read back, exact ────────────────────────────────────
     let basic = resp
         .results
-        .get("read-basic")
-        .ok_or("verification response missing 'read-basic'")?;
+        .get(&OpSlot(0))
+        .ok_or("verification response missing the read-basic slot")?;
     if basic.records.len() != BASIC_ROWS.len() {
         return Err(format!(
             "{} read back {} rows, expected {}",
@@ -616,8 +681,8 @@ async fn verify(client: &Client) -> Result<(), String> {
 
     let versioned = resp
         .results
-        .get("read-versioned")
-        .ok_or("verification response missing 'read-versioned'")?;
+        .get(&OpSlot(1))
+        .ok_or("verification response missing the read-versioned slot")?;
     let versioned_rows: Vec<(String, i64)> = versioned
         .records
         .iter()
@@ -632,13 +697,17 @@ async fn verify(client: &Client) -> Result<(), String> {
     // ── typed call ref_lang_fn(41) == 42 ─────────────────────────
     let called = resp
         .results
-        .get("call-lang-fn")
-        .ok_or("verification response missing 'call-lang-fn'")?;
+        .get(&OpSlot(2))
+        .ok_or("verification response missing the call-lang-fn slot")?;
     let value = called
         .value
         .as_ref()
         .ok_or("ref_lang_fn returned no scalar value")?;
-    if value.as_i64() != Some(42) {
+    let got_i64 = match value {
+        QueryResultValue::Call(DVal::Int(v)) => Some(*v),
+        _ => None,
+    };
+    if got_i64 != Some(42) {
         return Err(format!(
             "ref_lang_fn(41) returned {value:?}, expected Int(42)"
         ));
@@ -647,8 +716,8 @@ async fn verify(client: &Client) -> Result<(), String> {
     // ── describe: 4 indexes ──────────────────────────────────────
     let described = resp
         .results
-        .get("describe-basic")
-        .ok_or("verification response missing 'describe-basic'")?;
+        .get(&OpSlot(3))
+        .ok_or("verification response missing the describe-basic slot")?;
     let record = described
         .records
         .first()
@@ -676,8 +745,8 @@ async fn verify(client: &Client) -> Result<(), String> {
     }
     let versioned_describe = resp
         .results
-        .get("describe-versioned")
-        .ok_or("verification response missing 'describe-versioned'")?;
+        .get(&OpSlot(4))
+        .ok_or("verification response missing the describe-versioned slot")?;
     let versioned_record = versioned_describe
         .records
         .first()
@@ -696,8 +765,8 @@ async fn verify(client: &Client) -> Result<(), String> {
     // ── list_functions: 2 functions ──────────────────────────────
     let listed = resp
         .results
-        .get("list-functions")
-        .ok_or("verification response missing 'list-functions'")?;
+        .get(&OpSlot(5))
+        .ok_or("verification response missing the list-functions slot")?;
     let record = listed
         .records
         .first()

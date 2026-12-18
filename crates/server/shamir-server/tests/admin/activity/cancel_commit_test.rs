@@ -60,12 +60,13 @@ async fn begin_tx(fixture: &Fixture, owner: &Session) -> u64 {
 
 async fn read_values(fixture: &Fixture, session: &Session) -> Vec<i64> {
     let mut read = Batch::new();
-    read.query("all", Query::with_repo(REPO, TABLE));
+    read.try_query("all", Query::with_repo(REPO, TABLE))
+        .expect("read registers");
     let response = fixture.send(session, &execute(read.build())).await;
     let DbResponse::Batch { response } = response else {
         panic!("read rows: {response:?}");
     };
-    response.results["all"]
+    response.results[&shamir_query_types::read::OpSlot(0)]
         .records
         .iter()
         .map(|record| record.get_value_i64("n").expect("seed value"))
@@ -105,10 +106,12 @@ fn cancel_wakes_as_of_visibility_wait() {
                 max_execution_time_secs: 150,
                 ..BatchLimits::default()
             });
-            batch.query(
-                "read",
-                Query::with_repo(REPO, TABLE).as_of_version(gap.version()),
-            );
+            batch
+                .try_query(
+                    "read",
+                    Query::with_repo(REPO, TABLE).as_of_version(gap.version()),
+                )
+                .expect("read registers");
             let mut pending = fixture.start(Arc::clone(&target), execute(batch.build()));
             let id = fixture
                 .waiting(
@@ -125,7 +128,7 @@ fn cancel_wakes_as_of_visibility_wait() {
                 .await;
             let response = pending.await.expect("target connection joined");
             assert!(
-                matches!(&response, DbResponse::Error { code, .. } if code == "cancelled"),
+                matches!(&response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest),
                 "expected cancelled wire error, got {response:?}"
             );
             assert_eq!(
@@ -164,10 +167,16 @@ fn durable_phase_commit_refusal() {
                 .transactional()
                 .durability(Durability::Synced)
                 .visibility_wait(VisibilityWait::Strict);
-            batch.insert(
-                "written",
-                write::Insert::with_repo(REPO, TABLE).row(doc! { "n" => 1_i64 }),
-            );
+            let (resolver, scope) =
+                crate::activity::common::repo_scope(fixture.handler.db(), &["n"]).await;
+            batch
+                .try_insert(
+                    "written",
+                    write::Insert::with_repo(REPO, TABLE).row(doc! { "n" => 1_i64 }),
+                    resolver.as_ref(),
+                )
+                .expect("insert registers");
+            batch.scopes([scope]);
             let request = execute(batch.build());
             let mut pending = fixture.start(Arc::clone(&target), request);
             let id = fixture
@@ -215,7 +224,9 @@ fn durable_phase_commit_refusal() {
             let DbResponse::Batch { response } = response else {
                 panic!("commit must finish normally: {response:?}");
             };
-            assert!(response.results.contains_key("written"));
+            assert!(response
+                .results
+                .contains_key(&shamir_query_types::read::OpSlot(0)));
             let outcome = response.transaction.expect("transaction outcome");
             assert_eq!(outcome.commit_version, Some(expected_version));
             assert!(outcome.is_committed());
@@ -239,7 +250,12 @@ fn cancel_tx_vs_commit_race() {
         let winner = fixture.user("commit_wins", 0x11);
         let handle = begin_tx(&fixture, &winner).await;
         assert!(matches!(
-            fixture.send(&winner, &tx_insert_req(handle, 11)).await,
+            fixture
+                .send(
+                    &winner,
+                    &tx_insert_req(fixture.handler.db(), handle, 11).await
+                )
+                .await,
             DbResponse::TxBatch { .. }
         ));
         let gap = gate.assign_next_version_guarded();
@@ -305,7 +321,10 @@ fn cancel_tx_vs_commit_race() {
         let handle = begin_tx(&fixture, &cancelled_owner).await;
         assert!(matches!(
             fixture
-                .send(&cancelled_owner, &tx_insert_req(handle, 12))
+                .send(
+                    &cancelled_owner,
+                    &tx_insert_req(fixture.handler.db(), handle, 12).await
+                )
                 .await,
             DbResponse::TxBatch { .. }
         ));
@@ -317,7 +336,7 @@ fn cancel_tx_vs_commit_race() {
             .send(&cancelled_owner, &tx_commit_req(handle, None))
             .await;
         assert!(
-            matches!(&response, DbResponse::Error { code, .. } if code == "tx_not_found"),
+            matches!(&response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest),
             "commit after a winning cancel: {response:?}"
         );
         let reader = fixture.user("phase2_reader", 0x13);
@@ -343,7 +362,12 @@ fn cancel_tx_vs_commit_race() {
             let handle = begin_tx(&fixture, &owner).await;
             assert!(
                 matches!(
-                    fixture.send(&owner, &tx_insert_req(handle, value)).await,
+                    fixture
+                        .send(
+                            &owner,
+                            &tx_insert_req(fixture.handler.db(), handle, value).await
+                        )
+                        .await,
                     DbResponse::TxBatch { .. }
                 ),
                 "iteration {iteration}: stage the write"
@@ -377,7 +401,11 @@ fn cancel_tx_vs_commit_race() {
                     );
                     (true, "committed")
                 }
-                DbResponse::Error { code, .. } if code == "tx_not_found" => (false, "tx_not_found"),
+                DbResponse::Error { ref fault }
+                    if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest =>
+                {
+                    (false, "tx_not_found")
+                }
                 other => panic!("iteration {iteration}: commit: {other:?}"),
             };
 
@@ -445,7 +473,12 @@ fn cancel_tx_refuses_parked_committing() {
             let owner = fixture.user("parked_committing", 0x31);
             let handle = begin_tx(&fixture, &owner).await;
             assert!(matches!(
-                fixture.send(&owner, &tx_insert_req(handle, 31)).await,
+                fixture
+                    .send(
+                        &owner,
+                        &tx_insert_req(fixture.handler.db(), handle, 31).await
+                    )
+                    .await,
                 DbResponse::TxBatch { .. }
             ));
             let registry = fixture.handler.tx_registry();
@@ -517,7 +550,7 @@ fn cancel_tx_refuses_parked_committing() {
             for request in [tx_commit_req(handle, None), tx_rollback_req(handle)] {
                 let response = fixture.send(&owner, &request).await;
                 assert!(
-                    matches!(&response, DbResponse::Error { code, .. } if code == "tx_not_found"),
+                    matches!(&response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest),
                     "a closed handle must answer the typed not-found: {response:?}"
                 );
             }

@@ -1,9 +1,9 @@
+use crate::ops::write::DVal;
 use crate::read::Pagination;
 use crate::wire::codec::tests::derive::typed_error_contract::Expected;
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 use serde::{Deserialize, Serialize};
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", deny_unknown_fields)]
@@ -19,7 +19,7 @@ enum PaginationTwin {
         page_size: u64,
     },
     After {
-        key: Vec<QueryValue>,
+        key: Vec<DVal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
         #[serde(
@@ -170,19 +170,11 @@ fn pagination_after_has_exact_numeric_and_named_bytes() {
         // key=[Int(7), Str("x"), Null] — passthrough keeps string keys.
         (
             Pagination::after(
-                vec![
-                    QueryValue::Int(7),
-                    QueryValue::Str("x".to_string()),
-                    QueryValue::Null,
-                ],
+                vec![DVal::Int(7), DVal::String("x".to_owned()), DVal::Null],
                 None,
             ),
             PaginationTwin::After {
-                key: vec![
-                    QueryValue::Int(7),
-                    QueryValue::Str("x".to_string()),
-                    QueryValue::Null,
-                ],
+                key: vec![DVal::Int(7), DVal::String("x".to_owned()), DVal::Null],
                 limit: None,
                 after_id: None,
             },
@@ -191,19 +183,11 @@ fn pagination_after_has_exact_numeric_and_named_bytes() {
         // Same key + limit=Some(5).
         (
             Pagination::after(
-                vec![
-                    QueryValue::Int(7),
-                    QueryValue::Str("x".to_string()),
-                    QueryValue::Null,
-                ],
+                vec![DVal::Int(7), DVal::String("x".to_owned()), DVal::Null],
                 Some(5),
             ),
             PaginationTwin::After {
-                key: vec![
-                    QueryValue::Int(7),
-                    QueryValue::Str("x".to_string()),
-                    QueryValue::Null,
-                ],
+                key: vec![DVal::Int(7), DVal::String("x".to_owned()), DVal::Null],
                 limit: Some(5),
                 after_id: None,
             },
@@ -217,20 +201,12 @@ fn pagination_after_has_exact_numeric_and_named_bytes() {
         // + [02 + b0 + sixteen 0x31 = 18].
         (
             Pagination::after_with_id(
-                vec![
-                    QueryValue::Int(7),
-                    QueryValue::Str("x".to_string()),
-                    QueryValue::Null,
-                ],
+                vec![DVal::Int(7), DVal::String("x".to_owned()), DVal::Null],
                 None,
                 Some(after_id),
             ),
             PaginationTwin::After {
-                key: vec![
-                    QueryValue::Int(7),
-                    QueryValue::Str("x".to_string()),
-                    QueryValue::Null,
-                ],
+                key: vec![DVal::Int(7), DVal::String("x".to_owned()), DVal::Null],
                 limit: None,
                 after_id: Some(after_id),
             },
@@ -246,9 +222,9 @@ fn pagination_after_has_exact_numeric_and_named_bytes() {
         // 24 bytes; recount: 81 02 (2) + 82 (1) + [00 + 91 c0 = 3]
         // + [02 + b0 + sixteen 0x31 = 18].
         (
-            Pagination::after_with_id(vec![QueryValue::Null], None, Some(after_id)),
+            Pagination::after_with_id(vec![DVal::Null], None, Some(after_id)),
             PaginationTwin::After {
-                key: vec![QueryValue::Null],
+                key: vec![DVal::Null],
                 limit: None,
                 after_id: Some(after_id),
             },
@@ -258,30 +234,30 @@ fn pagination_after_has_exact_numeric_and_named_bytes() {
                 bytes
             },
         ),
-        // QueryValue slot variety: F64, Bin, List, Map (string key kept).
+        // DVal slot variety: F64, Bin, List, Map (bin field-id key kept).
         (
             Pagination::after(
                 vec![
-                    QueryValue::F64(2.0),
-                    QueryValue::Bin(vec![1, 2]),
-                    QueryValue::List(vec![QueryValue::Null]),
+                    DVal::Float(2.0),
+                    DVal::Binary(vec![1, 2]),
+                    DVal::Array(vec![DVal::Null]),
                     {
                         let mut map = shamir_collections::TMap::default();
-                        map.insert("a".to_string(), QueryValue::Int(1));
-                        QueryValue::Map(map)
+                        map.insert(crate::read::FieldId::new(1).unwrap(), DVal::Int(1));
+                        DVal::Map(map)
                     },
                 ],
                 None,
             ),
             PaginationTwin::After {
                 key: vec![
-                    QueryValue::F64(2.0),
-                    QueryValue::Bin(vec![1, 2]),
-                    QueryValue::List(vec![QueryValue::Null]),
+                    DVal::Float(2.0),
+                    DVal::Binary(vec![1, 2]),
+                    DVal::Array(vec![DVal::Null]),
                     {
                         let mut map = shamir_collections::TMap::default();
-                        map.insert("a".to_string(), QueryValue::Int(1));
-                        QueryValue::Map(map)
+                        map.insert(crate::read::FieldId::new(1).unwrap(), DVal::Int(1));
+                        DVal::Map(map)
                     },
                 ],
                 limit: None,
@@ -294,15 +270,19 @@ fn pagination_after_has_exact_numeric_and_named_bytes() {
                 0xcb, 0x40, 0, 0, 0, 0, 0, 0, 0, // [0] F64(2.0)
                 0xc4, 0x02, 0x01, 0x02, // [1] Bin([1,2])
                 0x91, 0xc0, // [2] List([Null])
-                0x81, 0xa1, b'a', 0x01, // [3] Map{"a": Int(1)} (string key kept)
+                0x81, 0xc4, 0x01, 0x01, 0x01, // [3] Map{f1: Int(1)} (bin field-id key)
             ],
         ),
     ];
 
     for (value, twin, golden) in cases {
-        let named = rmp_serde::to_vec_named(&value).unwrap();
-        assert_eq!(named, rmp_serde::to_vec_named(&twin).unwrap());
-        assert_eq!(rmp_serde::from_slice::<Pagination>(&named).unwrap(), value);
+        // The named form is refused for `After` (literal DVal tuple keys are
+        // numeric-only); the scalar variants keep their named twin oracle.
+        if !matches!(value, Pagination::After { .. }) {
+            let named = rmp_serde::to_vec_named(&value).unwrap();
+            assert_eq!(named, rmp_serde::to_vec_named(&twin).unwrap());
+            assert_eq!(rmp_serde::from_slice::<Pagination>(&named).unwrap(), value);
+        }
         assert_eq!(wire_encode(&value).unwrap(), golden);
         assert_eq!(wire_decode::<Pagination>(&golden).unwrap(), value);
     }

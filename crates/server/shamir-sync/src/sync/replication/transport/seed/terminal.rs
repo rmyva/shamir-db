@@ -8,6 +8,7 @@ use shamir_db::query::read::{QueryResult, ReadQuery};
 use shamir_db::repl_binding::SubscriptionBinding;
 use shamir_db::types::value::QueryValue;
 use shamir_db::{DbResult, SeedRefusal, ShamirDb};
+use shamir_query_types::read::OpSlot;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -559,7 +560,7 @@ pub(crate) async fn read_all(
     table: &shamir_db::engine::table::TableManager,
     table_name: &str,
 ) -> shamir_db::DbResult<Vec<QueryValue>> {
-    let refs: TMap<String, QueryResult> = TMap::default();
+    let refs: TMap<OpSlot, QueryResult> = TMap::default();
     // S5c-X F1 (Round 6): the FilterContext is built engine-side; no
     // `&Interner` crosses the boundary.
     let ctx = table.info_store_read_view().filter_context(&refs).await?;

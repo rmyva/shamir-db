@@ -9,8 +9,10 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::write::{doc, Insert};
 use shamir_query_types::batch::{VisibilityState, VisibilityWait};
+use shamir_query_types::read::{FieldId, OpSlot};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
@@ -65,12 +67,15 @@ async fn bounded_startup_default_applies_and_pending_reservation_shrinks_then_re
         .with_transactions(config)
         .with_byte_budget(budget.clone());
     let mut batch = Batch::new();
-    batch.insert(
-        "written",
-        Insert::with_repo("main", "items").row(doc().set("n", 1).unwrap()),
-    );
+    batch
+        .try_insert(
+            "written",
+            Insert::with_repo("main", "items").row(doc().set("n", 1).unwrap()),
+            &seed_dict(),
+        )
+        .expect("insert registers");
     let request = DbRequest::Execute {
-        query_version: 4,
+        query_version: 5,
         db: "app".into(),
         batch: batch.build(),
     };
@@ -89,7 +94,7 @@ async fn bounded_startup_default_applies_and_pending_reservation_shrinks_then_re
     let DbResponse::Batch { response } = response else {
         panic!("expected batch");
     };
-    let receipt = response.results["written"].receipt.as_ref().unwrap();
+    let receipt = response.results[&OpSlot(0)].receipt.as_ref().unwrap();
     assert!(receipt.is_committed());
     assert!(matches!(
         receipt.visibility,
@@ -105,4 +110,16 @@ async fn bounded_startup_default_applies_and_pending_reservation_shrinks_then_re
     assert_eq!(budget.used(), 0);
     assert!(gate.active_snapshots_empty());
     lower.commit();
+}
+
+fn seed_dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    for (i, field) in ["id", "v", "name", "_id", "n", "payload", "note", "tag"]
+        .iter()
+        .enumerate()
+    {
+        dict.touch(field, FieldId::new(i as u64 + 1).expect("nonzero field id"))
+            .expect("dictionary touch");
+    }
+    dict
 }

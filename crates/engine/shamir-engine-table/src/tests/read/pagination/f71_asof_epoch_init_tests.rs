@@ -23,20 +23,21 @@
 //! always agree; the interesting assertion is which path each side of the
 //! bug's window took the seek arm.
 
-use std::sync::Arc;
-
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_engine_query::query::read::{QueryRecord, QueryResult};
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderBy, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, Temporal};
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::read::QueryResult;
+use shamir_types::types::value::{InnerValue, QueryValue};
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared helpers
@@ -65,20 +66,31 @@ async fn insert_score(
 }
 
 fn baseline_scores(result: &QueryResult) -> Vec<i64> {
-    result
-        .records
-        .iter()
-        .filter_map(|r| r.get_value_i64("score"))
-        .collect()
+    result.records.iter().filter_map(row_score).collect()
+}
+
+/// `score` (i64) from a numeric slot-keyed `Projection` row (single select
+/// item ⇒ slot 0) or a legacy name-keyed row (`InsertedRecord` fields or
+/// `Direct`).
+fn row_score(record: &QueryRecord) -> Option<i64> {
+    match record {
+        QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
+            Some(DVal::Int(v)) => Some(*v),
+            _ => None,
+        },
+        QueryRecord::Inserted(rec) => rec.fields.get("score").and_then(QueryValue::as_i64),
+        QueryRecord::Direct(value) => value.get("score").and_then(QueryValue::as_i64),
+        _ => None,
+    }
 }
 
 /// Full-scan AsOf query — ORDER BY score ASC, no keyset pagination shape, so
 /// `try_plan_keyset_seek` never fires and the full-scan `read_as_of` tail
 /// always runs. Used as the correctness oracle every test compares against.
-fn fullscan_asof_query(pinned: u64) -> ReadQuery {
+fn fullscan_asof_query(interner: &Interner, pinned: u64) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"));
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")));
     q.temporal = Temporal::AsOf {
         at: At::Version(pinned),
     };
@@ -88,12 +100,12 @@ fn fullscan_asof_query(pinned: u64) -> ReadQuery {
 /// Keyset-seek-shaped AsOf query — ORDER BY + `Pagination::After`, the shape
 /// `try_plan_keyset_seek` requires, so a wrongly-low epoch would let this
 /// take the fast path against a stale index.
-fn seek_asof_query(pinned: u64, limit: u64) -> ReadQuery {
+fn seek_asof_query(interner: &Interner, pinned: u64, limit: u64) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .pagination(Pagination::after_with_id(
-            vec![shamir_types::types::value::QueryValue::Int(i64::MIN)],
+            vec![DVal::Int(i64::MIN)],
             Some(limit),
             None,
         ));
@@ -256,11 +268,14 @@ async fn restart_delete_after_reopen_still_declines_stale_fast_path() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let baseline = tbl2.read(&fullscan_asof_query(pinned), &ctx).await.unwrap();
+    let baseline = tbl2
+        .read(&fullscan_asof_query(interner, pinned), &ctx)
+        .await
+        .unwrap();
     assert_eq!(baseline_scores(&baseline), vec![10, 20, 30, 40, 50]);
 
     let seek = tbl2
-        .read(&seek_asof_query(pinned, 100), &ctx)
+        .read(&seek_asof_query(interner, pinned, 100), &ctx)
         .await
         .unwrap();
     assert_seek_never_wrong(&seek, &baseline);
@@ -332,7 +347,10 @@ async fn restart_then_concurrent_update_declines_seek_for_old_pin() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let baseline = tbl2.read(&fullscan_asof_query(pinned), &ctx).await.unwrap();
+    let baseline = tbl2
+        .read(&fullscan_asof_query(interner, pinned), &ctx)
+        .await
+        .unwrap();
     assert_eq!(
         baseline_scores(&baseline),
         vec![10, 20, 30, 40, 50],
@@ -340,7 +358,7 @@ async fn restart_then_concurrent_update_declines_seek_for_old_pin() {
     );
 
     let seek = tbl2
-        .read(&seek_asof_query(pinned, 100), &ctx)
+        .read(&seek_asof_query(interner, pinned, 100), &ctx)
         .await
         .unwrap();
     assert_seek_never_wrong(&seek, &baseline);
@@ -389,14 +407,20 @@ async fn create_index_after_prior_mutations_declines_seek_for_pre_create_pin() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let baseline = tbl.read(&fullscan_asof_query(pinned), &ctx).await.unwrap();
+    let baseline = tbl
+        .read(&fullscan_asof_query(interner, pinned), &ctx)
+        .await
+        .unwrap();
     assert_eq!(
         baseline_scores(&baseline),
         vec![10, 20, 30, 40, 50],
         "baseline: the pinned snapshot (before the delete) must show all 5 rows"
     );
 
-    let seek = tbl.read(&seek_asof_query(pinned, 100), &ctx).await.unwrap();
+    let seek = tbl
+        .read(&seek_asof_query(interner, pinned, 100), &ctx)
+        .await
+        .unwrap();
     assert_seek_never_wrong(&seek, &baseline);
 }
 
@@ -434,12 +458,12 @@ async fn create_index_on_empty_table_then_inserts_declines_seek_for_pre_insert_p
 
     // Pin at the empty-table moment: must show zero rows.
     let baseline_empty = tbl
-        .read(&fullscan_asof_query(pinned_empty), &ctx)
+        .read(&fullscan_asof_query(interner, pinned_empty), &ctx)
         .await
         .unwrap();
     assert!(baseline_scores(&baseline_empty).is_empty());
     let seek_empty = tbl
-        .read(&seek_asof_query(pinned_empty, 100), &ctx)
+        .read(&seek_asof_query(interner, pinned_empty, 100), &ctx)
         .await
         .unwrap();
     assert_seek_never_wrong(&seek_empty, &baseline_empty);
@@ -448,12 +472,12 @@ async fn create_index_on_empty_table_then_inserts_declines_seek_for_pre_insert_p
     // index correctly bumps its epoch via the real (non-backfill) apply path.
     let pinned_mid = mvcc.version_of(&ids[1].to_bytes());
     let baseline_mid = tbl
-        .read(&fullscan_asof_query(pinned_mid), &ctx)
+        .read(&fullscan_asof_query(interner, pinned_mid), &ctx)
         .await
         .unwrap();
     assert_eq!(baseline_scores(&baseline_mid), vec![10, 20]);
     let seek_mid = tbl
-        .read(&seek_asof_query(pinned_mid, 100), &ctx)
+        .read(&seek_asof_query(interner, pinned_mid, 100), &ctx)
         .await
         .unwrap();
     assert_seek_never_wrong(&seek_mid, &baseline_mid);
@@ -495,14 +519,20 @@ async fn create_index_concurrent_with_existing_pin_never_serves_stale_seek() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let baseline = tbl.read(&fullscan_asof_query(pinned), &ctx).await.unwrap();
+    let baseline = tbl
+        .read(&fullscan_asof_query(interner, pinned), &ctx)
+        .await
+        .unwrap();
     assert_eq!(
         baseline_scores(&baseline),
         (0..10).map(|i| i * 10).collect::<Vec<_>>(),
         "baseline: pinned before the create AND the late inserts must show only the original 10"
     );
 
-    let seek = tbl.read(&seek_asof_query(pinned, 100), &ctx).await.unwrap();
+    let seek = tbl
+        .read(&seek_asof_query(interner, pinned, 100), &ctx)
+        .await
+        .unwrap();
     assert_seek_never_wrong(&seek, &baseline);
     // The late rows (1000, 1001) must never leak into the pinned page,
     // regardless of which path served it.
@@ -561,14 +591,20 @@ async fn rename_index_then_mutation_declines_seek_for_pre_rename_pin() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let baseline = tbl.read(&fullscan_asof_query(pinned), &ctx).await.unwrap();
+    let baseline = tbl
+        .read(&fullscan_asof_query(interner, pinned), &ctx)
+        .await
+        .unwrap();
     assert_eq!(
         baseline_scores(&baseline),
         vec![10, 20, 30, 40, 50],
         "baseline: pinned before the post-rename update must show the OLD score"
     );
 
-    let seek = tbl.read(&seek_asof_query(pinned, 100), &ctx).await.unwrap();
+    let seek = tbl
+        .read(&seek_asof_query(interner, pinned, 100), &ctx)
+        .await
+        .unwrap();
     assert_seek_never_wrong(&seek, &baseline);
 }
 
@@ -600,12 +636,18 @@ async fn rename_index_alone_seek_matches_baseline_for_pre_rename_pin() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let baseline = tbl.read(&fullscan_asof_query(pinned), &ctx).await.unwrap();
+    let baseline = tbl
+        .read(&fullscan_asof_query(interner, pinned), &ctx)
+        .await
+        .unwrap();
     assert_eq!(
         baseline_scores(&baseline),
         (0..10).map(|i| i * 10).collect::<Vec<_>>()
     );
-    let seek = tbl.read(&seek_asof_query(pinned, 100), &ctx).await.unwrap();
+    let seek = tbl
+        .read(&seek_asof_query(interner, pinned, 100), &ctx)
+        .await
+        .unwrap();
     assert_seek_never_wrong(&seek, &baseline);
     // A rename with no further mutation should still be able to use the
     // fast path (the underlying content didn't change) — assert it does,

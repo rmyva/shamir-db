@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 use tokio::io::split;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -238,7 +236,6 @@ where
 
 pub(crate) fn create_table_req(name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("tbl");
     b.create_table("tb", shamir_query_builder::ddl::create_table(name));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -248,11 +245,10 @@ pub(crate) fn create_table_req(name: &str) -> DbRequest {
 }
 pub(crate) fn write_req(table: &str, sku: &str, qty: i64) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("wr");
     b.try_upsert(
         "ins",
         shamir_query_builder::write::upsert(table)
-            .key(mpack!({"sku": @(QueryValue::from(sku))}))
+            .key(shamir_query_builder::doc! { "sku" => sku })
             .value(shamir_query_builder::doc! { "sku" => sku, "qty" => qty }),
     )
     .unwrap();
@@ -264,8 +260,8 @@ pub(crate) fn write_req(table: &str, sku: &str, qty: i64) -> DbRequest {
 }
 pub(crate) fn read_req(table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("rd");
-    b.query("rd", shamir_query_builder::Query::from(table));
+    b.try_query("rd", shamir_query_builder::Query::from(table))
+        .expect("query registers");
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),

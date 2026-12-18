@@ -339,7 +339,7 @@ async fn decoded_request_counter_covers_cancellation_dispatches() {
             },
         )
         .await;
-        assert!(matches!(denied, DbResponse::Error { code, .. } if code == "permission_denied"));
+        assert!(matches!(denied, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied));
         assert_eq!(
             handler.decoded_request_count(),
             decoded_before_denial + 1,
@@ -988,6 +988,6 @@ async fn tx_execute_with_taken_context_returns_typed_tx_not_found() {
             TIMEOUT,
             handler.handle(&owner, &bytes, &ConnectionServices::without_push(0)),
         ).await.expect("TxExecute dispatch timed out").unwrap();
-        assert!(matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&result).unwrap(), DbResponse::Error { code, .. } if code == "tx_not_found"));
+        assert!(matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&result).unwrap(), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest));
     }).await.expect("taken-context scenario timed out");
 }

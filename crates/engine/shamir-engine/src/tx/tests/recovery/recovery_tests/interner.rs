@@ -2,11 +2,27 @@ use super::support::make_repo;
 use crate::table::table_manager::table_token_for;
 use crate::table::TableConfig;
 use crate::tx::pre_commit::REPO_INTERNER_SCOPE;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
 use shamir_query_builder::write::{self, doc};
+use shamir_query_types::read::FieldId;
 use shamir_tx::IsolationLevel;
+use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
+struct TblScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
 /// Stage I — cross-table shared-id invariant: the interner is per-REPO, so
 /// the SAME field name must resolve to the SAME interned id across every
 /// table in the repo. This is the defining property of the per-repo move.
@@ -26,9 +42,15 @@ async fn stage_i_cross_table_shared_interner_id() {
     let beta = repo.get_table("beta").await.unwrap();
 
     // Insert into alpha with "shared_field".
+    let interner_a = alpha.interner().get().await.unwrap();
+    interner_a.touch_ind("shared_field").unwrap();
+    let scope_a = TblScope {
+        interner: interner_a,
+    };
     let op_a = write::insert("alpha")
         .row(doc().set("shared_field", "a_val").unwrap())
-        .build();
+        .build(&scope_a)
+        .unwrap();
     let (mut tx_a, _g_a) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     alpha
         .execute_insert_tx(
@@ -37,15 +59,22 @@ async fn stage_i_cross_table_shared_interner_id() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
     repo.commit_tx(tx_a).await.unwrap();
 
     // Insert into beta with the SAME "shared_field" name.
+    let interner_b = beta.interner().get().await.unwrap();
+    interner_b.touch_ind("shared_field").unwrap();
+    let scope_b = TblScope {
+        interner: interner_b,
+    };
     let op_b = write::insert("beta")
         .row(doc().set("shared_field", "b_val").unwrap())
-        .build();
+        .build(&scope_b)
+        .unwrap();
     let (mut tx_b, _g_b) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     beta.execute_insert_tx(
         &op_b,
@@ -53,19 +82,18 @@ async fn stage_i_cross_table_shared_interner_id() {
         true,
         None,
         &shamir_types::access::Actor::System,
+        0,
     )
     .await
     .unwrap();
     repo.commit_tx(tx_b).await.unwrap();
 
     // Both tables resolve "shared_field" through the SHARED repo interner.
-    let alpha_interner = alpha.interner().get().await.unwrap();
-    let beta_interner = beta.interner().get().await.unwrap();
-    let id_a = alpha_interner
+    let id_a = interner_a
         .get_ind("shared_field")
         .expect("alpha must know shared_field")
         .id();
-    let id_b = beta_interner
+    let id_b = interner_b
         .get_ind("shared_field")
         .expect("beta must know shared_field")
         .id();

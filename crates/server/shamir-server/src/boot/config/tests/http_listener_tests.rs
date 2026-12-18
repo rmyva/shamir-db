@@ -128,10 +128,10 @@ fn http_server_config_mapping_uses_limits_and_messagepack_bodies() {
         shamir_transport_http::GateDenialResponse {
             status: axum::http::StatusCode::FORBIDDEN,
             body: bytes::Bytes::from(
-                rmp_serde::to_vec_named(&DbResponse::Error {
-                    code: code.to_owned(),
-                    message: "request forbidden".to_owned(),
-                })
+                rmp_serde::to_vec_named(&crate::db_handler::db_error_response(
+                    code.to_owned(),
+                    "request forbidden".to_owned(),
+                ))
                 .expect("encode forbidden response"),
             ),
         }
@@ -184,7 +184,7 @@ fn http_server_config_mapping_uses_limits_and_messagepack_bodies() {
     );
     assert_eq!(body.status, axum::http::StatusCode::FORBIDDEN);
     assert!(
-        matches!(rmp_serde::from_slice::<DbResponse>(&body.body).expect("decode forbidden"), DbResponse::Error { code, .. } if code == "token_request_denied")
+        matches!(rmp_serde::from_slice::<DbResponse>(&body.body).expect("decode forbidden"), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
 }
 

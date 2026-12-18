@@ -23,7 +23,12 @@ use futures::StreamExt;
 use serde_bytes::ByteBuf;
 use smallvec::smallvec;
 
+use crate::table::tests::write::support::dict_scope;
+use shamir_query_builder::filter;
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
+use shamir_query_types::read::FieldId;
 use shamir_query_types::write::InsertOp;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
@@ -36,6 +41,7 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
 use crate::db_instance::db_instance::DbInstance;
+use crate::query::filter::eval_context::FilterContext;
 use crate::query::read::ReadQuery;
 use crate::repo::RepoConfig;
 use crate::table::record_cow::RecordCow;
@@ -59,8 +65,9 @@ use shamir_types::record_view::ScalarRef;
 
 /// A validator that rejects records whose "score" field is negative.
 ///
-/// Reads `score` via `new.scalar(&["score"])` using the by-name interface.
-struct RejectNegativeScore;
+/// Reads `score` via `new.scalar(&[score_id])` using the compiled field-id
+/// interface (§C wire `FieldId`).
+struct RejectNegativeScore(FieldId);
 
 #[async_trait]
 impl RecordValidator for RejectNegativeScore {
@@ -70,7 +77,7 @@ impl RecordValidator for RejectNegativeScore {
         _old: Option<&dyn RecordFields>,
         _ctx: &ValidatorCtx<'_>,
     ) -> Validation {
-        let score = new.and_then(|f| f.scalar(&["score"])).and_then(|s| {
+        let score = new.and_then(|f| f.scalar(&[self.0])).and_then(|s| {
             if let ScalarRef::Int(i) = s {
                 Some(i)
             } else {
@@ -78,7 +85,7 @@ impl RecordValidator for RejectNegativeScore {
             }
         });
         if matches!(score, Some(n) if n < 0) {
-            Validation::reject("score_negative")
+            Validation::reject()
         } else {
             Validation::accept()
         }
@@ -96,24 +103,6 @@ async fn make_table() -> TableManager {
     TableManager::create("t".into(), data, info).await.unwrap()
 }
 
-/// Create a `TableManager` with a `ValidatorRegistry` containing the given
-/// bindings.
-async fn make_table_with_validator(
-    bindings: Vec<ValidatorBinding>,
-    registry: Arc<ValidatorRegistry>,
-) -> TableManager {
-    let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-
-    shamir_engine_table::validator_bound::persistence::save_validators_metadata(&bindings, &info)
-        .await
-        .unwrap();
-
-    let mut tm = TableManager::create("t".into(), data, info).await.unwrap();
-    tm.set_validator_registry(registry);
-    tm
-}
-
 /// Build an `InsertOp` with only `records_idmsgpack` populated (no `values`).
 /// The builder transports the bytes but cannot encode these ID-keyed records;
 /// the exact pre-encoded bytes are crafted in the test helper.
@@ -122,7 +111,8 @@ fn idmsgpack_op(table: &str, bufs: Vec<ByteBuf>) -> InsertOp {
     for buf in bufs {
         b = b.row_idmsgpack(buf);
     }
-    b.build()
+    b.build(&LocalFieldDictionary::new())
+        .expect("idmsgpack rows bypass the dictionary scope")
 }
 
 /// Run `execute_insert_tx` directly without commit (staging only).
@@ -140,6 +130,7 @@ async fn stage_insert(
         true,
         None,
         &shamir_types::access::Actor::System,
+        0,
     )
     .await
 }
@@ -180,14 +171,21 @@ async fn idmsgpack_byte_identity_convergence() {
     let interner = table.interner().get().await.unwrap();
 
     // Persist the interner so path A and path B share a stable id namespace.
-    // Path A (values) also calls touch_ind for "name" and "age" during execution
-    // (idempotent); path B's intern_fn below returns the same ids.
+    // The dictionary scope for path A touches "name" and "age" (idempotent);
+    // path B's intern_fn below returns the same ids.
     table.interner().persist().await.unwrap();
 
     // ── Path A: name-keyed via `values` ──────────────────────────────────
     let op_a = write::insert("users")
-        .row(mpack!({ "name": "Alice", "age": 30 }))
-        .build();
+        .row(
+            doc()
+                .set("name", "Alice")
+                .unwrap()
+                .set("age", 30_i64)
+                .unwrap(),
+        )
+        .build(dict_scope(&table, &["name", "age"]).await.as_ref())
+        .unwrap();
     let res_a = insert_via_tx(&repo, &table, &op_a, true).await.unwrap();
     assert_eq!(res_a.affected, 1, "path-A must insert 1 record");
 
@@ -219,7 +217,14 @@ async fn idmsgpack_byte_identity_convergence() {
         .run_implicit_batch_tx(Actor::System, "idmsgpack_convergence_B", move |tx| {
             Box::pin(async move {
                 table_b
-                    .execute_insert_tx(&op_b, tx, true, None, &shamir_types::access::Actor::System)
+                    .execute_insert_tx(
+                        &op_b,
+                        tx,
+                        true,
+                        None,
+                        &shamir_types::access::Actor::System,
+                        0,
+                    )
                     .await
             })
         })
@@ -308,6 +313,7 @@ async fn idmsgpack_indexed_insert() {
                         true,
                         None,
                         &shamir_types::access::Actor::System,
+                        0,
                     )
                     .await
             })
@@ -322,11 +328,10 @@ async fn idmsgpack_indexed_insert() {
 
     let interner2 = table2.interner().get().await.unwrap();
     let refs = shamir_types::types::common::new_map();
-    let ctx = crate::query::filter::eval_context::FilterContext::new(interner2, &refs);
-    let query = ReadQuery::new("users").filter(shamir_query_types::filter::Filter::Eq {
-        field: shamir_query_types::filter::FieldPath::from(vec!["status".into()]),
-        value: shamir_query_types::filter::FilterValue::String("active".into()),
-    });
+    let ctx = FilterContext::new(interner2, &refs);
+    let scope2 = dict_scope(&table2, &["status"]).await;
+    let query =
+        ReadQuery::new("users").filter(filter::eq(scope2.as_ref(), "status", "active").unwrap());
     let read_result = table2.read(&query, &ctx).await.unwrap();
 
     assert_eq!(
@@ -391,28 +396,35 @@ async fn idmsgpack_security_unresolved_key_rejected() {
 /// Rejection happens BEFORE `insert_tx_many_bytes` so the staging is aborted.
 #[tokio::test]
 async fn idmsgpack_validator_rejects_violating_record() {
+    let mut tbl = make_table().await;
+    let interner = tbl.interner().get().await.unwrap();
+
+    // Intern field names FIRST: the validator probes `score` by its compiled
+    // wire `FieldId` (§C), which must be the id this table's interner assigns
+    // — the same ids the id-keyed bytes below are pre-encoded with.
+    let name_k = interner.touch_ind("name").unwrap().into_key();
+    let score_k = interner.touch_ind("score").unwrap().into_key();
+    tbl.interner().persist().await.unwrap();
+    let score_id = FieldId::new(score_k.id()).unwrap();
+
     let val_id = RecordId::system("reject_negative_score");
     let reg = Arc::new(ValidatorRegistry::new());
     reg.register(
         val_id,
         "reject_negative_score",
-        Arc::new(RejectNegativeScore) as Arc<dyn RecordValidator>,
+        Arc::new(RejectNegativeScore(score_id)) as Arc<dyn RecordValidator>,
     )
     .unwrap();
 
-    let bindings = vec![ValidatorBinding {
+    let bindings = [ValidatorBinding {
         validator_id: val_id,
         ops: smallvec![WriteOp::Insert],
         priority: 1000,
     }];
-
-    let tbl = make_table_with_validator(bindings, reg).await;
-    let interner = tbl.interner().get().await.unwrap();
-
-    // Intern field names so the id-keyed bytes have valid, resolvable key ids.
-    let name_k = interner.touch_ind("name").unwrap().into_key();
-    let score_k = interner.touch_ind("score").unwrap().into_key();
-    tbl.interner().persist().await.unwrap();
+    tbl.set_validator_registry(Arc::clone(&reg));
+    tbl.add_validator_binding(bindings[0].clone())
+        .await
+        .unwrap();
 
     // ── Valid record (score = 10): must be accepted ───────────────────────
     let mut m_ok = new_map();
@@ -492,7 +504,7 @@ async fn idmsgpack_return_result_records_match_affected() {
         .run_implicit_batch_tx(Actor::System, "idmsgpack_returning", move |tx| {
             Box::pin(async move {
                 table_c
-                    .execute_insert_tx(&op, tx, true, None, &shamir_types::access::Actor::System)
+                    .execute_insert_tx(&op, tx, true, None, &shamir_types::access::Actor::System, 0)
                     .await
             })
         })
@@ -573,20 +585,24 @@ async fn mixed_values_and_idmsgpack_return_result() {
     let bytes_id = query_value_to_storage_bytes(&rec_id, &intern_fn).unwrap();
 
     // Build an InsertOp with BOTH branches populated.
-    let mut op: InsertOp = write::insert("users")
-        .row(mpack!({
-            "name": "Alice",
-            "age": 30
-        }))
-        .build();
-    op.records_idmsgpack = vec![ByteBuf::from(bytes_id.to_vec())];
+    let op = write::insert("users")
+        .row(
+            doc()
+                .set("name", "Alice")
+                .unwrap()
+                .set("age", 30_i64)
+                .unwrap(),
+        )
+        .row_idmsgpack(ByteBuf::from(bytes_id.to_vec()))
+        .build(dict_scope(&table, &["name", "age"]).await.as_ref())
+        .unwrap();
 
     let table_c = table.clone();
     let result = repo
         .run_implicit_batch_tx(Actor::System, "mixed_returning", move |tx| {
             Box::pin(async move {
                 table_c
-                    .execute_insert_tx(&op, tx, true, None, &shamir_types::access::Actor::System)
+                    .execute_insert_tx(&op, tx, true, None, &shamir_types::access::Actor::System, 0)
                     .await
             })
         })
@@ -780,14 +796,17 @@ async fn mixed_op_reserved_marker_fails_whole_insert_tx() {
     // exact marker bytes are crafted here via the test encoder helper.
     let marker_bytes = record_bytes(vec![(cond, InnerValue::Int(1))]);
 
+    // Append the marker bytes AFTER the builder's Alice record: the marker
+    // is id-keyed record index 1 in the combined op.
     let op = write::insert("users")
-        .row(mpack!({ "name": "Alice" }))
+        .row(doc().set("name", "Alice").unwrap())
         .row_idmsgpack(ByteBuf::from(marker_bytes))
-        .build();
+        .build(dict_scope(&table, &["name"]).await.as_ref())
+        .unwrap();
 
     let (mut tx, guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let err = table
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .expect_err("mixed op with reserved-marker record must fail");
     let msg = format!("{err}");
@@ -796,7 +815,7 @@ async fn mixed_op_reserved_marker_fails_whole_insert_tx() {
         "error text must name reserved marker '$cond': {msg}"
     );
     assert!(
-        msg.contains("record 0"),
+        msg.contains("record 1"),
         "error text must name the offending id-keyed record index: {msg}"
     );
 

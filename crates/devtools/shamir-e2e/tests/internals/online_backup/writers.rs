@@ -26,8 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use shamir_client::builder::batch::{Batch, Durability};
+use shamir_client::builder::doc;
 use shamir_client::builder::write;
 use shamir_client::Client;
+use shamir_query_types::read::OpSlot;
 use tokio::sync::watch;
 
 use super::fixture::{paced_execute, DB, REPO, REQUEST_TIMEOUT, TABLE};
@@ -208,7 +210,7 @@ impl WriterControl {
 /// is the ordering anchor for the server-side status/StartBackup
 /// comparisons in the gate test, but it is never an ack time.
 ///
-/// Every insert goes through `Insert::with_repo(REPO, TABLE)` under
+/// Every insert goes through `try_insert` (dictionary-lowered keys) under
 /// `Durability::Synced` in an explicitly transactional batch — the ack
 /// below is verified against the actual commit receipt, so "acked"
 /// means "flush durable backing before ack".
@@ -222,6 +224,8 @@ pub async fn run_writer(
         (1..=WRITER_COUNT as u64).contains(&writer),
         "writer id out of 1..=4"
     );
+    let dict =
+        super::fixture::field_dict(&client, DB, REPO, &[COL_WRITER, COL_SEQ, COL_VALUE]).await;
     let mut seq: u64 = 1;
     loop {
         // Stop is checked after every awaited request (and up front), so
@@ -237,21 +241,26 @@ pub async fn run_writer(
             });
         }
 
-        let doc = write::doc()
-            .set_value(COL_WRITER, writer)
-            .set_value(COL_SEQ, seq)
-            .set_value(COL_VALUE, value(writer, seq))
-            .build();
+        let doc = doc! {
+            COL_WRITER => writer as i64,
+            COL_SEQ => seq as i64,
+            COL_VALUE => value(writer, seq) as i64,
+        };
 
-        // Unique request id per (writer, seq): the response echoes it,
-        // so late/aliased responses can never be attributed to the wrong
-        // write. `writer` is bounded by `WRITER_COUNT` and `seq` is
-        // contiguous per writer, so ids cannot collide.
+        // The response echoes the request id, so late/aliased responses
+        // can never be attributed to the wrong write. Ids are unique per
+        // (writer, seq): `writer` is bounded by `WRITER_COUNT` and `seq`
+        // is contiguous per writer.
         let mut batch = Batch::new();
-        batch.id(format!("writer-{writer}-seq-{seq}"));
+        batch.id(writer * WRITER_ROW_LIMIT + seq);
         batch.transactional();
         batch.durability(Durability::Synced);
-        batch.insert(TABLE, write::Insert::with_repo(REPO, TABLE).row(doc));
+        batch
+            .try_insert("write", write::insert(TABLE).row(doc), &dict)
+            .map_err(|e| WriterError::Request {
+                seq,
+                source: format!("insert build: {e}"),
+            })?;
 
         // Paced, retry-once-per-`rate_limited` execution bounded by the
         // fixture's 120 s request deadline. The returned `Instant` is the
@@ -275,13 +284,13 @@ pub async fn run_writer(
         // batch must report a committed `commit_version`. An "Ok" response
         // without that receipt is NOT an ack — the write may not have
         // happened.
-        let result = response.results.get(TABLE);
+        let result = response.results.get(&OpSlot(0));
         if result.is_none_or(|r| r.skipped) {
             bounded_close(client).await;
             let source = if result.is_some() {
-                format!("'{TABLE}' alias was cascade-skipped")
+                "insert op was cascade-skipped".to_owned()
             } else {
-                format!("response missing the '{TABLE}' alias")
+                "response missing the insert result".to_owned()
             };
             return Err(WriterError::Request { seq, source });
         }

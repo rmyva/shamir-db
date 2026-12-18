@@ -121,8 +121,10 @@ export function subscribe(
     };
     const f = resolveFilter(src.where);
     if (f) ws.filter = f;
-    const ev = resolveEventMask(src.on);
-    if (ev) ws.events = ev;
+    // `events` (SubscriptionSource member 2) is a required named-form field;
+    // the Rust decode defaults an absent member to `EventMask::All`, so the
+    // builder materializes that same default locally.
+    ws.events = resolveEventMask(src.on) ?? 'all';
     return ws;
   });
 

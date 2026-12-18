@@ -53,7 +53,7 @@ describe('numeric dial bridge: request lowering', () => {
           // `ForEachOp` is the FLAT builder shape (`BatchOpInput` includes
           // `ForEachOp` itself): `for_each` is its own member AND the
           // discriminator, never a wrapping key.
-          over: filter.queryRef('@r', '[]'),
+          over: filter.queryRef('@g'),
           bind_row: 'row',
           for_each: { id: 2, queries: { inner: { from: 'users' } } },
         },
@@ -63,22 +63,24 @@ describe('numeric dial bridge: request lowering', () => {
     };
     const lowered = lowerDbRequest(executeRoot(batch)) as Record<string, unknown>;
     expect(loweredQueries(lowered)).toEqual({
-      n: {
+      // Zero-based op slots per body, declaration order (n=0, s=1, g=2);
+      // the child bodies number their own single op from 0.
+      0: {
         op: {
           variant: 'for_each',
-          over: { variant: 'QueryRef', alias: '@r', path: '[]' },
-          bind_row: 'row',
-          batch: { id: 2, queries: { inner: { op: { variant: 'from', from: { repo: 'main', table: 'users' } } } } },
+          over: { variant: 'QueryRef', op: 2, steps: [] },
+          bind_row: 0,
+          batch: { id: 2, queries: { 0: { op: { variant: 'from', from: { repo: 'main', table: 'users' } } } } },
         },
       },
-      s: {
+      1: {
         op: {
           variant: 'batch',
-          batch: { id: 3, queries: { x: { op: { variant: 'from', from: { repo: 'main', table: 'users' } } } } },
-          bind: { p: { variant: 'Param', name: 'row' } },
+          batch: { id: 3, queries: { 0: { op: { variant: 'from', from: { repo: 'main', table: 'users' } } } } },
+          bind: { 0: { variant: 'Param', slot: 0 } },
         },
       },
-      g: {
+      2: {
         op: { variant: 'from', from: { repo: 'main', table: 'users' } },
         when: { variant: 'eq', field: ['a'], value: { variant: 'Int', value: 1 } },
       },
@@ -96,14 +98,14 @@ describe('numeric dial bridge: request lowering', () => {
       },
     })) as Record<string, unknown>);
     expect(queries).toEqual({
-      i: {
+      0: {
         op: {
           variant: 'insert_into',
           insert_into: { repo: 'main', table: 'users' },
           values: [{ entries: [{ key: 'a', value: 1 }] }],
         },
       },
-      u: {
+      1: {
         op: {
           variant: 'update',
           update: { repo: 'main', table: 'users' },
@@ -111,7 +113,7 @@ describe('numeric dial bridge: request lowering', () => {
           where: { variant: 'eq', field: ['a'], value: { variant: 'Int', value: 1 } },
         },
       },
-      s: {
+      2: {
         op: {
           variant: 'set',
           set: { repo: 'main', table: 'users' },
@@ -119,7 +121,7 @@ describe('numeric dial bridge: request lowering', () => {
           value: { entries: [{ key: 'a', value: 3 }] },
         },
       },
-      d: {
+      3: {
         op: {
           variant: 'delete_from',
           delete_from: { repo: 'main', table: 'users' },
@@ -149,7 +151,7 @@ describe('numeric dial bridge: request lowering', () => {
       .asOf(atVersion(7))
       .build();
     const lowered = loweredQueries(lowerDbRequest(executeRoot({ id: 1, queries: { r: query } }))) as Record<string, unknown>;
-    const op = (lowered['r'] as { op: Record<string, unknown> }).op;
+    const op = (lowered['0'] as { op: Record<string, unknown> }).op;
     expect(op['variant']).toBe('from');
     expect(op['from']).toEqual({ repo: 'hot', table: 'sessions' });
     expect(op['pagination']).toEqual({ variant: 'LimitOffset', limit: 5, offset: 0 });
@@ -199,16 +201,18 @@ describe('numeric dial bridge: request lowering', () => {
         }]),
       },
     })) as Record<string, unknown>);
-    const deliverOf = (alias: string): unknown =>
-      ((lowered[alias] as { op: { deliver?: unknown } }).op).deliver;
+    // Zero-based op slots per body, declaration order
+    // (defaults=0, records=1, keys=2, called=3, batched=4).
+    const deliverOf = (slot: string): unknown =>
+      ((lowered[slot] as { op: { deliver?: unknown } }).op).deliver;
     // No explicit mode: the member stays ABSENT (the adapter's own default).
-    expect('deliver' in (lowered['defaults'] as { op: Record<string, unknown> }).op).toBe(false);
-    expect(deliverOf('records')).toBe('records');
-    expect(deliverOf('keys')).toBe('keys');
-    expect(deliverOf('called')).toEqual({ variant: 'call', 0: callOp });
-    const batched = deliverOf('batched') as { variant?: string; 0?: { batch?: { queries?: Record<string, unknown> } } };
+    expect('deliver' in (lowered['0'] as { op: Record<string, unknown> }).op).toBe(false);
+    expect(deliverOf('1')).toBe('records');
+    expect(deliverOf('2')).toBe('keys');
+    expect(deliverOf('3')).toEqual({ variant: 'call', 0: callOp });
+    const batched = deliverOf('4') as { variant?: string; 0?: { batch?: { queries?: Record<string, unknown> } } };
     expect(batched.variant).toBe('batch');
-    expect(batched['0']?.batch?.queries?.['inner']).toEqual({
+    expect(batched['0']?.batch?.queries?.['0']).toEqual({
       op: { variant: 'from', from: { repo: 'main', table: 'users' } },
     });
   });
@@ -220,7 +224,7 @@ describe('numeric dial bridge: request lowering', () => {
     const lowered = lowerDbRequest(executeRoot({ id: 1, queries: { l: listTables({ repo: 'hot' }) } }));
     const expected = executeRoot({
       id: 1,
-      queries: { l: { op: { variant: 'list', list: { variant: 'tables', repo: 'hot' } } } },
+      queries: { 0: { op: { variant: 'list', list: { variant: 'tables', repo: 'hot' } } } },
     });
     expect(hexOfBytes(encodeDbRequest(lowered as never))).toBe(hexOfBytes(encodeDbRequest(expected as never)));
   });
@@ -235,7 +239,7 @@ describe('numeric dial bridge: request lowering', () => {
     const expected = executeRoot({
       id: 1,
       queries: {
-        i: {
+        0: {
           op: {
             variant: 'insert_into',
             insert_into: { repo: 'main', table: 'users' },
@@ -259,7 +263,7 @@ describe('numeric dial bridge: request lowering', () => {
       id: 1,
       queries: { i: insert('users', [{ total: filter.ref('price') }]) },
     })) as Record<string, unknown>);
-    const values = ((lowered['i'] as { op: { values: readonly Record<string, unknown>[] } }).op).values;
+    const values = ((lowered['0'] as { op: { values: readonly Record<string, unknown>[] } }).op).values;
     expect(values[0]).toEqual({ entries: [{ key: 'total', value: { entries: [{ key: '$ref', value: ['price'] }] } }] });
   });
 

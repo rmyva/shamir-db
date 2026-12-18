@@ -4,7 +4,7 @@
 //! byte-identical `{"subscriptions": [row...]}` envelope must land in different
 //! carriers, and a data read whose rows carry that same key must land in none.
 
-use shamir_query_builder::{ddl, Query};
+use shamir_query_builder::ddl;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationAdminOp, SchemaMigrationApplyRequest, SchemaMigrationMetadata,
     SchemaMigrationPlanRequest, SchemaMigrationPredecessor, SchemaMigrationStatusRequest,
@@ -66,7 +66,7 @@ fn list_families_stay_pending_although_they_share_the_status_envelope() {
 /// very table the status family reports from is not a protocol slot.
 #[test]
 fn a_data_read_of_the_same_table_is_never_a_slot() {
-    let read = BatchOp::Read(Query::from("subscriptions").into());
+    let read = BatchOp::Read(crate::query::read::ReadQuery::new("subscriptions"));
     assert_eq!(reply_carrier(&read), AdminReplyCarrier::NoSlot);
 }
 
@@ -128,7 +128,7 @@ fn no_classification_yields_the_reserved_id() {
         ddl::list_subscriptions(),
         ddl::list_publications(),
         ddl::changes_since(7).build(),
-        BatchOp::Read(Query::from("subscriptions").into()),
+        BatchOp::Read(crate::query::read::ReadQuery::new("subscriptions")),
     ];
     for op in ops {
         if let AdminReplyCarrier::TypedRecord(id) = reply_carrier(&op) {

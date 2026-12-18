@@ -96,18 +96,18 @@ async fn self_create_enforces_labels_ttl_default_maximum_and_per_user_limit() {
     );
     Fixture::assert_error(
         f.call(&f.other, &create("same-label")).await,
-        "token_label_exists",
+        "invalid_request",
     );
     let mut zero = create("zero");
     if let DbRequest::CreateApiToken { ttl_secs, .. } = &mut zero {
         *ttl_secs = Some(0);
     }
-    Fixture::assert_error(f.call(&f.other, &zero).await, "token_ttl_invalid");
+    Fixture::assert_error(f.call(&f.other, &zero).await, "invalid_request");
     let mut beyond = create("beyond");
     if let DbRequest::CreateApiToken { ttl_secs, .. } = &mut beyond {
         *ttl_secs = Some(4 * 24 * 60 * 60);
     }
-    Fixture::assert_error(f.call(&f.other, &beyond).await, "token_ttl_invalid");
+    Fixture::assert_error(f.call(&f.other, &beyond).await, "invalid_request");
     let mut max_ttl = create("max-ttl");
     if let DbRequest::CreateApiToken { ttl_secs, .. } = &mut max_ttl {
         *ttl_secs = Some(3 * 24 * 60 * 60);
@@ -119,7 +119,7 @@ async fn self_create_enforces_labels_ttl_default_maximum_and_per_user_limit() {
     let _ = bearer(f.call(&f.other, &create("third")).await);
     Fixture::assert_error(
         f.call(&f.other, &create("over-limit")).await,
-        "token_limit_reached",
+        "invalid_request",
     );
 }
 
@@ -138,7 +138,7 @@ async fn disabled_self_service_only_blocks_creation() {
         .is_ok());
     Fixture::assert_error(
         f.call(&f.other, &create("disabled")).await,
-        "token_self_service_disabled",
+        "invalid_request",
     );
     assert!(matches!(
         f.call(
@@ -174,7 +174,7 @@ async fn browser_binding_blocks_creation_but_not_read_or_revoke() {
     );
     Fixture::assert_error(
         f.call(&browser, &create("browser")).await,
-        "token_browser_session",
+        "invalid_request",
     );
     let (id, _) = bearer(f.call(&f.other, &create("native")).await);
     assert!(matches!(

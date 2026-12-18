@@ -11,10 +11,13 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{filter, Query};
+use shamir_query_types::read::FieldId;
 use shamir_storage::error::DbError;
 use shamir_storage::types::RecordKey;
 use shamir_tx::IsolationLevel;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
@@ -573,9 +576,16 @@ async fn pessimistic_phantom_allowed_with_pessimistic_writer() {
     let other = tbl.insert(&tagged_row(&tbl, "no").await).await.unwrap();
 
     let interner = tbl.interner().get().await.unwrap();
+    let tag_id = match interner.touch_ind("tag").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    };
+    let dict = LocalFieldDictionary::from_pairs([("tag", FieldId::new(tag_id).unwrap())]).unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query = Query::from("t").build().filter(filter::eq("tag", "yes"));
+    let query = Query::from("t")
+        .build()
+        .unwrap()
+        .filter(filter::eq(&dict, "tag", "yes").unwrap());
 
     // T1 (Pessimistic) locks the matching rows via the query read path
     // (Shared per matching key), then holds them for the whole schedule.

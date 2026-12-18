@@ -3,10 +3,11 @@ use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::Filter;
 use shamir_types::core::interner::Interner;
 
-use crate::query::filter::tests::eval_tests::shared::helpers::{
-    empty_refs, make_alice_record, make_body_record,
-};
+use shamir_query_types::read::FieldTarget;
 
+use crate::query::filter::tests::eval_tests::shared::helpers::{
+    empty_refs, id_path, make_alice_record, make_body_record,
+};
 #[test]
 fn test_fts_and_match() {
     let interner = Interner::new();
@@ -14,7 +15,7 @@ fn test_fts_and_match() {
     let refs = empty_refs();
     let ctx = FilterContext::new(&interner, &refs);
     let filter = Filter::Fts {
-        field: vec!["body".into()],
+        field: FieldTarget::Source(id_path(&interner, &["body"])),
         query: "hello world".into(),
         mode: "and".into(),
         limit: None,
@@ -30,7 +31,7 @@ fn test_fts_and_no_match() {
     let refs = empty_refs();
     let ctx = FilterContext::new(&interner, &refs);
     let filter = Filter::Fts {
-        field: vec!["body".into()],
+        field: FieldTarget::Source(id_path(&interner, &["body"])),
         query: "hello world".into(),
         mode: "and".into(),
         limit: None,
@@ -46,7 +47,7 @@ fn test_fts_or_match() {
     let refs = empty_refs();
     let ctx = FilterContext::new(&interner, &refs);
     let filter = Filter::Fts {
-        field: vec!["body".into()],
+        field: FieldTarget::Source(id_path(&interner, &["body"])),
         query: "hello baz".into(),
         mode: "or".into(),
         limit: None,
@@ -62,7 +63,7 @@ fn test_fts_case_insensitive() {
     let refs = empty_refs();
     let ctx = FilterContext::new(&interner, &refs);
     let filter = Filter::Fts {
-        field: vec!["body".into()],
+        field: FieldTarget::Source(id_path(&interner, &["body"])),
         query: "hello WORLD".into(),
         mode: "and".into(),
         limit: None,
@@ -79,7 +80,7 @@ fn test_fts_missing_field() {
     let refs = empty_refs();
     let ctx = FilterContext::new(&interner, &refs);
     let filter = Filter::Fts {
-        field: vec!["body".into()],
+        field: FieldTarget::Source(id_path(&interner, &["body"])),
         query: "hello".into(),
         mode: "and".into(),
         limit: None,

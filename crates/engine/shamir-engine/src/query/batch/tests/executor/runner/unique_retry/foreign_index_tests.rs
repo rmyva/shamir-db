@@ -48,8 +48,8 @@ async fn race_on_other_unique_index_surfaces_unique_violation_unretried() {
     guard.mark("indexes-ready");
 
     let reqs = vec![
-        insert_on_conflict_with_extra("users", "name", "a", "email", "shared@x"),
-        insert_on_conflict_with_extra("users", "name", "b", "email", "shared@x"),
+        insert_on_conflict_with_extra(&repo, "users", "name", "a", "email", "shared@x").await,
+        insert_on_conflict_with_extra(&repo, "users", "name", "b", "email", "shared@x").await,
     ];
     let outs = race(repo.clone(), reqs).await;
 
@@ -93,7 +93,7 @@ async fn upsert_merge_foreign_index_duplicate_surfaces_unique_violation_unretrie
     let resolver = TxTestResolver { repo: repo.clone() };
     // Seed two committed rows; row "b" owns the shared email value.
     execute_batch(
-        &upsert_with_extra("users", "name", "a", 0, "email", "e-a"),
+        &upsert_with_extra(&repo, "users", "name", "a", 0, "email", "e-a").await,
         &resolver,
         None,
         None,
@@ -103,7 +103,7 @@ async fn upsert_merge_foreign_index_duplicate_surfaces_unique_violation_unretrie
     .await
     .unwrap();
     execute_batch(
-        &upsert_with_extra("users", "name", "b", 0, "email", "shared@x"),
+        &upsert_with_extra(&repo, "users", "name", "b", 0, "email", "shared@x").await,
         &resolver,
         None,
         None,
@@ -116,7 +116,7 @@ async fn upsert_merge_foreign_index_duplicate_surfaces_unique_violation_unretrie
     // Merge into "a", moving its email onto b's committed value: the MERGE
     // (update) leg's unique validation fails on the FOREIGN by_email index.
     let out = execute_batch(
-        &upsert_with_extra("users", "name", "a", 1, "email", "shared@x"),
+        &upsert_with_extra(&repo, "users", "name", "a", 1, "email", "shared@x").await,
         &resolver,
         None,
         None,
@@ -153,7 +153,7 @@ async fn explicit_txs_same_unique_key_second_commit_aborts() {
         .unwrap();
 
     execute_in_open_tx(
-        &insert_on_conflict("users", "name", "k"),
+        &insert_on_conflict(&repo, "users", "name", "k").await,
         &resolver,
         None,
         None,
@@ -164,7 +164,7 @@ async fn explicit_txs_same_unique_key_second_commit_aborts() {
     .await
     .unwrap();
     execute_in_open_tx(
-        &insert_on_conflict("users", "name", "k"),
+        &insert_on_conflict(&repo, "users", "name", "k").await,
         &resolver,
         None,
         None,

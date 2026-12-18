@@ -120,6 +120,10 @@ const REPLY_RECORD_VARIANTS: &[ReplyTypeId] = &[
     ReplyTypeId::SchemaMigrationPlanResultDeferred,
     ReplyTypeId::SchemaMigrationStatusResultDeferred,
     ReplyTypeId::SeedRepositoryStatusLive,
+    ReplyTypeId::ListIndexes,
+    ReplyTypeId::SchemaReceipt,
+    ReplyTypeId::DescribeTable,
+    ReplyTypeId::DictionaryReceipt,
 ];
 
 /// Wire id, role name and disposition of one reply-record id.
@@ -147,6 +151,10 @@ fn describe_reply_record(id: ReplyTypeId) -> (u32, &'static str, SlotState) {
         ReplyTypeId::SeedRepositoryStatusLive => {
             (wire, "SeedRepositoryStatusLive", SlotState::Live)
         }
+        ReplyTypeId::ListIndexes => (wire, "ListIndexes", SlotState::Live),
+        ReplyTypeId::SchemaReceipt => (wire, "SchemaReceipt", SlotState::Live),
+        ReplyTypeId::DescribeTable => (wire, "DescribeTable", SlotState::Live),
+        ReplyTypeId::DictionaryReceipt => (wire, "DictionaryReceipt", SlotState::Live),
     }
 }
 
@@ -231,8 +239,9 @@ pub(in crate::wire::tests::wire_dictionary) fn validate_roots(
     ))
 }
 
-/// Every root's ids must be exactly `0..=max` — a hole is a slot nobody
-/// classified, an invented id is a slot nobody owns.
+/// Every declaration-order root's ids must be exactly `0..=max` — a hole is
+/// a slot nobody classified. ReplyRecord is the exception: its explicitly
+/// assigned ReplyTypeId tags are sparse, and unassigned numbers are not slots.
 pub(in crate::wire::tests::wire_dictionary) fn validate_closure(
     slots: &[Slot],
 ) -> Result<(), String> {
@@ -242,6 +251,18 @@ pub(in crate::wire::tests::wire_dictionary) fn validate_closure(
     }
     let mut failures = Vec::new();
     for (root, ids) in by_root {
+        // ReplyTypeId uses explicitly assigned sparse wire tags; pin the
+        // complete authorized set rather than treating unassigned numbers as
+        // slots or skipping closure validation.
+        if root == "ReplyRecord" {
+            let expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 18, 25];
+            if ids != expected {
+                failures.push(format!(
+                    "root `{root}` ids are {ids:?}, expected the authorized sparse set {expected:?}"
+                ));
+            }
+            continue;
+        }
         let expected = (0..ids.len() as u32).collect::<Vec<_>>();
         if ids != expected {
             failures.push(format!(
@@ -339,9 +360,10 @@ pub(in crate::wire::tests::wire_dictionary) fn expected_slots(
     for id in REPLY_RECORD_VARIANTS {
         let (wire, name, state) = describe_reply_record(*id);
         slots.push(Slot::new("ReplyRecord", wire, name, state));
-        // The grant union reuses the record ids as its RESERVED hole: the
-        // same provenance, classified as "not a grant tag".
-        slots.push(Slot::new("GrantResult", wire, name, SlotState::Reserved));
+        // GrantResult reserves the record-only ids within its 0..=8 slab.
+        if wire <= 8 {
+            slots.push(Slot::new("GrantResult", wire, name, SlotState::Reserved));
+        }
     }
     tagged_slots(
         "GrantResult",

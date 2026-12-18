@@ -27,6 +27,7 @@
 //! writer shape => `PhantomConflict`, making the streaming/non-streaming
 //! pair results equivalent.
 
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::new_map_wc;
@@ -77,9 +78,9 @@ async fn make_indexed_table(
     tbl
 }
 
-fn gte_age_filter(lo: i64) -> crate::query::filter::Filter {
+fn gte_age_filter(age_field: u64, lo: i64) -> crate::query::filter::Filter {
     crate::query::filter::Filter::Gte {
-        field: vec!["age".into()],
+        field: FieldTarget::Source(IdPath::new(vec![FieldId::new(age_field).unwrap()]).unwrap()),
         value: crate::query::filter::FilterValue::Int(lo),
     }
 }
@@ -109,7 +110,7 @@ async fn serializable_stream_range_phantom_detected_with_serializable_writer_foo
     let interner = tbl.interner().get().await.unwrap();
     let refs = shamir_types::types::common::new_map();
     let ctx = crate::query::filter::eval_context::FilterContext::new(interner, &refs);
-    let filter = gte_age_filter(10);
+    let filter = gte_age_filter(age_field, 10);
     let stream = tbl
         .filter_stream_tx(Some(&t1), 10, &filter, &ctx)
         .await
@@ -189,7 +190,7 @@ async fn serializable_stream_range_phantom_commits_against_snapshot_writer_no_fo
     let interner = tbl.interner().get().await.unwrap();
     let refs = shamir_types::types::common::new_map();
     let ctx = crate::query::filter::eval_context::FilterContext::new(interner, &refs);
-    let filter = gte_age_filter(10);
+    let filter = gte_age_filter(age_field, 10);
     let stream = tbl
         .filter_stream_tx(Some(&t1), 10, &filter, &ctx)
         .await

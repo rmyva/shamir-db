@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use shamir_query_types::batch::TransactionInfo;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_storage::error::DbError;
 use shamir_tx::{CancelHandle, CancelState, TxContext};
 use shamir_wal::WalOpV2;
@@ -388,91 +389,63 @@ pub enum TxError {
 impl TxError {
     /// Map commit errors without turning a published version into an abort.
     ///
-    /// Every abort classification that already has a stable wire word keeps
-    /// that word in `reason` UNCHANGED *and* publishes it through
-    /// [`TransactionInfo::with_abort_code`], so a caller that must choose a
-    /// disposition (the `for_each` arm, which fails an iteration with this
-    /// code) never has to parse debug text. No code is invented here:
-    /// classifications with no stable word (`Storage` without a
-    /// [`DbError::code`], `Expired`) still leave `abort_code` absent.
+    /// Every abort classification carries its stable numeric
+    /// [`WireFaultCode`] in `TransactionInfo::abort_code` and the same fault
+    /// in `reason` — no classification folds to `Internal` when a dedicated
+    /// code exists (FK1 §15); unregistered private failures use the fixed
+    /// safe `Internal` code.
     pub fn into_transaction_info(
         self,
         tx_id: u64,
         snapshot_version: u64,
     ) -> shamir_query_types::batch::TransactionInfo {
-        let (reason, abort_code): (String, Option<&'static str>) = match self {
+        let abort = |code: WireFaultCode| TransactionInfo::aborted(tx_id, WireFault::code(code));
+        match self {
             Self::WalDurability {
                 commit_version,
                 materialization,
                 visibility,
-            } => {
-                return TransactionInfo::committed_with_error(
-                    tx_id,
-                    snapshot_version,
-                    commit_version,
-                    materialization == MaterializationState::Complete,
-                    "wal_durability",
-                )
-                .with_visibility(visibility);
-            }
-            Self::MigrationFrozen { .. } => {
-                ("table_migrating".to_string(), Some("table_migrating"))
-            }
+            } => TransactionInfo::committed_with_error(
+                tx_id,
+                snapshot_version,
+                commit_version,
+                materialization == MaterializationState::Complete,
+                WireFault::code(WireFaultCode::WalDurability),
+            )
+            .with_visibility(visibility),
+            Self::MigrationFrozen { .. } => abort(WireFaultCode::MigrationFrozen),
             Self::SsiConflict { .. } | Self::PhantomConflict { .. } | Self::Wounded { .. } => {
-                ("tx_conflict".to_string(), Some("tx_conflict"))
+                abort(WireFaultCode::TxConflict)
             }
-            Self::UniqueViolation { .. } => {
-                ("unique_violation".to_string(), Some("unique_violation"))
-            }
+            Self::UniqueViolation { .. } => abort(WireFaultCode::UniqueViolation),
             // FG-7: commit-time CAS failures retain the staging-time code.
-            Self::CasConflict { .. } => ("version_conflict".to_string(), Some("version_conflict")),
-            Self::WalRequiresReopen => (
-                "wal_requires_reopen".to_string(),
-                Some("wal_requires_reopen"),
-            ),
+            Self::CasConflict { .. } => abort(WireFaultCode::VersionConflict),
+            Self::WalRequiresReopen => abort(WireFaultCode::WalRequiresReopen),
             Self::WalOutcomeUnknown { commit_version } => {
-                return TransactionInfo::indeterminate(tx_id, snapshot_version, commit_version);
+                TransactionInfo::indeterminate(tx_id, snapshot_version, commit_version)
             }
-            Self::WalRetentionExceeded => (
-                "wal_retention_exceeded".to_string(),
-                Some("wal_retention_exceeded"),
-            ),
-            Self::CommitAdmissionRefused => (
-                "commit_admission_refused".to_string(),
-                Some("commit_admission_refused"),
-            ),
+            Self::WalRetentionExceeded => abort(WireFaultCode::WalRetentionExceeded),
+            Self::CommitAdmissionRefused => abort(WireFaultCode::CommitAdmissionRefused),
             // Batch callers return cancellation on the error path instead.
-            Self::Cancelled => ("cancelled".to_string(), Some("cancelled")),
-            // Preserve a storage error's stable classification in both fields:
-            // `reason` remains byte-for-byte the existing diagnostic/code, while
-            // `abort_code` is populated only when DbError exposes a code.
-            // Commit-time `DbError::Validation` keeps the legacy storage
-            // diagnostic in `reason` and carries no `abort_code` (matching
-            // master behavior); STAGE-time validation still surfaces its
-            // `validation` wire code through `DbError::code()`.
-            Self::Storage(e) => (
-                match &e {
-                    DbError::Validation(_) => format!("storage: {e}"),
-                    _ => e
-                        .code()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("storage: {e}")),
-                },
-                if matches!(e, DbError::Validation(_)) {
-                    None
+            Self::Cancelled => abort(WireFaultCode::Cancelled),
+            // A storage error keeps its stable classification: commit-time
+            // `DbError::Validation` carries the `validation` code; other
+            // codes map one-to-one, unregistered ones use the fixed safe
+            // `Internal` code.
+            Self::Storage(e) => {
+                let code = if matches!(e, DbError::Validation(_)) {
+                    WireFaultCode::Validation
                 } else {
-                    e.code()
-                },
-            ),
-            Self::Expired { elapsed, max } => (
-                format!("tx expired: elapsed {:?} > max {:?}", elapsed, max),
-                None,
-            ),
-        };
-        let info = TransactionInfo::aborted(tx_id, reason);
-        match abort_code {
-            Some(code) => info.with_abort_code(code),
-            None => info,
+                    match e.code() {
+                        Some("unique_violation") => WireFaultCode::UniqueViolation,
+                        Some("validation") => WireFaultCode::Validation,
+                        Some("fk_violation") => WireFaultCode::FkViolation,
+                        _ => WireFaultCode::Internal,
+                    }
+                };
+                abort(code)
+            }
+            Self::Expired { .. } => abort(WireFaultCode::TxExpired),
         }
     }
 }

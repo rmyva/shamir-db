@@ -199,7 +199,7 @@ fn follower_all_scope_follows_the_permission_split() {
 
         assert!(matches!(
             call(&handler, &alice, &list_req(ActivityScope::All)).await,
-            DbResponse::Error { ref code, .. } if code == "permission_denied"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
         ));
     });
 }
@@ -250,7 +250,9 @@ fn follower_allows_unsigned_cancel_request() {
             max_result_size: 1,
             ..BatchLimits::default()
         });
-        batch.query("read", Query::with_repo("main", "items"));
+        batch
+            .try_query("read", Query::with_repo("main", "items"))
+            .expect("query registers");
         let req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
@@ -298,7 +300,7 @@ fn follower_allows_unsigned_cancel_request() {
         ));
         assert!(matches!(
             target.await,
-            DbResponse::Error { code, .. } if code == "cancelled"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest
         ));
         assert!(alice.try_acquire_request_slot(1).is_some());
         drop(reservation);

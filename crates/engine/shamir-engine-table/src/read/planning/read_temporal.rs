@@ -20,6 +20,8 @@ use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 use shamir_tx::{RequestCancelled, WaitState};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
+
+use crate::read::numeric_row::RowContract;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::read::dispatch::explain::{apply_select_value_bytes, try_project_page_only_bytes};
@@ -53,6 +55,7 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         interner: &Interner,
         at: At,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         let mvcc = self.mvcc_store_ref().ok_or_else(|| {
@@ -187,6 +190,7 @@ impl TableManager {
                         limit,
                         direction,
                         version,
+                        contract,
                         start,
                     )
                     .await?
@@ -254,6 +258,15 @@ impl TableManager {
             && !query.select.distinct
             && !has_group_by
             && !has_agg;
+        let slot_keys = if use_topk {
+            Some(crate::read::dispatch::explain::select_slot_keys(
+                &query.select,
+                interner,
+                ctx.interner_overlay_reverse(),
+            )?)
+        } else {
+            None
+        };
         let mut topk_heap: Option<exec::TopKHeap<'_>> = if use_topk {
             #[expect(
                 clippy::unwrap_used,
@@ -267,6 +280,12 @@ impl TableManager {
             let take = take_resolved.unwrap() as usize;
             Some(exec::TopKHeap::new(
                 order_by,
+                interner,
+                slot_keys.as_ref().ok_or_else(|| {
+                    shamir_storage::error::DbError::Validation(
+                        "top-K output slot keys are unavailable".to_string(),
+                    )
+                })?,
                 skip_resolved as usize,
                 take,
                 false,
@@ -387,7 +406,15 @@ impl TableManager {
             let pagination =
                 exec::topk_pagination(&query.pagination, query.count_total, topk_total);
             let records_returned = qvs.len() as u64;
-            let records: Vec<QueryRecord> = qvs.into_iter().map(QueryRecord::Direct).collect();
+            let records: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
+                qvs,
+                contract,
+                &query.select,
+                query.group_by.as_ref(),
+                &[],
+                interner,
+                ctx,
+            )?;
             return Ok(QueryResult::with_stats(
                 records,
                 QueryStats {
@@ -406,9 +433,15 @@ impl TableManager {
         // (has_group_by / has_agg / corrupt were declared above, before the
         // scan loop, so the inline top-K path could use them.)
 
-        if let Some((paged, pagination)) =
-            try_project_page_only_bytes(query, &matched, interner, ctx, self.name(), &mut corrupt)?
-        {
+        if let Some((paged, pagination)) = try_project_page_only_bytes(
+            query,
+            &matched,
+            interner,
+            contract,
+            ctx,
+            self.name(),
+            &mut corrupt,
+        )? {
             let records_returned = paged.len() as u64;
             return Ok(QueryResult::with_stats(
                 paged,
@@ -449,14 +482,31 @@ impl TableManager {
             result_qv = exec::apply_distinct_qv(result_qv);
         }
         if let Some(ref order_by) = query.order_by {
-            exec::apply_order_by_qv(&mut result_qv, order_by);
+            exec::apply_order_by_qv(
+                &mut result_qv,
+                order_by,
+                interner,
+                &crate::read::dispatch::explain::select_slot_keys(
+                    &query.select,
+                    interner,
+                    ctx.interner_overlay_reverse(),
+                )?,
+            );
         }
 
         let (records_qv, pagination) =
             exec::apply_pagination(result_qv, &query.pagination, query.count_total);
 
         let records_returned = records_qv.len() as u64;
-        let records: Vec<QueryRecord> = records_qv.into_iter().map(QueryRecord::Direct).collect();
+        let records: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
+            records_qv,
+            contract,
+            &query.select,
+            query.group_by.as_ref(),
+            &[],
+            interner,
+            ctx,
+        )?;
         Ok(QueryResult::with_stats(
             records,
             QueryStats {
@@ -495,6 +545,7 @@ impl TableManager {
         query: &ReadQuery,
         ctx: &FilterContext<'_>,
         interner: &Interner,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         let mvcc = self.mvcc_store_ref().ok_or_else(|| {
@@ -662,7 +713,13 @@ impl TableManager {
                     QueryValue::Map(map)
                 }
             };
-            out_records.push(QueryRecord::Direct(final_qv));
+            out_records.push(crate::read::numeric_row::numeric_history_row(
+                final_qv,
+                contract,
+                &query.select,
+                interner,
+                ctx,
+            )?);
         }
 
         let records_returned = out_records.len() as u64;

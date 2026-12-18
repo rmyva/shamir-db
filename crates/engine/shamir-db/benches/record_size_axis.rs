@@ -44,9 +44,9 @@ use bytes::Bytes;
 include!("bench_allocator.rs");
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
+
+#[path = "engine_perf/scope_util.rs"]
+mod scope_util;
 use tokio::time::timeout;
 
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
@@ -96,30 +96,58 @@ async fn fresh_db() -> Arc<ShamirDb> {
 }
 
 /// One record carrying a single big `data` string of the given length.
-fn one_big_row(id: &str, size: usize) -> QueryValue {
-    mpack!({
-        "id":   @(QueryValue::from(id)),
-        "data": @(QueryValue::from("x".repeat(size))),
-    })
+fn one_big_row(id: &str, size: usize) -> shamir_query_builder::write::Doc {
+    shamir_query_builder::doc! {
+        "id" => id,
+        "data" => "x".repeat(size),
+    }
 }
 
 /// ~`size` byte object split across ~50 string fields — exercises the
 /// interner path (many distinct keys) at a comparable total payload.
-fn one_wide_row(id: &str, total_size: usize) -> QueryValue {
+fn one_wide_row(id: &str, total_size: usize) -> shamir_query_builder::write::Doc {
     const N_FIELDS: usize = 50;
     let per_field = total_size / N_FIELDS;
     let chunk = "x".repeat(per_field);
-    let mut obj = new_map();
-    obj.insert("id".to_string(), QueryValue::from(id));
+    let mut d = shamir_query_builder::write::doc()
+        .set("id", id)
+        .expect("id set");
     for i in 0..N_FIELDS {
-        obj.insert(format!("f{i:02}"), QueryValue::from(chunk.as_str()));
+        d = d
+            .set(format!("f{i:02}"), chunk.as_str())
+            .expect("field set");
     }
-    QueryValue::Map(obj)
+    d
 }
 
-/// Insert one record carrying the given QueryValue, tap the changefeed
+/// Acquire the wire scope for a fresh fixture db (the bench's field set,
+/// plus every `fNN` spelling the wide-row generator may use).
+async fn bench_scope(
+    shamir: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    let mut fields: Vec<&str> = vec!["id", "data"];
+    fields.extend((0..50).map(|i| LEAKY_F_FIELDS[i]));
+    scope_util::acquire(shamir, DB, REPO, &fields).await
+}
+
+/// &'static spellings so `bench_scope` can build a `&[&str]` field list.
+const LEAKY_F_FIELDS: [&str; 50] = [
+    "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09", "f10", "f11", "f12",
+    "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25",
+    "f26", "f27", "f28", "f29", "f30", "f31", "f32", "f33", "f34", "f35", "f36", "f37", "f38",
+    "f39", "f40", "f41", "f42", "f43", "f44", "f45", "f46", "f47", "f48", "f49",
+];
+
+/// Insert one record carrying the given Doc, tap the changefeed
 /// before the insert, return the Put change's value bytes.
-async fn capture_change_bytes(row: QueryValue) -> (Arc<ShamirDb>, Bytes) {
+async fn capture_change_bytes(
+    row: shamir_query_builder::write::Doc,
+    resolver: &dyn shamir_query_builder::dict::FieldResolver,
+    scope: &shamir_query_types::read::ScopeTable,
+) -> (Arc<ShamirDb>, Bytes) {
     let shamir = fresh_db().await;
     let mut rx = shamir
         .subscribe_changelog(DB, REPO)
@@ -128,7 +156,10 @@ async fn capture_change_bytes(row: QueryValue) -> (Arc<ShamirDb>, Bytes) {
         .expect("subscribe_changelog");
 
     let mut bch = Batch::new();
-    bch.id("ins").insert("ins", write::insert(TABLE).row(row));
+    bch.id(1)
+        .try_insert("ins", write::insert(TABLE).row(row), resolver)
+        .expect("capture insert build");
+    bch.scopes([scope.clone()]);
     shamir.execute(DB, &bch.build()).await.unwrap();
 
     let evt = timeout(Duration::from_secs(5), rx.recv())
@@ -167,10 +198,22 @@ fn main() {
                     let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let payload = "x".repeat(size);
                     let key = format!("k{i:010}");
-                    let row = mpack!({ "id": @(QueryValue::from(key.as_str())), "data": @(QueryValue::from(payload.as_str())) });
-                    let mut bch = Batch::new();
-                    bch.id("ins").insert("ins", write::insert(TABLE).row(row));
-                    let req = bch.build();
+                    let req = {
+                        let (resolver, scope) = bench_scope(&shamir).await;
+                        let mut bch = Batch::new();
+                        bch.id(1)
+                            .try_insert(
+                                "ins",
+                                write::insert(TABLE).row(shamir_query_builder::doc! {
+                                    "id" => key.as_str(),
+                                    "data" => payload.as_str(),
+                                }),
+                                resolver.as_ref(),
+                            )
+                            .expect("insert build");
+                        bch.scopes([scope]);
+                        bch.build()
+                    };
                     let r = shamir.execute(DB, &req).await.unwrap();
                     black_box(r);
                 }
@@ -181,26 +224,39 @@ fn main() {
     // ── Group 2: read_by_size ───────────────────────────────────────────
     // Setup (one seeded record) shared across iterations — `bench_async`.
     for &(size, label) in sizes() {
-        let shamir = rt.block_on(async {
-            let s = fresh_db().await;
-            let mut bch = Batch::new();
-            let key = format!("k_{label}");
-            bch.id("seed")
-                .insert("ins", write::insert(TABLE).row(one_big_row(&key, size)));
-            s.execute(DB, &bch.build()).await.unwrap();
-            s
-        });
         let key = format!("k_{label}");
+        let (shamir, id_filter, resolver) = rt.block_on(async {
+            let s = fresh_db().await;
+            let (resolver, scope) = bench_scope(&s).await;
+            let id_filter = f::eq(resolver.as_ref(), "id", key.clone()).expect("id filter");
+            let mut bch = Batch::new();
+            bch.id(1)
+                .try_insert(
+                    "ins",
+                    write::insert(TABLE).row(one_big_row(&key, size)),
+                    resolver.as_ref(),
+                )
+                .expect("seed build");
+            bch.scopes([scope]);
+            s.execute(DB, &bch.build()).await.unwrap();
+            (s, id_filter, resolver)
+        });
         let id = format!("read_by_size/value_{label}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let key = key.clone();
+            let id_filter = id_filter.clone();
+            let resolver = std::rc::Rc::clone(&resolver);
             async move {
                 let mut bch = Batch::new();
-                bch.id("r").query(
-                    "r",
-                    Query::from(TABLE).where_(f::eq("id", key.clone())).limit(1),
-                );
+                bch.id(1)
+                    .try_query(
+                        "r",
+                        Query::from(TABLE)
+                            .where_(id_filter)
+                            .limit(1)
+                            .with_scope(resolver),
+                    )
+                    .expect("read build");
                 let req = bch.build();
                 let r = shamir.execute(DB, &req).await.unwrap();
                 black_box(r);
@@ -211,7 +267,12 @@ fn main() {
     // ── Group 3: decode_record_value_qv_large — subscription bridge de-intern ──
 
     // Scenario A: one big string field, 10KB.
-    let (db_a, bytes_a) = rt.block_on(capture_change_bytes(one_big_row("k", 10 * 1_024)));
+    let (db_a, bytes_a) = rt.block_on(async {
+        let shamir = fresh_db().await;
+        let (resolver, scope) = bench_scope(&shamir).await;
+        drop(shamir);
+        capture_change_bytes(one_big_row("k", 10 * 1_024), resolver.as_ref(), &scope).await
+    });
     h.bench_async("decode_record_value_qv_large/string_10kb", move || {
         let db = Arc::clone(&db_a);
         let bytes = bytes_a.clone();
@@ -229,7 +290,12 @@ fn main() {
     });
 
     // Scenario B: one big string field, 100KB.
-    let (db_b, bytes_b) = rt.block_on(capture_change_bytes(one_big_row("k", 100 * 1_024)));
+    let (db_b, bytes_b) = rt.block_on(async {
+        let shamir = fresh_db().await;
+        let (resolver, scope) = bench_scope(&shamir).await;
+        drop(shamir);
+        capture_change_bytes(one_big_row("k", 100 * 1_024), resolver.as_ref(), &scope).await
+    });
     h.bench_async("decode_record_value_qv_large/string_100kb", move || {
         let db = Arc::clone(&db_b);
         let bytes = bytes_b.clone();
@@ -248,7 +314,12 @@ fn main() {
 
     // Scenario C: ~10KB total spread across ~50 fields — distinct
     // interner pressure (many string-key lookups vs one big value).
-    let (db_c, bytes_c) = rt.block_on(capture_change_bytes(one_wide_row("k", 10 * 1_024)));
+    let (db_c, bytes_c) = rt.block_on(async {
+        let shamir = fresh_db().await;
+        let (resolver, scope) = bench_scope(&shamir).await;
+        drop(shamir);
+        capture_change_bytes(one_wide_row("k", 10 * 1_024), resolver.as_ref(), &scope).await
+    });
     h.bench_async(
         "decode_record_value_qv_large/nested_object_10kb",
         move || {

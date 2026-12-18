@@ -5,11 +5,15 @@
 //! re-key of the validator `bound_in` tracking the admission discovery
 //! reads.
 
+use std::rc::Rc;
 use std::{future::Future, path::Path, time::Duration};
 
 use base64::Engine as _;
+use shamir_query_builder::dict::LocalFieldDictionary;
+use shamir_query_builder::write;
 use shamir_query_builder::{batch::Batch, ddl};
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::FieldId;
 use shamir_query_types::WriteOp;
 use shamir_storage::types::Repo as _;
 use shamir_test_diag::FlakeGuard;
@@ -419,9 +423,24 @@ async fn patch_bound_in(db: &ShamirDb, name: &str, refs: &[&str]) {
     );
     let mut patch = shamir_types::types::common::new_map();
     patch.insert("bound_in".to_string(), list);
+    let interner = table
+        .interner_for_test()
+        .get()
+        .await
+        .expect("validators interner is loaded");
+    let mut dict = LocalFieldDictionary::new();
+    for key in ["name", "bound_in"] {
+        let id = interner.get_ind(key).expect("interner key").id();
+        dict.touch(key, FieldId::new(id).expect("nonzero"))
+            .expect("touch");
+    }
+    let patch_doc = write::doc()
+        .set("bound_in", QueryValue::Map(patch))
+        .expect("literal field");
     let op = shamir_query_builder::write::update(VALIDATORS_TABLE)
-        .where_(shamir_query_builder::filter::eq("name", name))
-        .set(QueryValue::Map(patch))
+        .where_(shamir_query_builder::filter::eq(&dict, "name", name).expect("fixture eq"))
+        .set(patch_doc)
+        .scoped(Rc::new(dict))
         .build()
         .expect("typed validators row update");
     let result = db

@@ -7,7 +7,10 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::Retention;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::field_scope;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Helpers
@@ -25,8 +28,11 @@ async fn exec(db: &ShamirDb, db_name: &str, batch: &Batch) -> shamir_db::query::
     .expect("batch should succeed")
 }
 
-fn result_map(resp: &shamir_db::query::BatchResponse, alias: &str) -> QueryValue {
-    resp.results[alias].records[0].as_value().as_ref().clone()
+fn result_map(resp: &shamir_db::query::BatchResponse, slot: u64) -> QueryValue {
+    resp.results[&OpSlot(slot)].records[0]
+        .as_value()
+        .as_ref()
+        .clone()
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -43,7 +49,7 @@ async fn describe_table_returns_all_sections() {
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
     let resp = exec(&db, "testdb", &b).await;
-    assert!(resp.results.contains_key("cr"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // 2. Set retention to "keep all" (default Retention = Forever = all None).
     let mut b = Batch::new();
@@ -56,20 +62,24 @@ async fn describe_table_returns_all_sections() {
             .unwrap(),
     );
     let resp = exec(&db, "testdb", &b).await;
-    let r = result_map(&resp, "ret");
+    let r = result_map(&resp, 0);
     assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
 
     // 3. Create a unique index on "email".
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
     let mut b = Batch::new();
     b.id(3);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "idx",
         ddl::create_index("email_idx", "users")
             .field("email")
-            .unique(),
+            .unique()
+            .build(scope.resolver.as_ref())
+            .expect("build create_index"),
     );
     let resp = exec(&db, "testdb", &b).await;
-    assert!(resp.results.contains_key("idx"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // 4. Set schema (email: string, required). This auto-binds a schema
     //    validator to the table.
@@ -77,10 +87,14 @@ async fn describe_table_returns_all_sections() {
     b.id(4);
     b.set_table_schema(
         "sch",
-        ddl::set_table_schema("users").rules([ddl::field(["email"]).string().required().build()]),
+        ddl::set_table_schema("users").rules([ddl::field(["email"])
+            .string()
+            .required()
+            .build(scope.resolver.as_ref())
+            .expect("build field rule")]),
     );
     let resp = exec(&db, "testdb", &b).await;
-    let r = result_map(&resp, "sch");
+    let r = result_map(&resp, 0);
     assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
 
     // ═══════════════════════════════════════════════════════════════
@@ -91,7 +105,7 @@ async fn describe_table_returns_all_sections() {
     b.id(10);
     b.describe_table("desc", ddl::describe_table("users"));
     let resp = exec(&db, "testdb", &b).await;
-    let d = result_map(&resp, "desc");
+    let d = result_map(&resp, 0);
 
     // ── describe_table / repo ────────────────────────────────────
     assert_eq!(

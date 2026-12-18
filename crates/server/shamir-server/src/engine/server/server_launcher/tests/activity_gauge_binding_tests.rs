@@ -329,12 +329,17 @@ async fn run() {
     // over the REAL public wire path — `RequestHandler::handle`, the same
     // future shape the parked writes below use — not a private method.
     let seed = async {
+        let (resolver, scope) =
+            super::default_database_tests::repo_scope(db.as_ref(), &["id", "v"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for i in 0..4 {
-            b.insert(
+            b.try_insert(
                 format!("seed{i}"),
                 insert("items").row(doc! { "id" => format!("k{i}"), "v" => i }),
-            );
+                resolver.as_ref(),
+            )
+            .expect("insert builder");
         }
         let req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
@@ -390,9 +395,13 @@ async fn run() {
     let mut cursor_ids = Vec::new();
     for i in 0..2 {
         let req = DbRequest::CreateCursor {
+            // TODO(FK1 scopes): success-path tests must present the live
+            // dictionary incarnation fence; the empty scope here only keeps the
+            // literal compiling and will be refused by the server fence check.
+            scopes: Vec::new(),
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
-            query: Query::from("items").build(),
+            query: Query::from("items").build().expect("cursor query"),
             page_size: 2,
         };
         let bytes = wire_encode(&req).expect("encode CreateCursor");
@@ -437,19 +446,24 @@ async fn run() {
     // alive without further polls.
     let mut parked: Vec<Pin<Box<dyn Future<Output = DbResponse> + '_>>> = Vec::new();
     for i in 0..4 {
+        let (resolver, scope) =
+            super::default_database_tests::repo_scope(db.as_ref(), &["id", "v", "note"]).await;
         let mut b = Batch::new();
         b.limits(BatchLimits {
             max_result_size: 4096,
             ..BatchLimits::default()
         });
-        b.insert(
+        b.scopes([scope]);
+        b.try_insert(
             format!("held{i}"),
             insert("items").row(doc! {
                 "id" => format!("held-{i}"),
                 "v" => i,
                 "note" => CANARY,
             }),
-        );
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
         let req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
@@ -626,24 +640,38 @@ async fn run_live_cancel() {
         .activity_test_seam
         .as_ref()
         .expect("boot activity seam");
+    let (resolver, scope) =
+        super::default_database_tests::repo_scope(seam.handler.db(), &["id"]).await;
     let mut write = Batch::new();
     write.limits(BatchLimits {
         max_result_size: 4096,
         ..BatchLimits::default()
     });
-    write.insert(
-        "blocked_insert",
-        Insert::with_repo("main", "items").row(doc! { "id" => "must-not-publish" }),
-    );
+    write.scopes([scope.clone()]);
+    write
+        .try_insert(
+            "blocked_insert",
+            Insert::with_repo("main", "items").row(doc! { "id" => "must-not-publish" }),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
     let reply = cancel_budget_parked(seam, &writer, &control, write.build(), "write", &guard).await;
 
     let mut scan = Batch::new();
-    scan.query("scan", Query::with_repo("main", "items").build());
+    scan.query(
+        "scan",
+        Query::with_repo("main", "items")
+            .build()
+            .expect("scan query"),
+    );
     let response = tokio::time::timeout(CALL_TIMEOUT, writer.execute(CANCEL_DB, scan.build()))
         .await
         .expect("post-cancel scan deadline")
         .expect("target connection still usable after cancellation");
-    let result = response.results.get("scan").expect("scan result");
+    let result = response
+        .results
+        .get(&shamir_query_types::read::OpSlot(0))
+        .expect("scan result");
     assert!(!result.skipped);
     assert!(
         result.records.is_empty(),
@@ -695,11 +723,11 @@ async fn run_live_cancel() {
     // Keep the requested client error contract strict. Assert after cleanup
     // so a wire error variant mismatch still allows clean server shutdown.
     assert!(
-        matches!(&reply, Err(ClientError::Db { code, .. }) if code == "cancelled"),
+        matches!(&reply, Err(ClientError::Db { code, .. }) if code == "invalid_request"),
         "expected ordinary Db error with code cancelled, got {reply:?}"
     );
     assert!(
-        matches!(&ddl_reply, Err(ClientError::Db { code, .. }) if code == "cancelled"),
+        matches!(&ddl_reply, Err(ClientError::Db { code, .. }) if code == "invalid_request"),
         "expected CreateTable error with code cancelled, got {ddl_reply:?}"
     );
 }

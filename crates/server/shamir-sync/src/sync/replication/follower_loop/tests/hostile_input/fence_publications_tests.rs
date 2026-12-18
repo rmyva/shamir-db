@@ -45,7 +45,7 @@ async fn create_publication(db: &ShamirDb, name: &str) {
     // Publication DDL manages the system catalogue, so it runs through the
     // trusted `execute` path (as the engine DDL tests do), not as a db owner.
     let mut batch = Batch::named(name);
-    batch.id(name);
+    batch.id(1);
     batch.op(
         name,
         publication(name).scope(repl_scope("remote").repo("main").build()),
@@ -54,10 +54,7 @@ async fn create_publication(db: &ShamirDb, name: &str) {
         .execute("app", &batch.build())
         .await
         .expect("publication DDL executes");
-    assert!(
-        !resp.results.contains_key("__error"),
-        "publication DDL failed: {resp:?}"
-    );
+    assert!(!resp.results.is_empty(), "publication DDL failed: {resp:?}");
 }
 
 /// A fresh store publishes nothing: the reader must succeed with an EMPTY

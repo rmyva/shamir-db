@@ -1,6 +1,7 @@
-use shamir_query_builder::{batch::Batch, ddl, write::Insert, SchemaMigration};
+use shamir_query_builder::{batch::Batch, ddl, write, SchemaMigration};
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationFunctionDependencies;
-use shamir_types::types::{common::new_map, record_id::RecordId};
+use shamir_query_types::read::OpSlot;
+use shamir_types::types::record_id::RecordId;
 
 use super::helpers::{
     apply_request, body, bounded, create_function, create_validator, history, identity,
@@ -8,6 +9,8 @@ use super::helpers::{
 };
 use crate::query::batch::BatchError;
 use crate::types::value::QueryValue;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 fn message(error: &BatchError) -> &str {
     match error {
@@ -210,16 +213,27 @@ async fn bind_on_a_populated_table_is_deferred_without_binding_or_history_change
     bounded("check seed catalogue", db.check_seed_catalogue())
         .await
         .unwrap();
-    let mut row = new_map();
-    row.insert("_id".into(), QueryValue::Str(RecordId::new().to_string()));
-    row.insert("amount".into(), QueryValue::Int(-1));
+    // The seed row lowers through the repo's real dictionary scope (the
+    // field-ID wire): touch `_id`/`amount`, carry the matching ScopeTable,
+    // and build the insert through the resolver.
+    let scope = field_scope(&db, DB, REPO, &["_id", "amount"]).await;
     let mut batch = Batch::new();
-    batch.insert(
-        "seed",
-        Insert::with_repo(REPO, "items").row(QueryValue::Map(row)),
-    );
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "seed",
+            write::Insert::with_repo(REPO, "items").row(
+                write::doc()
+                    .set("_id", RecordId::new().to_string())
+                    .expect("typed doc field")
+                    .set("amount", -1i64)
+                    .expect("typed doc field"),
+            ),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     let inserted = run_batch(&db, batch).await.unwrap();
-    assert_eq!(inserted.results["seed"].records.len(), 1);
+    assert_eq!(inserted.results[&OpSlot(2)].records.len(), 1);
     assert!(bounded(
         "verify validator bindings remain absent",
         db.list_validator_bindings(DB, REPO, "items")

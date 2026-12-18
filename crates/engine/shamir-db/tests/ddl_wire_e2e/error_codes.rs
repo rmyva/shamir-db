@@ -197,15 +197,19 @@ async fn error_code_not_found_grant_role_user() {
 #[tokio::test]
 async fn error_code_exists_create_index_duplicate() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     // Create an index.
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "op",
         ddl::create_index("idx_name", "users")
             .repo("main")
-            .fields(vec![vec!["name".to_string()]]),
+            .fields(vec![vec!["name".to_string()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();

@@ -17,6 +17,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::BatchError;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::repl::ReplRequest;
 use shamir_server::replication::prod_factory::build_prod_factory;
 use shamir_server::replication::supervisor::SubscriptionSupervisor;
@@ -70,8 +71,13 @@ pub async fn open_home(data_dir: &Path) -> ShamirDb {
 /// `resync_required` quarantine error (S5c-X PR8b).
 pub async fn read_refused_resync(home: &ShamirDb, table: &str) -> bool {
     let mut batch = Batch::new();
-    batch.id("read");
-    batch.query("rows", Query::with_repo(wire::REPO, table));
+    batch.id(1);
+    batch.query(
+        "rows",
+        Query::with_repo(wire::REPO, table)
+            .build()
+            .expect("read query"),
+    );
     // Boxed: keeps the in-process engine future off the debug test-thread stack.
     matches!(
         Box::pin(home.execute(wire::DB, &batch.build())).await,
@@ -81,13 +87,18 @@ pub async fn read_refused_resync(home: &ShamirDb, table: &str) -> bool {
 
 pub async fn rows(home: &ShamirDb, table: &str) -> Vec<QueryValue> {
     let mut batch = Batch::new();
-    batch.id("read");
-    batch.query("rows", Query::with_repo(wire::REPO, table));
+    batch.id(2);
+    batch.query(
+        "rows",
+        Query::with_repo(wire::REPO, table)
+            .build()
+            .expect("read query"),
+    );
     // Boxed: keeps the in-process engine future off the debug test-thread stack.
     let response = Box::pin(home.execute(wire::DB, &batch.build()))
         .await
         .expect("read");
-    let result = &response.results["rows"];
+    let result = &response.results[&OpSlot(0)];
     assert!(!result.skipped, "home read skipped: {result:?}");
     assert!(
         result.corrupt_records.is_empty(),
@@ -115,13 +126,13 @@ pub async fn bookmark(home: &ShamirDb) -> u64 {
 /// `None` while the catalogue has no such subscription.
 pub async fn status_of(home: &ShamirDb, name: &str) -> Option<QueryValue> {
     let mut batch = Batch::new();
-    batch.id("status");
+    batch.id(3);
     batch.op("status", ddl::replication_status());
     // Boxed: keeps the in-process engine future off the debug test-thread stack.
     let response = Box::pin(home.execute(wire::DB, &batch.build()))
         .await
         .expect("status");
-    let entry = &response.results["status"];
+    let entry = &response.results[&OpSlot(0)];
     let value = entry.records.first()?.as_value().into_owned();
     let QueryValue::List(subscriptions) = value.get("subscriptions")? else {
         panic!("status without subscription list: {value:?}");
@@ -207,11 +218,11 @@ pub async fn wait_until<F, Fut>(
 
     let follower = async {
         let mut batch = Batch::new();
-        batch.id("status");
+        batch.id(4);
         batch.op("status", ddl::replication_status());
         let status = home.execute(wire::DB, &batch.build()).await;
         let status = match status {
-            Ok(response) => format!("Ok({:?})", response.results.get("status")),
+            Ok(response) => format!("Ok({:?})", response.results.get(&OpSlot(0))),
             Err(error) => format!("Err({error:?})"),
         };
         let bookmark = match home.get_db(wire::DB).and_then(|db| db.get_repo(wire::REPO)) {

@@ -2,13 +2,15 @@
 
 use futures::StreamExt;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
-use shamir_query_types::filter::Filter;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot, QueryRecord};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::access::Actor;
 use shamir_types::core::interner::TouchInd;
+use shamir_types::types::value::QueryValue;
 use std::sync::Arc;
 
 use crate::query::batch::{
@@ -17,6 +19,106 @@ use crate::query::batch::{
 };
 
 use super::super::common::TxTestResolver;
+use crate::query::batch::tests::executor::common::test_repo_scope;
+
+/// Stamp the batch with the fixture's wire scope and build it.
+fn scoped(
+    mut b: shamir_query_builder::batch::Batch,
+    wire_scope: &shamir_query_types::read::ScopeTable,
+) -> shamir_query_types::batch::BatchRequest {
+    b.scopes([wire_scope.clone()]);
+    b.build()
+}
+
+/// `FieldTarget::Source(IdPath([id(field)]))` for a spelling registered in
+/// the fixture scope — the numeric replacement for the legacy textual
+/// `field: vec!["...".to_string()]` literals.
+fn target(scope: &dyn FieldResolver, field: &str) -> FieldTarget {
+    let id = scope
+        .field(field)
+        .expect("spelling registered in fixture scope");
+    FieldTarget::Source(IdPath::new(vec![id]).expect("single-segment path"))
+}
+
+// The merged collecting read path emits `QueryRecord::Direct` rows: the
+// projected fields arrive name-keyed inside the row's `QueryValue` map, so
+// the name-keyed getters resolve directly. Aggregate / GROUP BY / computed
+// selects take the same Name path (`is_select_simple` returns false in
+// read/execution/dispatch.rs), so those rows are `Direct` too. The interner-
+// backed [`InternerScope`] stays load-bearing on the WRITE side: it maps the
+// builder's textual spellings to the real [`FieldId`]s the rows are stored
+// under. Every other `QueryRecord` variant has no name-keyed view here and
+// is refused explicitly — never silently read as empty.
+fn direct_row(record: &QueryRecord) -> &QueryValue {
+    match record {
+        QueryRecord::Direct(value) => value,
+        QueryRecord::Inserted(_) => {
+            panic!("the collecting read path emits Direct rows, got Inserted")
+        }
+        QueryRecord::IdBytes(_) => {
+            panic!("the collecting read path emits Direct rows, got IdBytes")
+        }
+        QueryRecord::TypedReply(_) => {
+            panic!("the collecting read path emits Direct rows, got TypedReply")
+        }
+        QueryRecord::Full(_, _) => {
+            panic!("the collecting read path emits Direct rows, got Full")
+        }
+        QueryRecord::Projection(_, _) => {
+            panic!("the collecting read path emits Direct rows, got Projection")
+        }
+        QueryRecord::Result(_, _) => {
+            panic!("the collecting read path emits Direct rows, got Result")
+        }
+    }
+}
+
+fn row_str(record: &QueryRecord, field: &str) -> Option<String> {
+    direct_row(record)
+        .get(field)
+        .and_then(QueryValue::as_str)
+        .map(str::to_owned)
+}
+
+fn row_i64(record: &QueryRecord, field: &str) -> Option<i64> {
+    direct_row(record).get(field).and_then(QueryValue::as_i64)
+}
+
+/// Field dictionary bound to the REAL interner ids of the underlying table:
+/// every requested spelling is interned via `touch_ind` before the fixture
+/// is built, so the scoped builder lowers to exactly the `InternerKey` ids
+/// the stored rows carry.
+struct InternerScope {
+    fields: Vec<(String, FieldId)>,
+}
+
+impl InternerScope {
+    async fn from_table(table: &crate::table::TableManager, spellings: &[&str]) -> Self {
+        let interner = table.interner().get().await.unwrap();
+        let mut fields = Vec::new();
+        for spelling in spellings {
+            let id = match interner.touch_ind(spelling).unwrap() {
+                TouchInd::Exists(key) | TouchInd::New(key) => key.id(),
+            };
+            fields.push((
+                spelling.to_string(),
+                FieldId::new(id).expect("interner ids are nonzero"),
+            ));
+        }
+        table.interner().persist().await.unwrap();
+        Self { fields }
+    }
+}
+
+impl FieldResolver for InternerScope {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.fields
+            .iter()
+            .find(|(spelling, _)| spelling == name)
+            .map(|(_, id)| *id)
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
 
 // ============================================================================
 // Phase B — interactive (multi-call) transaction glue
@@ -32,49 +134,63 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
     .await
     .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
+    let users = repo.get_table("users").await.unwrap();
+    let scope = std::rc::Rc::new(
+        InternerScope::from_table(&users, &["name", "qty", "overlay_group"]).await,
+    );
     let (mut tx, guard) = open_interactive_tx(&repo.core, shamir_tx::IsolationLevel::Snapshot)
         .await
         .unwrap();
 
     let mut insert_batch = Batch::new();
-    insert_batch.insert(
-        "insert-1",
-        write::insert("users").row(
-            doc()
-                .set("name", "overlay-name-12")
-                .unwrap()
-                .set("qty", 12)
-                .unwrap()
-                .set("overlay_group", "shared")
-                .unwrap(),
-        ),
-    );
-    insert_batch.insert(
-        "insert-2",
-        write::insert("users").row(
-            doc()
-                .set("name", "overlay-name-37")
-                .unwrap()
-                .set("qty", 37)
-                .unwrap()
-                .set("overlay_group", "other")
-                .unwrap(),
-        ),
-    );
-    insert_batch.insert(
-        "insert-3",
-        write::insert("users").row(
-            doc()
-                .set("name", "overlay-name-25")
-                .unwrap()
-                .set("qty", 7)
-                .unwrap()
-                .set("overlay_group", "shared")
-                .unwrap(),
-        ),
-    );
+    insert_batch
+        .try_insert(
+            "insert-1",
+            write::insert("users").row(
+                doc()
+                    .set("name", "overlay-name-12")
+                    .unwrap()
+                    .set("qty", 12)
+                    .unwrap()
+                    .set("overlay_group", "shared")
+                    .unwrap(),
+            ),
+            scope.as_ref(),
+        )
+        .unwrap();
+    insert_batch
+        .try_insert(
+            "insert-2",
+            write::insert("users").row(
+                doc()
+                    .set("name", "overlay-name-37")
+                    .unwrap()
+                    .set("qty", 37)
+                    .unwrap()
+                    .set("overlay_group", "other")
+                    .unwrap(),
+            ),
+            scope.as_ref(),
+        )
+        .unwrap();
+    insert_batch
+        .try_insert(
+            "insert-3",
+            write::insert("users").row(
+                doc()
+                    .set("name", "overlay-name-25")
+                    .unwrap()
+                    .set("qty", 7)
+                    .unwrap()
+                    .set("overlay_group", "shared")
+                    .unwrap(),
+            ),
+            scope.as_ref(),
+        )
+        .unwrap();
     execute_in_open_tx(
-        &insert_batch.build(),
+        &scoped(insert_batch, &wire_scope),
         &resolver,
         None,
         None,
@@ -86,12 +202,16 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
     .unwrap();
 
     let mut read_batch = Batch::new();
-    read_batch.query(
-        "plain",
-        Query::from("users").select(["name", "qty"]).build(),
-    );
+    let plain = read_batch
+        .try_query(
+            "plain",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select(["name", "qty"]),
+        )
+        .unwrap();
     let response = execute_in_open_tx(
-        &read_batch.build(),
+        &scoped(read_batch, &wire_scope),
         &resolver,
         None,
         None,
@@ -101,14 +221,14 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
     )
     .await
     .unwrap();
-    let plain = &response.results["plain"].records;
+    let plain = &response.results[&OpSlot(plain.slot())].records;
     assert_eq!(plain.len(), 3);
     let mut plain_rows = plain
         .iter()
         .map(|record| {
             (
-                record.get_value_str("name").unwrap_or_default().to_owned(),
-                record.get_value_i64("qty").unwrap_or_default(),
+                row_str(record, "name").unwrap_or_default(),
+                row_i64(record, "qty").unwrap_or_default(),
             )
         })
         .collect::<Vec<_>>();
@@ -123,48 +243,56 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
     );
 
     let mut ordered = Batch::new();
-    ordered.query(
-        "ordered",
-        Query::from("users")
-            .select(["name", "qty"])
-            .order_by(shamir_query_types::read::OrderByItem::asc("qty"))
-            .build(),
-    );
-    ordered.query(
-        "descending",
-        Query::from("users")
-            .select(["name", "qty"])
-            .order_by(shamir_query_types::read::OrderByItem::desc("qty"))
-            .build(),
-    );
+    let ordered_h = ordered
+        .try_query(
+            "ordered",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select(["name", "qty"])
+                .order_by_asc("qty"),
+        )
+        .unwrap();
+    let descending_h = ordered
+        .try_query(
+            "descending",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select(["name", "qty"])
+                .order_by_desc("qty"),
+        )
+        .unwrap();
     let conditional_false = shamir_query_builder::val::cond(
-        shamir_query_builder::filter::eq("qty", 7),
+        shamir_query_builder::filter::eq(scope.as_ref(), "qty", 7).unwrap(),
         shamir_query_builder::val::lit(1),
         shamir_query_builder::val::lit(0),
     );
-    ordered.query(
-        "condition_false",
-        Query::from("users")
-            .select(["name", "qty"])
-            .where_(shamir_query_builder::filter::value_eq(conditional_false, 0))
-            .order_by(shamir_query_types::read::OrderByItem::asc("qty"))
-            .build(),
-    );
+    let condition_false_h = ordered
+        .try_query(
+            "condition_false",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select(["name", "qty"])
+                .where_(shamir_query_builder::filter::value_eq(conditional_false, 0))
+                .order_by_asc("qty"),
+        )
+        .unwrap();
     let conditional_true = shamir_query_builder::val::cond(
-        shamir_query_builder::filter::eq("qty", 7),
+        shamir_query_builder::filter::eq(scope.as_ref(), "qty", 7).unwrap(),
         shamir_query_builder::val::lit(1),
         shamir_query_builder::val::lit(0),
     );
-    ordered.query(
-        "condition_true",
-        Query::from("users")
-            .select(["name", "qty"])
-            .where_(shamir_query_builder::filter::value_eq(conditional_true, 1))
-            .order_by(shamir_query_types::read::OrderByItem::asc("qty"))
-            .build(),
-    );
+    let condition_true_h = ordered
+        .try_query(
+            "condition_true",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select(["name", "qty"])
+                .where_(shamir_query_builder::filter::value_eq(conditional_true, 1))
+                .order_by_asc("qty"),
+        )
+        .unwrap();
     let response = execute_in_open_tx(
-        &ordered.build(),
+        &scoped(ordered, &wire_scope),
         &resolver,
         None,
         None,
@@ -174,60 +302,79 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
     )
     .await
     .unwrap();
-    let rows = &response.results["ordered"].records;
+    let rows = &response.results[&OpSlot(ordered_h.slot())].records;
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].get_value_str("name"), Some("overlay-name-25"));
-    assert_eq!(rows[0].get_value_i64("qty"), Some(7));
-    assert_eq!(rows[1].get_value_str("name"), Some("overlay-name-12"));
-    assert_eq!(rows[1].get_value_i64("qty"), Some(12));
-    assert_eq!(rows[2].get_value_str("name"), Some("overlay-name-37"));
-    assert_eq!(rows[2].get_value_i64("qty"), Some(37));
-    let rows = &response.results["condition_false"].records;
+    assert_eq!(
+        row_str(&rows[0], "name"),
+        Some("overlay-name-25".to_string())
+    );
+    assert_eq!(row_i64(&rows[0], "qty"), Some(7));
+    assert_eq!(
+        row_str(&rows[1], "name"),
+        Some("overlay-name-12".to_string())
+    );
+    assert_eq!(row_i64(&rows[1], "qty"), Some(12));
+    assert_eq!(
+        row_str(&rows[2], "name"),
+        Some("overlay-name-37".to_string())
+    );
+    assert_eq!(row_i64(&rows[2], "qty"), Some(37));
+    let rows = &response.results[&OpSlot(condition_false_h.slot())].records;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].get_value_i64("qty"), Some(12));
-    assert_eq!(rows[1].get_value_i64("qty"), Some(37));
-    let rows = &response.results["condition_true"].records;
+    assert_eq!(row_i64(&rows[0], "qty"), Some(12));
+    assert_eq!(row_i64(&rows[1], "qty"), Some(37));
+    let rows = &response.results[&OpSlot(condition_true_h.slot())].records;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get_value_i64("qty"), Some(7));
-    let descending = &response.results["descending"].records;
+    assert_eq!(row_i64(&rows[0], "qty"), Some(7));
+    let descending = &response.results[&OpSlot(descending_h.slot())].records;
     assert_eq!(descending.len(), 3);
-    assert_eq!(descending[0].get_value_str("name"), Some("overlay-name-37"));
-    assert_eq!(descending[0].get_value_i64("qty"), Some(37));
-    assert_eq!(descending[1].get_value_str("name"), Some("overlay-name-12"));
-    assert_eq!(descending[1].get_value_i64("qty"), Some(12));
-    assert_eq!(descending[2].get_value_str("name"), Some("overlay-name-25"));
-    assert_eq!(descending[2].get_value_i64("qty"), Some(7));
+    assert_eq!(
+        row_str(&descending[0], "name"),
+        Some("overlay-name-37".to_string())
+    );
+    assert_eq!(row_i64(&descending[0], "qty"), Some(37));
+    assert_eq!(
+        row_str(&descending[1], "name"),
+        Some("overlay-name-12".to_string())
+    );
+    assert_eq!(row_i64(&descending[1], "qty"), Some(12));
+    assert_eq!(
+        row_str(&descending[2], "name"),
+        Some("overlay-name-25".to_string())
+    );
+    assert_eq!(row_i64(&descending[2], "qty"), Some(7));
 
     let mut aggregates = Batch::new();
-    aggregates.query(
-        "grouped",
-        Query::from("users")
-            .select([
-                shamir_query_builder::select::field("overlay_group"),
-                shamir_query_builder::select::count_all("count_value"),
-                shamir_query_builder::select::sum("qty", "sum_value"),
-                shamir_query_builder::select::min("qty", "min_value"),
-                shamir_query_builder::select::max("qty", "max_value"),
-            ])
-            .group_by("overlay_group")
-            .build(),
-    );
+    let grouped = aggregates
+        .try_query(
+            "grouped",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select([
+                    shamir_query_builder::select::field(scope.as_ref(), "overlay_group").unwrap(),
+                    shamir_query_builder::select::count_all(1),
+                    shamir_query_builder::select::sum(scope.as_ref(), "qty", 2).unwrap(),
+                    shamir_query_builder::select::min(scope.as_ref(), "qty", 3).unwrap(),
+                    shamir_query_builder::select::max(scope.as_ref(), "qty", 4).unwrap(),
+                ])
+                .group_by("overlay_group"),
+        )
+        .unwrap();
     let conditional = shamir_query_builder::val::cond(
-        shamir_query_builder::filter::eq("qty", 12),
+        shamir_query_builder::filter::eq(scope.as_ref(), "qty", 12).unwrap(),
         shamir_query_builder::val::lit(1),
         shamir_query_builder::val::lit(0),
     );
-    aggregates.query(
-        "conditional_sum",
-        Query::from("users")
-            .select([shamir_query_builder::select::sum_of(
-                conditional,
-                "sum_value",
-            )])
-            .build(),
-    );
+    let conditional_sum = aggregates
+        .try_query(
+            "conditional_sum",
+            Query::from("users")
+                .with_scope(scope.clone())
+                .select([shamir_query_builder::select::sum_of(conditional, 0)]),
+        )
+        .unwrap();
     let response = execute_in_open_tx(
-        &aggregates.build(),
+        &scoped(aggregates, &wire_scope),
         &resolver,
         None,
         None,
@@ -237,17 +384,21 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
     )
     .await
     .unwrap();
-    let rows = &response.results["grouped"].records;
+    let rows = &response.results[&OpSlot(grouped.slot())].records;
+    // GROUP BY + aggregates fall back to the Name path (is_select_simple
+    // returns false), so rows stay `QueryRecord::Direct` name-keyed.
     assert_eq!(rows.len(), 2);
     let mut aggregate_rows = rows
         .iter()
         .map(|row| {
             (
                 row.get_value_str("overlay_group").unwrap().to_owned(),
-                row.get_value_i64("count_value").unwrap(),
-                row.get_value_i64("sum_value").unwrap(),
-                row.get_value_i64("min_value").unwrap(),
-                row.get_value_i64("max_value").unwrap(),
+                // Slot-derived labels: `COUNT(*)` -> `count`, `SUM(qty)` ->
+                // `sum_qty`, `MIN(qty)`/`MAX(qty)` likewise.
+                row.get_value_i64("count").unwrap(),
+                row.get_value_i64("sum_qty").unwrap(),
+                row.get_value_i64("min_qty").unwrap(),
+                row.get_value_i64("max_qty").unwrap(),
             )
         })
         .collect::<Vec<_>>();
@@ -260,7 +411,7 @@ async fn interactive_tx_read_resolves_overlay_interned_field_names() {
         ]
     );
     assert_eq!(
-        response.results["conditional_sum"].records[0].get_value_i64("sum_value"),
+        response.results[&OpSlot(conditional_sum.slot())].records[0].get_value_i64("sum"),
         Some(1)
     );
 
@@ -279,6 +430,9 @@ async fn interactive_tx_accumulates_writes_across_calls_then_commits() {
     .await
     .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
+    let tbl = repo.get_table("users").await.unwrap();
+    let scope = std::rc::Rc::new(InternerScope::from_table(&tbl, &["name"]).await);
 
     // BEGIN — mint the interactive tx + its snapshot guard (the server would
     // park both in its registry; here the test holds them).
@@ -290,11 +444,13 @@ async fn interactive_tx_accumulates_writes_across_calls_then_commits() {
     // carries no commit outcome.
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ins",
         write::insert("users").row(doc().set("name", "alice").unwrap()),
-    );
-    let call1 = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let call1 = scoped(b, &wire_scope);
     let r1 = execute_in_open_tx(
         &call1,
         &resolver,
@@ -313,7 +469,6 @@ async fn interactive_tx_accumulates_writes_across_calls_then_commits() {
 
     // A separate observer must NOT see the uncommitted staged write
     // (snapshot isolation — nothing is durable before COMMIT).
-    let tbl = repo.get_table("users").await.unwrap();
     {
         let stream = tbl.list_stream(64);
         futures::pin_mut!(stream);
@@ -327,11 +482,13 @@ async fn interactive_tx_accumulates_writes_across_calls_then_commits() {
     // EXECUTE #2 — stage a second insert into the SAME open tx.
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ins",
         write::insert("users").row(doc().set("name", "bob").unwrap()),
-    );
-    let call2 = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let call2 = scoped(b, &wire_scope);
     let r2 = execute_in_open_tx(
         &call2,
         &resolver,
@@ -375,6 +532,10 @@ async fn interactive_tx_rollback_discards_staged_writes() {
     .await
     .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
+
+    let tbl = repo.get_table("users").await.unwrap();
+    let scope = std::rc::Rc::new(InternerScope::from_table(&tbl, &["name"]).await);
 
     let (mut tx, guard) = open_interactive_tx(&repo.core, shamir_tx::IsolationLevel::Snapshot)
         .await
@@ -382,11 +543,13 @@ async fn interactive_tx_rollback_discards_staged_writes() {
 
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ins",
         write::insert("users").row(doc().set("name", "ghost").unwrap()),
-    );
-    let call = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let call = scoped(b, &wire_scope);
     execute_in_open_tx(
         &call,
         &resolver,
@@ -432,6 +595,7 @@ async fn interactive_ssi_write_skew_across_calls_one_aborts() {
     .await
     .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
 
     // Seed two named rows so an UPDATE can target one by field.
     let tbl = repo.get_table("users").await.unwrap();
@@ -443,6 +607,7 @@ async fn interactive_ssi_write_skew_across_calls_one_aborts() {
         TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
     };
     tbl.interner().persist().await.unwrap();
+    let scope = std::rc::Rc::new(InternerScope::from_table(&tbl, &["name", "val"]).await);
     let mk_row = |name: &str| {
         let mut m = shamir_types::types::common::new_map_wc(2);
         m.insert(
@@ -472,8 +637,10 @@ async fn interactive_ssi_write_skew_across_calls_one_aborts() {
     // read_set via the tx-aware read path.
     let mut b = Batch::new();
     b.id(1);
-    b.query("r", Query::from("users"));
-    let select_req = b.build();
+    let r = b
+        .try_query("r", Query::from("users").with_scope(scope.clone()))
+        .unwrap();
+    let select_req = scoped(b, &wire_scope);
 
     let ra1 = execute_in_open_tx(
         &select_req,
@@ -488,7 +655,7 @@ async fn interactive_ssi_write_skew_across_calls_one_aborts() {
     .unwrap();
     assert!(ra1.transaction.is_none(), "tx_a still open after call #1");
     assert_eq!(
-        ra1.results["r"].records.len(),
+        ra1.results[&OpSlot(r.slot())].records.len(),
         2,
         "tx_a SELECT sees both seeded rows"
     );
@@ -506,7 +673,7 @@ async fn interactive_ssi_write_skew_across_calls_one_aborts() {
     .unwrap();
     assert!(rb1.transaction.is_none(), "tx_b still open after call #1");
     assert_eq!(
-        rb1.results["r"].records.len(),
+        rb1.results[&OpSlot(r.slot())].records.len(),
         2,
         "tx_b SELECT sees both seeded rows"
     );
@@ -517,22 +684,24 @@ async fn interactive_ssi_write_skew_across_calls_one_aborts() {
     b.try_update(
         "w",
         write::update("users")
-            .where_(shamir_query_builder::filter::eq("name", "alice"))
+            .scoped(scope.clone())
+            .where_(shamir_query_builder::filter::eq(scope.as_ref(), "name", "alice").unwrap())
             .set(doc().set("val", "a2").unwrap()),
     )
     .unwrap();
-    let update_alice = b.build();
+    let update_alice = scoped(b, &wire_scope);
 
     let mut b = Batch::new();
     b.id(2);
     b.try_update(
         "w",
         write::update("users")
-            .where_(shamir_query_builder::filter::eq("name", "bob"))
+            .scoped(scope.clone())
+            .where_(shamir_query_builder::filter::eq(scope.as_ref(), "name", "bob").unwrap())
             .set(doc().set("val", "b2").unwrap()),
     )
     .unwrap();
-    let update_bob = b.build();
+    let update_bob = scoped(b, &wire_scope);
 
     let _ra2 = execute_in_open_tx(
         &update_alice,
@@ -601,16 +770,20 @@ async fn two_interactive_si_txs_race_last_commit_wins() {
     .await
     .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
 
     // Seed a baseline row OUTSIDE any tx.
     let tbl = repo.get_table("users").await.unwrap();
+    let scope = std::rc::Rc::new(InternerScope::from_table(&tbl, &["name"]).await);
     let mut sb = Batch::new();
     sb.id(0);
-    sb.insert(
+    sb.try_insert(
         "seed",
         write::insert("users").row(doc().set("name", "baseline").unwrap()),
-    );
-    let seed_req = sb.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let seed_req = scoped(sb, &wire_scope);
     let seed_resp = execute_batch(&seed_req, &resolver, None, None, Actor::System, "test").await;
     assert!(
         seed_resp.is_ok(),
@@ -627,14 +800,16 @@ async fn two_interactive_si_txs_race_last_commit_wins() {
         .unwrap();
 
     // Each tx does TWO execute calls (proves state accumulates across calls).
-    let mk_ins = |id: i32, name: &str| -> crate::query::batch::BatchRequest {
+    let mk_ins = |id: u64, name: &str| -> crate::query::batch::BatchRequest {
         let mut b = Batch::new();
         b.id(id);
-        b.insert(
+        b.try_insert(
             "ins",
             write::insert("users").row(doc().set("name", name).unwrap()),
-        );
-        b.build()
+            scope.as_ref(),
+        )
+        .unwrap();
+        scoped(b, &wire_scope)
     };
     let ins_a1 = mk_ins(1, "a1");
     let ins_a2 = mk_ins(2, "a2");
@@ -724,6 +899,9 @@ async fn crash_mid_interactive_tx_leaves_no_durable_footprint() {
             vec![crate::table::TableConfig::new("users")],
         );
         let resolver = TxTestResolver { repo: repo.clone() };
+        let wire_scope = test_repo_scope(&repo, "main").await;
+        let tbl = repo.get_table("users").await.unwrap();
+        let scope = std::rc::Rc::new(InternerScope::from_table(&tbl, &["name"]).await);
 
         let (mut tx, _guard) = open_interactive_tx(&repo.core, shamir_tx::IsolationLevel::Snapshot)
             .await
@@ -732,19 +910,23 @@ async fn crash_mid_interactive_tx_leaves_no_durable_footprint() {
         // Stage writes across TWO execute calls.
         let mut b1 = Batch::new();
         b1.id(1);
-        b1.insert(
+        b1.try_insert(
             "ins",
             write::insert("users").row(doc().set("name", "alpha").unwrap()),
-        );
-        let c1 = b1.build();
+            scope.as_ref(),
+        )
+        .unwrap();
+        let c1 = scoped(b1, &wire_scope);
 
         let mut b2 = Batch::new();
         b2.id(2);
-        b2.insert(
+        b2.try_insert(
             "ins",
             write::insert("users").row(doc().set("name", "beta").unwrap()),
-        );
-        let c2 = b2.build();
+            scope.as_ref(),
+        )
+        .unwrap();
+        let c2 = scoped(b2, &wire_scope);
 
         execute_in_open_tx(&c1, &resolver, None, None, &Actor::System, "test", &mut tx)
             .await
@@ -805,97 +987,14 @@ async fn crash_mid_interactive_tx_leaves_no_durable_footprint() {
     );
 }
 
-// ============================================================================
-// #670 — `execute_in_open_tx` must enforce the filter-nesting-depth DoS
-// guard, exactly like `execute_batch_impl`/`run_nested_body_in_outer_tx`
-// already do. Before the fix, `execute_in_open_tx` called `BatchPlanner::plan`
-// + `validate_tables` but never `validate_filter_depth`, letting an
-// interactive-tx client submit an arbitrarily deeply nested filter.
-// ============================================================================
+/// Depth-guard parity: the regression test lives in `ops/overflow/` (that
+/// folder had room under its entry cap; `tx/` did not) but stays nested here
+/// for scope/helper access.
+#[path = "../ops/overflow/interactive_tx_filter_depth_tests.rs"]
+mod filter_depth_overflow;
 
-/// Build a `Filter::Not` chain `depth` levels deep, wrapping a trivial
-/// `IsNotNull` leaf — the cheapest way to exceed `MAX_FILTER_DEPTH` (64)
-/// without needing real field data.
-fn deeply_nested_not_filter(depth: usize) -> Filter {
-    let mut f = Filter::IsNotNull {
-        field: vec!["x".to_string()],
-    };
-    for _ in 0..depth {
-        f = Filter::Not {
-            filter: Box::new(f),
-        };
-    }
-    f
-}
-
-#[tokio::test]
-async fn execute_in_open_tx_rejects_deeply_nested_filter() {
-    let factory = crate::repo::repo_types::BoxRepoFactory::in_memory();
-    let repo = crate::repo::RepoInstance::from_factory(
-        "test".into(),
-        factory,
-        vec![crate::table::TableConfig::new("users")],
-    )
-    .await
-    .unwrap();
-    let resolver = TxTestResolver { repo: repo.clone() };
-
-    let (mut tx, guard) = open_interactive_tx(&repo.core, shamir_tx::IsolationLevel::Snapshot)
-        .await
-        .unwrap();
-
-    let mut b = Batch::new();
-    b.id(1);
-    let mut read_q = Query::from("users").build();
-    read_q.r#where = Some(deeply_nested_not_filter(100));
-    b.query("r", read_q);
-    let req = b.build();
-
-    let err = execute_in_open_tx(&req, &resolver, None, None, &Actor::System, "test", &mut tx)
-        .await
-        .expect_err(
-            "a filter nesting 100 levels deep (> MAX_FILTER_DEPTH=64) must be \
-             rejected by execute_in_open_tx, exactly like execute_batch already \
-             rejects it",
-        );
-    assert!(
-        matches!(err, BatchError::QueryError { .. }),
-        "expected a QueryError naming the nesting-depth violation, got {:?}",
-        err
-    );
-
-    drop(tx);
-    drop(guard);
-}
-
-/// Regression pairing: the SAME shape over the plain `execute_batch` path
-/// must ALSO reject — proving both call sites now agree (before #670 they
-/// silently diverged: `execute_batch` rejected, `execute_in_open_tx` did not).
-#[tokio::test]
-async fn execute_batch_rejects_deeply_nested_filter_parity_check() {
-    let factory = crate::repo::repo_types::BoxRepoFactory::in_memory();
-    let repo = crate::repo::RepoInstance::from_factory(
-        "test".into(),
-        factory,
-        vec![crate::table::TableConfig::new("users")],
-    )
-    .await
-    .unwrap();
-    let resolver = TxTestResolver { repo };
-
-    let mut b = Batch::new();
-    b.id(1);
-    let mut read_q = Query::from("users").build();
-    read_q.r#where = Some(deeply_nested_not_filter(100));
-    b.query("r", read_q);
-    let req = b.build();
-
-    let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
-        .await
-        .expect_err("execute_batch must reject the same over-deep filter");
-    assert!(
-        matches!(err, BatchError::QueryError { .. }),
-        "expected a QueryError naming the nesting-depth violation, got {:?}",
-        err
-    );
-}
+/// Overflow seam: the `execute_batch` depth-guard parity regression lives
+/// in `ops/overflow/` (that folder had room under its entry cap; `tx/`
+/// did not) but stays nested here for scope/helper access.
+#[path = "../ops/overflow/interactive_tx_depth_parity_tests.rs"]
+mod depth_parity_overflow;

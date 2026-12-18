@@ -17,9 +17,10 @@
 //! (`apply_select_value_bytes` via `read_as_of`) — plus a no-false-positive
 //! regression guard.
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::{At, Pagination, ReadQuery, Temporal};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -27,9 +28,7 @@ use shamir_tx::{MvccStore, RepoTxGate};
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -160,7 +159,7 @@ async fn index_scan_limit_pushdown_reports_corrupt_record() {
 
     let query = ReadQuery::new("t")
         .filter(Filter::Eq {
-            field: FieldPath::from(vec!["status".to_string()]),
+            field: field_target(interner, "status"),
             value: FilterValue::String("active".into()),
         })
         .limit(10);
@@ -203,7 +202,7 @@ async fn sorted_index_scan_reports_corrupt_record() {
     let ctx = FilterContext::new(interner, &refs);
 
     let query = ReadQuery::new("t").filter(Filter::Between {
-        field: FieldPath::from(vec!["score".to_string()]),
+        field: field_target(interner, "score"),
         from: FilterValue::Int(10),
         to: FilterValue::Int(40),
     });
@@ -282,7 +281,7 @@ async fn index_scan_no_corrupt_records_when_all_rows_valid() {
 
     let query = ReadQuery::new("t")
         .filter(Filter::Eq {
-            field: FieldPath::from(vec!["status".to_string()]),
+            field: field_target(interner, "status"),
             value: FilterValue::String("active".into()),
         })
         .pagination(Pagination::LimitOffset {

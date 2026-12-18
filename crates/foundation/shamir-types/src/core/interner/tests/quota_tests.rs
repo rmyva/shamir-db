@@ -12,6 +12,18 @@ fn quota(max_names: u64, max_bytes: u64) -> InternerQuota {
 }
 
 #[test]
+fn invalid_and_reserved_registration_names_allocate_nothing() {
+    let interner = Interner::new();
+    for name in ["", "*", "bad\0name"] {
+        assert!(interner.touch_ind(name).is_err());
+        assert!(interner.get_ind(name).is_none());
+    }
+    assert_eq!(interner.len(), 0);
+    assert_eq!(interner.generation(), 0);
+    assert_eq!(interner.quota_usage(), (0, 0));
+}
+
+#[test]
 fn rv_types_2eb39dfd_boundaries_do_not_advance_rejected_id() {
     let interner = Interner::with_quota(Vec::new(), quota(2, 3)).unwrap();
     interner.touch_ind("é").unwrap();

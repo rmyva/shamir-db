@@ -21,11 +21,12 @@ use crate::admin::types::changes_since_response::{
 };
 use crate::admin::types::schema_migration::{
     SchemaMigrationAppliedEntry, SchemaMigrationApplyResult, SchemaMigrationChecksumValidation,
-    SchemaMigrationInFlight, SchemaMigrationMetadata, SchemaMigrationPlanResult,
-    SchemaMigrationPlannedOperation, SchemaMigrationPredecessor, SchemaMigrationStatusResult,
-    SchemaMigrationTarget, SchemaMigrationWarning,
+    SchemaMigrationInFlight, SchemaMigrationMetadata, SchemaMigrationOperationKind,
+    SchemaMigrationPlanResult, SchemaMigrationPlannedOperation, SchemaMigrationPredecessor,
+    SchemaMigrationStatusResult, SchemaMigrationTarget, SchemaMigrationWarning,
 };
 use crate::wire::codec::{wire_decode, wire_encode};
+use crate::wire::{WireFault, WireFaultCode};
 
 const EVENT_NAMED: &[u8] = &[
     0x86, 0xa4, 0x72, 0x65, 0x70, 0x6f, 0xa1, 0x72, 0xae, 0x63, 0x6f, 0x6d, 0x6d, 0x69, 0x74, 0x5f,
@@ -146,14 +147,10 @@ const INFLIGHT_NUMERIC: &[u8] = &[
 const PLANNED_NAMED: &[u8] = &[
     0x83, 0xaf, 0x6f, 0x70, 0x65, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x69, 0x6e, 0x64, 0x65,
     0x78, 0x01, 0xae, 0x6f, 0x70, 0x65, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x6b, 0x69, 0x6e,
-    0x64, 0xac, 0x63, 0x72, 0x65, 0x61, 0x74, 0x65, 0x5f, 0x74, 0x61, 0x62, 0x6c, 0x65, 0xa6, 0x74,
-    0x61, 0x72, 0x67, 0x65, 0x74, 0xa1, 0x74,
+    0x64, 0x01, 0xa6, 0x74, 0x61, 0x72, 0x67, 0x65, 0x74, 0xa1, 0x74,
 ];
 
-const PLANNED_NUMERIC: &[u8] = &[
-    0x83, 0x00, 0x01, 0x01, 0xac, 0x63, 0x72, 0x65, 0x61, 0x74, 0x65, 0x5f, 0x74, 0x61, 0x62, 0x6c,
-    0x65, 0x02, 0xa1, 0x74,
-];
+const PLANNED_NUMERIC: &[u8] = &[0x83, 0x00, 0x01, 0x01, 0x01, 0x02, 0xa1, 0x74];
 
 fn sample_entry() -> SchemaMigrationAppliedEntry {
     SchemaMigrationAppliedEntry {
@@ -177,7 +174,7 @@ fn sample_in_flight() -> SchemaMigrationInFlight {
 fn sample_planned() -> SchemaMigrationPlannedOperation {
     SchemaMigrationPlannedOperation {
         operation_index: 1,
-        operation_kind: String::from("create_table"),
+        operation_kind: SchemaMigrationOperationKind::CreateTable,
         target: String::from("t"),
         work_bound: None,
         dependent_functions: Vec::new(),
@@ -218,7 +215,8 @@ fn in_flight_named_omits_absent_optionals_and_numeric_keeps_the_field_hole() {
     let mut in_doubt = sample_in_flight();
     in_doubt.status = String::from("in_doubt");
     in_doubt.operation_index = Some(2);
-    in_doubt.in_doubt_reason = Some(String::from("fence_lost"));
+    // The reason is a typed WireFault (design §A.11/§15), never a string.
+    in_doubt.in_doubt_reason = Some(WireFault::code(WireFaultCode::Internal));
     let bytes = wire_encode(&in_doubt).unwrap();
     assert_eq!(
         wire_decode::<SchemaMigrationInFlight>(&bytes).unwrap(),

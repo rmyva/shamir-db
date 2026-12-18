@@ -4,6 +4,7 @@ use super::support::{
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 
 const GUARDED_F64: &str = r#"@entry procedure copy(id: i64) -> i64 {
@@ -55,9 +56,18 @@ async fn missing_row_and_missing_field_fail_closed_without_dependent_dispatch() 
     create(&db, "guarded_copy", GUARDED_F64).await;
 
     assert_failed_for_id(&db, 11).await; // no source row
+    let scope =
+        crate::scope_util::field_scope(&db, super::support::DB_NAME, "main", &["id", "value"])
+            .await;
     let mut seed = Batch::new();
-    seed.id("missing_field");
-    seed.insert("row", insert("source_rows").rows([doc! { "id" => 12 }]));
+    seed.id(1);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
+        "row",
+        insert("source_rows").rows([doc! { "id" => 12 }]),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         super::support::DB_NAME,
         &seed
@@ -123,12 +133,20 @@ async fn fresh_invocation_succeeds_after_a_reference_failure() {
         None,
         "a float-valued reference must persist as F64 rather than an integer"
     );
+    let scope =
+        crate::scope_util::field_scope(&db, super::support::DB_NAME, "main", &["id", "value"])
+            .await;
     let mut check = shamir_query_builder::batch::Batch::new();
-    check.id("verify_f64");
-    check.query(
-        "rows",
-        shamir_query_builder::query::Query::from("sink_rows").where_eq("id", 42),
-    );
+    check.id(2);
+    check.scopes([scope.scope.clone()]);
+    check
+        .try_query(
+            "rows",
+            shamir_query_builder::query::Query::from("sink_rows")
+                .with_scope(scope.resolver.clone())
+                .where_eq("id", 42),
+        )
+        .unwrap();
     let response = db
         .execute(
             super::support::DB_NAME,
@@ -139,7 +157,7 @@ async fn fresh_invocation_succeeds_after_a_reference_failure() {
         .await
         .expect("verify persisted float through native builder");
     assert_eq!(
-        response.results["rows"].records[0].get_value("value"),
+        response.results[&OpSlot(0)].records[0].get_value("value"),
         Some(&QueryValue::F64(42.5))
     );
     assert_eq!(

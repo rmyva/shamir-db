@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use shamir_storage::error::{DbError, FollowerRefusalReason};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::RecordKey;
 
@@ -112,7 +113,6 @@ async fn v3_projection_reads_the_written_record() {
 /// the typed error — never treated as absent, never silently re-read.
 #[tokio::test]
 async fn legacy_bytes_refuse_the_projection() {
-    use shamir_storage::error::{DbError, FollowerRefusalReason};
     let fence = crate::meta::repl_bookmark::FenceRecord {
         bookmark: 10,
         lineage_id: [5; 16],

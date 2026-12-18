@@ -95,6 +95,9 @@ pub const SANCTIONED_HOST_IMPORTS: &[(&str, &str)] = &[
     ("shamir_host", "db_insert"),
     ("shamir_host", "db_query"),
     ("shamir_host", "db_execute"),
+    ("shamir_host", crate::abi::IMPORT_DB_DICTIONARY),
+    ("shamir_host", crate::abi::IMPORT_DB_TOUCH_FIELDS),
+    ("shamir_host", crate::abi::IMPORT_DB_REFRESH),
     ("shamir_host", "raise_error"),
     ("shamir_host", "http_fetch"),
 ];
@@ -125,6 +128,59 @@ fn check_checked_call_signature(type_index: u32, types: &[FuncType]) -> Result<(
         expected: "(i32, i32, i32, i32, i32, i32) -> i64",
         found: format!("({params}) -> {results}"),
     })
+}
+
+fn check_dictionary_signature(
+    name: &str,
+    type_index: u32,
+    types: &[FuncType],
+) -> Result<(), AdmissionError> {
+    let expected_results = [ValType::I64];
+    let expected = match name {
+        n if n == crate::abi::IMPORT_DB_DICTIONARY => (
+            crate::abi::IMPORT_DB_DICTIONARY,
+            &[ValType::I32, ValType::I32][..],
+            "(i32, i32) -> i64",
+        ),
+        n if n == crate::abi::IMPORT_DB_TOUCH_FIELDS => (
+            crate::abi::IMPORT_DB_TOUCH_FIELDS,
+            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32][..],
+            "(i32, i32, i32, i32) -> i64",
+        ),
+        n if n == crate::abi::IMPORT_DB_REFRESH => (
+            crate::abi::IMPORT_DB_REFRESH,
+            &[ValType::I64, ValType::I32, ValType::I32][..],
+            "(i64, i32, i32) -> i64",
+        ),
+        _ => return Ok(()),
+    };
+    let found = usize::try_from(type_index)
+        .ok()
+        .and_then(|index| types.get(index))
+        .ok_or_else(|| {
+            AdmissionError::Validation("dictionary import has unknown type index".into())
+        })?;
+    if found.params() != expected.1 || found.results() != expected_results {
+        let params = found
+            .params()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let results = found
+            .results()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AdmissionError::WrongImportType {
+            module: "shamir_host",
+            name: expected.0,
+            expected: expected.2,
+            found: format!("({params}) -> {results}"),
+        });
+    }
+    Ok(())
 }
 
 /// Structurally verify a compiled `.wasm` module's import section against
@@ -208,6 +264,9 @@ pub fn verify_wasm_module(bytes: &[u8]) -> Result<(), AdmissionError> {
                 if let TypeRef::Func(type_index) | TypeRef::FuncExact(type_index) = import.ty {
                     check_checked_call_signature(type_index, &types)?;
                 }
+            }
+            if let TypeRef::Func(type_index) | TypeRef::FuncExact(type_index) = import.ty {
+                check_dictionary_signature(import.name, type_index, &types)?;
             }
         }
     }

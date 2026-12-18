@@ -241,7 +241,7 @@ async fn real_token_loop_handles_requests_limits_rate_and_cleans_up() {
     let denied = ResponseEnvelope::from_msgpack(&bytes).expect("decode denial response");
     assert_eq!(denied.request_id, Some(2));
     assert!(
-        matches!(wire_decode::<DbResponse>(&denied.res).expect("decode denial body"), DbResponse::Error { code, .. } if code == "token_read_only")
+        matches!(wire_decode::<DbResponse>(&denied.res).expect("decode denial body"), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
 
     assert_eq!(service.counters().post_auth_rejected_total(), 0);

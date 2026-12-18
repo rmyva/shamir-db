@@ -23,6 +23,7 @@ use shamir_query_builder::write::{doc, insert};
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
+use crate::shamir_db::dict_scope::field_scope;
 use crate::ShamirDb;
 
 /// In-memory ShamirDb with a user db "testdb", repo "main", table "users"
@@ -51,10 +52,14 @@ async fn user_db_write_does_not_pollute_system_journal() {
     // system repo's journal.
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    let rs = field_scope(&shamir, "testdb", "main", &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_insert(
         "ins",
         insert("users").row(doc().set("name", "Alice").unwrap().set("age", 30).unwrap()),
-    );
+        &*rs.resolver,
+    )
+    .expect("fixture insert build");
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     shamir.execute("testdb", &req).await.unwrap();
 

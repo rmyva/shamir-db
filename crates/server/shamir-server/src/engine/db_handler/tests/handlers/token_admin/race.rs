@@ -62,7 +62,7 @@ async fn target_floor_advanced_after_creation_invalidates_and_revokes() {
         .expect("bump target floor");
     assert!(
         matches!(finalize_created(&f.handler, &f.other, &snapshot, created).await,
-        DbResponse::Error { code, .. } if code == "session_invalidated")
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
     );
     assert_revoked(&f, id).await;
 }
@@ -81,7 +81,7 @@ async fn caller_floor_advanced_invalidates_delegated_creation() {
         .expect("bump caller floor");
     assert!(
         matches!(finalize_created(&f.handler, &f.admin, &snapshot, created).await,
-        DbResponse::Error { code, .. } if code == "session_invalidated")
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
     );
     assert_revoked(&f, id).await;
 }
@@ -100,7 +100,7 @@ async fn changed_target_roles_invalidate_delegated_creation() {
         .expect("change target roles");
     assert!(
         matches!(finalize_created(&f.handler, &f.admin, &snapshot, created).await,
-        DbResponse::Error { code, .. } if code == "session_invalidated")
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
     );
     assert_revoked(&f, id).await;
 }

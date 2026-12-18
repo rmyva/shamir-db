@@ -10,18 +10,64 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use futures::poll;
-use shamir_collections::new_map;
+use shamir_collections::{new_map, TMap};
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::FieldResolver;
 use shamir_query_types::batch::{BatchOp, BatchResponse};
-use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::{OpSlot, QueryRecord, QueryResult};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::write::DVal;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
-use shamir_types::mpack;
 use shamir_types::types::value::Value;
 use tokio::io::{duplex, split};
 use tokio::sync::oneshot;
+
+/// Always-resolving dictionary scope (FNV-1a of the spelling, mirroring the
+/// query-builder test dictionary): rows are lowered through the fixture
+/// scope explicitly, as the typed builder contract requires.
+struct FixtureDict;
+
+impl shamir_query_builder::dict::FieldResolver for FixtureDict {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<shamir_query_types::read::FieldId, shamir_query_builder::dict::DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        shamir_query_types::read::FieldId::new(hash)
+            .ok_or(shamir_query_builder::dict::DictError::InvalidFieldId(hash))
+    }
+}
+
+/// The interner id [`FixtureDict`] assigns to `name` (FNV-1a of the
+/// spelling) — used to key fixture rows so the client resolves them
+/// through the warmed per-repo `FieldMap`.
+fn fd(name: &str) -> u64 {
+    FixtureDict
+        .field(name)
+        .expect("fixture name resolves")
+        .get()
+}
+
+/// Build a wire-legal numeric tag-22 row (DML output shape) whose id-keyed
+/// map carries the given literal fields under their fixture-dictionary
+/// ids, so the client resolves the keys through the warmed `FieldMap`.
+fn dml_row(fields: Vec<(&str, DVal)>) -> QueryRecord {
+    let mut map = TMap::default();
+    for (name, value) in fields {
+        map.insert(
+            shamir_query_types::read::FieldId::new(fd(name)).expect("valid fixture id"),
+            value,
+        );
+    }
+    QueryRecord::dml_output(DVal::Map(map), None).expect("literal fixture row")
+}
 
 use crate::client::LifecycleHooks;
 use crate::Client;
@@ -33,6 +79,11 @@ async fn rv_client_4beb304c_real_dump_retry_after_protocol_error() {
     let (client_reader, _server_write) = split(c2s_client_reader);
     let (_client_read, client_writer) = split(c2s_client);
     let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
+    // The dump payload travels as a numeric id-keyed row; warm the key
+    // spellings so the client resolves "epoch"/"entries" back to names.
+    let fm_warm = client.interner_cache().get_or_create("ic", "main");
+    fm_warm.insert_sparse_entry("epoch", fd("epoch"));
+    fm_warm.insert_sparse_entry("entries", fd("entries"));
     let server = tokio::spawn(async move {
         for attempt in 0..2 {
             let frame = read_frame(&mut c2s_server, MAX_FRAME_SIZE_DEFAULT)
@@ -43,18 +94,18 @@ async fn rv_client_4beb304c_real_dump_retry_after_protocol_error() {
             let DbRequest::Execute { batch, .. } = req else {
                 panic!("expected Execute")
             };
-            let alias = batch.queries.keys().next().unwrap().clone();
+            let alias = *batch.queries.keys().next().unwrap();
             let mut result = QueryResult::default();
             if attempt == 1 {
-                let mut fields = new_map();
-                fields.insert("epoch".to_string(), Value::Int(1));
-                fields.insert("entries".to_string(), Value::List(vec![]));
-                result.records.push(QueryRecord::Direct(Value::Map(fields)));
+                result.records.push(dml_row(vec![
+                    ("epoch", DVal::Int(1)),
+                    ("entries", DVal::Array(Vec::new())),
+                ]));
             }
             let mut results = new_map();
             results.insert(alias, result);
             let response = BatchResponse {
-                id: Value::Null,
+                id: 0,
                 results,
                 execution_plan: Vec::new(),
                 edge_provenance: new_map(),
@@ -91,26 +142,31 @@ async fn rv_client_2b10814d_real_touch_rejects_omitted_name() {
     let (client_reader, _server_write) = split(c2s_client_reader);
     let (_client_read, client_writer) = split(c2s_client);
     let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
+    // Warm the payload key spellings (numeric id-keyed row) — "other" is
+    // resolved from the payload pair, not the cache.
+    let fm_warm = client.interner_cache().get_or_create("ic", "main");
+    fm_warm.insert_sparse_entry("epoch", fd("epoch"));
+    fm_warm.insert_sparse_entry("mappings", fd("mappings"));
     let server = tokio::spawn(async move {
         let frame = read_frame(&mut c2s_server, MAX_FRAME_SIZE_DEFAULT)
             .await
             .unwrap();
         let env = RequestEnvelope::from_msgpack(&frame).unwrap();
-        let mut fields = new_map();
-        fields.insert("epoch".to_string(), Value::Int(1));
-        fields.insert(
-            "mappings".to_string(),
-            Value::List(vec![Value::List(vec![
-                Value::Str("other".into()),
-                Value::Int(9),
-            ])]),
-        );
         let mut result = QueryResult::default();
-        result.records.push(QueryRecord::Direct(Value::Map(fields)));
+        result.records.push(dml_row(vec![
+            ("epoch", DVal::Int(1)),
+            (
+                "mappings",
+                DVal::Array(vec![DVal::Array(vec![
+                    DVal::String("other".into()),
+                    DVal::Int(9),
+                ])]),
+            ),
+        ]));
         let mut results = new_map();
-        results.insert("_ic_touch".to_string(), result);
+        results.insert(OpSlot(0), result);
         let response = BatchResponse {
-            id: Value::Null,
+            id: 0,
             results,
             execution_plan: Vec::new(),
             edge_provenance: new_map(),
@@ -144,6 +200,11 @@ async fn rv_client_3594376f_real_sparse_touch_does_not_advance_refresh_cursor() 
     let (client_reader, _server_write) = split(c2s_client_reader);
     let (_client_read, client_writer) = split(c2s_client);
     let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
+    // Warm the payload key spellings (numeric id-keyed rows).
+    let fm_warm = client.interner_cache().get_or_create("ic", "main");
+    fm_warm.insert_sparse_entry("epoch", fd("epoch"));
+    fm_warm.insert_sparse_entry("mappings", fd("mappings"));
+    fm_warm.insert_sparse_entry("entries", fd("entries"));
     let server = tokio::spawn(async move {
         for attempt in 0..2 {
             let frame = read_frame(&mut c2s_server, MAX_FRAME_SIZE_DEFAULT)
@@ -160,32 +221,35 @@ async fn rv_client_3594376f_real_sparse_touch_does_not_advance_refresh_cursor() 
                 };
                 assert_eq!(op.since, Some(0), "refresh uses complete cursor 0");
             }
-            let alias = batch.queries.keys().next().unwrap().clone();
-            let mut fields = new_map();
-            fields.insert("epoch".to_string(), Value::Int(8));
-            if attempt == 0 {
-                fields.insert(
-                    "mappings".to_string(),
-                    Value::List(vec![Value::List(vec![
-                        Value::Str("sparse".into()),
-                        Value::Int(8),
-                    ])]),
-                );
-            } else {
-                fields.insert(
-                    "entries".to_string(),
-                    Value::List(vec![
-                        Value::List(vec![Value::Int(1), Value::Str("older".into())]),
-                        Value::List(vec![Value::Int(8), Value::Str("sparse".into())]),
-                    ]),
-                );
-            }
+            let alias = *batch.queries.keys().next().unwrap();
             let mut result = QueryResult::default();
-            result.records.push(QueryRecord::Direct(Value::Map(fields)));
+            if attempt == 0 {
+                result.records.push(dml_row(vec![
+                    ("epoch", DVal::Int(8)),
+                    (
+                        "mappings",
+                        DVal::Array(vec![DVal::Array(vec![
+                            DVal::String("sparse".into()),
+                            DVal::Int(8),
+                        ])]),
+                    ),
+                ]));
+            } else {
+                result.records.push(dml_row(vec![
+                    ("epoch", DVal::Int(8)),
+                    (
+                        "entries",
+                        DVal::Array(vec![
+                            DVal::Array(vec![DVal::Int(1), DVal::String("older".into())]),
+                            DVal::Array(vec![DVal::Int(8), DVal::String("sparse".into())]),
+                        ]),
+                    ),
+                ]));
+            }
             let mut results = new_map();
             results.insert(alias, result);
             let response = BatchResponse {
-                id: Value::Null,
+                id: 0,
                 results,
                 execution_plan: Vec::new(),
                 edge_provenance: new_map(),
@@ -238,38 +302,27 @@ async fn rv_client_f2bd01c0_real_execute_with_touch_deinterns_by_repo() {
             .unwrap();
         let env = RequestEnvelope::from_msgpack(&frame).unwrap();
         let req: DbRequest = wire_decode(&env.req).unwrap();
-        let DbRequest::Execute { batch, .. } = req else {
+        let DbRequest::Execute { .. } = req else {
             panic!("expected Execute")
         };
-        assert_eq!(
-            batch.result_encoding,
-            shamir_query_types::batch::ResultEncoding::Id
-        );
         let mut results = new_map();
-        for (alias, id_value) in [("a", 1), ("b", 2)] {
-            let bytes = shamir_types::codecs::interned::query_value_to_storage_bytes(
-                &mpack!({ "7": @(Value::Int(id_value)) }),
-                &|name| {
-                    if name == "7" {
-                        Ok(shamir_types::core::interner::InternerKey::new(7))
-                    } else {
-                        Err(shamir_types::codecs::CodecError::Encode(
-                            "unexpected key".into(),
-                        ))
-                    }
-                },
-            )
-            .unwrap();
+        for (slot, id_value) in [(0u64, 1), (1, 2)] {
             let mut result = QueryResult::default();
+            // Numeric tag-22 row keyed by the INTERNER id 7 (the shared id
+            // both repos map to a different spelling) — the de-intern path
+            // resolves it per repo.
+            let mut keyed = TMap::default();
+            keyed.insert(
+                shamir_query_types::read::FieldId::new(7).expect("valid id"),
+                DVal::Int(id_value),
+            );
             result
                 .records
-                .push(shamir_query_types::read::QueryRecord::IdBytes(
-                    serde_bytes::ByteBuf::from(bytes.to_vec()),
-                ));
-            results.insert(alias.to_string(), result);
+                .push(QueryRecord::dml_output(DVal::Map(keyed), None).expect("id-keyed row"));
+            results.insert(OpSlot(slot), result);
         }
         let response = BatchResponse {
-            id: Value::Null,
+            id: 0,
             results,
             execution_plan: Vec::new(),
             edge_provenance: new_map(),
@@ -284,20 +337,29 @@ async fn rv_client_f2bd01c0_real_execute_with_touch_deinterns_by_repo() {
         write_frame(&mut s2c_server, &bytes).await.unwrap();
     });
     let mut batch = Batch::new();
-    batch.insert(
-        "a",
-        shamir_query_builder::write::Insert::with_repo("repo_a", "items").row(mpack!({"alpha": 1})),
-    );
-    batch.insert(
-        "b",
-        shamir_query_builder::write::Insert::with_repo("repo_b", "items").row(mpack!({"beta": 2})),
-    );
+    let scope = FixtureDict;
+    batch
+        .try_insert(
+            "a",
+            shamir_query_builder::write::Insert::with_repo("repo_a", "items")
+                .row(doc().set_dval("alpha", DVal::Int(1))),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
+    batch
+        .try_insert(
+            "b",
+            shamir_query_builder::write::Insert::with_repo("repo_b", "items")
+                .row(doc().set_dval("beta", DVal::Int(2))),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     let response = client
         .execute_with_touch("ic", batch.build())
         .await
         .unwrap();
-    let row_a = response.results.get("a").unwrap().records[0].as_value();
-    let row_b = response.results.get("b").unwrap().records[0].as_value();
+    let row_a = response.results.get(&OpSlot(0)).unwrap().records[0].as_value();
+    let row_b = response.results.get(&OpSlot(1)).unwrap().records[0].as_value();
     assert_eq!(row_a.get("alpha"), Some(&Value::Int(1)));
     assert_eq!(row_b.get("beta"), Some(&Value::Int(2)));
     drop(client);
@@ -309,11 +371,9 @@ async fn rv_client_f2bd01c0_real_execute_with_touch_deinterns_by_repo() {
 /// #2196: a batch carrying an `on_conflict` (get-or-create) insert must NOT
 /// pre-touch its field names (a conflict candidate may carry brand-new
 /// fields — touching them would persist interner mappings before any server
-/// write) and must NOT request `ResultEncoding::Id` (on-conflict rows stay
-/// name-keyed; the Id serializer rebuilds rows from fields only and would
-/// drop the separate record id). REAL frame oracle: the emulated server
-/// panics on any `interner_touch` frame and asserts the insert Execute frame
-/// carries `result_encoding = Name` with the record still on `values`.
+/// write). REAL frame oracle: the emulated server panics on any
+/// `interner_touch` frame and asserts the insert keeps its record on
+/// `values` (the old result-encoding request knob is removed — §14).
 #[tokio::test]
 async fn rv_client_2f6c51ab_real_execute_with_touch_onconflict_no_touch_no_id_encoding() {
     let (c2s_client, mut c2s_server) = duplex(64 * 1024);
@@ -321,7 +381,13 @@ async fn rv_client_2f6c51ab_real_execute_with_touch_onconflict_no_touch_no_id_en
     let (client_reader, _server_write) = split(c2s_client_reader);
     let (_client_read, client_writer) = split(c2s_client);
     let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
-    // NOTE: deliberately cold cache — "sku" is NOT interned client-side.
+    // NOTE: the cache is deliberately NOT pre-touched by the op (the server
+    // panics on any interner_touch frame). The RESPONSE row, however, is a
+    // numeric id-keyed row, so the key spellings are warmed to let the
+    // client resolve "sku"/"_id" back to names when decoding it.
+    let fm_warm = client.interner_cache().get_or_create("ic", "main");
+    fm_warm.insert_sparse_entry("sku", fd("sku"));
+    fm_warm.insert_sparse_entry("_id", fd("_id"));
     client.set_server_query_version_for_test(2);
     let server = tokio::spawn(async move {
         let frame = read_frame(&mut c2s_server, MAX_FRAME_SIZE_DEFAULT)
@@ -337,30 +403,28 @@ async fn rv_client_2f6c51ab_real_execute_with_touch_onconflict_no_touch_no_id_en
                 panic!("#2196: on-conflict candidate must not trigger an interner_touch");
             }
             if let BatchOp::Insert(op) = &entry.op {
-                assert_eq!(
-                    batch.result_encoding,
-                    shamir_query_types::batch::ResultEncoding::Name,
-                    "#2196: on_conflict batch must keep name-keyed result encoding"
-                );
                 assert!(
                     op.on_conflict.is_some(),
                     "expected the on_conflict insert op"
                 );
-                assert!(
-                    op.records_idmsgpack.is_empty(),
-                    "on_conflict record must stay on values"
+                assert_eq!(
+                    op.records_idmsgpack.len(),
+                    1,
+                    "the conflict candidate row is lowered by the builder"
                 );
-                assert_eq!(op.values.len(), 1);
-                // Name-keyed response row, as the legacy default path returns.
-                let mut row = new_map();
-                row.insert("sku".to_string(), Value::Str("x".into()));
-                row.insert("_id".to_string(), Value::Str("row-1".into()));
+                // Name-keyed response row, as the legacy default path returns,
+                // emitted as a numeric id-keyed row (the wire refuses name-keyed
+                // `Direct` rows); the client resolves the ids via the warmed
+                // per-repo `FieldMap`.
                 let mut result = QueryResult::default();
-                result.records.push(QueryRecord::Direct(Value::Map(row)));
+                result.records.push(dml_row(vec![
+                    ("sku", DVal::String("x".into())),
+                    ("_id", DVal::String("row-1".into())),
+                ]));
                 let mut results = new_map();
-                results.insert("a".to_string(), result);
+                results.insert(OpSlot(0), result);
                 let response = BatchResponse {
-                    id: Value::Null,
+                    id: 0,
                     results,
                     execution_plan: Vec::new(),
                     edge_provenance: new_map(),
@@ -379,17 +443,22 @@ async fn rv_client_2f6c51ab_real_execute_with_touch_onconflict_no_touch_no_id_en
         panic!("expected an insert Execute frame");
     });
     let mut batch = Batch::new();
-    batch.insert(
-        "a",
-        shamir_query_builder::write::Insert::with_repo("main", "items")
-            .row(mpack!({ "sku": "x" }))
-            .on_conflict_select(["sku"]),
-    );
+    let scope = FixtureDict;
+    batch
+        .try_insert(
+            "a",
+            shamir_query_builder::write::Insert::with_repo("main", "items")
+                .row(doc().set_dval("sku", DVal::String("x".to_owned())))
+                .on_conflict_select(&scope, ["sku"])
+                .expect("conflict target resolves through the fixture dictionary"),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     let response = client
         .execute_with_touch("ic", batch.build())
         .await
         .unwrap();
-    let row = response.results.get("a").unwrap().records[0].as_value();
+    let row = response.results.get(&OpSlot(0)).unwrap().records[0].as_value();
     assert_eq!(row.get("sku"), Some(&Value::Str("x".into())));
     assert_eq!(row.get("_id"), Some(&Value::Str("row-1".into())));
     drop(client);
@@ -420,10 +489,6 @@ async fn rv_client_caller_id_onconflict_preserves_encoding_without_touch() {
         let DbRequest::Execute { batch, .. } = req else {
             panic!("expected Execute")
         };
-        assert_eq!(
-            batch.result_encoding,
-            shamir_query_types::batch::ResultEncoding::Id
-        );
         let op = batch
             .queries
             .values()
@@ -434,11 +499,10 @@ async fn rv_client_caller_id_onconflict_preserves_encoding_without_touch() {
             })
             .expect("expected on_conflict insert");
         assert!(op.on_conflict.is_some());
-        assert!(op.records_idmsgpack.is_empty());
-        assert_eq!(op.values.len(), 1);
+        assert_eq!(op.records_idmsgpack.len(), 1);
 
         let response = BatchResponse {
-            id: Value::Null,
+            id: 0,
             results: new_map(),
             execution_plan: Vec::new(),
             edge_provenance: new_map(),
@@ -454,14 +518,18 @@ async fn rv_client_caller_id_onconflict_preserves_encoding_without_touch() {
     });
 
     let mut batch = Batch::new();
-    batch.insert(
-        "a",
-        shamir_query_builder::write::Insert::with_repo("main", "items")
-            .row(mpack!({ "sku": "x" }))
-            .on_conflict_select(["sku"]),
-    );
-    let mut batch = batch.build();
-    batch.result_encoding = shamir_query_types::batch::ResultEncoding::Id;
+    let scope = FixtureDict;
+    batch
+        .try_insert(
+            "a",
+            shamir_query_builder::write::Insert::with_repo("main", "items")
+                .row(doc().set_dval("sku", DVal::String("x".to_owned())))
+                .on_conflict_select(&scope, ["sku"])
+                .expect("conflict target resolves through the fixture dictionary"),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
+    let batch = batch.build();
     client.execute_with_touch("ic", batch).await.unwrap();
 
     drop(client);
@@ -488,6 +556,12 @@ async fn rv_client_47644b74_concurrent_cold_dump_single_fetch() {
     let (client_reader, _unused_s2c_write) = split(s2c_client_side);
     let (_unused_c2s_read, client_writer) = split(c2s_client_side);
     let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
+    // The dump payload travels as a numeric id-keyed row; warm the payload
+    // key spellings so the client resolves them back to names. The dumped
+    // ENTRIES (sku/qty) stay cold — that is what the dump populates.
+    let fm_warm = client.interner_cache().get_or_create("ic", "main");
+    fm_warm.insert_sparse_entry("epoch", fd("epoch"));
+    fm_warm.insert_sparse_entry("entries", fd("entries"));
 
     let dumps_seen = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&dumps_seen);
@@ -511,7 +585,7 @@ async fn rv_client_47644b74_concurrent_cold_dump_single_fetch() {
             let mut dump_alias = None;
             for (alias, entry) in &batch.queries {
                 if matches!(entry.op, BatchOp::InternerDump(_)) {
-                    dump_alias = Some(alias.clone());
+                    dump_alias = Some(*alias);
                 }
             }
             let Some(alias) = dump_alias else {
@@ -523,22 +597,23 @@ async fn rv_client_47644b74_concurrent_cold_dump_single_fetch() {
             }
 
             // Craft a valid `interner_dump` response the client parser
-            // accepts: `{ "epoch": u64, "entries": [[id, name], ...] }`.
-            let mut fields = new_map();
-            fields.insert("epoch".to_string(), Value::Int(1));
-            fields.insert(
-                "entries".to_string(),
-                Value::List(vec![
-                    Value::List(vec![Value::Int(1), Value::Str("sku".into())]),
-                    Value::List(vec![Value::Int(2), Value::Str("qty".into())]),
-                ]),
-            );
+            // accepts: `{ epoch: u64, entries: [[id, name], ...] }` as a
+            // numeric id-keyed row (keys resolve via the warmed FieldMap).
             let mut result = QueryResult::default();
-            result.records.push(QueryRecord::Direct(Value::Map(fields)));
+            result.records.push(dml_row(vec![
+                ("epoch", DVal::Int(1)),
+                (
+                    "entries",
+                    DVal::Array(vec![
+                        DVal::Array(vec![DVal::Int(1), DVal::String("sku".into())]),
+                        DVal::Array(vec![DVal::Int(2), DVal::String("qty".into())]),
+                    ]),
+                ),
+            ]));
             let mut results = new_map();
             results.insert(alias, result);
             let response = BatchResponse {
-                id: Value::Null,
+                id: 0,
                 results,
                 execution_plan: Vec::new(),
                 edge_provenance: new_map(),

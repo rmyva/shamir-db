@@ -49,6 +49,7 @@ use shamir_db::engine::db_instance::replay_to::{ReplayScopeError, ReplayToError}
 use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 use shamir_test_diag::FlakeGuard;
 
 use super::fixture::{on_big_stack, Fixture};
@@ -87,14 +88,16 @@ fn boot_probe_rows(fixture: &Fixture) -> Vec<String> {
         ))
         .expect("boot restored engine");
     let mut batch = Batch::new();
-    batch.query("probe", Query::with_repo("main", "rows"));
+    batch
+        .try_query("probe", Query::with_repo("main", "rows"))
+        .expect("probe query registers");
     let response = fixture
         .runtime
         .block_on(super::fixture::bounded("restored probe read", async {
             db.execute("app", &batch.build()).await
         }))
         .expect("restored probe batch");
-    let mut names: Vec<String> = response.results["probe"]
+    let mut names: Vec<String> = response.results[&OpSlot(0)]
         .records
         .iter()
         .map(|row| row.get_value_str("name").unwrap().to_owned())

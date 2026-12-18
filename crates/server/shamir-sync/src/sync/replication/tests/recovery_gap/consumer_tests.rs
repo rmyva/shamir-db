@@ -21,16 +21,19 @@ use shamir_query_builder::ddl::{
 };
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
+use shamir_query_builder::response::BatchResponseExt;
+use shamir_query_builder::write::doc as doc_builder;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::batch::BatchError;
+use shamir_query_types::read::filter::query_value_to_filter_value;
 use shamir_query_types::wire::repl::ReplResponse;
 use shamir_tx::changefeed::{encode_gap_marker, gap_marker_key};
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
-use crate::replication::follower_loop::test_support::pull_body_events;
+use crate::replication::follower_loop::test_support::{field_scope, pull_body_events};
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -86,15 +89,20 @@ fn repo(db: &ShamirDb) -> RepoInstance {
 async fn write(db: &ShamirDb, id: &str) -> u64 {
     let mut batch = Batch::new();
     batch.transactional();
-    batch.insert(
-        "put",
-        insert("items").rows([doc! {
-            "id" => id,
-            "v" => 7,
-        }]),
-    );
+    let (resolver, scope) = field_scope(db, "app", "main", &["id", "v"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "put",
+            insert("items").row(doc! {
+                "id" => id,
+                "v" => 7,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     let response = db.execute("app", &batch.build()).await.unwrap();
-    assert!(!response.results.contains_key("__error"), "{response:?}");
+    assert!(!response.results.is_empty(), "{response:?}");
     let repo = repo(db);
     let h = repo.current_commit_version().await.unwrap();
     repo.flush_buffers().await.unwrap();
@@ -106,9 +114,11 @@ async fn write(db: &ShamirDb, id: &str) -> u64 {
 
 async fn rows(db: &ShamirDb) -> Vec<QueryValue> {
     let mut batch = Batch::new();
-    batch.query("rows", Query::from("items"));
+    let handle = batch
+        .try_query("rows", Query::from("items"))
+        .expect("rows query builds");
     let response = db.execute("app", &batch.build()).await.unwrap();
-    let result = &response.results["rows"];
+    let result = response.result(&handle).expect("rows result");
     assert!(!result.skipped);
     assert!(result.corrupt_records.is_empty(), "{result:?}");
     let mut rows: Vec<_> = result
@@ -151,16 +161,16 @@ async fn create_subscription(follower: &ShamirDb) {
         subscription("sub", "tcp://leader:9000", "pub", "profile"),
     );
     let response = follower.execute("app", &batch.build()).await.unwrap();
-    assert!(!response.results.contains_key("__error"), "{response:?}");
+    assert!(!response.results.is_empty(), "{response:?}");
 }
 
 async fn assert_admin_state(follower: &ShamirDb, expected_state: &str) {
     let mut batch = Batch::new();
-    batch.op("list", list_subscriptions());
-    batch.op("status", replication_status());
+    let list_handle = batch.op("list", list_subscriptions());
+    let status_handle = batch.op("status", replication_status());
     let response = follower.execute("app", &batch.build()).await.unwrap();
-    for alias in ["list", "status"] {
-        let value = response.results[alias].records[0].as_value();
+    for handle in [&list_handle, &status_handle] {
+        let value = response.result(handle).expect("admin result").records[0].as_value();
         let QueryValue::List(subscriptions) = value.get("subscriptions").unwrap() else {
             panic!("expected subscription list: {value:?}");
         };
@@ -325,7 +335,9 @@ fn explicit_persisted_gap_stops_consumer_and_supervisor_but_not_beyond_h_body() 
         // semantics) are unchanged.
         let read_error = {
             let mut batch = Batch::new();
-            batch.query("rows", Query::from("items"));
+            batch
+                .try_query("rows", Query::from("items"))
+                .expect("rows query builds");
             follower
                 .execute("app", &batch.build())
                 .await
@@ -378,9 +390,29 @@ fn explicit_persisted_gap_stops_consumer_and_supervisor_but_not_beyond_h_body() 
         let authoritative = rows(&leader).await;
         let mut import = Batch::new();
         import.transactional();
-        import.insert("seed", insert("items").rows(authoritative.clone()));
+        let (seed_resolver, seed_scope) = field_scope(&rebuilt, "app", "main", &["id", "v"]).await;
+        import.scopes([seed_scope]);
+        let seed_rows: Vec<shamir_query_builder::write::Doc> = authoritative
+            .iter()
+            .map(|row| {
+                let mut seed_doc = doc_builder();
+                for (key, value) in row.as_object().expect("seed row is a map") {
+                    let fv = query_value_to_filter_value(value)
+                        .unwrap_or_else(|| panic!("seed value {key:?} lowers"));
+                    seed_doc = seed_doc.set(key, fv).expect("seed doc set");
+                }
+                seed_doc
+            })
+            .collect();
+        import
+            .try_insert(
+                "seed",
+                insert("items").rows(seed_rows),
+                seed_resolver.as_ref(),
+            )
+            .expect("seed insert lowers through the dictionary scope");
         let response = rebuilt.execute("app", &import.build()).await.unwrap();
-        assert!(!response.results.contains_key("__error"), "{response:?}");
+        assert!(!response.results.is_empty(), "{response:?}");
         let rebuilt_head = repo(&rebuilt).current_commit_version().await.unwrap();
         let journal = repo(&rebuilt).read_changelog_bounded(1, 100).await.unwrap();
         assert!(journal.confirmed, "rebuilt journal must confirm its prefix");

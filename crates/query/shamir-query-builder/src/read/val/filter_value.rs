@@ -1,52 +1,65 @@
 //! [`IntoFieldPath`] trait and ergonomic constructors for [`FilterValue`].
+//!
+//! Wire values are ID-based (FK1): field references carry a resolved
+//! [`FieldTarget`], parameters a [`BindingSlot`], and query references a
+//! [`RefStep`] of op slot + [`NavStep`]s. Textual spellings are lowered
+//! through a [`FieldResolver`](crate::dict::FieldResolver) at construction
+//! time; an unknown spelling is a typed refusal — builders never allocate
+//! or fetch an ID implicitly.
 
-use shamir_query_types::filter::{FieldPath, FilterValue};
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{BindingSlot, FieldId, NavStep, OpSlot, RefStep};
+
+use crate::dict::{self, DictError, FieldResolver};
 
 // Re-export `FnCall` so callers can pattern-match on the result of
-// `func_simple` / `func` without a separate `shamir_query_types` import.
+// `func_simple` / `func` without a separate `shamir-query-types` import.
 pub use shamir_query_types::filter::FnCall;
 
 // ── IntoFieldPath trait ──────────────────────────────────────────────
 
-/// Anything that can be converted into a [`FieldPath`] (a `Vec<String>`
-/// of path segments).
+/// Anything that can be converted into a textual field path (a `Vec<String>`
+/// of path segments). Purely ergonomic: segments are resolved to
+/// [`shamir_query_types::read::FieldId`]s by a [`FieldResolver`] before any
+/// wire DTO is constructed. A single string argument is never split on
+/// punctuation — only explicit segment forms produce multi-segment paths.
 pub trait IntoFieldPath {
-    /// Convert into a field path.
-    fn into_field_path(self) -> FieldPath;
+    /// Convert into a textual field path.
+    fn into_field_path(self) -> Vec<String>;
 }
 
 impl IntoFieldPath for &str {
-    fn into_field_path(self) -> FieldPath {
+    fn into_field_path(self) -> Vec<String> {
         vec![self.to_owned()]
     }
 }
 
 impl IntoFieldPath for String {
-    fn into_field_path(self) -> FieldPath {
+    fn into_field_path(self) -> Vec<String> {
         vec![self]
     }
 }
 
 impl<const N: usize> IntoFieldPath for [&str; N] {
-    fn into_field_path(self) -> FieldPath {
+    fn into_field_path(self) -> Vec<String> {
         self.iter().map(|s| (*s).to_owned()).collect()
     }
 }
 
 impl IntoFieldPath for &[&str] {
-    fn into_field_path(self) -> FieldPath {
+    fn into_field_path(self) -> Vec<String> {
         self.iter().map(|s| (*s).to_owned()).collect()
     }
 }
 
 impl IntoFieldPath for Vec<String> {
-    fn into_field_path(self) -> FieldPath {
+    fn into_field_path(self) -> Vec<String> {
         self
     }
 }
 
 impl IntoFieldPath for Vec<&str> {
-    fn into_field_path(self) -> FieldPath {
+    fn into_field_path(self) -> Vec<String> {
         self.into_iter().map(|s| s.to_owned()).collect()
     }
 }
@@ -103,13 +116,70 @@ pub fn null() -> FilterValue {
 /// Create a [`FilterValue::FieldRef`] pointing at a field in the
 /// current record.
 ///
+/// Textual segments are resolved through `scope` (FK1: the wire carries a
+/// numeric [`shamir_query_types::read::FieldTarget`], never a name).
+///
 /// ```ignore
-/// col("email")             // → FieldRef { path: ["email"] }
-/// col(["address", "zip"])  // → FieldRef { path: ["address","zip"] }
+/// col(&dict, "email")             // → FieldRef { path: Source([id(email)]) }
+/// col(&dict, ["address", "zip"])  // → FieldRef { path: Source([id(address), id(zip)]) }
 /// ```
-pub fn col(path: impl IntoFieldPath) -> FilterValue {
-    FilterValue::FieldRef {
-        path: path.into_field_path(),
+pub fn col(scope: &dyn FieldResolver, path: impl IntoFieldPath) -> Result<FilterValue, DictError> {
+    dict::field_target(scope, path).map(|path| FilterValue::FieldRef { path })
+}
+
+/// Create a [`FilterValue::LiteralKey`] — a literal document key (row 10
+/// reflection). `key` must be a published field ID of the target repo.
+pub fn literal_key(key: u64) -> Result<FilterValue, DictError> {
+    let key = FieldId::new(key).ok_or(DictError::InvalidFieldId(key))?;
+    Ok(FilterValue::LiteralKey { key })
+}
+
+/// Create a [`FilterValue::Navigation`] — value navigation steps
+/// (`value_nav`/`get_path`/`exists`). An empty step list is the identity
+/// navigation. Field steps are resolved through `scope`.
+pub fn navigation(
+    scope: &dyn FieldResolver,
+    steps: impl IntoIterator<Item = NavStepInput>,
+) -> Result<FilterValue, DictError> {
+    let mut out = Vec::new();
+    for step in steps {
+        out.push(step.resolve(scope)?);
+    }
+    Ok(FilterValue::Navigation { steps: out })
+}
+
+/// One navigation step in ergonomic form (FK1 row 10).
+#[derive(Debug, Clone)]
+pub enum NavStepInput {
+    /// Map key: a field spelling, resolved through the dictionary scope.
+    Key(String),
+    /// List index (forward).
+    Index(u64),
+    /// List index counting from the end.
+    IndexFromEnd(i64),
+    /// All elements of an array.
+    All,
+    /// Count/length of an array or map.
+    Count,
+    /// Projected output column of the producing query.
+    Output(u64),
+    /// Record identity.
+    Identity,
+}
+
+impl NavStepInput {
+    fn resolve(self, scope: &dyn FieldResolver) -> Result<NavStep, DictError> {
+        Ok(match self {
+            NavStepInput::Key(name) => NavStep::Field(scope.field(&name)?),
+            NavStepInput::Index(i) => NavStep::Index(i),
+            NavStepInput::IndexFromEnd(i) => NavStep::IndexFromEnd(i),
+            NavStepInput::All => NavStep::All,
+            NavStepInput::Count => NavStep::Count,
+            NavStepInput::Output(slot) => {
+                NavStep::ProjectedColumn(shamir_query_types::read::OutputSlot(slot))
+            }
+            NavStepInput::Identity => NavStep::Identity,
+        })
     }
 }
 
@@ -125,10 +195,8 @@ pub fn func(name: impl Into<String>, args: impl IntoIterator<Item = FilterValue>
 }
 
 /// Create a no-argument [`FilterValue::FnCall`] — the simple wire form
-/// `{"$fn":"NOW"}`.
-///
-/// Uses [`FnCall::simple`] under the hood. Mirrors the TS builder's
-/// `filter.fn(name)` called without args.
+/// (numeric tag 9). Mirrors the TS builder's `filter.fn(name)` called
+/// without args.
 pub fn func_simple(name: impl Into<String>) -> FilterValue {
     FilterValue::FnCall {
         call: FnCall::simple(name),
@@ -137,51 +205,70 @@ pub fn func_simple(name: impl Into<String>) -> FilterValue {
 
 // ── parameter reference ──────────────────────────────────────────────
 
-/// Create a [`FilterValue::Param`] referencing a named binding from the
-/// enclosing sub-batch's `bind` map.
+/// Create a [`FilterValue::Param`] referencing a binding slot of the
+/// enclosing sub-batch (`SubBatchOp.bind:{B:FilterValue}`).
 ///
-/// Use inside a nested `BatchRequest` that is passed to
-/// [`crate::batch::Batch::sub_batch`]. The engine resolves the name at
-/// execution time from the outer batch's bind map.
-///
-/// ```ignore
-/// param("uid")  // → FilterValue::Param { name: "uid" }
-///               // serialises as {"$param":"uid"}
-/// ```
-pub fn param(name: impl Into<String>) -> FilterValue {
-    FilterValue::Param { name: name.into() }
+/// Binding slots are request-local and zero-based; the alias a caller used
+/// when creating the binding is presentation-only and stays client-side
+/// (`Batch` maps label → slot when the binding is declared).
+pub fn param(slot: u64) -> FilterValue {
+    FilterValue::Param {
+        slot: BindingSlot(slot),
+    }
 }
 
 // ── query reference ──────────────────────────────────────────────────
 
-/// Normalize an alias so it always starts with `@`.
-fn normalize_alias(alias: String) -> String {
-    if alias.starts_with('@') {
-        alias
-    } else {
-        format!("@{alias}")
-    }
+/// Create a [`FilterValue::QueryRef`] referencing another op's result by
+/// **op slot**, with typed navigation steps.
+///
+/// Op slots are assigned in declaration order (FK1 row 7); the alias a
+/// caller used when declaring the referenced query is presentation-only.
+/// `Key` steps are resolved through the dictionary scope.
+pub fn qref(
+    op: u64,
+    scope: &dyn FieldResolver,
+    steps: impl IntoIterator<Item = NavStepInput>,
+) -> Result<FilterValue, DictError> {
+    qref_scoped(op, scope, steps)
 }
 
-/// Create a [`FilterValue::QueryRef`] referencing another query's
-/// result with a path into it.
-///
-/// The alias is `@`-normalized: if it does not start with `@`, one is
-/// prepended automatically.
-pub fn qref(alias: impl Into<String>, path: impl Into<String>) -> FilterValue {
+/// Like [`qref`] but always resolves `Key` steps through the given scope.
+pub fn qref_scoped(
+    op: u64,
+    scope: &dyn FieldResolver,
+    steps: impl IntoIterator<Item = NavStepInput>,
+) -> Result<FilterValue, DictError> {
+    let mut out = Vec::new();
+    for step in steps {
+        out.push(step.resolve(scope)?);
+    }
+    Ok(FilterValue::QueryRef {
+        reference: RefStep {
+            op: OpSlot(op),
+            steps: out,
+        },
+    })
+}
+
+/// Create a [`FilterValue::QueryRef`] from pre-resolved [`NavStep`]s (no
+/// textual resolution involved).
+pub fn qref_steps(op: u64, steps: Vec<NavStep>) -> FilterValue {
     FilterValue::QueryRef {
-        alias: normalize_alias(alias.into()),
-        path: Some(path.into()),
+        reference: RefStep {
+            op: OpSlot(op),
+            steps,
+        },
     }
 }
 
 /// Create a [`FilterValue::QueryRef`] referencing the entire result of
-/// another query (no path).
-///
-/// The alias is `@`-normalized.
-pub fn qref_all(alias: impl Into<String>) -> FilterValue {
+/// another op (no steps).
+pub fn qref_all(op: u64) -> FilterValue {
     FilterValue::QueryRef {
-        alias: normalize_alias(alias.into()),
-        path: None,
+        reference: RefStep {
+            op: OpSlot(op),
+            steps: Vec::new(),
+        },
     }
 }

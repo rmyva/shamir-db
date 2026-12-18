@@ -5,7 +5,20 @@
 //! walker validates full extent on every container it opens; it never
 //! decodes payload semantics.
 
+use shamir_collections::new_map;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::subscription_wire::{CheckedGrant, ExpectedGrant, GrantSlot};
+
+/// Re-key a builder-ordered alias map onto sequential operation slots.
+pub(crate) fn remap_slots<V>(
+    map: impl IntoIterator<Item = (String, V)>,
+) -> shamir_collections::TMap<OpSlot, V> {
+    let mut out = new_map();
+    for (index, (_alias, value)) in map.into_iter().enumerate() {
+        out.insert(OpSlot(index as u64), value);
+    }
+    out
+}
 
 /// Why a raw projected reply could not be walked structurally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

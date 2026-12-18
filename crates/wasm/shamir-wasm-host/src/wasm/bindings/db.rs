@@ -4,6 +4,7 @@ use super::super::wasm_function::{
 use crate::gateway::db_gateway::DbGatewayError;
 use crate::runtime::error::FunctionError;
 use shamir_types::types::value::QueryValue;
+use std::sync::Arc;
 
 /// Wrap a gateway failure so a refusal's stable, server-minted code survives
 /// the host-import boundary as a typed [`FunctionError::DbRefused`] instead of
@@ -211,5 +212,196 @@ pub(in crate::wasm) fn host_db_execute(
             .await
             .map_err(|e| gateway_refusal("db_execute", e))?;
         write_bytes_to_guest(&mut caller, &resp_bytes).await
+    })
+}
+
+// ── Dictionary imports (fkw4, design field-id-wasm-guest §2) ──────────
+//
+// Same length convention for all three: the reply payload is written into
+// the guest-provided `[out_ptr, out_ptr + out_cap)` window truncated, and
+// the returned i64 is the FULL reply length (`len > out_cap` = retry with
+// a larger buffer). Gateway failures surface as flat numeric `WireFault`
+// replies (`{0: code}`), never as trap text; only a missing gateway or a
+// bad guest pointer traps.
+
+/// One msgpack uint, shortest form (the guest decoder accepts only the
+/// canonical width).
+fn write_mp_uint(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+    } else if value <= u64::from(u8::MAX) {
+        out.extend_from_slice(&[0xcc, value as u8]);
+    } else if value <= u64::from(u16::MAX) {
+        out.extend_from_slice(&[0xcd]);
+        out.extend_from_slice(&(value as u16).to_be_bytes());
+    } else if value <= u64::from(u32::MAX) {
+        out.extend_from_slice(&[0xce]);
+        out.extend_from_slice(&(value as u32).to_be_bytes());
+    } else {
+        out.extend_from_slice(&[0xcf]);
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// Flat numeric `WireFault` reply payload `{0: code}` — the closed
+/// `WireFaultCode` numbers (AccessDenied = 3, Internal = 10), no text
+/// members.
+fn wire_fault_reply(code: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(11);
+    out.push(0x81); // fixmap 1
+    out.push(0x00); // key 0 (code)
+    write_mp_uint(&mut out, code);
+    out
+}
+
+/// Map a gateway failure to its numeric `WireFaultCode`: a permission
+/// refusal is AccessDenied (3); every other dictionary-path failure folds
+/// to Internal (10).
+fn dictionary_fault_code(error: &DbGatewayError) -> u64 {
+    match error {
+        DbGatewayError::Permission { .. } => 3, // WireFaultCode::AccessDenied
+        _ => 10,                                // WireFaultCode::Internal
+    }
+}
+
+/// Write `payload` into the guest's `[out_ptr, out_cap)` window, truncated
+/// to the capacity; the return value is the full payload length.
+fn write_out_buf(
+    caller: &mut wasmtime::Caller<'_, HostState>,
+    out_ptr: i32,
+    out_cap: i32,
+    payload: &[u8],
+) -> Result<i64, wasmtime::Error> {
+    if out_ptr < 0 || out_cap < 0 {
+        return Err(wasmtime::Error::msg(
+            "dictionary import: negative out pointer or capacity",
+        ));
+    }
+    let len = i64::try_from(payload.len()).map_err(|_| wasmtime::Error::msg("reply too large"))?;
+    let n = payload.len().min(out_cap as usize);
+    let memory = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| wasmtime::Error::msg("dictionary import: missing export `memory`"))?;
+    let start = out_ptr as usize;
+    let end = start + n;
+    if end > memory.data_size(&mut *caller) {
+        return Err(wasmtime::Error::msg(
+            "dictionary import: out window past end of guest memory",
+        ));
+    }
+    memory.data_mut(&mut *caller)[start..end].copy_from_slice(&payload[..n]);
+    Ok(len)
+}
+
+/// No-gateway rejection, same shape as the other db imports.
+fn no_gateway(op: &str) -> wasmtime::Error {
+    wasmtime::Error::msg(format!(
+        "{op}: no db gateway (invoke via invoke_function_in_db)"
+    ))
+}
+
+/// Host implementation of `db_dictionary(out_ptr, out_cap) -> i64`.
+///
+/// Encoded `DictionarySnapshot` payload of the invocation repo. Read once
+/// per invocation and cached in the Store's state (fkw4 §2); the guest
+/// never re-dumps mid-invocation.
+pub(in crate::wasm) fn host_db_dictionary(
+    mut caller: wasmtime::Caller<'_, HostState>,
+    (out_ptr, out_cap): (i32, i32),
+) -> Box<dyn std::future::Future<Output = Result<i64, wasmtime::Error>> + Send + '_> {
+    Box::new(async move {
+        let db = caller.data().db.clone();
+        let repo = caller.data().repo.clone();
+        let gateway = db.ok_or_else(|| no_gateway("db_dictionary"))?;
+
+        if let Some(snapshot) = caller.data().dictionary_snapshot.get().cloned() {
+            return write_out_buf(&mut caller, out_ptr, out_cap, &snapshot);
+        }
+        match gateway.dictionary(&repo).await {
+            Ok(payload) => {
+                let snapshot = Arc::new(payload);
+                let cached = Arc::clone(
+                    caller
+                        .data()
+                        .dictionary_snapshot
+                        .get_or_init(|| Arc::clone(&snapshot)),
+                );
+                write_out_buf(&mut caller, out_ptr, out_cap, &cached)
+            }
+            Err(e) => write_out_buf(
+                &mut caller,
+                out_ptr,
+                out_cap,
+                &wire_fault_reply(dictionary_fault_code(&e)),
+            ),
+        }
+    })
+}
+
+/// Host implementation of
+/// `db_touch_fields(names_ptr, names_len, out_ptr, out_cap) -> i64`.
+///
+/// Mints ids for the new field spellings in the msgpack names array; only
+/// the server mints, read-only principals fail closed (the gateway folds a
+/// denial into the flat fault reply).
+pub(in crate::wasm) fn host_db_touch_fields(
+    mut caller: wasmtime::Caller<'_, HostState>,
+    (names_ptr, names_len, out_ptr, out_cap): (i32, i32, i32, i32),
+) -> Box<dyn std::future::Future<Output = Result<i64, wasmtime::Error>> + Send + '_> {
+    Box::new(async move {
+        let names_bytes;
+        let db;
+        let repo;
+        {
+            let memory = caller
+                .get_export("memory")
+                .and_then(|e| e.into_memory())
+                .ok_or_else(|| wasmtime::Error::msg("db_touch_fields: missing export `memory`"))?;
+            names_bytes = read_guest_mem(memory.data(&caller), names_ptr, names_len)?;
+            let state = caller.data();
+            db = state.db.clone();
+            repo = state.repo.clone();
+        }
+        let gateway = db.ok_or_else(|| no_gateway("db_touch_fields"))?;
+
+        match gateway.touch_fields(&repo, &names_bytes).await {
+            Ok(payload) => write_out_buf(&mut caller, out_ptr, out_cap, &payload),
+            Err(e) => write_out_buf(
+                &mut caller,
+                out_ptr,
+                out_cap,
+                &wire_fault_reply(dictionary_fault_code(&e)),
+            ),
+        }
+    })
+}
+
+/// Host implementation of `db_refresh(since, out_ptr, out_cap) -> i64`.
+///
+/// Encoded snapshot entries with id > `since` from the live dictionary; a
+/// negative `since` (a guest bug — the watermark is u64 in an i64 cell)
+/// folds to the flat InvalidRequest (0) fault reply.
+pub(in crate::wasm) fn host_db_refresh(
+    mut caller: wasmtime::Caller<'_, HostState>,
+    (since, out_ptr, out_cap): (i64, i32, i32),
+) -> Box<dyn std::future::Future<Output = Result<i64, wasmtime::Error>> + Send + '_> {
+    Box::new(async move {
+        let db = caller.data().db.clone();
+        let repo = caller.data().repo.clone();
+        let gateway = db.ok_or_else(|| no_gateway("db_refresh"))?;
+
+        let Ok(since) = u64::try_from(since) else {
+            return write_out_buf(&mut caller, out_ptr, out_cap, &wire_fault_reply(0));
+        };
+        match gateway.refresh(&repo, since).await {
+            Ok(payload) => write_out_buf(&mut caller, out_ptr, out_cap, &payload),
+            Err(e) => write_out_buf(
+                &mut caller,
+                out_ptr,
+                out_cap,
+                &wire_fault_reply(dictionary_fault_code(&e)),
+            ),
+        }
     })
 }

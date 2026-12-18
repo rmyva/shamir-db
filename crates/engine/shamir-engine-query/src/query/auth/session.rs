@@ -3,6 +3,7 @@
 use crate::query::auth::{Action, Effect, Resource, Role};
 use crate::query::filter::Filter;
 use shamir_query_types::batch::{BatchOp, QueryEntry};
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::common::TMap;
 
 // ============================================================================
@@ -215,13 +216,13 @@ impl SessionPermissions {
     /// `Resource::Table` from `TableRef` (which lacks a database field).
     pub fn check_batch(
         &self,
-        queries: &TMap<String, QueryEntry>,
+        queries: &TMap<OpSlot, QueryEntry>,
         db_name: &str,
-    ) -> Result<(), (String, Action, Resource)> {
-        for (alias, entry) in queries {
+    ) -> Result<(), (OpSlot, Action, Resource)> {
+        for (slot, entry) in queries {
             let (action, resource) = Self::extract_action_resource(&entry.op, db_name);
             if self.check(action, &resource) == Effect::Deny {
-                return Err((alias.clone(), action, resource));
+                return Err((*slot, action, resource));
             }
         }
         Ok(())

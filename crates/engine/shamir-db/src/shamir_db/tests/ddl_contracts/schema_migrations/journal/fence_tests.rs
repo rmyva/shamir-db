@@ -20,6 +20,7 @@ async fn concurrent_fence_compare_and_set_has_exactly_one_winner() {
         0,
         metadata.clone(),
         migration.clone(),
+        checksum(&migration),
         false,
         &shared_context,
     );
@@ -27,7 +28,8 @@ async fn concurrent_fence_compare_and_set_has_exactly_one_winner() {
         identity,
         0,
         metadata,
-        migration,
+        migration.clone(),
+        checksum(&migration),
         false,
         &shared_context,
     );
@@ -64,6 +66,7 @@ fn persistent_fence_recovery_increments_generation_and_preserves_pending_intent(
                 0,
                 metadata.clone(),
                 migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )
@@ -110,6 +113,7 @@ fn persistent_fence_recovery_increments_generation_and_preserves_pending_intent(
                 generation,
                 migration.metadata.clone(),
                 migration.clone(),
+                checksum(&migration),
                 true,
                 &context(),
             )
@@ -157,6 +161,7 @@ fn stale_fence_cannot_append_or_release_and_in_doubt_survives_reopen() {
                 0,
                 metadata.clone(),
                 migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )
@@ -275,7 +280,8 @@ fn durable_tail_failure_does_not_acknowledge_started_migration() {
                 identity,
                 0,
                 migration.metadata.clone(),
-                migration,
+                migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )

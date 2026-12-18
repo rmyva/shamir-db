@@ -22,6 +22,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 
 /// Re-open the system store, retrying briefly while the previous session's
 /// store still holds the file lock (mirrors `durable_repo_tests`).
@@ -77,12 +78,22 @@ async fn rename_populated_survives_cold_restart() {
             )
             .await
             .unwrap();
+        // The repo handle must exist before interning fields and stamping
+        // the wire scope, so this runs after the create_repo batch lands.
+        let scope = crate::scope_util::field_scope(&shamir, "appdb", "main", &["name"]).await;
 
         // Insert 3 rows.
         for name in ["Alice", "Bob", "Carol"] {
             let mut b = Batch::new();
             b.id(2);
-            b.insert("ins", insert("users").row(doc! { "name" => name }));
+            b.scopes([scope.scope.clone()]);
+            b.insert(
+                "ins",
+                insert("users")
+                    .row(doc! { "name" => name })
+                    .build(scope.resolver.as_ref())
+                    .unwrap(),
+            );
             shamir
                 .execute(
                     "appdb",
@@ -104,14 +115,19 @@ async fn rename_populated_survives_cold_restart() {
             .await
             .unwrap();
         assert_eq!(
-            resp.results["rn"].records[0].get_value_str("renamed_table"),
+            resp.results[&OpSlot(0)].records[0].get_value_str("renamed_table"),
             Some("users")
         );
 
         // Verify data is readable BEFORE restart (sanity).
         let mut b = Batch::new();
         b.id(4);
-        b.query("all", Query::from("people"));
+        b.scopes([scope.scope.clone()]);
+        b.try_query(
+            "all",
+            Query::from("people").with_scope(std::rc::Rc::clone(&scope.resolver)),
+        )
+        .unwrap();
         let resp = shamir
             .execute(
                 "appdb",
@@ -120,7 +136,7 @@ async fn rename_populated_survives_cold_restart() {
             .await
             .unwrap();
         assert_eq!(
-            resp.results["all"].records.len(),
+            resp.results[&OpSlot(0)].records.len(),
             3,
             "pre-restart: renamed table must have 3 rows"
         );
@@ -132,7 +148,13 @@ async fn rename_populated_survives_cold_restart() {
     // The renamed table must resolve.
     let mut b = Batch::new();
     b.id(1);
-    b.query("all", Query::from("people"));
+    let read_scope = crate::scope_util::field_scope(&shamir, "appdb", "main", &["name"]).await;
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("people").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = shamir
         .execute(
             "appdb",
@@ -140,7 +162,7 @@ async fn rename_populated_survives_cold_restart() {
         )
         .await
         .unwrap();
-    let records = &resp.results["all"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         3,
@@ -159,7 +181,12 @@ async fn rename_populated_survives_cold_restart() {
     // The old name must NOT resolve after restart.
     let mut b = Batch::new();
     b.id(2);
-    b.query("old", Query::from("users"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "old",
+        Query::from("users").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let result = shamir
         .execute(
             "appdb",

@@ -2,11 +2,25 @@ use shamir_engine::meta::repo_identity::RepoIdentity;
 use shamir_engine::repo::SeedReceipt;
 #[cfg(all(unix, feature = "fjall"))]
 use shamir_engine::repo::{BoxRepoFactory, RepoFactory, RepoInstance, SeedImageWriter, SeedTable};
-use shamir_query_builder::doc;
 use shamir_query_types::admin::{ReplDirection, ReplMode, ReplScope, ReplStream};
 #[cfg(all(unix, feature = "fjall"))]
 use shamir_storage::types::RecordKey;
+use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
+
+/// A `QueryValue` row map from `(key, value)` pairs (replaces the retired
+/// `Doc → QueryValue` conversion in raw system-store fixtures).
+fn qv_row(pairs: &[(&str, QueryValue)]) -> QueryValue {
+    let mut m = new_map();
+    for (k, v) in pairs {
+        m.insert((*k).to_string(), v.clone());
+    }
+    QueryValue::Map(m)
+}
+
+fn qv_str(s: &str) -> QueryValue {
+    QueryValue::Str(s.to_string())
+}
 
 use crate::access::{Actor, ResourceMeta};
 use crate::query::write::SetOp;
@@ -71,7 +85,7 @@ async fn reserved_receipt_source_database_is_refused() {
 async fn ordinary_database_without_destination_repo_is_refused_without_schema_changes() {
     let home = ShamirDb::init_memory().await.unwrap();
     let meta = ResourceMeta::owned_enforced(Actor::System);
-    let record: QueryValue = doc! { "name" => "app" }.into();
+    let record: QueryValue = qv_row(&[("name", qv_str("app"))]);
     home.system_store
         .save_database("app", &record, &meta)
         .await
@@ -126,11 +140,13 @@ async fn catalogue_only_retry_requires_matching_image_and_never_overwrites_table
     let bytes = store.get(RecordKey::from_slice(b"schemas")).await.unwrap();
     let records = decode_schema_records(&bytes).unwrap();
     let meta = ResourceMeta::owned_enforced(Actor::System);
-    let database: QueryValue = doc! {
-        "name" => "app",
-        "seed_artifact_digest" => receipt().artifact_digest,
-    }
-    .into();
+    let database: QueryValue = qv_row(&[
+        ("name", qv_str("app")),
+        (
+            "seed_artifact_digest",
+            qv_str(receipt().artifact_digest.as_str()),
+        ),
+    ]);
     home.system_store
         .save_database("app", &database, &meta)
         .await
@@ -199,8 +215,21 @@ async fn only_destination_pull_subscription_conflicts() {
         let streams: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
         let profile = SetOp {
             set: TableRef::new("replication_profiles"),
-            key: doc! { "name" => "owner" }.into(),
-            value: owner_profile(streams),
+            key: crate::shamir_db::system_store::dval_map1(
+                &home.system_store,
+                &profiles,
+                "name",
+                qv_str("owner"),
+            )
+            .await
+            .unwrap(),
+            value: crate::shamir_db::system_store::dval_from_qv(
+                &home.system_store,
+                &profiles,
+                &owner_profile(streams),
+            )
+            .await
+            .unwrap(),
         };
         home.system_store
             .set_via_implicit_tx(&profiles, &profile)
@@ -222,8 +251,21 @@ async fn only_destination_pull_subscription_conflicts() {
         .write_to_row(&mut subscription_row);
         let subscription = SetOp {
             set: TableRef::new("subscriptions"),
-            key: doc! { "name" => "subscription" }.into(),
-            value: subscription_row,
+            key: crate::shamir_db::system_store::dval_map1(
+                &home.system_store,
+                &subscriptions,
+                "name",
+                qv_str("subscription"),
+            )
+            .await
+            .unwrap(),
+            value: crate::shamir_db::system_store::dval_from_qv(
+                &home.system_store,
+                &subscriptions,
+                &subscription_row,
+            )
+            .await
+            .unwrap(),
         };
         home.system_store
             .set_via_implicit_tx(&subscriptions, &subscription)

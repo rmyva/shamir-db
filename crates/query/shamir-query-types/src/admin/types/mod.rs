@@ -35,7 +35,10 @@ pub use function_ops::{
     DescribeFunctionOp, DropFunctionOp, ExportFunctionOp, RenameFunctionFolderOp, RenameFunctionOp,
 };
 pub use index_ops::{CreateIndexOp, DropIndexOp, RenameIndexOp};
-pub use interner_ops::{InternerDumpOp, InternerTouchOp};
+pub use interner_ops::{
+    DictionaryDumpReceipt, DictionaryReceipt, DictionaryTouchReceipt, InternerDumpOp,
+    InternerTouchOp,
+};
 pub use list_ops::ListOp;
 pub use migration_ops::{
     BackupStatusOp, CancelBackupOp, CancelExportOp, CommitMigrationOp, ExportCancelReceipt,

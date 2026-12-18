@@ -13,6 +13,7 @@ use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::repl::ReplResponse;
 use shamir_query_types::wire::replicated::{ReplicatedChangeOp, ReplicatedEvent as WireEvent};
 
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::in_process::{InProcessReplSource, MAX_PULL_EVENTS};
 use crate::replication::source::ReplSource;
 
@@ -35,19 +36,24 @@ async fn committed_fixture(n: usize, payload_bytes: usize) -> (ShamirDb, Vec<Cha
     for i in 0..n {
         let mut batch = Batch::named("insert");
         batch.transactional();
-        batch.insert(
-            "row",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "payload" => payload.clone(),
-            }]),
-        );
+        let (resolver, scope) = field_scope(&db, "app", "main", &["id", "payload"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "row",
+                insert("items").row(doc! {
+                    "id" => format!("k{i}"),
+                    "payload" => payload.clone(),
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let response = db
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("commit row");
         assert!(
-            !response.results.contains_key("__error"),
+            !response.results.is_empty(),
             "fixture commit failed: {response:?}",
         );
         let version = db

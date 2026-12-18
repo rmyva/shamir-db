@@ -42,7 +42,12 @@ fn backup_unclean_server_restore_certifies_before_serving_pull() {
                 let DbResponse::Batch { response } = response else {
                     panic!("fixture write failed: {response:?}");
                 };
-                assert!(!response.results.contains_key("__error"), "{response:?}");
+                assert!(
+                    !response
+                        .results
+                        .contains_key(&shamir_query_types::read::OpSlot(0)),
+                    "{response:?}"
+                );
             }
             // No ServerHandle::shutdown, flush_all or shutdown_clean. This
             // models unclean termination, not a guaranteed power-loss boundary.
@@ -79,7 +84,7 @@ fn backup_unclean_server_restore_certifies_before_serving_pull() {
         let DbResponse::Batch { response } = response else {
             panic!("restored repository did not open: {response:?}");
         };
-        let rows = &response.results["rd"].records;
+        let rows = &response.results[&shamir_query_types::read::OpSlot(0)].records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get_value_str("sku"), Some("CRASH"));
         assert_eq!(rows[0].get_value_i64("qty"), Some(71));

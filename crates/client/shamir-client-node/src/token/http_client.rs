@@ -6,12 +6,13 @@ use napi_derive::napi;
 use tokio::sync::{watch, RwLock};
 
 use shamir_client as core;
+use shamir_query_types::wire::codec::wire_decode;
 
 use super::endpoint::EndpointSpec;
 use crate::request_state::State;
 use crate::secrets;
 use crate::{
-    encode_buffer, encode_db_error, infra_error, millis, request_timeout_error, run_request,
+    encode_db_error, encode_wire_buffer, infra_error, millis, request_timeout_error, run_request,
     snapshot_bytes,
 };
 
@@ -119,8 +120,9 @@ impl ShamirTokenHttpClient {
         let (state, mut shutdown, deadline, timeout) = self.request_parts();
         let batch = snapshot_bytes(&batch);
         env.spawn_future(async move {
-            // Sanctioned FFI boundary: deserialising a request that arrived as JS bytes
-            let request: core::BatchRequest = rmp_serde::from_slice(&batch)
+            // Strict numeric acceptor: the token REST client pins the numeric
+            // body codec at connect; the boundary admits no named fallback.
+            let request: core::BatchRequest = wire_decode(&batch)
                 .map_err(|error| Error::from_reason(format!("invalid batch payload: {error}")))?;
             let result: std::result::Result<core::BatchResponse, core::ClientError> =
                 run_request(&state, &mut shutdown, deadline, timeout, |client| {
@@ -128,7 +130,7 @@ impl ShamirTokenHttpClient {
                 })
                 .await?;
             match result {
-                Ok(response) => encode_buffer(&response, "encode response"),
+                Ok(response) => encode_wire_buffer(&response, "encode response"),
                 Err(core::ClientError::Db { code, message }) => encode_db_error(code, message),
                 Err(error) => Err(infra_error(error)),
             }

@@ -8,7 +8,22 @@ use crate::access::{Action, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::QueryResult;
 use crate::types::value::QueryValue;
+use shamir_engine::meta::repo_identity::DictionaryFence;
+use shamir_types::core::interner::quota::{
+    MAX_REGISTRATION_NAMES_PER_REQUEST, MAX_REGISTRATION_NAME_BYTES, MAX_REPO_REGISTRATION_BYTES,
+    MAX_REPO_REGISTRATION_NAMES,
+};
+use shamir_types::core::interner::{DictionarySnapshot, Interner};
 use shamir_types::mpack;
+
+const MAX_REGISTRATION_BYTES_PER_REQUEST: usize = 60 * 1024;
+
+/// Server-side snapshot result keeps the admission-bound identity fence paired
+/// with the single captured dictionary view until wire conversion.
+struct InternerDictionaryResult {
+    fence: DictionaryFence,
+    snapshot: DictionarySnapshot,
+}
 
 use super::admin_dispatch::ShamirAdminExecutor;
 use super::helpers::admin_result;
@@ -66,25 +81,36 @@ impl ShamirAdminExecutor {
                     self.db_name, op.interner_dump
                 ))
             })?;
+        let permit = repo
+            .write_domain()
+            .admit()
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        let fence = repo
+            .dictionary_incarnation_admitted(&permit)
+            .await
+            .map_err(|e| err(e.to_string()))?;
         let mgr = repo.repo_interner().await.map_err(|e| err(e.to_string()))?;
         let interner = mgr.get().await.map_err(|e| err(e.to_string()))?;
 
-        // Capture entries + the high-water epoch. When `since` is set we
-        // ask `entries_after` for the delta + its gap-free high-water
-        // mark; for a full dump we take `all_entries` and derive the
-        // epoch as the max id present (NOT len() — see the doc comment).
-        let (raw, epoch) = if let Some(since) = op.since {
-            let (entries, high) = interner.entries_after(since as usize);
-            (entries, high as u64)
-        } else {
-            let entries = interner.all_entries();
-            let high = entries.iter().map(|(k, _)| k.id()).max().unwrap_or(0);
-            (entries, high)
-        };
-
-        let entries: Vec<(u64, String)> = raw
+        let since = op.since.unwrap_or(0);
+        let snapshot = interner.dictionary_snapshot(since).map_err(|_| {
+            err_code(
+                "invalid_request",
+                "interner cursor is ahead of the contiguous dictionary".to_string(),
+            )
+        })?;
+        let result = InternerDictionaryResult { fence, snapshot };
+        // Retain the admission-bound fence alongside this exact snapshot;
+        // wire mapping is pending lane 1 dictionary record 21, not a legacy
+        // named reply member.
+        let _fence = result.fence;
+        let epoch = result.snapshot.watermark;
+        let entries: Vec<(u64, String)> = result
+            .snapshot
+            .entries
             .into_iter()
-            .map(|(k, u)| (k.id(), u.as_str().to_owned()))
+            .map(|(key, name)| (key.id(), name.as_str().to_owned()))
             .collect();
 
         Ok(admin_result(mpack!({
@@ -135,6 +161,23 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
+        let registration_bytes = op
+            .names
+            .iter()
+            .try_fold(0usize, |total, name| total.checked_add(name.len()));
+        if op.names.len() > MAX_REGISTRATION_NAMES_PER_REQUEST
+            || registration_bytes.is_none_or(|bytes| bytes > MAX_REGISTRATION_BYTES_PER_REQUEST)
+            || op.names.iter().any(|name| {
+                name.len() > MAX_REGISTRATION_NAME_BYTES
+                    || Interner::validate_registration_name(name).is_err()
+            })
+        {
+            return Err(err_code(
+                "invalid_request",
+                "interner registration rejected".to_string(),
+            ));
+        }
+
         let repo = self
             .shamir
             .get_db(&self.db_name)
@@ -145,6 +188,15 @@ impl ShamirAdminExecutor {
                     self.db_name, op.interner_touch
                 ))
             })?;
+        let permit = repo
+            .write_domain()
+            .admit()
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        let _fence = repo
+            .dictionary_incarnation_admitted(&permit)
+            .await
+            .map_err(|e| err(e.to_string()))?;
         let mgr = repo.repo_interner().await.map_err(|e| err(e.to_string()))?;
         let interner = mgr.get().await.map_err(|e| err(e.to_string()))?;
 
@@ -155,13 +207,35 @@ impl ShamirAdminExecutor {
         // persisted, and the failed name yields no mapping.
         let mut mappings: Vec<(String, u64)> = Vec::with_capacity(op.names.len());
         for name in &op.names {
+            let usage = interner.quota_usage();
+            let is_new = interner.get_ind(name).is_none();
+            let bytes = u64::try_from(name.len()).unwrap_or(u64::MAX);
+            if is_new
+                && (usage.0 >= MAX_REPO_REGISTRATION_NAMES
+                    || usage.1.saturating_add(bytes) > MAX_REPO_REGISTRATION_BYTES)
+            {
+                mgr.persist().await.map_err(|pe| err(pe.to_string()))?;
+                return Err(err_code(
+                    "interner_quota_exceeded",
+                    "interner registration rejected".to_string(),
+                ));
+            }
             match interner.touch_ind(name) {
-                Ok(touch) => mappings.push((name.clone(), touch.into_key().id())),
-                Err(e) => {
+                Ok(touch) => {
+                    let id = touch.into_key().id();
+                    interner.require_issued_id(id).map_err(|_| {
+                        err_code(
+                            "interner_id_not_issued",
+                            "interner registration rejected".to_string(),
+                        )
+                    })?;
+                    mappings.push((name.clone(), id));
+                }
+                Err(_) => {
                     mgr.persist().await.map_err(|pe| err(pe.to_string()))?;
                     return Err(err_code(
                         "interner_quota_exceeded",
-                        format!("interner touch '{name}': {e}"),
+                        "interner registration rejected".to_string(),
                     ));
                 }
             }

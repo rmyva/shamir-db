@@ -31,9 +31,15 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "serde_bytes",
         "ChangePasswordSecrets",
     ),
+    (
+        "ops::batch::ops::query_entry",
+        "deserialize_strict_after",
+        "QueryEntry",
+    ),
     ("wire::db_message", "serde_bytes", "DbRequest"),
     ("wire::db_message", "record_id_wire", "DbRequest"),
     ("wire::db_message", "deserialize_tx_isolation", "DbRequest"),
+    ("wire::db_message", "scope_table_wire", "DbRequest"),
     ("read::clause::limit", "opt_record_id_base58", "Pagination"),
     (
         "read::clause::limit",
@@ -80,7 +86,6 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "deserialize_aggregate_input",
         "SelectItem",
     ),
-    ("read::filter::filter_enum", "de_field_path", "Filter"),
     (
         "read::filter::filter_value",
         "serde_bytes::serialize",
@@ -238,20 +243,33 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
     ),
     (
         "ops::batch::req::batch_request",
-        "capped_string_map",
+        "reject_wire_name",
         "BatchRequest",
+    ),
+    ("ops::write::types", "serialize_write_dval", "UpdateOp"),
+    ("ops::write::types", "deserialize_write_dval", "UpdateOp"),
+    ("ops::write::types", "serialize_write_dval", "SetOp"),
+    ("ops::write::types", "deserialize_write_dval", "SetOp"),
+    (
+        "admin::types::db::schema_ops",
+        "crate::ops::write::operand::serialize_literal_dvals",
+        "FieldRuleWire",
     ),
     (
-        "ops::batch::req::batch_request",
-        "capped_string_vec_opt",
-        "BatchRequest",
+        "admin::types::db::schema_ops",
+        "crate::ops::write::operand::deserialize_literal_dvals",
+        "FieldRuleWire",
     ),
-    ("ops::write::types", "serialize_values", "InsertOp"),
-    ("ops::write::types", "deserialize_values", "InsertOp"),
-    ("ops::write::types", "serialize_value", "UpdateOp"),
-    ("ops::write::types", "deserialize_value", "UpdateOp"),
-    ("ops::write::types", "serialize_value", "SetOp"),
-    ("ops::write::types", "deserialize_value", "SetOp"),
+    (
+        "admin::types::db::schema_ops",
+        "crate::ops::write::operand::serialize_literal_dvals",
+        "ConstraintsDto",
+    ),
+    (
+        "admin::types::db::schema_ops",
+        "crate::ops::write::operand::deserialize_literal_dvals",
+        "ConstraintsDto",
+    ),
     (
         "admin::types::schema_migration::protocol::apply",
         "crate::wire::scalars::checksum32",
@@ -276,6 +294,46 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "admin::types::schema_migration::protocol::status",
         "crate::wire::scalars::checksum32",
         "SchemaMigrationAppliedEntry",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "serialize_artifact_refusal",
+        "CreateFunctionOp",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "deserialize_artifact_refusal",
+        "CreateFunctionOp",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "serialize_artifact_refusal",
+        "CheckFunctionSpec",
+    ),
+    (
+        "admin::types::ddl::function_ops",
+        "deserialize_artifact_refusal",
+        "CheckFunctionSpec",
+    ),
+    (
+        "admin::types::ddl::validator_ops",
+        "serialize_artifact_refusal",
+        "CreateValidatorOp",
+    ),
+    (
+        "admin::types::ddl::validator_ops",
+        "deserialize_artifact_refusal",
+        "CreateValidatorOp",
+    ),
+    (
+        "ops::batch::ops::for_each_op",
+        "reject_nested_scopes_de",
+        "ForEachOp",
+    ),
+    (
+        "ops::batch::ops::for_each_op",
+        "reject_nested_scopes_ser",
+        "ForEachOp",
     ),
 ];
 

@@ -5,7 +5,10 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::query::batch::BatchRequest;
 use shamir_db::ShamirDb;
+
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::hmac as canon;
+use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_server::db_handler::{AdminGlue, DbRequest, DbResponse, ShamirDbHandler};
 use shamir_server::user_directory::FjallUserDirectory;
@@ -63,7 +66,10 @@ pub(crate) fn execute_built(db: &str, batch: BatchRequest) -> DbRequest {
 
 pub(crate) fn expect_error(res: DbResponse) -> (String, String) {
     match res {
-        DbResponse::Error { code, message } => (code, message),
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
+            (code, message)
+        }
         other => panic!("expected Error, got {:?}", other),
     }
 }
@@ -109,4 +115,46 @@ pub(crate) async fn build_handler_with_admin() -> ShamirDbHandler {
     // `set_superuser_wire.rs`'s fixture.
     std::mem::forget(tmp);
     handler
+}
+
+/// The live dictionary resolver and scope fence for `{db}/main`, built the
+/// public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`): touch the
+/// fixture fields in the repo interner and mint the write-admission
+/// dictionary incarnation.
+pub(crate) async fn repo_scope(
+    shamir: &ShamirDb,
+    db: &str,
+    fields: &[&str],
+) -> (std::rc::Rc<dyn FieldResolver>, ScopeTable) {
+    let database = shamir
+        .get_db(db)
+        .unwrap_or_else(|| panic!("db {db} not found"));
+    let repo_instance = database.get_repo("main").expect("repo main not found");
+    let permit = repo_instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = repo_instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo_instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        std::rc::Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

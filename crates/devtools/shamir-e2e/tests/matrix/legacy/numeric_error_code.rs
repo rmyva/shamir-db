@@ -9,6 +9,7 @@ use std::time::Duration;
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::db_message::DbResponse;
 use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_test_diag::FlakeGuard;
 
 use crate::common::{boot, INVALID_NUMERIC, NUM_PING};
@@ -51,14 +52,11 @@ fn assert_numeric_error_classified(res: &[u8]) {
     );
     let decoded = wire_decode::<DbResponse>(res).expect("numeric error decodes strictly");
     match decoded {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
             assert_eq!(
-                code, "invalid_request",
+                fault.code,
+                WireFaultCode::InvalidRequest,
                 "design-classified response code of a numeric request's error"
-            );
-            assert!(
-                message.starts_with("numeric body failed strict decode: "),
-                "numeric error message carries the strict-decode diagnostic: {message}"
             );
         }
         other => panic!("expected DbResponse::Error, got {other:?}"),

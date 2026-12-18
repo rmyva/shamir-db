@@ -355,13 +355,15 @@ pub(in crate::shell_tests) fn set_acl_mode_timeout(
             .build()
             .expect("signed typed chmod");
         let mut batch = Batch::new();
-        batch.id("shell_fixture_acl");
         batch.chmod("mode", op);
         let result = client
             .execute(ROUTING_DB, batch.build())
             .await
             .expect("apply ACL");
-        let result = result.results.get("mode").expect("chmod result alias");
+        let result = result
+            .results
+            .get(&shamir_query_types::read::OpSlot(0))
+            .expect("chmod result alias");
         assert_eq!(result.records.len(), 1, "chmod returned one record");
         assert_eq!(
             result.records[0].get_value_i64("mode"),

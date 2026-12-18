@@ -22,8 +22,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -287,7 +286,7 @@ where
 
 fn create_table_req(name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("tbl");
+    b.id(1);
     b.create_table("tb", shamir_query_builder::ddl::create_table(name));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -298,11 +297,11 @@ fn create_table_req(name: &str) -> DbRequest {
 
 fn write_req(table: &str, sku: &str, qty: i64) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("wr");
+    b.id(2);
     b.try_upsert(
         "ins",
         shamir_query_builder::write::upsert(table)
-            .key(mpack!({"sku": @(QueryValue::from(sku))}))
+            .key(shamir_query_builder::doc! { "sku" => sku })
             .value(shamir_query_builder::doc! { "sku" => sku, "qty" => qty }),
     )
     .unwrap();
@@ -315,8 +314,13 @@ fn write_req(table: &str, sku: &str, qty: i64) -> DbRequest {
 
 fn read_req(table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("rd");
-    b.query("rd", shamir_query_builder::Query::from(table));
+    b.id(3);
+    b.query(
+        "rd",
+        shamir_query_builder::Query::from(table)
+            .build()
+            .expect("query build"),
+    );
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
@@ -353,7 +357,7 @@ async fn data_written_via_wire_survives_restart() {
         let written = roundtrip(&write_req("widgets", "X1", 42), sid, 2, &mut w, &mut r).await;
         match &written {
             DbResponse::Batch { response } => {
-                assert!(response.results.contains_key("ins"));
+                assert!(response.results.contains_key(&OpSlot(0)));
             }
             other => panic!("write failed: {:?}", other),
         }
@@ -362,7 +366,7 @@ async fn data_written_via_wire_survives_restart() {
         let read = roundtrip(&read_req("widgets"), sid, 3, &mut w, &mut r).await;
         match &read {
             DbResponse::Batch { response } => {
-                let rd = response.results.get("rd").expect("rd alias");
+                let rd = response.results.get(&OpSlot(0)).expect("rd alias");
                 assert_eq!(rd.records.len(), 1);
                 assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
                 assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));
@@ -391,7 +395,7 @@ async fn data_written_via_wire_survives_restart() {
         DbResponse::Batch { response } => {
             let rd = response
                 .results
-                .get("rd")
+                .get(&OpSlot(0))
                 .expect("rd alias must exist after restart");
             assert_eq!(
                 rd.records.len(),
@@ -410,7 +414,8 @@ async fn data_written_via_wire_survives_restart() {
                 "qty must match what was written in boot #1"
             );
         }
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(fault);
             panic!("expected persisted data, got error {{ code: {code:?}, message: {message:?} }}");
         }
         other => panic!("expected Batch on second boot read, got {:?}", other),

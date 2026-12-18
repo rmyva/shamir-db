@@ -3,6 +3,56 @@
 use crate::core::interner::{Interner, InternerKey};
 
 #[test]
+fn dictionary_snapshot_is_single_view_sparse_and_contiguous() {
+    let interner = Interner::new();
+    interner.touch_with_id("high", 3).unwrap();
+    let snapshot = interner.dictionary_snapshot(0).unwrap();
+    assert_eq!(snapshot.watermark, 0);
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries[0].0.id(), 3);
+    assert!(interner.dictionary_snapshot(1).is_err());
+
+    interner.touch_with_id("one", 1).unwrap();
+    let snapshot = interner.dictionary_snapshot(0).unwrap();
+    assert_eq!(snapshot.watermark, 1);
+    assert_eq!(
+        snapshot
+            .entries
+            .iter()
+            .map(|(key, _)| key.id())
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    let refresh = interner.dictionary_snapshot(1).unwrap();
+    assert_eq!(refresh.watermark, 1);
+    assert_eq!(
+        refresh
+            .entries
+            .iter()
+            .map(|(key, _)| key.id())
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    assert!(interner.dictionary_snapshot(2).is_err());
+}
+
+#[test]
+fn require_issued_id_refuses_never_issued_and_gap_ids() {
+    let interner = Interner::new();
+    assert!(matches!(
+        interner.require_issued_id(1),
+        Err(crate::core::interner::InternerError::IdNotIssued { id: 1 })
+    ));
+
+    interner.touch_with_id("issued", 3).unwrap();
+    assert_eq!(interner.require_issued_id(3).unwrap().as_str(), "issued");
+    assert!(matches!(
+        interner.require_issued_id(2),
+        Err(crate::core::interner::InternerError::IdNotIssued { id: 2 })
+    ));
+}
+
+#[test]
 fn test_with_state_empty() {
     let interner = Interner::with_state(vec![]).unwrap();
     assert!(interner.is_empty());

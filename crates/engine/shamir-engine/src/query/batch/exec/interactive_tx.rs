@@ -134,7 +134,7 @@ pub(in crate::query::batch) async fn execute_in_open_tx_with_scope(
     let elapsed = start.elapsed();
 
     Ok(BatchResponse {
-        id: request.id.clone(),
+        id: request.id,
         results,
         execution_plan: std::mem::take(&mut plan.stages),
         edge_provenance: std::mem::take(&mut plan.edge_provenance),

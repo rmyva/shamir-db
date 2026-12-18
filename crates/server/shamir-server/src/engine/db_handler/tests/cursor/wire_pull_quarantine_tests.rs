@@ -9,6 +9,7 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
+use shamir_query_types::wire::WireFaultCode;
 use tokio::sync::Notify;
 
 use crate::db_handler::handler::ShamirDbHandler;
@@ -80,7 +81,10 @@ async fn pending_wire_long_poll_refuses_after_quarantine_flip() {
     hook.release.notify_one();
     assert!(matches!(
         pending.await.unwrap(),
-        ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+        ReplResponse::Error {
+            fault_code: WireFaultCode::Validation,
+            ..
+        }
     ));
 }
 

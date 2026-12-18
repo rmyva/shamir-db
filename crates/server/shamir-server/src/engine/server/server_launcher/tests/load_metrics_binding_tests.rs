@@ -318,7 +318,7 @@ async fn run(guard: &FlakeGuard) {
     let shamir_client::ClientError::Db { code, message } = wire_error else {
         panic!("wire refusal must be a typed Db error")
     };
-    assert_eq!(code, "server_busy", "wire busy code");
+    assert_eq!(code, "invalid_request", "wire busy code");
     assert_eq!(
         message, "password derivation is busy; retry later",
         "wire busy message"

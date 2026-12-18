@@ -99,7 +99,7 @@ impl<'a> LogicalTable<'a> {
     pub fn transforms(
         &self,
     ) -> Vec<(
-        Vec<String>,
+        shamir_query_types::read::IdPath,
         shamir_engine_validator::validator::TransformSpec,
     )> {
         self.table.schema_transforms()

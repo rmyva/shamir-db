@@ -65,12 +65,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderBy, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::{
+    At, FieldId, FieldTarget, IdPath, OrderBy, Pagination, ReadQuery, Temporal,
+};
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::{IsolationLevel, Retention};
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
-use shamir_types::types::value::{InnerValue, QueryValue};
+use shamir_types::types::value::InnerValue;
 
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::read::QueryResult;
@@ -133,12 +136,12 @@ async fn make_repo_with_score_table() -> (RepoInstance, TableManager) {
 /// Build an ASC seek AsOf query pinned at `pinned` — the shape that
 /// dispatches to `read_as_of_keyset_seek` (mirrors
 /// `f53b_asof_seek_tests.rs::seek_query_asc`).
-fn seek_query_asc(limit: u64, pinned: u64) -> ReadQuery {
+fn seek_query_asc(limit: u64, pinned: u64, score: FieldTarget) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([score.clone()]))
+        .order_by(OrderBy::asc(score))
         .pagination(Pagination::after_with_id(
-            vec![QueryValue::Int(i64::MIN)],
+            vec![DVal::Int(i64::MIN)],
             Some(limit),
             None,
         ));
@@ -248,6 +251,7 @@ async fn race_asof_read_against_commit<F>(
     tbl: &TableManager,
     pinned: u64,
     page_limit: u64,
+    score_target: FieldTarget,
     commit_fut: F,
 ) -> QueryResult
 where
@@ -262,8 +266,9 @@ where
     // low — the racing commit hasn't touched anything yet) and park at the
     // F-58 seam, strictly before its scan loop.
     let tbl_r = tbl.clone();
+    let score_target = score_target.clone();
     let read_handle = tokio::spawn(async move {
-        let q = seek_query_asc(page_limit, pinned);
+        let q = seek_query_asc(page_limit, pinned, score_target);
         let interner = tbl_r.interner().get().await.unwrap();
         let refs = shamir_types::types::common::new_map();
         let ctx = FilterContext::new(interner, &refs);
@@ -342,9 +347,13 @@ async fn run_update_scenario(legacy_apply_then_bump: bool) -> QueryResult {
     // Row 30 moves to 1000, well outside this page — see
     // `race_asof_read_against_commit`'s doc for why the walk must not be
     // forced to search far enough to reach it.
-    let result = race_asof_read_against_commit(&tbl, pinned, 4, async move {
-        repo_committer.commit_tx(tx).await
-    })
+    let result = race_asof_read_against_commit(
+        &tbl,
+        pinned,
+        4,
+        FieldTarget::Source(IdPath::new(vec![FieldId::new(score_key).unwrap()]).unwrap()),
+        async move { repo_committer.commit_tx(tx).await },
+    )
     .await;
 
     TEST_LEGACY_APPLY_THEN_BUMP_ORDER.store(false, Ordering::SeqCst);
@@ -435,9 +444,13 @@ async fn run_delete_scenario(legacy_apply_then_bump: bool) -> QueryResult {
     // discover further down the index (unlike the UPDATE scenario), so the
     // walk simply exhausts the index after the 4 remaining rows regardless
     // of the requested limit.
-    let result = race_asof_read_against_commit(&tbl, pinned, 5, async move {
-        repo_committer.commit_tx(tx).await
-    })
+    let result = race_asof_read_against_commit(
+        &tbl,
+        pinned,
+        5,
+        FieldTarget::Source(IdPath::new(vec![FieldId::new(score_key).unwrap()]).unwrap()),
+        async move { repo_committer.commit_tx(tx).await },
+    )
     .await;
 
     TEST_LEGACY_APPLY_THEN_BUMP_ORDER.store(false, Ordering::SeqCst);

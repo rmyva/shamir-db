@@ -6,6 +6,7 @@ use serde::Serialize;
 use shamir_connect::common::push_envelope::PushKind;
 use shamir_connect::server::conn_services::PushSink;
 use shamir_db::access::Actor;
+use shamir_db::engine::table::InternerReadView;
 use shamir_db::shamir_db::ChangelogDeliveryGate;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
@@ -86,26 +87,38 @@ pub(crate) async fn make_deliver_data(
     deliver: &DeliverMode,
     db: &ShamirDb,
     db_name: &str,
+    repo: &str,
     actor: &Actor,
     change: &shamir_tx::changefeed::RecordChange,
     value_qv: Option<&QueryValue>,
+    interner: Option<&InternerReadView>,
     commit_version: u64,
+    source_ordinal: u64,
     query_limits: &BatchLimits,
     codec: BodyCodec,
 ) -> Result<Vec<u8>, SubscriptionWireError> {
     match deliver {
-        DeliverMode::Records => make_event_data(change, value_qv, commit_version, codec),
+        DeliverMode::Records => make_event_data(
+            change,
+            value_qv,
+            interner,
+            commit_version,
+            source_ordinal,
+            codec,
+        ),
         DeliverMode::Keys => make_keys_data(
             &change.table,
             &change.op,
             &change.key,
             commit_version,
+            source_ordinal,
             codec,
         ),
         DeliverMode::Batch(sub_batch) => {
             execute_reactive_batch(
                 db,
                 db_name,
+                repo,
                 actor,
                 sub_batch,
                 change,
@@ -119,6 +132,7 @@ pub(crate) async fn make_deliver_data(
             execute_reactive_call(
                 db,
                 db_name,
+                repo,
                 actor,
                 call_op,
                 change,

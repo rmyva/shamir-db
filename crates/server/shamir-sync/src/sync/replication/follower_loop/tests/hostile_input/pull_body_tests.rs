@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
 use crate::replication::follower_loop::loop_body::decode_events_strict;
-use crate::replication::follower_loop::test_support::{pull_body_events, wire_events};
+use crate::replication::follower_loop::test_support::{field_scope, pull_body_events, wire_events};
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -52,23 +52,25 @@ async fn build_db(owner_label: &str) -> ShamirDb {
 async fn write_one_row(leader: &ShamirDb, id: &str) {
     let owner = Actor::User(principal64_from_username("alice"));
     let mut batch = Batch::named("ins");
-    batch.id("ins");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("items").rows([doc! {
-            "id" => id,
-            "v" => 0_i64,
-        }]),
-    );
+    let (resolver, scope) = field_scope(leader, "app", "main", &["id", "v"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! {
+                "id" => id,
+                "v" => 0_i64,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     let resp = leader
         .execute_as(owner, "app", &batch.build())
         .await
         .expect("fixture write");
-    assert!(
-        !resp.results.contains_key("__error"),
-        "write failed: {resp:?}"
-    );
+    assert!(!resp.results.is_empty(), "write failed: {resp:?}");
     for _ in 0..200 {
         if leader
             .read_changelog_from_journal("app", "main", 0, 1000)

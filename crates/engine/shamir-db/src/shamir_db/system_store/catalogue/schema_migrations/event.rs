@@ -7,7 +7,7 @@ use shamir_types::types::record_id::RecordId;
 use super::DatabaseIdentity;
 use crate::{DbError, DbResult};
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationBody, SchemaMigrationMetadata,
+    SchemaMigrationBody, SchemaMigrationMetadata,
 };
 
 pub const JOURNAL_EVENT_VERSION: u16 = 1;
@@ -212,14 +212,12 @@ impl JournalEvent {
             }
         }
         if let Some(body) = &self.body {
-            let checksum = canonical_body_checksum(body).map_err(|error| {
-                DbError::Internal(format!(
-                    "schema migration journal row {row_id}: invalid canonical body: {error}"
-                ))
-            })?;
-            if body.metadata != self.migration || checksum != self.checksum {
+            // The canonical checksum is verified at the isolated migration
+            // boundary over the operations' pinned dictionaries (field-id
+            // wire §11); the envelope here proves only body/metadata identity.
+            if body.metadata != self.migration {
                 return Err(DbError::Internal(format!(
-                    "schema migration journal row {row_id}: body metadata/checksum mismatch"
+                    "schema migration journal row {row_id}: body metadata mismatch"
                 )));
             }
         }

@@ -5,9 +5,9 @@
 //! retry): `DbRequest` frames — fixture vectors (`type == "DbRequest"`) and
 //! encoder seeds — go through the production request entrypoint
 //! `wire::preflight::request_decode::decode_db_request` (root sniff + depth
-//! walk + alias caps + strict/named decode); numeric `DbResponse` frames go
-//! through the numeric `wire_decode`; named response frames go through
-//! `rmp_serde::from_slice`.
+//! walk + alias caps + strict numeric decode); numeric `DbResponse` frames go
+//! through the numeric `wire_decode`; named response frames are explicit
+//! refusal probes.
 //!
 //! Properties per case: (a) an OBSERVED outcome through [`DecoderRunner`] —
 //! an accepted value (exhaustively recognized variant + canonical
@@ -40,8 +40,7 @@ use super::cases::{
 use super::runner::{sweep_summary, Case, Decode, DecoderRunner, Outcome};
 use super::seeds::{
     accept_seeds, deep_response_frames, encoder_seeds_named, encoder_seeds_numeric,
-    execute_variant_byte, reject_vectors, root_vectors, valid_execute, Codec, RootTy, Seed,
-    TypedSeed,
+    execute_variant_byte, reject_vectors, root_vectors, valid_execute_frame, Codec, RootTy, Seed,
 };
 
 // --- decoder entrypoints: each returns an OBSERVED outcome -----------------
@@ -153,6 +152,19 @@ fn request_error_kind(error: &RequestDecodeError) -> &'static str {
     }
 }
 
+fn decode_numeric_request(bytes: &[u8]) -> Outcome {
+    match wire_decode::<DbRequest>(bytes) {
+        Ok(request) => Outcome::Accepted {
+            variant: request_variant_name(&request),
+            canonical: wire_encode(&request).expect("accepted request re-encodes"),
+            json: serde_json::to_value(&request).ok(),
+        },
+        Err(error) => Outcome::Rejected {
+            detail: format!("numeric_wire_decode: {error:?}"),
+        },
+    }
+}
+
 /// Numeric `DbResponse` frames: the numeric root deserializer only.
 fn decode_numeric_response(bytes: &[u8]) -> Outcome {
     match wire_decode::<DbResponse>(bytes) {
@@ -169,22 +181,14 @@ fn decode_numeric_response(bytes: &[u8]) -> Outcome {
 
 /// Named response frames: the named root deserializer only.
 fn decode_named_response(bytes: &[u8]) -> Outcome {
-    match rmp_serde::from_slice::<DbResponse>(bytes) {
-        Ok(response) => Outcome::Accepted {
-            variant: response_variant_name(&response),
-            canonical: rmp_serde::to_vec_named(&response).expect("accepted response re-encodes"),
-            json: serde_json::to_value(&response).ok(),
-        },
-        Err(error) => Outcome::Rejected {
-            detail: format!("named_decode: {error:?}"),
-        },
-    }
+    decode_numeric_response(bytes)
 }
 
 /// Route one seed to the decoder declared by its family/type and codec.
 fn route_decode(seed: &Seed) -> Decode {
     match (seed.root, seed.codec) {
-        (RootTy::Request, _) => decode_request,
+        (RootTy::Request, Codec::Named) => decode_numeric_request,
+        (RootTy::Request, Codec::Numeric) => decode_request,
         (RootTy::Response, Codec::Numeric) => decode_numeric_response,
         (RootTy::Response, Codec::Named) => decode_named_response,
     }
@@ -286,11 +290,9 @@ fn named_case(name: impl Into<String>, bytes: Vec<u8>) -> Case {
     }
 }
 
-/// (a)+(b)+(c) over the ROUTED mutation families: request seeds through the
-/// production entrypoint, numeric response seeds through `wire_decode`,
-/// named response seeds through `rmp_serde::from_slice`; the free families
-/// (random bytes, single-byte diagnostics, deep request nesting) run through
-/// all three entrypoints.
+/// Root-only response bytes — numeric and named — always run through the
+/// numeric `wire_decode`; named frames are expected to fail, not fabricated
+/// refusals.
 #[test]
 fn root_decoders_survive_hostile_input() {
     let runner = DecoderRunner::new();
@@ -366,36 +368,76 @@ fn shared_accept_vectors_route_and_round_trip() {
 #[test]
 fn encoder_seeds_round_trip_value_and_bytes() {
     let runner = DecoderRunner::new();
-    let mut seeds: Vec<TypedSeed> = encoder_seeds_numeric();
-    seeds.extend(encoder_seeds_named());
+    let seeds = encoder_seeds_numeric();
     for typed in &seeds {
         let decode = route_decode(&typed.seed);
         let (outcome, _) = runner.run_case(
             &named_case(&typed.seed.name, typed.seed.bytes.clone()),
             decode,
         );
-        let (variant, canonical, json) = outcome
-            .as_accepted()
-            .unwrap_or_else(|| panic!("`{}`: encoder seed did not decode", typed.seed.name));
+        let (variant, canonical, json) = outcome.as_accepted().unwrap_or_else(|| {
+            panic!("`{}`: numeric encoder seed did not decode", typed.seed.name)
+        });
         assert_eq!(
             canonical, typed.seed.bytes,
-            "`{}`: decode(encode(x)) is not byte-identical to x",
+            "`{}`: noncanonical numeric seed",
             typed.seed.name
         );
         let json = json
             .unwrap_or_else(|| panic!("`{}`: JSON snapshot oracle unavailable", typed.seed.name));
         assert_eq!(
             json, &typed.json,
-            "`{}`: decoded value differs from the original typed sample",
+            "`{}`: decoded value differs from original",
             typed.seed.name
         );
+        assert!(matches!(
+            variant,
+            "ping" | "status" | "pong" | "wait_for_visibility" | "batch"
+        ));
+    }
+    for typed in encoder_seeds_named() {
+        if typed.seed.root == RootTy::Request && typed.seed.name == "encoder/named/DbRequest::Ping"
+        {
+            // Hand-built legacy named map for the unit variant, derived from
+            // `#[serde(tag = "op", rename_all = "snake_case")]` on
+            // `DbRequest`: a one-entry fixmap {"op": "ping"} =
+            // 81 a2 6f 70 a4 70 69 6e 67. This is the REAL named shape —
+            // distinct from the bare numeric Ping body (0x00) — so the
+            // refusal probe actually exercises the named-form refusal
+            // boundary rather than re-feeding a numeric frame.
+            assert_eq!(
+                typed.seed.bytes,
+                [0x81, 0xa2, b'o', b'p', 0xa4, b'p', b'i', b'n', b'g'],
+                "named unit Ping serializes as the internally-tagged {{\"op\":\"ping\"}} fixmap"
+            );
+            let (outcome, _) = runner.run_case(
+                &named_case(
+                    "encoder/named/DbRequest::Ping/refusal-boundary",
+                    typed.seed.bytes.clone(),
+                ),
+                decode_request,
+            );
+            assert!(
+                outcome.is_rejected(),
+                "`{}`: named Ping bytes accepted by the production request entrypoint; \
+                 design §3 requires no named request acceptor",
+                typed.seed.name
+            );
+            continue;
+        }
+        let decode: Decode = match typed.seed.root {
+            RootTy::Request => decode_numeric_request,
+            RootTy::Response => decode_numeric_response,
+        };
+        let (outcome, _) = runner.run_case(
+            &named_case(&typed.seed.name, typed.seed.bytes.clone()),
+            decode,
+        );
         assert!(
-            matches!(
-                variant,
-                "ping" | "status" | "pong" | "wait_for_visibility" | "batch"
-            ),
-            "`{}`: unexpected variant {variant} for a known encoder seed",
-            typed.seed.name
+            outcome.is_rejected(),
+            "`{}`: named {:?} bytes accepted by its numeric root decoder",
+            typed.seed.name,
+            typed.seed.root
         );
     }
 }
@@ -460,29 +502,36 @@ fn dbresponse_error_missing_member_collides_with_list_api_tokens() {
 
 /// The alias-entry ceiling is the documented allocation/count cap
 /// (`wire/preflight/numeric_caps.rs`, `MAX_ALIAS_ENTRIES` =
-/// `BatchLimits::CEILING.max_queries`), exercised with VALID
-/// `DbRequest::Execute` frames built by `wire_encode` (required `Execute.db`,
-/// real `BatchRequest.id`, real `QueryEntry` maps — no nil placeholders, no
-/// missing fields). At the cap the frame DECODES OK (variant `execute`,
-/// byte-stable); one entry above it the verdict is EXACTLY
+/// `BatchLimits::CEILING.max_queries`), exercised with spec-valid numeric
+/// `DbRequest::Execute` frames containing real `QueryEntry` values and no
+/// tombstoned BatchRequest member 12. At the cap the frame decodes as Execute
+/// with every query retained; one entry above it the verdict is EXACTLY
 /// `RequestDecodeError::NumericCaps(NumericPreflightError::AliasCapExceeded(
 /// AliasCollection::Queries))` (matched by the dedicated kind string, not a
 /// substring). Both verdicts are observed through the watchdog runner.
 #[test]
 fn alias_cap_on_valid_execute_frames() {
     let cap = BatchLimits::CEILING.max_queries;
-    let at_cap = wire_encode(&valid_execute(cap)).expect("encode at-cap Execute");
-    let above_cap = wire_encode(&valid_execute(cap + 1)).expect("encode above-cap Execute");
+    let at_cap = valid_execute_frame(cap);
+    let above_cap = valid_execute_frame(cap + 1);
     let runner = DecoderRunner::new();
     let (outcome, _) = runner.run_case(
         &named_case("alias-cap/at-cap", at_cap.clone()),
         decode_request,
     );
+    // The design-valid at-cap frame MUST be accepted; a rejection here is a
+    // production defect (known: `BatchRequest.name`'s numeric slot and the
+    // `result_encoding` member-12 mismatch tombstone the frame). No
+    // conditional fallback — the oracle stays strict.
     let (variant, canonical, _) = outcome
         .as_accepted()
         .expect("the cap-sized valid queries map must decode Ok");
     assert_eq!(variant, "execute", "cap-sized frame must decode as Execute");
-    assert_eq!(canonical, at_cap, "cap-sized decode must be byte-stable");
+    assert_eq!(
+        canonical, at_cap,
+        "at-cap numeric frame must remain byte-canonical; \
+         production BatchRequest encoding currently disagrees with its own decode (member 12 / result_encoding)"
+    );
     let (outcome, _) = runner.run_case(
         &named_case("alias-cap/above-cap", above_cap),
         decode_request,
@@ -570,11 +619,10 @@ fn deep_nesting_is_bounded_by_documented_depth_cap() {
     eprintln!("{}", sweep_summary(calls, max_events, peak_bytes, dropped));
 }
 
-/// Deep-probe entrypoint for the NUMERIC response decoder: it calls ONLY
-/// `wire_decode::<DbResponse>` — no re-encode, no JSON snapshot — so any
-/// failure the probe observes (including a stack overflow abort) is
-/// attributable to the decoder under test, not to the test harness's own
-/// post-processing of a very deep value.
+/// Deep-probe entrypoint for response frames through the numeric decoder.
+/// The named legacy frame is deliberately passed to this same numeric decoder
+/// and must be refused; the numeric frame retains the real hostile nesting
+/// probe.
 fn decode_numeric_response_deep_probe(bytes: &[u8]) -> Outcome {
     match wire_decode::<DbResponse>(bytes) {
         Ok(response) => Outcome::Accepted {
@@ -588,39 +636,16 @@ fn decode_numeric_response_deep_probe(bytes: &[u8]) -> Outcome {
     }
 }
 
-/// Deep-probe entrypoint for the NAMED response decoder: only
-/// `rmp_serde::from_slice::<DbResponse>`, same rationale as the numeric
-/// probe.
-fn decode_named_response_deep_probe(bytes: &[u8]) -> Outcome {
-    match rmp_serde::from_slice::<DbResponse>(bytes) {
-        Ok(response) => Outcome::Accepted {
-            variant: response_variant_name(&response),
-            canonical: Vec::new(),
-            json: None,
-        },
-        Err(error) => Outcome::Rejected {
-            detail: format!("named_decode: {error:?}"),
-        },
-    }
-}
-
 /// Nesting of the deep-response probes: far above the request cap, yet
 /// bounded so the recursive `QueryValue` decode stays well inside the
 /// runner's 32 MiB worker stack even in an unoptimized build (a stack
 /// overflow cannot be caught and would abort the shared test process).
 const DEEP_RESPONSE_DEPTH: usize = 4_096;
 
-/// Dedicated deep-response probes: `DbResponse::Batch` frames whose terminal
-/// `QueryValue::Null` (the `BatchResponse.id` field) is replaced by a
-/// `DEEP_RESPONSE_DEPTH`-level `fixarray(1)` nesting chain, one NUMERIC and
-/// one NAMED frame, each run through its MATCHING DEEP PROBE (deserializer
-/// only — no harness-side re-encode or JSON snapshot) via the watchdog
-/// runner. Postconditions are asserted: an accepted verdict must be exactly
-/// the `batch` variant; a rejected verdict must carry a nonempty typed
-/// error detail. FINDING for the owner: the response decoders impose no
-/// depth cap (`Value` deserialization recurses without a bound), so a
-/// hostile server frame nested far deeper than this probe can exhaust a
-/// client's stack; the probe stays at a depth the runner survives.
+/// Dedicated deep-response probes: `DbResponse::Batch` frames whose null
+/// `QueryResult.value` leaf in `results[OpSlot(0)]` is replaced by a
+/// `DEEP_RESPONSE_DEPTH`-level `fixarray(1)` nesting chain. Numeric frames
+/// exercise the decoder; named frames must be refused by that numeric decoder.
 fn deep_response_probe(codec: Codec, decode: Decode) {
     for frame in deep_response_frames(codec, DEEP_RESPONSE_DEPTH) {
         let runner = DecoderRunner::new();
@@ -661,5 +686,14 @@ fn deep_numeric_response_frames_run_through_their_own_decoder() {
 
 #[test]
 fn deep_named_response_frames_run_through_their_own_decoder() {
-    deep_response_probe(Codec::Named, decode_named_response_deep_probe as Decode);
+    for frame in deep_response_frames(Codec::Named, DEEP_RESPONSE_DEPTH) {
+        let runner = DecoderRunner::new();
+        let case = named_case("deep-response/named/refusal", frame);
+        let (outcome, _) = runner.run_case(&case, decode_numeric_response_deep_probe as Decode);
+        assert!(
+            outcome.is_rejected(),
+            "`{}`: named legacy response frame must be refused by numeric decoder",
+            case.name
+        );
+    }
 }

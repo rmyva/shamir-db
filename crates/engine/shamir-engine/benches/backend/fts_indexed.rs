@@ -45,15 +45,18 @@
 //! the timed closure — plan 1 (shared setup) — reads are driven via
 //! `bench_async` against the harness-owned shared runtime.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
 use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::query::read::ReadQuery;
 use shamir_engine::table::table_manager::TableManager;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::filter::fts;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::FieldId;
 
 // DDL: typed builder → BatchOp::CreateIndex(op) → engine's
 // `create_index_v2`. We pattern-match the BatchOp to extract the
@@ -92,19 +95,32 @@ fn corpus_sizes() -> Vec<usize> {
 /// `body` field holds `format!("user-{i}")`. When `with_fts_index` is
 /// true, an FTS (whitespace tokenizer) index on `body` is created
 /// **before** inserts so postings are populated incrementally.
-async fn build_docs_table(n: usize, with_fts_index: bool) -> TableManager {
+async fn build_docs_table(n: usize, with_fts_index: bool) -> (TableManager, Rc<dyn FieldResolver>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let mgr = TableManager::create("docs".into(), data, info)
         .await
         .unwrap();
 
+    // Dictionary scope lowered from the fixture's actual interner (FK1:
+    // builders refuse textual spellings that are not registered).
+    let scope = {
+        let i = mgr.interner_for_test().get().await.unwrap();
+        let key = match i.touch_ind("body").unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        let mut dict = LocalFieldDictionary::new();
+        dict.touch("body", FieldId::new(key.id()).unwrap()).unwrap();
+        Rc::new(dict) as Rc<dyn FieldResolver>
+    };
+
     if with_fts_index {
         let op = ddl::create_index("body_fts", "docs")
             .field("body")
             .index_type("fts")
             .fts_tokenizer("whitespace")
-            .build();
+            .build(scope.as_ref())
+            .unwrap();
         let create_op = match op {
             BatchOp::CreateIndex(o) => o,
             other => panic!("expected BatchOp::CreateIndex from builder, got {other:?}"),
@@ -125,13 +141,15 @@ async fn build_docs_table(n: usize, with_fts_index: bool) -> TableManager {
         mgr.insert(&InnerValue::Map(m)).await.unwrap();
     }
 
-    mgr
+    (mgr, scope)
 }
 
-fn build_query(mode: &str) -> ReadQuery {
+fn build_query(mode: &str, scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("docs")
-        .where_(fts("body", "user alpha", mode))
+        .with_scope(Rc::clone(scope))
+        .where_(fts(scope.as_ref(), "body", "user alpha", mode).unwrap())
         .build()
+        .unwrap()
 }
 
 /// N=100_000 long variant fixture. Opt-in via `--features fts_indexed_long`.
@@ -140,19 +158,35 @@ fn build_query(mode: &str) -> ReadQuery {
 const SELECTIVE_N: usize = 1000;
 const SELECTIVE_HIT_RATIO: usize = 100; // every 100th doc has the rare token
 
-async fn build_docs_table_selective(n: usize, with_fts_index: bool) -> TableManager {
+async fn build_docs_table_selective(
+    n: usize,
+    with_fts_index: bool,
+) -> (TableManager, Rc<dyn FieldResolver>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let mgr = TableManager::create("docs".into(), data, info)
         .await
         .unwrap();
 
+    // Dictionary scope lowered from the fixture's actual interner (FK1:
+    // builders refuse textual spellings that are not registered).
+    let scope = {
+        let i = mgr.interner_for_test().get().await.unwrap();
+        let key = match i.touch_ind("body").unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        let mut dict = LocalFieldDictionary::new();
+        dict.touch("body", FieldId::new(key.id()).unwrap()).unwrap();
+        Rc::new(dict) as Rc<dyn FieldResolver>
+    };
+
     if with_fts_index {
         let op = ddl::create_index("body_fts", "docs")
             .field("body")
             .index_type("fts")
             .fts_tokenizer("whitespace")
-            .build();
+            .build(scope.as_ref())
+            .unwrap();
         let create_op = match op {
             BatchOp::CreateIndex(o) => o,
             other => panic!("expected BatchOp::CreateIndex from builder, got {other:?}"),
@@ -179,15 +213,17 @@ async fn build_docs_table_selective(n: usize, with_fts_index: bool) -> TableMana
         mgr.insert(&InnerValue::Map(m)).await.unwrap();
     }
 
-    mgr
+    (mgr, scope)
 }
 
-fn build_selective_query() -> ReadQuery {
+fn build_selective_query(scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     // Single rare token; mode irrelevant for a single-token query but
     // pick "or" for parity with the existing group.
     Query::from("docs")
-        .where_(fts("body", "needle", "or"))
+        .with_scope(Rc::clone(scope))
+        .where_(fts(scope.as_ref(), "body", "needle", "or").unwrap())
         .build()
+        .unwrap()
 }
 
 fn register_read(h: &mut Harness, id: &str, table: TableManager, q: ReadQuery) {
@@ -212,36 +248,33 @@ fn main() {
         .build()
         .unwrap();
 
-    let q_and = build_query("and");
-    let q_or = build_query("or");
-
     for n in corpus_sizes() {
-        let indexed_table = setup_rt.block_on(build_docs_table(n, true));
-        let brute_table = setup_rt.block_on(build_docs_table(n, false));
+        let (indexed_table, indexed_scope) = setup_rt.block_on(build_docs_table(n, true));
+        let (brute_table, brute_scope) = setup_rt.block_on(build_docs_table(n, false));
 
         register_read(
             &mut h,
             &format!("fts_indexed_vs_brute/indexed_and_{n}"),
             indexed_table.clone(),
-            q_and.clone(),
+            build_query("and", &indexed_scope),
         );
         register_read(
             &mut h,
             &format!("fts_indexed_vs_brute/indexed_or_{n}"),
             indexed_table,
-            q_or.clone(),
+            build_query("or", &indexed_scope),
         );
         register_read(
             &mut h,
             &format!("fts_indexed_vs_brute/brute_and_via_read_{n}"),
             brute_table.clone(),
-            q_and.clone(),
+            build_query("and", &brute_scope),
         );
         register_read(
             &mut h,
             &format!("fts_indexed_vs_brute/brute_or_via_read_{n}"),
             brute_table,
-            q_or.clone(),
+            build_query("or", &brute_scope),
         );
     }
 
@@ -254,10 +287,10 @@ fn main() {
     // hits ~1% of documents. The indexed path then fetches ~N/100 RIDs
     // directly from the postings; the brute path still scans every row.
     {
-        let q = build_selective_query();
         let n = SELECTIVE_N;
-        let indexed_table = setup_rt.block_on(build_docs_table_selective(n, true));
-        let brute_table = setup_rt.block_on(build_docs_table_selective(n, false));
+        let (indexed_table, indexed_scope) = setup_rt.block_on(build_docs_table_selective(n, true));
+        let (brute_table, brute_scope) = setup_rt.block_on(build_docs_table_selective(n, false));
+        let q = build_selective_query(&indexed_scope);
 
         register_read(
             &mut h,
@@ -269,7 +302,7 @@ fn main() {
             &mut h,
             &format!("fts_indexed_selective/brute_selective_via_read_{n}"),
             brute_table,
-            q,
+            build_selective_query(&brute_scope),
         );
     }
 
@@ -280,10 +313,10 @@ fn main() {
     // the asymptotic FTS-index win at scale.
     #[cfg(feature = "fts_indexed_long")]
     {
-        let q = build_selective_query();
         let n: usize = 100_000;
-        let indexed_table = setup_rt.block_on(build_docs_table_selective(n, true));
-        let brute_table = setup_rt.block_on(build_docs_table_selective(n, false));
+        let (indexed_table, indexed_scope) = setup_rt.block_on(build_docs_table_selective(n, true));
+        let (brute_table, brute_scope) = setup_rt.block_on(build_docs_table_selective(n, false));
+        let q = build_selective_query(&indexed_scope);
 
         register_read(
             &mut h,
@@ -295,7 +328,7 @@ fn main() {
             &mut h,
             &format!("fts_indexed_long/brute_selective_via_read_{n}"),
             brute_table,
-            q,
+            build_selective_query(&brute_scope),
         );
     }
 

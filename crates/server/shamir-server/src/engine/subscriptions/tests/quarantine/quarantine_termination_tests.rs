@@ -171,9 +171,28 @@ pub(super) async fn bridge_database() -> Arc<ShamirDb> {
 }
 
 pub(super) async fn write_user(db: &Arc<ShamirDb>, key: &str) {
+    let database = db.get_db("app").expect("db exists");
+    let repo = database.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    let id_key = interner.touch_ind("_id").expect("intern _id").into_key();
+    let id = shamir_query_types::read::FieldId::new(id_key.id()).expect("nonzero id");
+    dict.touch("_id", id).expect("dictionary touch");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
     let mut b = Batch::new();
     b.id(key.len() as u64);
-    b.insert("u", insert("users").row(doc! { "_id" => key }));
+    b.scopes([scope]);
+    b.try_insert("u", insert("users").row(doc! { "_id" => key }), &dict)
+        .expect("insert builder");
     db.execute_as(Actor::System, "app", &b.build())
         .await
         .unwrap();

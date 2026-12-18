@@ -15,8 +15,10 @@
 
 use crate::table_manager::TableManager;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
+use shamir_types::core::interner::TouchInd;
 use std::sync::Arc;
 
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
@@ -25,11 +27,11 @@ fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     (data, info)
 }
 
-fn vector_op(name: &str, field: &str, dim: u32) -> CreateIndexOp {
+fn vector_op(name: &str, field: IdPath, dim: u32) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: "vecs".into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -46,11 +48,11 @@ fn vector_op(name: &str, field: &str, dim: u32) -> CreateIndexOp {
     }
 }
 
-fn fts_op(name: &str, field: &str) -> CreateIndexOp {
+fn fts_op(name: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: "vecs".into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -67,6 +69,15 @@ fn fts_op(name: &str, field: &str) -> CreateIndexOp {
     }
 }
 
+async fn field_path(mgr: &TableManager, field: &str) -> IdPath {
+    let interner = mgr.interner().get().await.unwrap();
+    let key = match interner.touch_ind(field).unwrap() {
+        TouchInd::Exists(key) | TouchInd::New(key) => key.id(),
+    };
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
+
 #[tokio::test]
 async fn first_vector_index_succeeds() {
     let (data_store, info_store) = make_stores();
@@ -74,9 +85,13 @@ async fn first_vector_index_succeeds() {
         .await
         .unwrap();
     // Sanity: the FIRST vector index is accepted.
-    mgr.create_index_v2(&vector_op("vec_idx", "embedding", 3))
-        .await
-        .expect("first vector index must succeed");
+    mgr.create_index_v2(&vector_op(
+        "vec_idx",
+        field_path(&mgr, "embedding").await,
+        3,
+    ))
+    .await
+    .expect("first vector index must succeed");
 }
 
 #[tokio::test]
@@ -85,14 +100,22 @@ async fn second_vector_index_same_field_is_rejected() {
     let mgr = TableManager::create("vecs".into(), data_store, info_store)
         .await
         .unwrap();
-    mgr.create_index_v2(&vector_op("vec_idx", "embedding", 3))
-        .await
-        .expect("first vector index must succeed");
+    mgr.create_index_v2(&vector_op(
+        "vec_idx",
+        field_path(&mgr, "embedding").await,
+        3,
+    ))
+    .await
+    .expect("first vector index must succeed");
 
     // Same field, same dim — still rejected (one vector index per table,
     // regardless of field/dim overlap).
     let err = mgr
-        .create_index_v2(&vector_op("vec_idx_2", "embedding", 3))
+        .create_index_v2(&vector_op(
+            "vec_idx_2",
+            field_path(&mgr, "embedding").await,
+            3,
+        ))
         .await
         .expect_err("second vector index on same table must be rejected");
     let msg = err.to_string();
@@ -111,12 +134,20 @@ async fn second_vector_index_different_field_and_dim_is_rejected() {
     let mgr = TableManager::create("vecs".into(), data_store, info_store)
         .await
         .unwrap();
-    mgr.create_index_v2(&vector_op("vec_a", "embedding_a", 128))
-        .await
-        .expect("first vector index must succeed");
+    mgr.create_index_v2(&vector_op(
+        "vec_a",
+        field_path(&mgr, "embedding_a").await,
+        128,
+    ))
+    .await
+    .expect("first vector index must succeed");
 
     let err = mgr
-        .create_index_v2(&vector_op("vec_b", "embedding_b", 256))
+        .create_index_v2(&vector_op(
+            "vec_b",
+            field_path(&mgr, "embedding_b").await,
+            256,
+        ))
         .await
         .expect_err("second vector index (different field + dim) must be rejected");
     let msg = err.to_string();
@@ -134,10 +165,14 @@ async fn fts_index_coexists_with_vector_index() {
     let mgr = TableManager::create("vecs".into(), data_store, info_store)
         .await
         .unwrap();
-    mgr.create_index_v2(&vector_op("vec_idx", "embedding", 3))
-        .await
-        .expect("vector index must succeed");
-    mgr.create_index_v2(&fts_op("title_fts", "title"))
+    mgr.create_index_v2(&vector_op(
+        "vec_idx",
+        field_path(&mgr, "embedding").await,
+        3,
+    ))
+    .await
+    .expect("vector index must succeed");
+    mgr.create_index_v2(&fts_op("title_fts", field_path(&mgr, "title").await))
         .await
         .expect("fts index must coexist with a vector index");
 }

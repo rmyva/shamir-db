@@ -126,13 +126,13 @@ async fn ordinary_user_cannot_delegate_or_manage_foreign_tokens() {
     assert_eq!(own_listing.len(), 1);
     assert_eq!(own_listing[0].id, delegated_id);
     assert!(
-        matches!(user.list_api_tokens(Some("admin")).await, Err(ClientError::Db { code, .. }) if code == "permission_denied")
+        matches!(user.list_api_tokens(Some("admin")).await, Err(ClientError::Db { code, .. }) if code == "access_denied")
     );
     assert!(
-        matches!(user.revoke_api_token(&foreign_id).await, Err(ClientError::Db { code, .. }) if code == "token_not_found")
+        matches!(user.revoke_api_token(&foreign_id).await, Err(ClientError::Db { code, .. }) if code == "invalid_request") // no not-found variant: safe-code fold
     );
     assert!(
-        matches!(user.create_api_token(token_admin::create_api_token("delegate").for_user("admin")).await, Err(ClientError::Db { code, .. }) if code == "permission_denied")
+        matches!(user.create_api_token(token_admin::create_api_token("delegate").for_user("admin")).await, Err(ClientError::Db { code, .. }) if code == "access_denied")
     );
     drop(user);
     shutdown(harness).await;
@@ -166,7 +166,7 @@ async fn token_issuance_caps_are_enforced() {
     let user = connect(&harness, "ordinary", b"ordinary-password").await;
     for ttl in [0, 86_401] {
         assert!(
-            matches!(user.create_api_token(token_admin::create_api_token("invalid").ttl_secs(ttl)).await, Err(ClientError::Db { code, .. }) if code == "token_ttl_invalid")
+            matches!(user.create_api_token(token_admin::create_api_token("invalid").ttl_secs(ttl)).await, Err(ClientError::Db { code, .. }) if code == "invalid_request") // malformed input
         );
     }
     let first = user
@@ -181,7 +181,7 @@ async fn token_issuance_caps_are_enforced() {
         .await
         .expect("second token");
     assert!(
-        matches!(user.create_api_token(token_admin::create_api_token("third")).await, Err(ClientError::Db { code, .. }) if code == "token_limit_reached")
+        matches!(user.create_api_token(token_admin::create_api_token("third")).await, Err(ClientError::Db { code, .. }) if code == "invalid_request") // no capacity variant: safe-code fold
     );
     drop(user);
     shutdown(harness).await;
@@ -214,7 +214,7 @@ async fn disabled_self_service_retains_list_and_revoke() {
     drop(admin);
     let user = connect(&harness, "ordinary", b"ordinary-password").await;
     assert!(
-        matches!(user.create_api_token(token_admin::create_api_token("denied")).await, Err(ClientError::Db { code, .. }) if code == "token_self_service_disabled")
+        matches!(user.create_api_token(token_admin::create_api_token("denied")).await, Err(ClientError::Db { code, .. }) if code == "access_denied") // policy denial folds to AccessDenied
     );
     let listing = user
         .list_api_tokens(None)
@@ -257,7 +257,7 @@ async fn token_sessions_cannot_manage_tokens_over_rest() {
             )
             .expect("decode token administration response");
         assert!(
-            matches!(response, shamir_query_types::wire::DbResponse::Error { code, .. } if code == "token_request_denied")
+            matches!(response, shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
         );
     }
 

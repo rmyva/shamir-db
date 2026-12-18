@@ -7,6 +7,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 
 const UNIQUE_FAILURE: &str = r#"@entry procedure run() -> i64 {
@@ -58,13 +59,19 @@ fn assert_generic_transaction_failure(result: DbResult<QueryValue>) {
 }
 
 async fn add_unique_code_index(db: &shamir_db::ShamirDb) {
+    let scope =
+        crate::scope_util::field_scope(db, super::support::DB_NAME, "main", &["id", "code"]).await;
     let mut batch = Batch::new();
-    batch.id("unique_code_index");
-    batch.create_index(
+    batch.id(1);
+    batch.scopes([scope.scope.clone()]);
+    batch.op(
         "unique_code",
         // A plain index backs the schema-level unique rule (same as the
         // declarative-schema tests): the rule requires a single-field index.
-        ddl::create_index("unique_code", "sink_rows").field("code"),
+        ddl::create_index("unique_code", "sink_rows")
+            .field("code")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     db.execute(
         super::support::DB_NAME,
@@ -76,14 +83,15 @@ async fn add_unique_code_index(db: &shamir_db::ShamirDb) {
     .expect("create unique index for rollback fixture");
 
     let mut schema = Batch::new();
-    schema.id("unique_code_schema");
+    schema.id(2);
     schema.set_table_schema(
         "unique_code_schema",
         ddl::set_table_schema("sink_rows").rules([ddl::field(["code"])
             .string()
             .required()
             .unique()
-            .build()]),
+            .build(scope.resolver.as_ref())
+            .unwrap()]),
     );
     db.execute(
         super::support::DB_NAME,
@@ -95,11 +103,14 @@ async fn add_unique_code_index(db: &shamir_db::ShamirDb) {
     .expect("set unique schema rule for rollback fixture");
 
     let mut seed = Batch::new();
-    seed.id("seed_duplicate");
-    seed.insert(
+    seed.id(3);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
         "seed",
         insert("sink_rows").rows([doc! { "id" => 1, "code" => "already-used" }]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         super::support::DB_NAME,
         &seed.to_request_via_msgpack().expect("unique seed request"),
@@ -121,8 +132,16 @@ async fn unique_violation_rolls_back_prior_transactional_insert() {
         "the earlier write must be rolled back after the unique violation"
     );
     let mut verify = Batch::new();
-    verify.id("verify_unique_rollback");
-    verify.query("rows", Query::from("sink_rows"));
+    verify.id(4);
+    let scope =
+        crate::scope_util::field_scope(&db, super::support::DB_NAME, "main", &["id", "code"]).await;
+    verify.scopes([scope.scope.clone()]);
+    verify
+        .try_query(
+            "rows",
+            Query::from("sink_rows").with_scope(scope.resolver.clone()),
+        )
+        .unwrap();
     let response = db
         .execute(
             super::support::DB_NAME,
@@ -132,7 +151,7 @@ async fn unique_violation_rolls_back_prior_transactional_insert() {
         )
         .await
         .expect("native builder verification after unique violation");
-    let sink_rows = &response.results["rows"].records;
+    let sink_rows = &response.results[&OpSlot(0)].records;
     assert_eq!(sink_rows.len(), 1, "the pre-existing sink row is unchanged");
     assert_eq!(sink_rows[0].get_value_i64("id"), Some(1));
     assert_eq!(sink_rows[0].get_value_str("code"), Some("already-used"));
@@ -173,8 +192,16 @@ async fn successful_transactional_execute_commits_every_insert() {
     );
     assert!(native_exists(&db, "sink_rows", 202).await);
     let mut verify = Batch::new();
-    verify.id("verify_committed_rows");
-    verify.query("rows", Query::from("sink_rows"));
+    verify.id(5);
+    let scope =
+        crate::scope_util::field_scope(&db, super::support::DB_NAME, "main", &["id", "code"]).await;
+    verify.scopes([scope.scope.clone()]);
+    verify
+        .try_query(
+            "rows",
+            Query::from("sink_rows").with_scope(scope.resolver.clone()),
+        )
+        .unwrap();
     let response = db
         .execute(
             super::support::DB_NAME,
@@ -184,7 +211,7 @@ async fn successful_transactional_execute_commits_every_insert() {
         )
         .await
         .expect("native builder verification of committed sink row");
-    let sink_rows = &response.results["rows"].records;
+    let sink_rows = &response.results[&OpSlot(0)].records;
     assert_eq!(sink_rows.len(), 1);
     assert_eq!(sink_rows[0].get_value_i64("id"), Some(202));
     assert_eq!(sink_rows[0].get_value_str("code"), Some("committed-second"));

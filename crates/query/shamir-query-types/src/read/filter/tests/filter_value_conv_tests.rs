@@ -13,9 +13,9 @@ use shamir_types::mpack;
 use shamir_types::types::common::{new_map, TSet};
 use shamir_types::types::value::QueryValue;
 
-use crate::filter::filter_enum::Filter;
 use crate::filter::filter_value::{filter_value_to_query_value, query_value_to_filter_value};
 use crate::filter::FilterValue;
+use crate::filter::{filter_enum::Filter, FieldId, IdPath};
 
 #[test]
 fn filter_value_msgpack_wire_shapes_and_rejections() {
@@ -44,17 +44,20 @@ fn filter_value_msgpack_wire_shapes_and_rejections() {
 
 #[test]
 fn rv_types_18ac0cfc_filter_value_numeric_wire_parity() {
+    // Magnitudes beyond the signed 64-bit range are no longer integers on
+    // the filter wire: raw msgpack uint64 is refused, and the decimal-string
+    // carrier is exercised on the JSON channel (see the decoder tests).
     let large = u64::MAX;
     let bytes = [0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-    assert_eq!(
-        rmp_serde::from_slice::<FilterValue>(&bytes).unwrap(),
-        FilterValue::String(large.to_string())
-    );
-    assert_eq!(
+    let error = rmp_serde::from_slice::<FilterValue>(&bytes)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exceeds signed 64-bit range"), "{error}");
+    let error =
         rmp_serde::from_slice::<Vec<FilterValue>>(&rmp_serde::to_vec(&vec![large]).unwrap())
-            .unwrap(),
-        vec![FilterValue::String(large.to_string())]
-    );
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("exceeds signed 64-bit range"), "{error}");
     assert_eq!(
         rmp_serde::from_slice::<FilterValue>(&rmp_serde::to_vec(&i64::MAX).unwrap()).unwrap(),
         FilterValue::Int(i64::MAX)
@@ -300,10 +303,19 @@ fn fallible_conversion_rejects_maps_even_inside_lists() {
     let valid = shamir_types::mpack!({
         "$query": "a"
     });
-    assert_eq!(
-        FilterValue::try_from_query_value(valid).unwrap(),
-        FilterValue::query_ref("a")
-    );
+    assert!(FilterValue::try_from_query_value(valid).is_err());
+}
+
+/// Filter uses numeric-only encoding; its named refusal is tested alongside numeric round trips.
+#[test]
+fn filter_rejects_named_serde_forms() {
+    let filter = Filter::IsNull {
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap(),
+        ),
+    };
+    assert!(rmp_serde::to_vec_named(&filter).is_err());
+    assert!(rmp_serde::from_slice::<Filter>(b"\x81\xa7is_null\x80").is_err());
 }
 
 // ── #983 round 2: FilterValue::Binary misclassified as String on real wire
@@ -332,18 +344,37 @@ fn fallible_conversion_rejects_maps_even_inside_lists() {
 /// PASSES after the fix: decodes to `FilterValue::Binary(vec![1, 2, 3])`.
 #[test]
 fn real_wire_bytes_bin8_payload_decodes_as_binary_not_string() {
-    let hex = "83a26f70a26571a56669656c6491a4626c6f62a576616c7565c403010203";
+    // The captured bytes spell the retired named grammar
+    // ({"op":"eq","field":19,"value":bin8}); under the numeric contract the
+    // stimulus is refused outright. The Binary-vs-String classification is
+    // preserved by the numeric `Eq` shape below.
+    let hex = "83a26f70a26571a56669656c649113a576616c7565c403010203";
     let bytes: Vec<u8> = (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
 
+    let error = crate::wire::codec::wire_decode::<Filter>(&bytes).unwrap_err();
+    assert!(
+        matches!(error, crate::wire::codec::StrictIdsError::InvalidIdentifier),
+        "{error:?}"
+    );
+
+    // Numeric `Eq` with a bin8 value: {0:{0:[19],1:{4:bin8}}}.
+    let numeric: Vec<u8> = vec![
+        0x81, 0x00, 0x82, 0x00, 0x91, 0x13, 0x01, 0x81, 0x04, 0xc4, 0x03, 0x01, 0x02, 0x03,
+    ];
     let filter: Filter =
-        rmp_serde::from_slice(&bytes).expect("real-wire Eq filter bytes must deserialize");
+        crate::wire::codec::wire_decode(&numeric).expect("numeric Eq filter bytes deserialize");
 
     match filter {
         Filter::Eq { field, value } => {
-            assert_eq!(field, vec!["blob".to_string()]);
+            assert_eq!(
+                field,
+                crate::read::FieldTarget::Source(
+                    IdPath::new(vec![FieldId::new(19).unwrap()]).unwrap()
+                )
+            );
             assert_eq!(
                 value,
                 FilterValue::Binary(vec![1, 2, 3]),
@@ -361,11 +392,13 @@ fn real_wire_bytes_bin8_payload_decodes_as_binary_not_string() {
 #[test]
 fn binary_value_all_ascii_range_round_trips_as_binary() {
     let f = Filter::Eq {
-        field: vec!["blob".to_string()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(19).unwrap()]).unwrap(),
+        ),
         value: FilterValue::Binary(vec![1, 2, 3]),
     };
-    let bytes = rmp_serde::to_vec_named(&f).unwrap();
-    let f2: Filter = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = crate::wire::codec::wire_encode(&f).unwrap();
+    let f2: Filter = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(f, f2);
     match f2 {
         Filter::Eq { value, .. } => assert_eq!(value, FilterValue::Binary(vec![1, 2, 3])),
@@ -380,11 +413,13 @@ fn binary_value_all_ascii_range_round_trips_as_binary() {
 #[test]
 fn binary_value_invalid_utf8_round_trips_as_binary() {
     let f = Filter::Eq {
-        field: vec!["blob".to_string()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(19).unwrap()]).unwrap(),
+        ),
         value: FilterValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]),
     };
-    let bytes = rmp_serde::to_vec_named(&f).unwrap();
-    let f2: Filter = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = crate::wire::codec::wire_encode(&f).unwrap();
+    let f2: Filter = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(f, f2);
     match f2 {
         Filter::Eq { value, .. } => {
@@ -405,11 +440,13 @@ fn binary_value_invalid_utf8_round_trips_as_binary() {
 #[test]
 fn string_value_still_decodes_as_string_after_reorder() {
     let f = Filter::Eq {
-        field: vec!["tag".to_string()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(3).unwrap()]).unwrap(),
+        ),
         value: FilterValue::String("hello".to_string()),
     };
-    let bytes = rmp_serde::to_vec_named(&f).unwrap();
-    let f2: Filter = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = crate::wire::codec::wire_encode(&f).unwrap();
+    let f2: Filter = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(f, f2);
     match f2 {
         Filter::Eq { value, .. } => assert_eq!(value, FilterValue::String("hello".to_string())),
@@ -425,15 +462,17 @@ fn string_value_still_decodes_as_string_after_reorder() {
 #[test]
 fn array_value_still_decodes_as_array_not_binary() {
     let f = Filter::Eq {
-        field: vec!["tags".to_string()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(20).unwrap()]).unwrap(),
+        ),
         value: FilterValue::Array(vec![
             FilterValue::Int(1),
             FilterValue::Int(2),
             FilterValue::Int(3),
         ]),
     };
-    let bytes = rmp_serde::to_vec_named(&f).unwrap();
-    let f2: Filter = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = crate::wire::codec::wire_encode(&f).unwrap();
+    let f2: Filter = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(f, f2);
     match f2 {
         Filter::Eq { value, .. } => assert_eq!(
@@ -449,11 +488,11 @@ fn array_value_still_decodes_as_array_not_binary() {
 }
 
 #[test]
-fn rv_types_18ac0cfc_oversized_array_element_decodes_as_decimal_string() {
+fn rv_types_18ac0cfc_oversized_array_element_is_refused() {
     let mut bytes = vec![0x91];
     bytes.extend_from_slice(&[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-    assert_eq!(
-        rmp_serde::from_slice::<FilterValue>(&bytes).unwrap(),
-        FilterValue::Array(vec![FilterValue::String(u64::MAX.to_string())])
-    );
+    let error = rmp_serde::from_slice::<FilterValue>(&bytes)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exceeds signed 64-bit range"), "{error}");
 }

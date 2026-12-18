@@ -50,9 +50,15 @@ export class BridgeUnsupportedError extends Error {
  * Per-call lowering context. `operandSlot` marks the four QueryValue write
  * slots (`InsertOp.values`, `UpdateOp.set`, `SetOp.key`/`value`) whose
  * executable `$`-operands ride the operand extension (`ops/write/operand.rs`).
+ * `aliasSlots` carries the alias-to-OpSlot lowering of one request tree
+ * (`lower-batch.ts`): the wire map keys and the `after` / `return_only` /
+ * `$query` references are NUMERIC OpSlots (field-id-wire.md §7); the string
+ * alias exists only on the public TS side.
  */
 export interface BridgeContext {
   readonly operandSlot?: true;
+  readonly aliasSlots?: ReadonlyMap<string, string>;
+  readonly bindingSlots?: ReadonlyMap<string, string>;
 }
 
 /** Lower one value of the named slice type. */

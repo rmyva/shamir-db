@@ -21,9 +21,10 @@
 // **Why a JS-side wrapper (task #519):** napi-rs 3.x async `#[napi]` fns
 // hard-pin the error type to `napi::Error<Status>`, so a structured error
 // with `.code` cannot be thrown from Rust. Instead, the Rust side returns
-// `Ok(Buffer)` containing a msgpack `DbResponse::Error { kind: "error",
-// code, message }`. This wrapper decodes the buffer and, if the marker is
-// present, throws `ShamirDbError`.
+// `Ok(Buffer)` containing a NUMERIC msgpack `DbResponse::Error { fault }` —
+// the typed `WireFault` map (FK1 §15), never named fields or server prose.
+// This wrapper decodes the buffer and, if the marker is present, throws
+// `ShamirDbError`, rendering the stable code name and detail LOCALLY.
 
 'use strict';
 
@@ -58,10 +59,53 @@ function mapIntegers(value, encoding) {
 // (shamir-client-ts/src/core/support/errors.ts).
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Local WireFault rendering (FK1 §15): the SDK renders prose locally from the
+// typed fault. The numeric code namespace mirrors the Rust `WireFaultCode`
+// (crates/query/shamir-query-types/src/wire/scalars/wire_fault.rs) — keep the
+// two lists in sync. None of these codes is transient: the legacy retryable
+// string vocabulary has no numeric counterpart yet, so typed faults are never
+// retryable; `RETRYABLE_ERROR_CODES` / `isRetryableCode` stay exported for
+// callers that classify legacy string codes.
+// ---------------------------------------------------------------------------
+
+const FAULT_CODE_NAMES = {
+  0: 'invalid_request',
+  1: 'unknown_field_id',
+  2: 'dictionary_mismatch',
+  3: 'access_denied',
+  4: 'interner_quota_exceeded',
+  5: 'bad_slot',
+  6: 'validation',
+  7: 'unique_violation',
+  8: 'fk_violation',
+  9: 'unsupported_operation',
+  10: 'internal',
+  11: 'conflicting_binding',
+  12: 'missing_binding',
+  13: 'ambiguous_output',
+};
+
+/** Local prose for the typed fault's optional numeric members. */
+function renderFault(fault) {
+  let detail = '';
+  if (fault[2] !== undefined) detail += ` repo=${fault[2]}`;
+  if (fault[3] !== undefined) detail += ` path=[${fault[3].join(',')}]`;
+  if (fault[4] !== undefined) detail += ` ops=[${fault[4].join(',')}]`;
+  if (fault[5] !== undefined) detail += ` row=${fault[5]}`;
+  if (fault[6] !== undefined) detail += ` column=${fault[6]}`;
+  if (fault[7] !== undefined) detail += ` iteration=${fault[7]}`;
+  if (fault[8] !== undefined) detail += ` member=${fault[8]}`;
+  if (fault[9] !== undefined) detail += ` limit=${fault[9]}`;
+  if (fault[10] !== undefined) detail += ` leaves=${fault[10].length}`;
+  return detail;
+}
+
 /**
  * Server error codes that are transient — the same request may succeed on a
  * retry (possibly after a backoff, or against the leader for
- * `read_only_replica`).
+ * `read_only_replica`). Legacy string-code vocabulary; numeric `WireFault`
+ * codes (FK1) have no retryable member.
  */
 const RETRYABLE_ERROR_CODES = new Set([
   'timeout',
@@ -99,23 +143,40 @@ class ShamirDbError extends Error {
 // Internal: decode a response Buffer, throwing ShamirDbError if it carries a
 // DbResponse::Error marker.
 //
-// The native side encodes domain DB errors as
-// `{ kind: "error", code: "...", message: "..." }`. Normal success payloads
-// never carry `kind: "error"` (BatchResponse is a plain struct with no `kind`
-// field; ReplResponse uses `repl_kind`). User IDs are arbitrary raw bytes.
+// The native side encodes domain DB errors as the NUMERIC wire-mode
+// one-entry map `{14: fault}` (variant id 14 = `DbResponse::Error`; the fault
+// is the numeric `WireFault` map with member 0 = code). Normal success
+// payloads are single-root typed records with different variant ids or plain
+// struct fields; they never carry exactly one key `14` mapping to a map with
+// a numeric member 0. User IDs are arbitrary raw bytes.
 // ---------------------------------------------------------------------------
+
+function isDbErrorMarker(decoded) {
+  return (
+    decoded !== null &&
+    typeof decoded === 'object' &&
+    !Array.isArray(decoded) &&
+    Object.keys(decoded).length === 1 &&
+    decoded[14] !== null &&
+    typeof decoded[14] === 'object' &&
+    typeof decoded[14][0] === 'number'
+  );
+}
 
 function decodeOrThrow(buf) {
   const decoded = mapIntegers(decode(buf, { useBigInt64: true }), false);
-  if (decoded && decoded.kind === 'error' &&
-      typeof decoded.code === 'string' && typeof decoded.message === 'string') {
-    throw new ShamirDbError(decoded.code, decoded.message);
+  if (isDbErrorMarker(decoded)) {
+    const code = FAULT_CODE_NAMES[decoded[14][0]];
+    if (code !== undefined) {
+      throw new ShamirDbError(code, renderFault(decoded[14]));
+    }
   }
   return decoded;
 }
 
-// Named rmp-serde DbResponse::Error starts with a three-field map and kind.
-const ERROR_PREFIX = Buffer.from([0x83, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa5, 0x65, 0x72, 0x72, 0x6f, 0x72]);
+// Numeric `DbResponse::Error` marker: one-entry fixmap {14: fault} —
+// `81 0e` followed by the `WireFault` map (never named fields).
+const ERROR_PREFIX = Buffer.from([0x81, 0x0e]);
 
 function throwIfError(buf) {
   if (buf.length >= ERROR_PREFIX.length && buf.subarray(0, ERROR_PREFIX.length).equals(ERROR_PREFIX)) {

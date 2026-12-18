@@ -15,7 +15,7 @@ use shamir_query_builder::visibility::wait_for_visibility;
 use shamir_query_builder::{batch::Batch, Query};
 use shamir_query_types::batch::{VisibilityState, VisibilityWait};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
 use crate::config::TransactionsConfig;
 use crate::db_handler::ShamirDbHandler;
@@ -63,7 +63,9 @@ async fn visibility_wire_authorization_overrides_and_legacy_gate() {
         wait_for_visibility("app", "main", 0, status),
     )
     .await;
-    assert!(matches!(denied, DbResponse::Error { code, .. } if code == "access_denied"));
+    assert!(
+        matches!(denied, DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "access_denied")
+    );
     assert!(matches!(
         send(
             &handler,
@@ -82,7 +84,7 @@ async fn visibility_wire_authorization_overrides_and_legacy_gate() {
     }
     assert!(matches!(
         send(&handler, &owner, legacy).await,
-        DbResponse::Error { code, .. } if code == "unsupported_query_version",
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest,
     ));
     assert!(matches!(
         send(
@@ -91,7 +93,7 @@ async fn visibility_wire_authorization_overrides_and_legacy_gate() {
             wait_for_visibility("app", "main", 1, status),
         )
         .await,
-        DbResponse::Error { code, .. } if code == "visibility_future_version",
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest,
     ));
     let handler = handler.with_transactions(TransactionsConfig {
         max_visibility_wait_ms: 0,
@@ -109,7 +111,7 @@ async fn visibility_wire_authorization_overrides_and_legacy_gate() {
                 wait_for_visibility("app", "main", 0, wait),
             )
             .await,
-            DbResponse::Error { code, .. } if code == "visibility_wait_invalid",
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::Validation,
         ));
     }
     assert!(handler.tx_registry.is_empty());
@@ -149,13 +151,15 @@ async fn configured_zero_as_of_budget_reaches_real_server_execution() {
         ..TransactionsConfig::default()
     });
     let mut batch = Batch::new();
-    batch.query("read", Query::with_repo("main", "items").as_of_version(1));
+    batch
+        .try_query("read", Query::with_repo("main", "items").as_of_version(1))
+        .expect("query registers");
     // Execute's envelope is transport framing; the query itself is builder-produced.
     let response = send(
         &handler,
         &owner,
         DbRequest::Execute {
-            query_version: 4,
+            query_version: 5,
             db: "app".into(),
             batch: batch.build(),
         },
@@ -164,12 +168,11 @@ async fn configured_zero_as_of_budget_reaches_real_server_execution() {
     assert!(matches!(
         response,
         DbResponse::AsOfVisibilityTimeout {
+            fault,
             requested: 1,
             visible_through: 0,
             blocking_version: 1,
-            code,
-            ..
-        } if code == "as_of_visibility_timeout",
+        } if fault.code == shamir_query_types::wire::WireFaultCode::Internal,
     ));
     assert_eq!(gate.visible_floor(), 0);
     drop(lower);
@@ -208,15 +211,25 @@ async fn interactive_as_of_timeout_preserves_handle_and_structured_fields() {
         read_visibility_timeout_ms: 0,
         ..TransactionsConfig::default()
     });
-    let opened = handler.tx_begin(&owner, 4, "app", "main", None).await;
+    let opened = handler
+        .tx_begin(&owner, CURRENT_QUERY_LANG_VERSION, "app", "main", None)
+        .await;
     let handle = match opened {
         DbResponse::TxOpened { tx_handle, .. } => tx_handle,
         other => panic!("begin failed: {other:?}"),
     };
     let mut batch = Batch::new();
-    batch.query("read", Query::with_repo("main", "items").as_of_version(1));
+    batch
+        .try_query("read", Query::with_repo("main", "items").as_of_version(1))
+        .expect("query registers");
     let result = handler
-        .tx_execute(&owner, 4, "app", handle, batch.build())
+        .tx_execute(
+            &owner,
+            CURRENT_QUERY_LANG_VERSION,
+            "app",
+            handle,
+            batch.build(),
+        )
         .await;
     assert!(matches!(
         result,
@@ -273,9 +286,17 @@ async fn configured_nonzero_budget_times_out_at_server_read_seam() {
         ..TransactionsConfig::default()
     });
     let mut batch = Batch::new();
-    batch.query("read", Query::with_repo("main", "items").as_of_version(1));
+    batch
+        .try_query("read", Query::with_repo("main", "items").as_of_version(1))
+        .expect("query registers");
     let conn = ConnectionServices::without_push(0);
-    let mut execution = Box::pin(handler.execute(&owner, 4, "app", batch.build(), &conn));
+    let mut execution = Box::pin(handler.execute(
+        &owner,
+        CURRENT_QUERY_LANG_VERSION,
+        "app",
+        batch.build(),
+        &conn,
+    ));
     poll_fn(|cx| {
         assert!(execution.as_mut().poll(cx).is_pending());
         Poll::Ready(())

@@ -29,7 +29,6 @@ use shamir_db::engine::meta::repo_identity::RepoIdentity;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig, SeedInstallState, SeedReceipt};
 use shamir_db::storage::types::RecordKey;
 use shamir_db::ShamirDb;
-use shamir_query_builder::doc;
 use shamir_types::codecs::interned::query_value_to_inner;
 use tokio::runtime::{Builder, Runtime};
 
@@ -43,6 +42,16 @@ use crate::replication_seed::{verify, Manifest, SeedError};
 // visibility change of an existing item is out of scope for this lane.
 fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+// String-keyed record literal (the pre-interning shape `doc!` used to lower to).
+fn doc_value(
+    name: &str,
+    value: impl Into<shamir_db::types::value::QueryValue>,
+) -> shamir_db::types::value::QueryValue {
+    let mut fields = shamir_db::types::common::new_map();
+    fields.insert(name.to_string(), value.into());
+    shamir_db::types::value::QueryValue::Map(fields)
 }
 
 async fn artifact(root: &Path) -> String {
@@ -63,7 +72,7 @@ async fn artifact(root: &Path) -> String {
     let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
     let table = repo.get_table("rows").await.unwrap();
     let value = query_value_to_inner(
-        &doc! { "name" => "seeded" }.into(),
+        &doc_value("name", "seeded"),
         table.interner_for_test().get().await.unwrap(),
     )
     .unwrap();

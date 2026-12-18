@@ -38,7 +38,10 @@
 
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -62,10 +65,16 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
+    rule_fields: &[&str],
 ) -> QueryValue {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
@@ -78,7 +87,10 @@ async fn exec_set_schema(
         )
         .await
         .expect("set_table_schema should succeed");
-    resp.results[alias].records[0].as_value().as_ref().clone()
+    resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone()
 }
 
 /// Read back the catalogue schema + version via GetTableSchema.
@@ -93,7 +105,10 @@ async fn read_schema(db: &ShamirDb, db_name: &str, table: &str) -> QueryValue {
         )
         .await
         .expect("get_table_schema should succeed");
-    resp.results["gs"].records[0].as_value().as_ref().clone()
+    resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone()
 }
 
 async fn setup(db: &ShamirDb) {
@@ -126,6 +141,7 @@ async fn bad_type_tag_set_table_schema_leaves_catalogue_unchanged() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
     assert_eq!(r_int(&r1, "schema_version"), Some(1));
@@ -134,12 +150,16 @@ async fn bad_type_tag_set_table_schema_leaves_catalogue_unchanged() {
     // The earlier validations do not inspect the type string, so this reaches
     // the precompile gate (parse_schema), which must reject it BEFORE the
     // catalogue is written (F-4 reorder).
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss_bad",
-        ddl::set_table_schema("users")
-            .rules(vec![ddl::field(["age"]).type_tag("bogus_type").build()]),
+        ddl::set_table_schema("users").rules(vec![ddl::field(["age"])
+            .type_tag("bogus_type")
+            .build(scope.resolver.as_ref())
+            .expect("build field rule")]),
     );
     let resp = db
         .execute(
@@ -189,16 +209,20 @@ async fn bad_type_tag_add_schema_rule_leaves_catalogue_unchanged() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
     assert_eq!(r_int(&r1, "schema_version"), Some(1));
 
     // Attempt to add a rule with an unparseable type tag.
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_add_schema_rule(
         "ar_bad",
         ddl::add_schema_rule("users").rule(ddl::field(["age"]).type_tag("bogus_type")),
+        scope.resolver.as_ref(),
     )
     .unwrap();
     let resp = db
@@ -253,19 +277,23 @@ async fn garbled_array_of_surfaces_as_ddl_error_and_leaves_catalogue_unchanged()
         "users",
         vec![ddl::field(["tags"]).list().array_of("string")],
         None,
+        &["tags"],
     )
     .await;
     assert_eq!(r_int(&r1, "schema_version"), Some(1));
 
     // Replace with a schema whose array_of is a bogus type tag.
+    let scope = field_scope(&db, "testdb", "main", &["tags"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss_bad",
         ddl::set_table_schema("users").rules(vec![ddl::field(["tags"])
             .list()
             .array_of("bogus_type")
-            .build()]),
+            .build(scope.resolver.as_ref())
+            .expect("build field rule")]),
     );
     let resp = db
         .execute(
@@ -306,6 +334,7 @@ async fn valid_schema_still_succeeds_after_reorder() {
             ddl::field(["tags"]).list().array_of("string"),
         ],
         None,
+        &["email", "tags"],
     )
     .await;
     assert_eq!(r_int(&r, "schema_version"), Some(1));

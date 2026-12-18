@@ -59,11 +59,16 @@ impl ReplSource for HeadBelowEventSource {
 async fn status_message(follower: &ShamirDb, name: &str) -> Option<String> {
     let table = follower.system_store().subscriptions_table().await.ok()?;
     let interner = table.interner_for_test().get().await.ok()?;
+    let name_target = interner
+        .get_ind("name")
+        .and_then(|key| shamir_query_types::read::FieldId::new(key.id()))
+        .and_then(|id| shamir_query_types::read::IdPath::new(vec![id]))
+        .map(shamir_query_types::read::FieldTarget::Source)?;
     let refs = shamir_db::types::common::new_map();
     let ctx = shamir_db::query::filter::FilterContext::new(interner, &refs);
     let query = shamir_db::query::read::ReadQuery::new("subscriptions").filter(
         shamir_db::query::filter::Filter::Eq {
-            field: vec!["name".to_string()],
+            field: name_target,
             value: shamir_db::query::filter::FilterValue::String(name.to_string()),
         },
     );

@@ -2,26 +2,32 @@
 //! Before B04 every shortcut below used committed postings/counters and ignored
 //! staging. Snapshot scans and vectored fallbacks also used current MVCC state.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use shamir_query_builder::{ddl, filter, select, write, Query};
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
+use shamir_query_builder::{ddl, filter, select, Query};
 use shamir_query_types::batch::BatchOp;
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{FieldId, FieldTarget, OrderByItem, OutputSlot, ReadQuery};
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::RecordKey;
 use shamir_tx::predicate_set::PredicateDep;
 use shamir_tx::{IsolationLevel, TxContext};
+use shamir_types::core::interner::InternerKey;
+use shamir_types::record_view::RecordView;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::{InnerValue, QueryValue};
+use shamir_types::types::value::InnerValue;
+use shamir_types::types::value::QueryValue;
 
 use crate::repo::RepoInstance;
 use crate::table::{TableConfig, TableManager};
 use crate::tx::CommitError;
 use shamir_engine_query::query::filter::FilterContext;
-use shamir_engine_query::query::read::QueryResult;
+use shamir_engine_query::query::read::{QueryRecord, QueryResult};
 use shamir_engine_repo::repo_types::BoxRepo;
 
 fn repo() -> RepoInstance {
@@ -44,6 +50,80 @@ async fn row(table: &TableManager, score: i64, body: &str) -> InnerValue {
     }
     table.interner().persist().await.unwrap();
     InnerValue::Map(map)
+}
+
+async fn scope(table: &TableManager) -> Rc<LocalFieldDictionary> {
+    let interner = table.interner().get().await.unwrap();
+    let mut pairs = Vec::new();
+    for name in ["score", "body", "tag"] {
+        let id = interner
+            .get_ind(name)
+            .unwrap_or_else(|| panic!("field {name:?} not interned for test query"))
+            .id();
+        pairs.push((name, FieldId::new(id).expect("nonzero field id")));
+    }
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
+/// Overlay-only scope: every tested spelling is interned through the
+/// transaction's interner overlay (never the base interner) and the scope's
+/// builder IDs are exactly the overlay IDs.
+async fn overlay_scope(
+    table: &TableManager,
+    tx: &TxContext,
+    fields: &[&str],
+) -> Rc<LocalFieldDictionary> {
+    let base = table.interner().get().await.unwrap();
+    let mut pairs = Vec::new();
+    for name in fields {
+        assert!(
+            base.get_ind(name).is_none(),
+            "{name:?} must not be published in the base interner"
+        );
+        let layered = shamir_tx::LayeredInterner::Layered {
+            base,
+            overlay: &tx.interner_overlay,
+            next_overlay_id: &tx.next_overlay_id,
+        };
+        let id = layered
+            .try_touch_sync(name)
+            .unwrap_or_else(|error| panic!("{name:?} must intern into the tx overlay: {error:?}"));
+        assert!(
+            id >= shamir_tx::OVERLAY_ID_BASE,
+            "{name:?} must receive an overlay-only id, got {id}"
+        );
+        pairs.push((*name, FieldId::new(id).expect("nonzero field id")));
+    }
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
+/// One-field staged record keyed by the overlay FieldId itself (never the base
+/// interner): serialize with `InnerValue::to_bytes()` and stage via the
+/// storage-byte batch path so no test field is published in the base interner.
+fn staged_overlay_record(field: FieldId, value: i64) -> InnerValue {
+    let mut map = new_map();
+    map.insert(InternerKey::new(field.get()), InnerValue::Int(value));
+    InnerValue::Map(map)
+}
+
+async fn stage_overlay_records(
+    table: &TableManager,
+    tx: &mut TxContext,
+    field: FieldId,
+    values: &[i64],
+) {
+    let staged: Vec<bytes::Bytes> = values
+        .iter()
+        .map(|value| {
+            staged_overlay_record(field, *value)
+                .to_bytes()
+                .expect("serialize staged overlay record")
+        })
+        .collect();
+    table
+        .insert_tx_many_bytes(&staged, tx)
+        .await
+        .expect("stage overlay bytes");
 }
 
 async fn fixture(indexed: bool) -> (RepoInstance, TableManager, Vec<(RecordId, i64, bool)>) {
@@ -74,10 +154,12 @@ async fn fixture(indexed: bool) -> (RepoInstance, TableManager, Vec<(RecordId, i
             .create_sorted_index("score_idx", &["score"])
             .await
             .unwrap();
+        let scope = scope(&table).await;
         let BatchOp::CreateIndex(op) = ddl::create_index("search", "t")
             .field("body")
             .index_type("fts")
-            .build()
+            .build(&*scope)
+            .unwrap()
         else {
             panic!("CREATE INDEX expected")
         };
@@ -93,40 +175,94 @@ async fn read(table: &TableManager, query: &ReadQuery, tx: Option<&TxContext>) -
     table.read_tx(query, &ctx, tx).await.unwrap()
 }
 
+/// Projected scalar from a local read row: slot-keyed `Projection` (wire
+/// shape) or the canonical local `Direct` document keyed by the projected
+/// field spelling.
+fn projected_int(row: &QueryRecord, field: &str) -> i64 {
+    match row {
+        QueryRecord::Projection(values, _) => match values.get(&OutputSlot(0)) {
+            Some(DVal::Int(value)) => *value,
+            other => panic!("expected strict Int at OutputSlot(0), got {other:?}"),
+        },
+        QueryRecord::Direct(qv) => match &qv[field] {
+            QueryValue::Int(value) => *value,
+            other => panic!("expected strict Int at {field:?}, got {other:?}"),
+        },
+        other => panic!("Projection or Direct row expected, got {other:?}"),
+    }
+}
+
 fn scores(result: &QueryResult) -> Vec<i64> {
     result
         .records
         .iter()
-        .map(|r| r.get_value_i64("score").unwrap())
+        .map(|r| match r {
+            QueryRecord::Projection(values, _) => match values.get(&OutputSlot(0)) {
+                Some(DVal::Int(score)) => *score,
+                other => panic!("expected strict Int at OutputSlot(0), got {other:?}"),
+            },
+            QueryRecord::Direct(qv) => match &qv["score"] {
+                QueryValue::Int(score) => *score,
+                other => panic!("expected strict Int at \"score\", got {other:?}"),
+            },
+            other => panic!("Projection or Direct row expected, got {other:?}"),
+        })
         .collect()
 }
 
-fn query(class: &str) -> ReadQuery {
-    let q = Query::from("t");
+async fn query(table: &TableManager, class: &str) -> ReadQuery {
+    let scope = scope(table).await;
+    let q = Query::from("t").with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>);
     match class {
-        "counter" => q.select([select::count_all("answer")]).build(),
-        "min" => q.select([select::min("score", "answer")]).build(),
-        "max" => q.select([select::max("score", "answer")]).build(),
+        "counter" => q.select([select::count_all(0)]).build().unwrap(),
+        "min" => q
+            .select([select::min(&*scope, "score", 0).unwrap()])
+            .build()
+            .unwrap(),
+        "max" => q
+            .select([select::max(&*scope, "score", 0).unwrap()])
+            .build()
+            .unwrap(),
         "fts" => q
             .select(["score"])
+            .where_(filter::fts(&*scope, "body", "hello", "and").unwrap())
             .build()
-            .filter(filter::fts("body", "hello", "and")),
-        "base" => q.select(["score"]).build().filter(filter::eq("tag", "yes")),
-        "range" => q.select(["score"]).build().filter(filter::gte("score", 0)),
-        "and_range" => q.select(["score"]).build().filter(filter::and([
-            filter::gte("score", 0),
-            filter::contains("body", "o"),
-        ])),
-        "order" => q.select(["score"]).order_by_asc("score").limit(2).build(),
+            .unwrap(),
+        "base" => q
+            .select(["score"])
+            .where_(filter::eq(&*scope, "tag", "yes").unwrap())
+            .build()
+            .unwrap(),
+        "range" => q
+            .select(["score"])
+            .where_(filter::gte(&*scope, "score", 0).unwrap())
+            .build()
+            .unwrap(),
+        "and_range" => q
+            .select(["score"])
+            .where_(filter::and([
+                filter::gte(&*scope, "score", 0).unwrap(),
+                filter::contains(&*scope, "body", "o").unwrap(),
+            ]))
+            .build()
+            .unwrap(),
+        "order" => q
+            .select(["score"])
+            .order_by_asc("score")
+            .limit(2)
+            .build()
+            .unwrap(),
         "keyset" => q
             .select(["score"])
             .order_by_asc("score")
-            .after(vec![QueryValue::Int(0)], Some(2))
-            .build(),
+            .after(vec![DVal::Int(0)], Some(2))
+            .build()
+            .unwrap(),
         "scan" => q
             .select(["score"])
+            .where_(filter::contains(&*scope, "body", "o").unwrap())
             .build()
-            .filter(filter::contains("body", "o")),
+            .unwrap(),
         _ => panic!("unknown class"),
     }
 }
@@ -170,13 +306,30 @@ fn assert_oracle(result: &QueryResult, class: &str, rows: &[(RecordId, i64, bool
         .collect();
     expected.sort_unstable();
     if matches!(class, "counter" | "min" | "max") {
+        let label = match class {
+            "counter" => "count",
+            "min" => "min_score",
+            _ => "max_score",
+        };
         let answer = match class {
             "counter" => rows.len() as i64,
             "min" => expected[0],
             _ => *expected.last().unwrap(),
         };
         assert_eq!(result.records.len(), 1);
-        assert_eq!(result.records[0].get_value_i64("answer"), Some(answer));
+        match &result.records[0] {
+            QueryRecord::Projection(values, _) => assert_eq!(
+                values.get(&OutputSlot(0)),
+                Some(&DVal::Int(answer)),
+                "{label} aggregate at OutputSlot(0)",
+            ),
+            QueryRecord::Direct(qv) => assert_eq!(
+                &qv[label],
+                &QueryValue::Int(answer),
+                "{label} aggregate keyed by the aggregate label, got {qv:?}",
+            ),
+            other => panic!("Projection or Direct row expected, got {other:?}"),
+        }
     } else if matches!(class, "order" | "keyset") {
         expected.truncate(2);
         assert_eq!(scores(result), expected, "{class}");
@@ -206,7 +359,7 @@ async fn tx_read_shortcut_overlay_matrix() {
                 let committed = expected.clone();
                 let (mut tx, _guard) = repo.begin_tx(isolation).await.unwrap();
                 mutate(&table, &mut tx, &mut expected, mutation, class == "max").await;
-                let q = query(class);
+                let q = query(&table, class).await;
                 let actual = read(&table, &q, Some(&tx)).await;
                 assert_oracle(&actual, class, &expected);
                 // Even COUNT + UPDATE (unchanged cardinality) must bypass the
@@ -248,16 +401,21 @@ async fn tx_read_shortcut_later_commits_and_direct_fallbacks() {
                 }
                 for class in ["counter", "base", "scan"] {
                     assert_oracle(
-                        &read(&table, &query(class), Some(&tx1)).await,
+                        &read(&table, &query(&table, class).await, Some(&tx1)).await,
                         class,
                         &expected,
                     );
-                    assert_oracle(&read(&table, &query(class), None).await, class, &latest);
+                    assert_oracle(
+                        &read(&table, &query(&table, class).await, None).await,
+                        class,
+                        &latest,
+                    );
                 }
                 let interner = table.interner().get().await.unwrap();
                 let refs = new_map();
                 let ctx = FilterContext::new(interner, &refs);
-                let f = filter::eq("tag", "yes");
+                let scope = scope(&table).await;
+                let f = filter::eq(&*scope, "tag", "yes").unwrap();
                 let stream = table
                     .filter_stream_tx(Some(&tx1), 1, &f, &ctx)
                     .await
@@ -323,10 +481,11 @@ async fn tx_read_shortcut_direct_overlay_insert_update_delete() {
                 .update_tx(snapshot[2].0, &leaving, Some(&mut tx))
                 .await
                 .unwrap();
+            let scope = scope(&table).await;
+            let f = filter::fts(&*scope, "body", "hello", "and").unwrap();
             let interner = table.interner().get().await.unwrap();
             let refs = new_map();
             let ctx = FilterContext::new(interner, &refs);
-            let f = filter::fts("body", "hello", "and");
             let stream = table
                 .filter_stream_tx(Some(&tx), 1, &f, &ctx)
                 .await
@@ -418,7 +577,10 @@ async fn tx_read_shortcut_keyset_ties_both_directions() {
             if descending {
                 expected.reverse();
             }
-            let q = Query::from("t").select(["score"]);
+            let scope = scope(&table).await;
+            let q = Query::from("t")
+                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                .select(["score"]);
             let q = if descending {
                 q.order_by_desc("score")
             } else {
@@ -426,18 +588,19 @@ async fn tx_read_shortcut_keyset_ties_both_directions() {
             };
             let q = q
                 .after_with_id(
-                    vec![QueryValue::Int(20)],
+                    vec![DVal::Int(20)],
                     Some(expected.len() as u64),
                     Some(cursor),
                 )
-                .build();
+                .build()
+                .unwrap();
             let result = read(&table, &q, Some(&tx)).await;
             let ids: Vec<_> = result
                 .records
                 .iter()
                 .map(|r| match r {
-                    shamir_engine_query::query::read::QueryRecord::Inserted(r) => r.id.unwrap(),
-                    _ => panic!("id-bearing result expected"),
+                    QueryRecord::Projection(_, Some(id)) => *id,
+                    _ => panic!("id-bearing projection expected"),
                 })
                 .collect();
             assert_eq!(ids, expected);
@@ -451,7 +614,12 @@ async fn tx_read_shortcut_ssi_predicate_survives_scan_gate() {
     for indexed in [false, true] {
         let (repo, table, _) = fixture(indexed).await;
         let (mut reader, _gr) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
-        let q = Query::from("t").build().filter(filter::gte("score", 100));
+        let scope = scope(&table).await;
+        let q = Query::from("t")
+            .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+            .where_(filter::gte(&*scope, "score", 100).unwrap())
+            .build()
+            .unwrap();
         assert!(read(&table, &q, Some(&reader)).await.records.is_empty());
         let mut recorded = false;
         reader.predicate_set.with_iter(|dep| {
@@ -496,7 +664,7 @@ async fn tx_read_shortcut_pessimistic_latest_and_actual_lock_owner() {
     let mut latest = snapshot.clone();
     mutate(&table, &mut writer, &mut latest, "update", false).await;
     repo.commit_tx(writer).await.unwrap();
-    let result = read(&table, &query("base"), Some(&reader)).await;
+    let result = read(&table, &query(&table, "base").await, Some(&reader)).await;
     assert_oracle(&result, "base", &latest);
     assert!(result.stats.as_ref().unwrap().index_used.is_some());
     let key = RecordKey::from_slice(snapshot[0].0.as_bytes());
@@ -521,7 +689,7 @@ async fn tx_read_shortcut_filter_stream_decodable_nonmap_fallback() {
     let (repo, table, _) = fixture(false).await;
     let value = InnerValue::Int(7);
     let bytes = value.to_bytes().unwrap();
-    assert!(shamir_types::record_view::RecordView::new(&bytes).is_err());
+    assert!(RecordView::new(&bytes).is_err());
     assert_eq!(InnerValue::from_bytes(bytes).unwrap(), value);
     let id = table.insert(&value).await.unwrap();
     let interner = table.interner().get().await.unwrap();
@@ -557,36 +725,27 @@ async fn read_tx_resolves_interactive_overlay_projection_and_order_path() {
     let (repo, table, _) = fixture(false).await;
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     tx.set_implicit(false);
-    let write = write::insert("t")
-        .rows([
-            write::doc().set("overlay_field", 42).unwrap(),
-            write::doc().set("overlay_field", 7).unwrap(),
-        ])
-        .build();
-    table
-        .execute_insert_tx(
-            &write,
-            &mut tx,
-            false,
-            None,
-            &shamir_types::access::Actor::System,
-        )
-        .await
-        .unwrap();
+    let scope = overlay_scope(&table, &tx, &["overlay_field"]).await;
+    let field = scope
+        .field("overlay_field")
+        .expect("overlay field in scope");
+    stage_overlay_records(&table, &mut tx, field, &[42, 7]).await;
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let query = Query::from("t")
+        .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
         .select(["overlay_field"])
-        .where_(filter::eq("overlay_field", 7))
+        .where_(filter::eq(&*scope, "overlay_field", 7).unwrap())
         .order_by_asc("overlay_field")
-        .build();
+        .build()
+        .unwrap();
     let result = table.read_tx(&query, &ctx, Some(&tx)).await.unwrap();
     assert_eq!(result.records.len(), 1);
     let overlay_rows: Vec<_> = result
         .records
         .iter()
-        .filter_map(|record| record.get_value_i64("overlay_field"))
+        .map(|record| projected_int(record, "overlay_field"))
         .collect();
     assert_eq!(overlay_rows, vec![7]);
 }
@@ -596,35 +755,25 @@ async fn read_tx_interactive_overlay_filter_and_order_paths_cover_plain_and_dire
     let (repo, table, _) = fixture(false).await;
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     tx.set_implicit(false);
-    let write = write::insert("t")
-        .rows([
-            write::doc().set("overlay_field", 29).unwrap(),
-            write::doc().set("overlay_field", 4).unwrap(),
-            write::doc().set("overlay_field", 17).unwrap(),
-        ])
-        .build();
-    table
-        .execute_insert_tx(
-            &write,
-            &mut tx,
-            false,
-            None,
-            &shamir_types::access::Actor::System,
-        )
-        .await
-        .unwrap();
+    let scope = overlay_scope(&table, &tx, &["overlay_field"]).await;
+    let field = scope
+        .field("overlay_field")
+        .expect("overlay field in scope");
+    stage_overlay_records(&table, &mut tx, field, &[29, 4, 17]).await;
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let plain = Query::from("t")
+        .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
         .select(["overlay_field"])
-        .where_(filter::exists("overlay_field"))
-        .build();
+        .where_(filter::exists(&*scope, "overlay_field").unwrap())
+        .build()
+        .unwrap();
     let plain_result = table.read_tx(&plain, &ctx, Some(&tx)).await.unwrap();
     let plain_values = plain_result
         .records
         .iter()
-        .filter_map(|r| r.get_value_i64("overlay_field"))
+        .map(|r| projected_int(r, "overlay_field"))
         .collect::<Vec<_>>();
     let mut plain_values = plain_values;
     plain_values.sort_unstable();
@@ -633,18 +782,22 @@ async fn read_tx_interactive_overlay_filter_and_order_paths_cover_plain_and_dire
     for (query, expected) in [
         (
             Query::from("t")
+                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
                 .select(["overlay_field"])
-                .where_(filter::exists("overlay_field"))
+                .where_(filter::exists(&*scope, "overlay_field").unwrap())
                 .order_by_asc("overlay_field")
-                .build(),
+                .build()
+                .unwrap(),
             vec![4, 17, 29],
         ),
         (
             Query::from("t")
+                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
                 .select(["overlay_field"])
-                .where_(filter::exists("overlay_field"))
+                .where_(filter::exists(&*scope, "overlay_field").unwrap())
                 .order_by_desc("overlay_field")
-                .build(),
+                .build()
+                .unwrap(),
             vec![29, 17, 4],
         ),
     ] {
@@ -652,7 +805,7 @@ async fn read_tx_interactive_overlay_filter_and_order_paths_cover_plain_and_dire
         let values = result
             .records
             .iter()
-            .filter_map(|r| r.get_value_i64("overlay_field"))
+            .map(|r| projected_int(r, "overlay_field"))
             .collect::<Vec<_>>();
         assert_eq!(values, expected);
     }
@@ -663,42 +816,30 @@ async fn read_tx_snapshot_keyset_filter_resolves_overlay_field() {
     let (repo, table, _) = fixture(false).await;
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     tx.set_implicit(false);
-    let write = write::insert("t")
-        .rows([
-            write::doc().set("overlay_rank", 23).unwrap(),
-            write::doc().set("overlay_rank", 5).unwrap(),
-            write::doc().set("overlay_rank", 17).unwrap(),
-        ])
-        .build();
-    table
-        .execute_insert_tx(
-            &write,
-            &mut tx,
-            false,
-            None,
-            &shamir_types::access::Actor::System,
-        )
-        .await
-        .unwrap();
+    let scope = overlay_scope(&table, &tx, &["overlay_rank"]).await;
+    let field = scope.field("overlay_rank").expect("overlay field in scope");
+    stage_overlay_records(&table, &mut tx, field, &[23, 5, 17]).await;
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let q = Query::from("t")
+        .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
         .select(["overlay_rank"])
         .where_(filter::and([
-            filter::in_("overlay_rank", [5, 17]),
-            filter::exists("overlay_rank"),
+            filter::in_(&*scope, "overlay_rank", [5, 17]).unwrap(),
+            filter::exists(&*scope, "overlay_rank").unwrap(),
         ]))
         .order_by_asc("overlay_rank")
-        .after(vec![QueryValue::Int(10)], Some(5))
-        .build();
+        .after(vec![DVal::Int(10)], Some(5))
+        .build()
+        .unwrap();
     let result = table.read_tx(&q, &ctx, Some(&tx)).await.unwrap();
     assert_eq!(result.records.len(), 1);
     assert_eq!(
         result
             .records
             .iter()
-            .filter_map(|record| record.get_value_i64("overlay_rank"))
+            .map(|record| projected_int(record, "overlay_rank"))
             .collect::<Vec<_>>(),
         vec![17]
     );
@@ -710,10 +851,13 @@ async fn tx_read_shortcut_snapshot_keyset_invalid_id_rejected() {
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = scope(&table).await;
     let q = Query::from("t")
-        .order_by_asc("_id")
-        .after(vec![QueryValue::Str("cursor".into())], Some(2))
-        .build();
+        .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+        .order_by(OrderByItem::asc(FieldTarget::RecordIdentity))
+        .after(vec![DVal::String("cursor".into())], Some(2))
+        .build()
+        .unwrap();
     for isolation in [IsolationLevel::Snapshot, IsolationLevel::Serializable] {
         let (tx, _guard) = repo.begin_tx(isolation).await.unwrap();
         assert!(matches!(

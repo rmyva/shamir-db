@@ -53,9 +53,12 @@ use crate::repo::RepoInstance;
 use crate::table::TableConfig;
 use crate::table::TableManager;
 use shamir_engine_repo::repo_types::BoxRepo;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::Query;
+use shamir_query_types::read::FieldId;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::types::common::new_map;
+use std::rc::Rc;
 
 fn make_repo() -> RepoInstance {
     let repo = Arc::new(InMemoryRepo::new());
@@ -86,8 +89,33 @@ async fn read_eq_status(tbl: &TableManager, value: &str) -> crate::query::read::
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query: ReadQuery = Query::from("people").where_eq("status", value).build();
+    let scope = rows_scope(tbl, &["status"]).await;
+    let query: ReadQuery = Query::from("people")
+        .with_scope(scope)
+        .where_eq("status", value)
+        .build()
+        .expect("fixture query lowers through scope");
     tbl.read(&query, &ctx).await.unwrap()
+}
+
+async fn rows_scope(tbl: &TableManager, fields: &[&str]) -> Rc<LocalFieldDictionary> {
+    let interner = tbl.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = fields
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(
+                    interner
+                        .get_ind(name)
+                        .unwrap_or_else(|| panic!("field {name:?} not interned for test query"))
+                        .id(),
+                )
+                .expect("nonzero field id"),
+            )
+        })
+        .collect();
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
 }
 
 async fn read_between_score(
@@ -98,7 +126,12 @@ async fn read_between_score(
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query: ReadQuery = Query::from("nums").where_between("score", lo, hi).build();
+    let scope = rows_scope(tbl, &["score"]).await;
+    let query: ReadQuery = Query::from("nums")
+        .with_scope(scope)
+        .where_between("score", lo, hi)
+        .build()
+        .expect("fixture query lowers through scope");
     tbl.read(&query, &ctx).await.unwrap()
 }
 
@@ -230,7 +263,7 @@ async fn f72_sorted_index_planner_invisible_during_backfill() {
             .unwrap();
     }
 
-    let hook = Arc::new(crate::table::index2_backfill_hook::BackfillPauseHook::new());
+    let hook = Arc::new(BackfillPauseHook::new());
     tbl.set_create_sorted_index_backfill_hook(Some(Arc::clone(&hook)));
 
     // Spawn the create; it registers the def at `Building`, then parks

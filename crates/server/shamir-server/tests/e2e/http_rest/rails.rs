@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use shamir_connect::server::token::TokenMode;
 use shamir_query_builder::{batch::Batch, ddl, Query};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -79,6 +80,21 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
     };
     let addr = "0.0.0.0:0";
     let harness = Harness::launch_with(addr, settings.clone()).await;
+    let deny_admin = shamir_client::Client::connect(shamir_client::ConnectOptions {
+        addr: harness.native_addr(),
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        password: Zeroizing::new(super::common::ADMIN_PASSWORD.to_vec()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    })
+    .await
+    .expect("admin connect");
+    let deny_dict = crate::common::repo_field_dict(&deny_admin, "default", "main", &["name"]).await;
+    drop(deny_admin);
     let token = harness
         .token("remote-write-rail", TokenMode::ReadWrite)
         .await;
@@ -87,12 +103,15 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
         db: "default".into(),
         batch: {
             let mut batch = shamir_query_builder::batch::Batch::new();
-            batch.insert(
-                "insert",
-                shamir_query_builder::write::insert("items").row(shamir_query_builder::doc! {
-                    "name" => "remote-rail"
-                }),
-            );
+            batch
+                .try_insert(
+                    "insert",
+                    shamir_query_builder::write::insert("items").row(shamir_query_builder::doc! {
+                        "name" => "remote-rail"
+                    }),
+                    deny_dict.as_ref(),
+                )
+                .expect("insert builder");
             batch.build()
         },
     };
@@ -102,7 +121,7 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
     assert_eq!(status, 403);
     assert!(matches!(
         shamir_query_types::wire::codec::wire_decode::<DbResponse>(&body).expect("decode remote write denial"),
-        DbResponse::Error { code, .. } if code == "token_plaintext_write_denied"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
 
     let browser_request = "GET /shamir/v1/ws/browser HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: shamir-v1\r\n\r\n";
@@ -115,7 +134,7 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
     assert_eq!(native_headers.split_whitespace().nth(1), Some("403"));
     assert!(matches!(
         shamir_query_types::wire::codec::wire_decode::<DbResponse>(&native_body).expect("decode remote write denial"),
-        DbResponse::Error { code, .. } if code == "token_plaintext_write_denied"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
 
     let read_only_token = harness.token("remote-read-only", TokenMode::ReadOnly).await;
@@ -143,6 +162,7 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
     })
     .await
     .expect("admin TLS-exporter connect");
+    let dict = crate::common::repo_field_dict(&client, "default", "main", &["name"]).await;
     let mut create = Batch::new();
     create.create_table("items", ddl::create_table("items"));
     client
@@ -158,12 +178,15 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
         db: "default".into(),
         batch: {
             let mut batch = shamir_query_builder::batch::Batch::new();
-            batch.insert(
-                "insert",
-                shamir_query_builder::write::insert("items").row(shamir_query_builder::doc! {
-                    "name" => "remote-opt-in"
-                }),
-            );
+            batch
+                .try_insert(
+                    "insert",
+                    shamir_query_builder::write::insert("items").row(shamir_query_builder::doc! {
+                        "name" => "remote-opt-in"
+                    }),
+                    dict.as_ref(),
+                )
+                .expect("insert builder");
             batch.build()
         },
     };
@@ -176,13 +199,13 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
     let DbResponse::Batch { response } = response else {
         panic!("expected successful insert batch, got {response:?}");
     };
-    assert!(response.results.contains_key("insert"));
+    assert!(response.results.contains_key(&OpSlot(0)));
     let read_request = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
         batch: {
             let mut batch = Batch::new();
-            batch.query("read", Query::from("items"));
+            batch.query("read", Query::from("items").build().expect("query build"));
             batch.build()
         },
     };
@@ -195,7 +218,11 @@ async fn http_rest_remote_plaintext_opt_in_allows_executor_after_write_rail() {
     let DbResponse::Batch { response } = response else {
         panic!("expected successful read batch, got {response:?}");
     };
-    let records = &response.results.get("read").expect("read alias").records;
+    let records = &response
+        .results
+        .get(&OpSlot(0))
+        .expect("read alias")
+        .records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].get_value_str("name"), Some("remote-opt-in"));
     let report = harness.handle.shutdown().await;

@@ -11,7 +11,7 @@ use crate::MacroInput;
 
 pub(crate) fn filter_macro(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as MacroInput<Expr>);
-    match lower_expr(&input.value, &input.root) {
+    match lower_expr_scoped(&input.value, &input.root, &input.scope) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -19,28 +19,36 @@ pub(crate) fn filter_macro(input: TokenStream) -> TokenStream {
 
 // ── public helper: lower a `syn::Expr` (used by q! as well) ───────
 
-pub(crate) fn lower_expr(expr: &Expr, root: &TokenStream2) -> syn::Result<TokenStream2> {
-    lower(expr, root)
+pub(crate) fn lower_expr_scoped(
+    expr: &Expr,
+    root: &TokenStream2,
+    scope: &TokenStream2,
+) -> syn::Result<TokenStream2> {
+    lower_scoped(expr, root, scope)
 }
 
 // ── recursive lowering ─────────────────────────────────────────────
 
-fn lower(expr: &Expr, root: &TokenStream2) -> syn::Result<TokenStream2> {
+fn lower_scoped(
+    expr: &Expr,
+    root: &TokenStream2,
+    scope: &TokenStream2,
+) -> syn::Result<TokenStream2> {
     match expr {
         // ── parenthesised: (expr) ──────────────────────────────
-        Expr::Paren(p) => lower(&p.expr, root),
+        Expr::Paren(p) => lower_scoped(&p.expr, root, scope),
 
         // ── binary: a op b ─────────────────────────────────────
-        Expr::Binary(bin) => lower_binary(bin, root),
+        Expr::Binary(bin) => lower_binary(bin, root, scope),
 
         // ── unary: !expr ───────────────────────────────────────
-        Expr::Unary(u) => lower_unary(u, root),
+        Expr::Unary(u) => lower_unary(u, root, scope),
 
         // ── group (compiler-inserted transparent parens) ───────
-        Expr::Group(g) => lower(&g.expr, root),
+        Expr::Group(g) => lower_scoped(&g.expr, root, scope),
 
         // ── predicate call at filter position ──────────────────
-        Expr::Call(call) => lower_predicate_call(call, root),
+        Expr::Call(call) => lower_predicate_call(call, root, scope),
 
         _ => Err(syn::Error::new_spanned(
             expr,
@@ -54,31 +62,35 @@ fn lower(expr: &Expr, root: &TokenStream2) -> syn::Result<TokenStream2> {
 
 // ── binary expressions ─────────────────────────────────────────────
 
-fn lower_binary(bin: &syn::ExprBinary, root: &TokenStream2) -> syn::Result<TokenStream2> {
+fn lower_binary(
+    bin: &syn::ExprBinary,
+    root: &TokenStream2,
+    scope: &TokenStream2,
+) -> syn::Result<TokenStream2> {
     match &bin.op {
         // Logical combinators — recurse both sides.
         BinOp::And(_) => {
-            let lhs = lower(&bin.left, root)?;
-            let rhs = lower(&bin.right, root)?;
+            let lhs = lower_scoped(&bin.left, root, scope)?;
+            let rhs = lower_scoped(&bin.right, root, scope)?;
             Ok(quote! {
                 #root::filter::and([#lhs, #rhs])
             })
         }
         BinOp::Or(_) => {
-            let lhs = lower(&bin.left, root)?;
-            let rhs = lower(&bin.right, root)?;
+            let lhs = lower_scoped(&bin.left, root, scope)?;
+            let rhs = lower_scoped(&bin.right, root, scope)?;
             Ok(quote! {
                 #root::filter::or([#lhs, #rhs])
             })
         }
 
         // Comparison operators — LHS is a field path, RHS is verbatim.
-        BinOp::Eq(_) => lower_cmp(bin, root, quote! { eq }),
-        BinOp::Ne(_) => lower_cmp(bin, root, quote! { ne }),
-        BinOp::Gt(_) => lower_cmp(bin, root, quote! { gt }),
-        BinOp::Ge(_) => lower_cmp(bin, root, quote! { gte }),
-        BinOp::Lt(_) => lower_cmp(bin, root, quote! { lt }),
-        BinOp::Le(_) => lower_cmp(bin, root, quote! { lte }),
+        BinOp::Eq(_) => lower_cmp(bin, root, scope, quote! { eq }),
+        BinOp::Ne(_) => lower_cmp(bin, root, scope, quote! { ne }),
+        BinOp::Gt(_) => lower_cmp(bin, root, scope, quote! { gt }),
+        BinOp::Ge(_) => lower_cmp(bin, root, scope, quote! { gte }),
+        BinOp::Lt(_) => lower_cmp(bin, root, scope, quote! { lt }),
+        BinOp::Le(_) => lower_cmp(bin, root, scope, quote! { lte }),
 
         _ => Err(syn::Error::new_spanned(
             bin.op,
@@ -90,20 +102,28 @@ fn lower_binary(bin: &syn::ExprBinary, root: &TokenStream2) -> syn::Result<Token
 fn lower_cmp(
     bin: &syn::ExprBinary,
     root: &TokenStream2,
+    scope: &TokenStream2,
     func: TokenStream2,
 ) -> syn::Result<TokenStream2> {
     let field = field_path(&bin.left)?;
     let rhs = &bin.right;
+    // FK1: leaves resolve the textual field path through the scope and are
+    // fallible (`?` — the expansion must sit in a fallible context; an
+    // unresolved spelling refuses, never mints an ID).
     Ok(quote! {
-        #root::filter::#func(#field, #rhs)
+        #root::filter::#func(&(#scope), #field, #rhs)?
     })
 }
 
 // ── unary: !expr → filter::not ─────────────────────────────────────
 
-fn lower_unary(u: &syn::ExprUnary, root: &TokenStream2) -> syn::Result<TokenStream2> {
+fn lower_unary(
+    u: &syn::ExprUnary,
+    root: &TokenStream2,
+    scope: &TokenStream2,
+) -> syn::Result<TokenStream2> {
     if let syn::UnOp::Not(_) = &u.op {
-        let inner = lower(&u.expr, root)?;
+        let inner = lower_scoped(&u.expr, root, scope)?;
         Ok(quote! {
             #root::filter::not(#inner)
         })
@@ -118,7 +138,11 @@ fn lower_unary(u: &syn::ExprUnary, root: &TokenStream2) -> syn::Result<TokenStre
 // ── predicate-call lowering ────────────────────────────────────────
 
 /// Known predicate names and their arities / lowering strategy.
-fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Result<TokenStream2> {
+fn lower_predicate_call(
+    call: &syn::ExprCall,
+    root: &TokenStream2,
+    scope: &TokenStream2,
+) -> syn::Result<TokenStream2> {
     // Extract the callee name (must be a simple path like `like`, `is_null`, etc.)
     let name = match call.func.as_ref() {
         Expr::Path(p) if p.path.segments.len() == 1 => &p.path.segments[0].ident,
@@ -148,7 +172,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let pat = &args[1];
             let func_ident = name;
             Ok(quote! {
-                #root::filter::#func_ident(#field, #pat)
+                #root::filter::#func_ident(&(#scope), #field, #pat)?
             })
         }
 
@@ -163,7 +187,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let field = field_path(&args[0])?;
             let func_ident = name;
             Ok(quote! {
-                #root::filter::#func_ident(#field)
+                #root::filter::#func_ident(&(#scope), #field)?
             })
         }
 
@@ -178,7 +202,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let field = field_path(&args[0])?;
             let val = &args[1];
             Ok(quote! {
-                #root::filter::contains(#field, #val)
+                #root::filter::contains(&(#scope), #field, #val)?
             })
         }
 
@@ -194,7 +218,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let vals = &args[1];
             let func_ident = name;
             Ok(quote! {
-                #root::filter::#func_ident(#field, #vals)
+                #root::filter::#func_ident(&(#scope), #field, #vals)?
             })
         }
 
@@ -210,7 +234,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let vals = &args[1];
             let func_ident = name;
             Ok(quote! {
-                #root::filter::#func_ident(#field, #vals)
+                #root::filter::#func_ident(&(#scope), #field, #vals)?
             })
         }
 
@@ -226,7 +250,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let lo = &args[1];
             let hi = &args[2];
             Ok(quote! {
-                #root::filter::between(#field, #lo, #hi)
+                #root::filter::between(&(#scope), #field, #lo, #hi)?
             })
         }
 
@@ -242,7 +266,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let query = &args[1];
             let mode = &args[2];
             Ok(quote! {
-                #root::filter::fts(#field, #query, #mode)
+                #root::filter::fts(&(#scope), #field, #query, #mode)?
             })
         }
 
@@ -258,7 +282,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let vec_expr = &args[1];
             let k = &args[2];
             Ok(quote! {
-                #root::filter::vector_similarity(#field, #vec_expr, #k)
+                #root::filter::vector_similarity(&(#scope), #field, #vec_expr, #k)?
             })
         }
 
@@ -275,7 +299,7 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let cmp = &args[2];
             let val = &args[3];
             Ok(quote! {
-                #root::filter::computed(#expr_op, #field, #cmp, #val)
+                #root::filter::computed(&(#scope), #expr_op, #field, #cmp, #val)?
             })
         }
 
@@ -295,8 +319,8 @@ fn lower_predicate_call(call: &syn::ExprCall, root: &TokenStream2) -> syn::Resul
             let val = &args[4];
             Ok(quote! {
                 #root::filter::computed_with_args(
-                    #expr_op, #field, #expr_args, #cmp, #val
-                )
+                    &(#scope), #expr_op, #field, #expr_args, #cmp, #val
+                )?
             })
         }
 

@@ -65,14 +65,20 @@ impl<'de> Visitor<'de> for CappedMapVisitor {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
         let mut n = 0;
-        while a.next_key::<IgnoredAny>()?.is_some() {
-            n += 1;
-            if n > MAX_ALIAS_ENTRIES {
-                return Err(serde::de::Error::custom("decode cap exceeded: alias map"));
-            }
-            if self.0 {
+        if self.0 {
+            while a.next_key::<u64>()?.is_some() {
+                n += 1;
+                if n > MAX_ALIAS_ENTRIES {
+                    return Err(serde::de::Error::custom("decode cap exceeded: alias map"));
+                }
                 a.next_value_seed(Walk(Shape::Op))?;
-            } else {
+            }
+        } else {
+            while a.next_key::<IgnoredAny>()?.is_some() {
+                n += 1;
+                if n > MAX_ALIAS_ENTRIES {
+                    return Err(serde::de::Error::custom("decode cap exceeded: alias map"));
+                }
                 a.next_value::<IgnoredAny>()?;
             }
         }

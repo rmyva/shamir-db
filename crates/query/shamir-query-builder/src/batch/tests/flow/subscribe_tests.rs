@@ -2,26 +2,62 @@ use shamir_collections::TMap;
 use shamir_query_types::batch::{BatchOp, BatchPlanner, SubBatchOp};
 use shamir_query_types::call::CallOp;
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{BindingSlot, FieldId};
 use shamir_query_types::subscribe::{DeliverMode, EventMask};
 use shamir_query_types::TableRef;
+
+use std::rc::Rc;
 
 use crate::batch::subscribe::{SourceBuilder, Subscribe};
 use crate::batch::Batch;
 use crate::bind;
+use crate::dict::{DictError, FieldResolver};
+use crate::query::Query;
 use crate::{filter, val};
+
+// ── dictionary scope ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
 
 #[test]
 fn subscription_scoped_refs_match_planner() {
+    // Binding slot 0 is the first declared binding; op slots 0/1/2 are the
+    // numeric stand-ins for the old textual aliases (see below for what each
+    // mode binds).
     let source = SourceBuilder::table(TableRef::new("messages"))
-        .filter(filter::eq("id", val::qref_all("inner")))
+        .filter(filter::eq(scope().as_ref(), "id", val::qref_all(0)).expect("field resolved"))
         .build();
     let mut inner = Batch::new();
-    inner.query(
-        "child",
-        crate::query::Query::from("messages").where_eq("id", val::qref_all("nested")),
-    );
+    inner
+        .try_query(
+            "child",
+            Query::from("messages")
+                .with_scope(scope())
+                .where_eq("id", val::qref_all(0)),
+        )
+        .unwrap();
     let mut bind = shamir_collections::new_map();
-    bind.insert("arg".into(), val::qref_all("binding"));
+    bind.insert(BindingSlot(0), val::qref_all(0));
     let modes = [
         DeliverMode::Records,
         DeliverMode::Keys,
@@ -32,7 +68,7 @@ fn subscription_scoped_refs_match_planner() {
         DeliverMode::Call(CallOp {
             call: "notify".into(),
             repo: "main".into(),
-            params: vec![val::qref_all("delivery")],
+            params: vec![val::qref_all(0)],
         }),
     ];
     for mode in modes {
@@ -60,7 +96,7 @@ fn subscribe_table_round_trip() {
 #[test]
 fn subscribe_with_filter_via_source_builder() {
     let source = SourceBuilder::table(TableRef::with_repo("main", "messages"))
-        .filter(filter::eq("status", val::lit("active")))
+        .filter(filter::eq(scope().as_ref(), "status", val::lit("active")).expect("field resolved"))
         .events(EventMask::Put)
         .build();
     let op = Subscribe::source(source).build();
@@ -86,7 +122,10 @@ fn batch_subscribe_op() {
     let mut batch = Batch::new();
     batch.subscribe("sub", Subscribe::table("messages").build());
     let req = batch.build();
-    let entry = req.queries.get("sub").expect("missing sub entry");
+    let entry = req
+        .queries
+        .get(&shamir_query_types::read::OpSlot(0))
+        .expect("missing sub entry");
     assert!(matches!(&entry.op, BatchOp::Subscribe(_)));
 }
 
@@ -95,7 +134,10 @@ fn batch_unsubscribe_op() {
     let mut batch = Batch::new();
     batch.unsubscribe("unsub", 42);
     let req = batch.build();
-    let entry = req.queries.get("unsub").expect("missing unsub entry");
+    let entry = req
+        .queries
+        .get(&shamir_query_types::read::OpSlot(0))
+        .expect("missing unsub entry");
     match &entry.op {
         BatchOp::Unsubscribe(op) => assert_eq!(op.unsubscribe, 42),
         other => panic!("expected Unsubscribe, got {:?}", other),

@@ -76,6 +76,19 @@ pub fn wire_decode<T: DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, StrictIdsError<rmp_serde::decode::Error>> {
     let _guard = WireModeGuard::install();
+    // Deterministic depth classification: rmp-serde 1.3.1 starts every decode
+    // with a 1024-slot nesting budget and refuses with `DepthLimitExceeded`
+    // when it is exhausted, but a typed decode can refuse EARLIER for an
+    // unrelated structural cause, so the depth refusal would be ordered
+    // nondeterministically against hostile bytes. Mirror the exact budget
+    // (root container included; ext values charge a slot too) before any
+    // recursion; malformed or truncated bytes keep the typed decoder's own
+    // cause.
+    if depth_exceeds_msgpack_budget(bytes) {
+        return Err(StrictIdsError::Decode(
+            rmp_serde::decode::Error::DepthLimitExceeded,
+        ));
+    }
     let mut deserializer = rmp_serde::Deserializer::new(Cursor::new(bytes));
     let value = T::deserialize(super::strict_ids::StrictIds::new(&mut deserializer))
         .map_err(StrictIdsError::Decode)
@@ -86,6 +99,131 @@ pub fn wire_decode<T: DeserializeOwned>(
         )));
     }
     Ok(value)
+}
+
+/// rmp-serde 1.3.1's nesting budget: `depth_count!` decrements the remaining
+/// budget before entering each nested map/array (and ext newtype) and refuses
+/// the moment it reaches zero, so the 1024th entered container is the first
+/// refusal.
+const RMP_SERDE_DEPTH_BUDGET: usize = 1024;
+
+/// Iterative, non-recursive scan of the FIRST MessagePack value in `bytes`:
+/// `true` only when a valid prefix enters its 1024th container (the exact
+/// rmp-serde `DepthLimitExceeded` boundary). Malformed, truncated, or
+/// trailing bytes return `false` — the typed decode then produces its own
+/// specific cause. One stack entry per open container; scalar payloads
+/// (str/bin/ext data) are skipped by declared length, never interpreted.
+fn depth_exceeds_msgpack_budget(bytes: &[u8]) -> bool {
+    scan_budget(bytes).unwrap_or(false)
+}
+
+/// `Some(true)` — the budget boundary was crossed; `Some(false)` — the value
+/// finished within budget; `None` — malformed/truncated (no depth verdict).
+fn scan_budget(bytes: &[u8]) -> Option<bool> {
+    let mut open: Vec<usize> = Vec::new();
+    open.push(1usize);
+    let mut pos = 0usize;
+    let mut containers = 0usize;
+    while let Some(top) = open.last_mut() {
+        if *top == 0 {
+            open.pop();
+            continue;
+        }
+        *top -= 1;
+        let marker = *bytes.get(pos)?;
+        pos += 1;
+        let is_ext = matches!(marker, 0xc7..=0xc9 | 0xd4..=0xd8);
+        let count = match marker {
+            // fixint, negative fixint, nil, false, true: no payload
+            0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2..=0xc3 => None,
+            // uint 8/16/32/64, int 8/16/32/64
+            0xcc..=0xd3 => {
+                let width = 1usize << (marker & 3);
+                pos = consume(bytes, pos, width)?;
+                None
+            }
+            // float 32/64
+            0xca | 0xcb => {
+                pos = consume(bytes, pos, if marker == 0xca { 4 } else { 8 })?;
+                None
+            }
+            // fixstr
+            0xa0..=0xbf => {
+                pos = consume(bytes, pos, usize::from(marker & 0x1f))?;
+                None
+            }
+            // str 8/16/32, bin 8/16/32
+            0xd9..=0xdb | 0xc4..=0xc6 => {
+                let width = match marker {
+                    0xd9 | 0xc4 => 1,
+                    0xda | 0xc5 => 2,
+                    _ => 4,
+                };
+                let len = take_len(bytes, &mut pos, width)?;
+                pos = consume(bytes, pos, len)?;
+                None
+            }
+            // ext 8/16/32 and fixext 1/2/4/8/16: length header (data bytes)
+            // plus the type byte; charges a nesting slot like rmp-serde's
+            // ext newtype but owes no child values.
+            0xc7..=0xc9 | 0xd4..=0xd8 => {
+                let total = if marker >= 0xd4 {
+                    (1usize << (marker - 0xd4)).checked_add(1)?
+                } else {
+                    let width = 1usize << (marker - 0xc7);
+                    take_len(bytes, &mut pos, width)?.checked_add(1)?
+                };
+                pos = consume(bytes, pos, total)?;
+                Some(0usize)
+            }
+            // fixarray, array 16/32
+            0x90..=0x9f => Some(usize::from(marker & 0x0f)),
+            0xdc | 0xdd => Some(take_len(
+                bytes,
+                &mut pos,
+                if marker == 0xdc { 2 } else { 4 },
+            )?),
+            // fixmap, map 16/32: entries count twice (key + value)
+            0x80..=0x8f => Some(2usize.checked_mul(usize::from(marker & 0x0f))?),
+            0xde | 0xdf => {
+                let entries = take_len(bytes, &mut pos, if marker == 0xde { 2 } else { 4 })?;
+                Some(entries.checked_mul(2)?)
+            }
+            // 0xc1 is "never used"; every other marker is unknown here.
+            _ => return None,
+        };
+        if let Some(count) = count {
+            containers += 1;
+            if containers >= RMP_SERDE_DEPTH_BUDGET {
+                return Some(true);
+            }
+            if !is_ext {
+                // Debt guard: each owed child needs at least one marker byte.
+                if count > bytes.len() - pos {
+                    return None;
+                }
+                open.push(count);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Consume `n` payload bytes at `pos`, bounds-checked.
+fn consume(bytes: &[u8], pos: usize, n: usize) -> Option<usize> {
+    let end = pos.checked_add(n)?;
+    (end <= bytes.len()).then_some(end)
+}
+
+/// Read a big-endian length header of `width` bytes at `pos`, advancing it.
+fn take_len(bytes: &[u8], pos: &mut usize, width: usize) -> Option<usize> {
+    let end = consume(bytes, *pos, width)?;
+    let mut n = 0usize;
+    for byte in &bytes[*pos..end] {
+        n = n.checked_mul(256)?.checked_add(usize::from(*byte))?;
+    }
+    *pos = end;
+    Some(n)
 }
 
 fn map_decode_error(

@@ -1,6 +1,7 @@
 //! [`BatchError`] — errors that can occur during batch processing.
 
 use crate::batch::limit_kind::LimitKind;
+use crate::read::OpSlot;
 
 /// Errors during batch processing.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,20 +20,20 @@ pub enum BatchError {
 
     /// Circular dependency detected.
     ///
-    /// The `cycle` field contains the cycle path, e.g., `["a", "b", "c", "a"]`.
-    CircularDependency { cycle: Vec<String> },
+    /// The `cycle` field contains the cycle path as operation slots.
+    CircularDependency { cycle: Vec<OpSlot> },
 
     /// Dependency depth exceeded.
     ///
     /// Check `BatchLimits::max_dependency_depth`.
     TooDeep { depth: usize, max: usize },
 
-    /// Unknown alias referenced.
+    /// Unknown operation slot referenced.
     ///
-    /// A query referenced an alias that doesn't exist in the batch.
+    /// An operation referenced a slot that doesn't exist in the batch.
     UnknownAlias {
-        alias: String,
-        referenced_by: String,
+        alias: OpSlot,
+        referenced_by: OpSlot,
     },
 
     /// Execution timeout.
@@ -87,16 +88,6 @@ pub enum BatchError {
     /// `BatchLimits::max_nesting_depth`.
     NestingTooDeep { depth: usize, max: usize },
 
-    /// An `after` entry carried a value-path tail (e.g. `"mk[0].id"`,
-    /// `"mk.id"`) that `after` silently ignores.
-    ///
-    /// `after` is alias-only ordering — it never resolves a value path the
-    /// way `$query` does. A path tail here is almost always a developer
-    /// mistake ("I thought `after` pointed at a specific field"), so we
-    /// reject it at planning time instead of silently stripping to the base
-    /// alias.
-    AfterPathIgnored { alias: String, raw: String },
-
     /// A `for_each` loop's `over` resolved to more elements than
     /// `BatchLimits::max_iterations` allows.
     ///
@@ -117,10 +108,10 @@ pub enum BatchError {
     /// error existed) to a fixed result, since `compile_filter` compiles it
     /// against an empty scratch interner. This turns that silent-wrong-
     /// answer bug into a caught, explicit plan-time error.
-    InvalidWhenFilter { alias: String, message: String },
+    InvalidWhenFilter { alias: OpSlot, message: String },
 
-    /// #663: a `$cond` marker embedded inside a write value
-    /// (`InsertOp.values`/`UpdateOp.set`/`SetOp.{key,value}`) has a
+    /// #663: a `$cond` marker embedded inside an executable write operand
+    /// (`UpdateOp.set`/`SetOp.{key,value}`) has a
     /// `condition` that contains an old record-field-based comparison
     /// variant.
     ///
@@ -130,7 +121,7 @@ pub enum BatchError {
     /// field-based comparison there ALWAYS folds (silently) to a fixed
     /// result instead of erroring, exactly the #651 class of bug just one
     /// level deeper. This turns it into a caught, explicit plan-time error.
-    InvalidCondCondition { alias: String, message: String },
+    InvalidCondCondition { alias: OpSlot, message: String },
 
     /// #666: the batch's total execution time exceeded
     /// `BatchLimits.max_execution_time_secs`.
@@ -314,7 +305,7 @@ impl std::fmt::Display for BatchError {
                 write!(f, "Too many queries: {} (max: {})", count, max)
             }
             BatchError::CircularDependency { cycle } => {
-                write!(f, "Circular dependency: {}", cycle.join(" -> "))
+                write!(f, "Circular dependency: {:?}", cycle)
             }
             BatchError::TooDeep { depth, max } => {
                 write!(f, "Dependency depth too deep: {} (max: {})", depth, max)
@@ -325,8 +316,8 @@ impl std::fmt::Display for BatchError {
             } => {
                 write!(
                     f,
-                    "Unknown alias '{}' referenced by '{}'",
-                    alias, referenced_by
+                    "Unknown operation slot {} referenced by {}",
+                    alias.0, referenced_by.0
                 )
             }
             BatchError::Timeout { elapsed_secs } => {
@@ -376,15 +367,6 @@ impl std::fmt::Display for BatchError {
             BatchError::NestingTooDeep { depth, max } => {
                 write!(f, "Sub-batch nesting too deep: {} (max: {})", depth, max)
             }
-            BatchError::AfterPathIgnored { alias, raw } => {
-                write!(
-                    f,
-                    "'after' entry '{}' on '{}' carries a value-path tail, but 'after' is \
-                     alias-only ordering and never resolves a path; use a bare alias, or a \
-                     '$query' reference if you need the value",
-                    raw, alias
-                )
-            }
             BatchError::TooManyIterations { alias, actual, max } => {
                 write!(
                     f,
@@ -393,13 +375,17 @@ impl std::fmt::Display for BatchError {
                 )
             }
             BatchError::InvalidWhenFilter { alias, message } => {
-                write!(f, "invalid 'when' filter on '{}': {}", alias, message)
+                write!(
+                    f,
+                    "invalid 'when' filter on operation slot {}: {}",
+                    alias.0, message
+                )
             }
             BatchError::InvalidCondCondition { alias, message } => {
                 write!(
                     f,
-                    "invalid '$cond' condition in write value on '{}': {}",
-                    alias, message
+                    "invalid '$cond' condition in write value on operation slot {}: {}",
+                    alias.0, message
                 )
             }
             BatchError::ExecutionTimedOut { budget_secs } => {

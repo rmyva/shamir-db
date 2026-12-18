@@ -33,11 +33,11 @@ fn query_value_decodes_f32_marker_as_f64() {
         [0xcb, 0x3f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
     );
     // Parity inside a converted parent slot: After{key:[f32 1.5]} decodes to
-    // key [F64(1.5)] — 81 02 81 00 91 + f32 bytes (10 bytes).
+    // key [DVal::Float(1.5)] — 81 02 81 00 91 + f32 bytes (10 bytes).
     let in_slot = [0x81, 0x02, 0x81, 0x00, 0x91, 0xca, 0x3f, 0xc0, 0x00, 0x00];
     assert_eq!(
         wire_decode::<Pagination>(&in_slot).unwrap(),
-        Pagination::after(vec![QueryValue::F64(1.5)], None)
+        Pagination::after(vec![crate::ops::write::DVal::Float(1.5)], None)
     );
 }
 

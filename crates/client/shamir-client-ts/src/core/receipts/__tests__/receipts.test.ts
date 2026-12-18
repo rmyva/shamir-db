@@ -61,12 +61,13 @@ describe('implicit batch receipts (VIS-5b)', () => {
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            // Numeric wire: top-level results are keyed by op slot.
+            0: {
               records: [],
               receipt: { tx_id: 7, status: 'committed', commit_version: 43, materialized: true,
                 visibility: 'visible' },
             },
-            w2: {
+            1: {
               records: [],
               receipt: { tx_id: 8, status: 'committed', commit_version: BIG, materialized: true,
                 visibility: { variant: 'pending', visible_through: BIG - 1n, blocking_version: BIG, reason: 'timeout' } },
@@ -104,7 +105,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            0: {
               records: [],
               receipt: { tx_id: 7, status: 'committed', commit_version: 4, materialized: true,
                 visibility: { variant: 'pending', visible_through: 3, blocking_version: 4, reason: 'reopen_required' } },
@@ -185,7 +186,9 @@ describe('implicit batch receipts (VIS-5b)', () => {
             outer: {
               records: [],
               value: {
-                inner: {
+                // Numeric wire: the nested value map is keyed by the child
+                // batch's op slot.
+                0: {
                   records: [],
                   // Nested receipts travel INSIDE `value` — the data
                   // position — so they keep the Rust serde named form: the
@@ -200,7 +203,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
             loop: {
               records: [],
               value: [
-                { w: { records: [], receipt: { tx_id: 4, status: 'committed', commit_version: 5,
+                { 0: { records: [], receipt: { tx_id: 4, status: 'committed', commit_version: 5,
                   materialized: true, visibility: { state: 'visible' } } } },
               ],
             },
@@ -230,7 +233,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            0: {
               records: [],
               receipt: { tx_id: 7, status: 'committed', commit_version: MAX_U64, snapshot_version: 1,
                 materialized: true,
@@ -329,7 +332,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
             outer: {
               records: [],
               value: {
-                w: {
+                0: {
                   records: [],
                   // Big positions travel as DECIMAL STRINGS on the wire.
                   receipt: { tx_id: 7, status: 'committed',
@@ -367,7 +370,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            0: {
               records: [],
               // Application data shaped like the old walker's target: a
               // value MAP whose MEMBER carries its own valid-looking

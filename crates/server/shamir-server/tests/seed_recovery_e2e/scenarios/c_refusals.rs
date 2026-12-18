@@ -130,7 +130,7 @@ async fn recreated_leader() -> ShamirDb {
         .await
         .expect("repo");
     let mut batch = Batch::new();
-    batch.id("pub");
+    batch.id(1);
     batch.op(
         "pub",
         ddl::publication(wire::PUBLICATION)

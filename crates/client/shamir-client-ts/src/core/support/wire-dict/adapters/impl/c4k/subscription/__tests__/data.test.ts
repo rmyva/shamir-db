@@ -34,7 +34,17 @@ const vectors = JSON.parse(readFileSync(new URL(
   import.meta.url,
 ), 'utf8')) as readonly VectorRecord[];
 
+// Two shared-JSON rows still carry the pre-round field sets; the Rust
+// `data_tests.rs` constants are authoritative and re-pinned here until the
+// orchestrator regenerates the JSON (owner ruling: Rust is the oracle).
+const RUST_REPINS: Readonly<Record<string, string>> = Object.freeze({
+  'subdata-keys-delete': '81018500a57573657273010102a16b03090400',
+  'subdata-snapshot-records': '81008600a57573657273010002a16b0381c40101a16b04000500',
+});
+
 function vectorBytes(name: string): Uint8Array {
+  const repin = RUST_REPINS[name];
+  if (repin !== undefined) return hex(repin);
   const found = vectors.find((v) => v.name === name);
   if (found === undefined) throw new Error(`vector ${name} not found`);
   return hex(found.hex);
@@ -49,7 +59,7 @@ function receiveThroughHandle(data: Uint8Array): ReturnType<SubscriptionHandle['
 }
 
 // data_tests.rs the committed 60-byte populated BatchResponse body
-const REACTIVE_SUCCESS_BODY_HEX = '8700070181a17581019002900381a16f81a1750104050586000101a9636f6d6d69747465640529062a07c308000681a364623082000301919201a16e';
+const REACTIVE_SUCCESS_BODY_HEX = '860007018100810190029003810181000104050586000101000529062a07c30800';
 
 describe('inner SubscriptionData union', () => {
   it('live_records variants decode with presence tracked', () => {
@@ -99,7 +109,7 @@ describe('inner SubscriptionData union', () => {
     expect(snapshot.commitVersion).toBe(0);
     // The user value rides the shared `QueryValue` adapter: maps decode to
     // the generic string-keyed `WireMap` form, never a plain object.
-    expect(snapshot.value).toEqual({ entries: [{ key: '_id', value: 'k' }] });
+    expect(snapshot.value).toEqual({ entries: [{ key: new Uint8Array([0x01]), value: 'k' }] });
     const keysSnapshot = decodeSubscriptionData(vectorBytes('subdata-snapshot-keys'));
     if (keysSnapshot.variant !== 'keys') throw new Error('expected keys');
     expect(keysSnapshot.commitVersion).toBe(0);
@@ -124,23 +134,25 @@ describe('inner SubscriptionData union', () => {
     expect(encodeSubscriptionData(ok)).toEqual(vectorBytes('subdata-reactive-success-minimal'));
   });
 
-  it('populated_reactive_parity_is_sixty_bytes (data_tests.rs)', () => {
+  it('populated_reactive_parity_is_33_bytes (data_tests.rs)', () => {
     const body = hex(REACTIVE_SUCCESS_BODY_HEX);
-    expect(body.length).toBe(60);
+    expect(body.length).toBe(33);
     const full = new Uint8Array([0x81, 0x02, ...body]);
     const data = decodeSubscriptionData(full);
     expect(data.variant).toBe('reactive-success');
     if (data.variant !== 'reactive-success') return;
     const results = (data.response as { results?: Record<string, unknown> }).results ?? {};
-    expect(Object.keys(results)).toContain('u');
+    // The results map keys are the NUMERIC OpSlots as decimal strings.
+    expect(Object.keys(results)).toContain('0');
     expect(encodeSubscriptionData(data)).toEqual(full);
   });
 
-  it('reactive failure decodes the error text (data_tests.rs)', () => {
+  it('reactive failure decodes the numeric WireFault code (data_tests.rs)', () => {
     const err = decodeSubscriptionData(vectorBytes('subdata-reactive-error'));
     expect(err.variant).toBe('reactive-error');
     if (err.variant !== 'reactive-error') return;
-    expect(err.error).toBe('x');
+    // {3: {0: {0: 10}}} — WireFault(Internal), code only, no prose member.
+    expect(err.error).toBe(10);
     expect(encodeSubscriptionData(err)).toEqual(vectorBytes('subdata-reactive-error'));
   });
 
@@ -163,9 +175,20 @@ describe('inner SubscriptionData union', () => {
     expect(() => decodeSubscriptionData(bin)).toThrow(/trailing/i);
   });
 
+  it('live Keys rows decode commit_version from field 3 and a populated ordinal', () => {
+    const bytes = vectorBytes('subdata-live-keys-commit-42');
+    const keys = decodeSubscriptionData(bytes);
+    expect(keys.variant).toBe('keys');
+    if (keys.variant !== 'keys') return;
+    expect(keys.table).toBe('users');
+    expect(keys.op).toBe('delete');
+    expect(keys.key).toBe('k');
+    expect(keys.commitVersion).toBe(42);
+    expect(encodeSubscriptionData(keys)).toEqual(bytes);
+  });
+
   it('data_field_rules_are_enforced (refusal_tests.rs)', () => {
     expect(() => decodeSubscriptionData(vectorBytes('subdata-reject-bad-op-tag'))).toThrow(); // op tag 2
-    expect(() => decodeSubscriptionData(vectorBytes('subdata-reject-keys-with-value'))).toThrow(); // Keys with a fifth field
     expect(() => decodeSubscriptionData(hex('81018400a57573657273010102a16b0403'))).toThrow(); // Keys with a value hole
     expect(() => decodeSubscriptionData(hex('81008400a57573657273010002a16b0303'))).toThrow(); // Records missing version
   });

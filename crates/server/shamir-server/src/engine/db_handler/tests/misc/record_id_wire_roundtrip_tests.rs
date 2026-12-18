@@ -24,6 +24,7 @@ use shamir_query_builder::ddl;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex};
 use shamir_query_types::read::DdlOpState;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
@@ -95,7 +96,7 @@ async fn mint_dropped_index_op_id() -> (ShamirDbHandler, String) {
     let DbResponse::Batch { response } = resp else {
         panic!("expected batch response: {resp:?}");
     };
-    let bytes = rmp_serde::to_vec_named(&response.results["d"]).expect("encode response");
+    let bytes = rmp_serde::to_vec_named(&response.results[&OpSlot(0)]).expect("encode response");
     let mirror: OpIdMirror = rmp_serde::from_slice(&bytes).expect("mirror decode");
     assert_eq!(mirror.op_id, request_id.to_string());
     assert!(

@@ -24,11 +24,17 @@ use shamir_types::types::value::InnerValue;
 use crate::index2_backfill_hook::BackfillPauseHook;
 use crate::TableManager;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_types::types::record_id::RecordId;
 
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
 
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -43,11 +49,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 }
 
 /// A functional `lower(<field>)` index create op (mirrors other test helpers)
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -109,9 +115,13 @@ async fn p1048_e2e_index2_drop_op_id_recovery() {
             .await
             .unwrap();
         mgr.interner().persist().await.unwrap();
-        mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-            .await
-            .unwrap();
+        mgr.create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(key_id(&mgr, "name").await),
+        ))
+        .await
+        .unwrap();
         drop(mgr);
     }
 

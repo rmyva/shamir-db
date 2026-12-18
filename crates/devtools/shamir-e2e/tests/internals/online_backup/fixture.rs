@@ -14,8 +14,10 @@ use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl::{self, RepoEngine};
+use shamir_client::builder::dict::LocalFieldDictionary;
 use shamir_client::{Client, ClientError, ConnectOptions};
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
+use shamir_query_types::read::FieldId;
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, SecurityConfig,
@@ -259,9 +261,29 @@ pub async fn shutdown(client: Client, booted: Booted) {
 /// the `examples/reference_fixture.rs` shape
 /// (`create_index(..).repo(REPO).hash(...)` with the typed spec error
 /// mapped out).
+/// Field dictionary for `(db, repo)` lowered through the client's interner
+/// cache (ids come only from the server; explicit touch via BatchOp 61).
+pub async fn field_dict(
+    client: &Client,
+    db: &str,
+    repo: &str,
+    names: &[&str],
+) -> LocalFieldDictionary {
+    let pairs = client
+        .touch_fields(db, repo, names)
+        .await
+        .expect("field touch deadline");
+    let mut dict = LocalFieldDictionary::new();
+    for (name, id) in pairs {
+        let id = FieldId::new(id).expect("interner issued a zero id");
+        dict.touch(&name, id).expect("dictionary touch");
+    }
+    dict
+}
+
 pub async fn setup(client: &Client) {
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute("default", mk.build()))
         .await
@@ -269,7 +291,7 @@ pub async fn setup(client: &Client) {
         .expect("create db");
 
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo(REPO, ddl::create_repo(REPO).engine(RepoEngine::Fjall));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await
@@ -277,7 +299,7 @@ pub async fn setup(client: &Client) {
         .expect("create repo");
 
     let mut table = Batch::new();
-    table.id("mk-table");
+    table.id(3);
     table.create_table(TABLE, ddl::create_table(TABLE).repo(REPO));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, table.build()))
         .await
@@ -285,12 +307,13 @@ pub async fn setup(client: &Client) {
         .expect("create table");
 
     let mut index = Batch::new();
-    index.id("mk-index");
+    index.id(4);
+    let dict = field_dict(client, DB, REPO, &["writer"]).await;
     index.create_index(
         "idx-hash",
         ddl::create_index("rows_hash_idx", TABLE)
             .repo(REPO)
-            .hash(vec![vec!["writer".into()]])
+            .hash(&dict, vec![vec!["writer".into()]])
             .map_err(|e| format!("hash index spec invalid: {e}"))
             .expect("hash index spec validates"),
     );

@@ -27,24 +27,30 @@
 use std::sync::Arc;
 
 use shamir_funclib::scalar_resolver::ScalarResolver;
-use shamir_query_builder::{select, val, Query};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::QueryValue;
 
 use crate::query::filter::eval::resolve_filter_query;
+
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::query_ref_cache::{
     prescan_query_ref_cache, query_ref_key, QueryRefCache,
 };
+use crate::query::filter::tests::eval_tests::shared::helpers::{fid, id_path};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{FieldId, NavStep, OpSlot};
+use shamir_query_types::write::DVal;
+
 use crate::query::filter::{Cond, Filter, FilterValue, FnCall};
 use crate::query::read::select_projection::SelectProjection;
 use crate::query::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::FieldTarget;
 
 /// A minimal `QueryResult` carrying a Call-result `value` (the value-first
 /// path — `resolve_query_ref_value` applies `path` to `value`, not `records`).
-fn call_result(value: QueryValue) -> QueryResult {
-    QueryResult::with_value(value)
+fn call_result(value: DVal) -> QueryResult {
+    QueryResult::with_value(QueryResultValue::Call(value))
 }
 
 /// A minimal `QueryResult` carrying one `Direct` record (the Read-records
@@ -56,9 +62,9 @@ fn read_result(field: &str, val: QueryValue) -> QueryResult {
 }
 
 /// Build a `resolved_refs` map with a single alias `key` → `qr`.
-fn refs_of(key: &str, qr: QueryResult) -> TMap<String, QueryResult> {
+fn refs_of(key: OpSlot, qr: QueryResult) -> TMap<OpSlot, QueryResult> {
     let mut m = new_map();
-    m.insert(key.to_string(), qr);
+    m.insert(key, qr);
     m
 }
 
@@ -88,9 +94,10 @@ fn null_record() -> shamir_types::types::value::InnerValue {
 /// position and asserts the nested node IS reserved after a single prescan.
 #[test]
 fn prescan_recurses_into_all_documented_shapes() {
+    let interner = Interner::new();
     // Case 0: a bare QueryRef at the root.
     {
-        let fv = FilterValue::query_ref("q");
+        let fv = FilterValue::query_ref(OpSlot(0));
         let mut cache: QueryRefCache = new_map();
         prescan_query_ref_cache(&fv, &mut cache);
         assert!(
@@ -101,7 +108,7 @@ fn prescan_recurses_into_all_documented_shapes() {
 
     // Case 1: inside FilterValue::FnCall's args.
     {
-        let nested_fv = FilterValue::query_ref("q");
+        let nested_fv = FilterValue::query_ref(OpSlot(0));
         let fv = FilterValue::FnCall {
             call: FnCall::complex("strings/upper", vec![nested_fv]),
         };
@@ -118,7 +125,7 @@ fn prescan_recurses_into_all_documented_shapes() {
 
     // Case 2: inside FilterValue::Expr's args.
     {
-        let nested_fv = FilterValue::query_ref("q");
+        let nested_fv = FilterValue::query_ref(OpSlot(0));
         let fv = FilterValue::Expr {
             expr: crate::query::filter::FilterExpr::concat(vec![
                 nested_fv,
@@ -138,10 +145,10 @@ fn prescan_recurses_into_all_documented_shapes() {
 
     // Case 3: inside a Cond's `then` branch.
     {
-        let inner_fv = FilterValue::query_ref("q");
+        let inner_fv = FilterValue::query_ref(OpSlot(0));
         let outer = Cond::new(
             Filter::IsNotNull {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
             },
             inner_fv,
             FilterValue::String("else".to_string()),
@@ -163,10 +170,10 @@ fn prescan_recurses_into_all_documented_shapes() {
     // Case 4: inside the condition Filter itself — Filter::Eq { value: <nested
     // QueryRef> }. Exercises prescan_filter's walk.
     {
-        let inner_fv = FilterValue::query_ref("q");
+        let inner_fv = FilterValue::query_ref(OpSlot(0));
         let outer = Cond::new(
             Filter::Eq {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
                 value: inner_fv,
             },
             FilterValue::String("then".to_string()),
@@ -203,7 +210,7 @@ fn prescan_recurses_into_all_documented_shapes() {
 #[test]
 fn once_lock_populated_lazily_on_first_call() {
     let interner = Interner::new();
-    let fv = FilterValue::query_ref("q");
+    let fv = FilterValue::query_ref(OpSlot(0));
 
     // Reserve the slot via prescan.
     let mut cache: QueryRefCache = new_map();
@@ -220,7 +227,7 @@ fn once_lock_populated_lazily_on_first_call() {
     );
 
     // Run one resolve against a populated resolved_refs.
-    let refs = refs_of("q", call_result(QueryValue::Int(42)));
+    let refs = refs_of(OpSlot(0), call_result(DVal::Int(42)));
     let ctx = FilterContext::new(&interner, &refs).with_query_ref_cache(&cache);
     let rec = null_record();
     let out = resolve_filter_query(&fv, &rec, &ctx);
@@ -259,10 +266,10 @@ fn cached_and_uncached_query_ref_identical_across_two_scans() {
     // The SAME owned QueryRef node is reused across both scans for clarity
     // (a fresh, content-identical clone per scan would work identically
     // now that the cache is content-keyed — see group 13 Defect 2 fix).
-    let fv = FilterValue::query_ref("q");
+    let fv = FilterValue::query_ref(OpSlot(0));
 
     // ── Scan A: resolved_refs["q"] = Call result value Int(42) ─────────
-    let refs_a = refs_of("q", call_result(QueryValue::Int(42)));
+    let refs_a = refs_of(OpSlot(0), call_result(DVal::Int(42)));
     let mut cache_a: QueryRefCache = new_map();
     prescan_query_ref_cache(&fv, &mut cache_a);
     let ctx_cached_a = FilterContext::new(&interner, &refs_a).with_query_ref_cache(&cache_a);
@@ -279,7 +286,7 @@ fn cached_and_uncached_query_ref_identical_across_two_scans() {
     // A FRESH cache (built + prescanned for THIS scan, mirroring
     // SelectProjection's per-query rebuild). If the cache were naively
     // reused from scan A, scan B would wrongly return Int(42).
-    let refs_b = refs_of("q", call_result(QueryValue::Str("hello".to_string())));
+    let refs_b = refs_of(OpSlot(0), call_result(DVal::String("hello".to_string())));
     let mut cache_b: QueryRefCache = new_map();
     prescan_query_ref_cache(&fv, &mut cache_b);
     let ctx_cached_b = FilterContext::new(&interner, &refs_b).with_query_ref_cache(&cache_b);
@@ -311,10 +318,26 @@ fn cached_uncached_identical_for_records_path() {
     // `$query` ref with a multi-segment path: `[0].score` → index record 0,
     // then walk into `.score`. This is the path that used to be re-parsed
     // (`find(']')` / `parse::<usize>` / `strip_prefix('.')`) per row.
-    let fv = FilterValue::query_ref_with_path("q", "[0].score");
+    // Field step: the spelling the record's document key uses must be the
+    // registered spelling of the referenced field id.
+    let score_id = fid(&interner, "score");
+    let fv = FilterValue::query_ref_with_path(
+        OpSlot(0),
+        vec![
+            NavStep::Index(0),
+            NavStep::Field(FieldId::new(score_id.get()).expect("nonzero")),
+        ],
+    );
 
-    // resolved_refs["q"] = one record { score: 7 }.
-    let refs = refs_of("q", read_result("score", QueryValue::Int(7)));
+    // resolved_refs[slot 0] = one record { score: 7 } keyed by the
+    // registered spelling of `score`.
+    let spelling = interner
+        .get_str(&shamir_types::core::interner::InternerKey::new(
+            score_id.get(),
+        ))
+        .map(|spelling| spelling.to_string())
+        .unwrap_or_else(|| "score".to_string());
+    let refs = refs_of(OpSlot(0), read_result(&spelling, QueryValue::Int(7)));
 
     let mut cache: QueryRefCache = new_map();
     prescan_query_ref_cache(&fv, &mut cache);
@@ -352,11 +375,11 @@ fn cached_uncached_identical_for_records_path() {
 #[test]
 fn missing_alias_collapses_identically_and_caches_the_miss() {
     let interner = Interner::new();
-    let fv = FilterValue::query_ref("nope");
+    let fv = FilterValue::query_ref(OpSlot(9));
     let rec = null_record();
 
     // Empty resolved_refs — alias "nope" is absent.
-    let refs: TMap<String, QueryResult> = new_map();
+    let refs: TMap<OpSlot, QueryResult> = new_map();
     let mut cache: QueryRefCache = new_map();
     prescan_query_ref_cache(&fv, &mut cache);
     let ctx_cached = FilterContext::new(&interner, &refs).with_query_ref_cache(&cache);
@@ -387,12 +410,18 @@ fn missing_alias_collapses_identically_and_caches_the_miss() {
 fn select_projection_wires_query_ref_cache_and_evaluates_per_record() {
     let interner = Arc::new(Interner::new());
 
-    // SELECT upper(@q) AS up  — a FnCall wrapping a $query ref.
-    let query = Query::from("rows")
-        .select([select::func("up", "strings/upper", [val::qref_all("q")])])
-        .build();
-    let select = query.select;
-    let refs = refs_of("q", call_result(QueryValue::Str("hello".into())));
+    // SELECT strings/upper(@q) — a FnCall wrapping a $query ref (numeric
+    // DTO construction; the output slot 0 maps to the derived label, which
+    // for a Function item is the function name).
+    let select = crate::query::read::Select {
+        items: vec![shamir_query_types::read::SelectItem::Function {
+            name: "strings/upper".to_string(),
+            args: vec![FilterValue::query_ref(OpSlot(0))],
+            alias: shamir_query_types::read::OutputSlot(0),
+        }],
+        distinct: false,
+    };
+    let refs = refs_of(OpSlot(0), call_result(DVal::String("hello".into())));
     let ctx = FilterContext::new(&interner, &refs);
 
     // Built ONCE — this populates `funcs_query_ref_cache` internally via
@@ -410,7 +439,7 @@ fn select_projection_wires_query_ref_cache_and_evaluates_per_record() {
     match &qval_a {
         QueryValue::Map(m) => {
             assert_eq!(
-                m.get("up"),
+                m.get("strings/upper"),
                 Some(&QueryValue::Str("HELLO".into())),
                 "first record: caller's @q must resolve"
             );
@@ -420,7 +449,7 @@ fn select_projection_wires_query_ref_cache_and_evaluates_per_record() {
     match &qval_b {
         QueryValue::Map(m) => {
             assert_eq!(
-                m.get("up"),
+                m.get("strings/upper"),
                 Some(&QueryValue::Str("HELLO".into())),
                 "second record: same projection, same consistent result via the wired cache path"
             );
@@ -430,11 +459,14 @@ fn select_projection_wires_query_ref_cache_and_evaluates_per_record() {
 
     // Rebind after the old cell was populated. Reusing its HELLO snapshot
     // would incorrectly make this execution sticky.
-    let refs_next = refs_of("q", call_result(QueryValue::Str("next".into())));
+    let refs_next = refs_of(OpSlot(0), call_result(DVal::String("next".into())));
     let ctx_next = FilterContext::new(&interner, &refs_next);
     let proj_next = proj.with_context(&ctx_next);
     let QueryValue::Map(next) = proj_next.project_value(&rec_a, &interner).unwrap() else {
         panic!("expected projected map");
     };
-    assert_eq!(next.get("up"), Some(&QueryValue::Str("NEXT".into())));
+    assert_eq!(
+        next.get("strings/upper"),
+        Some(&QueryValue::Str("NEXT".into()))
+    );
 }

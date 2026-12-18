@@ -49,8 +49,11 @@ fn decode_snapshot(bytes: &[u8], codec: BodyCodec) -> SnapshotRow {
             SubscriptionData::Records(record) => SnapshotRow {
                 table: record.table,
                 op: op_str(record.op),
-                key: record.key,
-                value: record.value,
+                key: super::bridge_snapshot_cut_tests::dval_to_qv(&record.key),
+                value: record
+                    .value
+                    .as_ref()
+                    .map(super::bridge_snapshot_cut_tests::dval_to_qv),
                 commit_version: record.commit_version,
             },
             other => {
@@ -118,8 +121,16 @@ async fn db_fixture() -> Arc<ShamirDb> {
     )
     .await
     .unwrap();
+    let (resolver, scope) =
+        super::bridge_snapshot_cut_tests::sub_scope(db.as_ref(), "test_db", &["_id"]).await;
     let mut seed = Batch::new();
-    seed.insert("seed", insert("users").row(doc! { "_id" => "seed" }));
+    seed.scopes([scope]);
+    seed.try_insert(
+        "seed",
+        insert("users").row(doc! { "_id" => "seed" }),
+        resolver.as_ref(),
+    )
+    .expect("insert builder");
     db.execute_as(Actor::System, "test_db", &seed.build())
         .await
         .unwrap();
@@ -153,14 +164,16 @@ async fn wait_ready(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reactive_batch_success_payloads_stay_per_codec() {
-    for codec in [BodyCodec::Named, BodyCodec::Numeric] {
+    // The named body codec is removed on the field-id wire: the numeric
+    // profile is the only inner profile.
+    for codec in [BodyCodec::Numeric] {
         let db = db_fixture().await;
         let registry = Arc::new(SubscriptionRegistry::with_cap(4));
         registry.try_reserve().unwrap();
         registry.reserve_pending(1);
         let (frames, mut observed) = mpsc::channel(16);
         let mut sub = Batch::new();
-        sub.query("r", Query::from("users"));
+        sub.query("r", Query::from("users").build().expect("reactive query"));
         let deliver = DeliverMode::Batch(SubBatchOp {
             batch: sub.build(),
             bind: Default::default(),
@@ -186,8 +199,16 @@ async fn reactive_batch_success_payloads_stay_per_codec() {
         };
         assert_eq!(ready.kind, PushKind::Ready);
         assert_eq!(ready.sub, 1);
+        let (live_resolver, live_scope) =
+            super::bridge_snapshot_cut_tests::sub_scope(db.as_ref(), "test_db", &["_id"]).await;
         let mut live = Batch::new();
-        live.insert("live", insert("users").row(doc! { "_id" => "live" }));
+        live.scopes([live_scope]);
+        live.try_insert(
+            "live",
+            insert("users").row(doc! { "_id" => "live" }),
+            live_resolver.as_ref(),
+        )
+        .expect("insert builder");
         db.execute_as(Actor::System, "test_db", &live.build())
             .await
             .unwrap();
@@ -217,7 +238,10 @@ async fn reactive_batch_success_payloads_stay_per_codec() {
                 }
             }
         };
-        let result = response.results.get("r").expect("reactive result");
+        let result = response
+            .results
+            .get(&shamir_query_types::read::OpSlot(0))
+            .expect("reactive result");
         assert!(
             result
                 .records
@@ -240,7 +264,9 @@ async fn reactive_batch_success_payloads_stay_per_codec() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reactive_batch_failure_is_visible_and_per_codec() {
-    for codec in [BodyCodec::Named, BodyCodec::Numeric] {
+    // The named body codec is removed on the field-id wire: the numeric
+    // profile is the only inner profile.
+    for codec in [BodyCodec::Numeric] {
         let db = db_fixture().await;
         let registry = Arc::new(SubscriptionRegistry::with_cap(4));
         registry.try_reserve().unwrap();
@@ -249,7 +275,12 @@ async fn reactive_batch_failure_is_visible_and_per_codec() {
         // A reactive select over a missing table must surface the failure in
         // the delivered payload -- never as an empty successful response.
         let mut sub = Batch::new();
-        sub.query("bad", Query::from("reactive_missing_table"));
+        sub.query(
+            "bad",
+            Query::from("reactive_missing_table")
+                .build()
+                .expect("reactive query"),
+        );
         let deliver = DeliverMode::Batch(SubBatchOp {
             batch: sub.build(),
             bind: Default::default(),
@@ -278,8 +309,16 @@ async fn reactive_batch_failure_is_visible_and_per_codec() {
             frame = wait_ready(&mut observed, codec) => frame,
         };
         assert_eq!(ready.kind, PushKind::Ready);
+        let (live_resolver, live_scope) =
+            super::bridge_snapshot_cut_tests::sub_scope(db.as_ref(), "test_db", &["_id"]).await;
         let mut live = Batch::new();
-        live.insert("live", insert("users").row(doc! { "_id" => "live" }));
+        live.scopes([live_scope]);
+        live.try_insert(
+            "live",
+            insert("users").row(doc! { "_id" => "live" }),
+            live_resolver.as_ref(),
+        )
+        .expect("insert builder");
         db.execute_as(Actor::System, "test_db", &live.build())
             .await
             .unwrap();
@@ -298,7 +337,7 @@ async fn reactive_batch_failure_is_visible_and_per_codec() {
             BodyCodec::Numeric => wire_decode(bytes).ok(),
         };
         if let Some(response) = batch {
-            match response.results.get("bad") {
+            match response.results.get(&shamir_query_types::read::OpSlot(0)) {
                 // A failed reactive read must never be swallowed as an
                 // empty, error-free success result.
                 Some(result) if result.records.is_empty() => {
@@ -327,7 +366,14 @@ async fn reactive_batch_failure_is_visible_and_per_codec() {
             }
             BodyCodec::Numeric => match decode_subscription_data(bytes).unwrap() {
                 SubscriptionData::ReactiveError(ReactiveError { error }) => {
-                    assert!(!error.is_empty(), "the failure reason must be present");
+                    assert!(
+                        matches!(
+                            error.code,
+                            shamir_query_types::wire::WireFaultCode::UnsupportedOperation
+                        ),
+                        "the numeric failure must carry a typed fault code: {:?}",
+                        error.code
+                    );
                 }
                 other => {
                     panic!("numeric failure must be the tagged ReactiveError variant: {other:?}")
@@ -351,7 +397,9 @@ async fn reactive_batch_failure_is_visible_and_per_codec() {
 // must release the subscription slot for BOTH codecs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denied_and_oversize_acks_close_and_release_per_codec() {
-    for codec in [BodyCodec::Named, BodyCodec::Numeric] {
+    // The named body codec is removed on the field-id wire: the numeric
+    // profile is the only inner profile.
+    for codec in [BodyCodec::Numeric] {
         for oversize_only in [false, true] {
             let db = db_fixture().await;
             let registry = Arc::new(SubscriptionRegistry::with_cap(4));

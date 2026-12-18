@@ -38,8 +38,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::FieldId;
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -127,14 +126,15 @@ fn tx_begin_bytes() -> Vec<u8> {
 /// builder — no hand-assembled query shape.
 fn tx_execute_bytes(tx_handle: u64, n: usize) -> Vec<u8> {
     let mut b = Batch::new();
-    b.id("w");
+    b.id(1);
     b.return_only(std::iter::empty::<String>());
     for i in 0..n {
         let id = format!("k{i}");
         b.try_upsert(
             format!("s{i}"),
             upsert("items")
-                .key(mpack!({ "id": @(QueryValue::from(id.as_str())) }))
+                .scoped(wire_stub_scope())
+                .key(doc! { "id" => id.as_str() })
                 .value(doc! { "id" => id.clone(), "qty" => i as i64 }),
         )
         .unwrap();
@@ -460,4 +460,25 @@ fn main() {
     // `setup_block_on`'s throwaway runtime) since the accept-loop tasks
     // `shutdown()` cancels/joins were themselves spawned on `server_rt`.
     server_rt.block_on(handle.shutdown());
+}
+
+/// Deterministic stub dictionary: the bench builds wire bytes ahead of any
+/// live repo handle, so textual keys lower through a local FNV stub.
+struct WireStubDict;
+
+impl shamir_query_builder::dict::FieldResolver for WireStubDict {
+    fn field(&self, name: &str) -> Result<FieldId, shamir_query_builder::dict::DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        FieldId::new(hash).ok_or(shamir_query_builder::dict::DictError::UnknownField(
+            name.to_string(),
+        ))
+    }
+}
+
+fn wire_stub_scope() -> std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver> {
+    std::rc::Rc::new(WireStubDict)
 }

@@ -51,8 +51,16 @@ pub enum BuilderError {
     /// `QueryValue` — nesting beyond `MAX_FILTER_DEPTH`, or a codec failure
     /// in the expression-marker msgpack round-trip fallback
     /// (RV-QUERY-BUILDER-20D9732A).
-    #[error("Doc::set() could not convert the field value to a QueryValue: {0}")]
+    #[error("field value nesting exceeds MAX_FILTER_DEPTH or failed conversion: {0}")]
     FieldValueCodec(String),
+    /// A textual field spelling could not be resolved against the op's
+    /// dictionary scope. Refresh (BatchOps 60/61) and retry the lowering;
+    /// builders never allocate implicitly.
+    #[error("{0}")]
+    Dictionary(#[from] crate::dict::DictError),
+    /// A record could not be encoded as id-keyed storage MessagePack.
+    #[error("record could not be encoded as id-keyed storage msgpack: {0}")]
+    RecordEncode(String),
     /// An HMAC-gated builder's `build()` was called without `.hmac(tag)`
     /// (or the conditional gate — definer security, replace, secret grants —
     /// fired without one). The server rejects such ops with `hmac_required`;

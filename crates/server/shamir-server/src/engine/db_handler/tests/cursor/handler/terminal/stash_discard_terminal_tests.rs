@@ -62,9 +62,13 @@ async fn open_final_page_cursor() -> (ShamirDbHandler, Session, shamir_query_typ
         &handler,
         &session,
         create_cursor_req(
-            shamir_query_builder::query::Query::with_repo("main", "items").build(),
+            &handler,
+            shamir_query_builder::query::Query::with_repo("main", "items")
+                .build()
+                .expect("query builder"),
             1,
-        ),
+        )
+        .await,
     )
     .await;
     let cursor_id = match response {
@@ -126,7 +130,12 @@ async fn losing_terminal_fetch_discards_the_stashed_page_on_the_wire() {
         },
     );
     match fetch_result {
-        DbResponse::Error { code, .. } => assert_eq!(code, "cursor_not_found"),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::InvalidRequest
+            )
+        }
         other => panic!("lost terminal fetch must return cursor_not_found: {other:?}"),
     }
     let guard = guard.expect("page response budget guard was stashed in scope");

@@ -3,6 +3,7 @@ use super::support::{create, invoke, native_exists, setup};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 
 const ALL_SCALARS: &str = r#"@entry procedure copy() -> i64 {
@@ -76,9 +77,25 @@ async fn real_read_to_read_i64_equality_matches_exact_target_row() {
 #[tokio::test]
 async fn all_six_non_null_scalar_reference_kinds_work_through_real_database() {
     let db = setup(&["source_rows", "sink_rows"]).await;
+    let scope = crate::scope_util::field_scope(
+        &db,
+        super::support::DB_NAME,
+        "main",
+        &[
+            "id",
+            "text_value",
+            "bool_value",
+            "bytes_value",
+            "f64_value",
+            "i32_value",
+            "i64_value",
+        ],
+    )
+    .await;
     let mut seed = Batch::new();
-    seed.id("seed_scalars");
-    seed.insert(
+    seed.id(1);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
         "source",
         insert("source_rows").rows([doc! {
             "id" => 1,
@@ -89,7 +106,9 @@ async fn all_six_non_null_scalar_reference_kinds_work_through_real_database() {
             "i32_value" => 2_147_483_647i64,
             "i64_value" => 9_007_199_254_740_993i64,
         }]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         super::support::DB_NAME,
         &seed.to_request_via_msgpack().expect("seed request"),
@@ -104,12 +123,32 @@ async fn all_six_non_null_scalar_reference_kinds_work_through_real_database() {
             .expect("six guarded scalar references"),
         QueryValue::Int(2)
     );
+    let verify_scope = crate::scope_util::field_scope(
+        &db,
+        super::support::DB_NAME,
+        "main",
+        &[
+            "id",
+            "text_value",
+            "bool_value",
+            "bytes_value",
+            "f64_value",
+            "i32_value",
+            "i64_value",
+        ],
+    )
+    .await;
     let mut verify = Batch::new();
-    verify.id("verify_scalars");
-    verify.query(
-        "rows",
-        shamir_query_builder::query::Query::from("sink_rows").where_eq("id", 2),
-    );
+    verify.id(2);
+    verify.scopes([verify_scope.scope.clone()]);
+    verify
+        .try_query(
+            "rows",
+            shamir_query_builder::query::Query::from("sink_rows")
+                .with_scope(verify_scope.resolver.clone())
+                .where_eq("id", 2),
+        )
+        .unwrap();
     let response = db
         .execute(
             super::support::DB_NAME,
@@ -119,7 +158,7 @@ async fn all_six_non_null_scalar_reference_kinds_work_through_real_database() {
         )
         .await
         .expect("native builder read of inserted row");
-    let rows = &response.results["rows"].records;
+    let rows = &response.results[&OpSlot(0)].records;
     assert_eq!(rows.len(), 1, "native verification finds the dependent row");
     assert_eq!(rows[0].get_value_str("text_value"), Some("scalar-string"));
     assert_eq!(rows[0].get_value_bool("bool_value"), Some(true));

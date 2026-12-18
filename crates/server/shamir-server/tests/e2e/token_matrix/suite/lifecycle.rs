@@ -4,6 +4,7 @@ use crate::token_matrix::support::DEADLINE;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::token::{TokenChannels, TokenId, TokenMode};
 use shamir_query_builder::{batch::Batch, ddl, token_admin, Query};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use shamir_server::backup;
@@ -195,23 +196,29 @@ async fn admin_revoke_invalidates_online_token() {
         .execute("default", create.build())
         .await
         .expect("create table");
+    let dict = crate::common::repo_field_dict(&admin, "default", "main", &["marker"]).await;
     let mut seed = Batch::new();
-    seed.insert(
+    seed.try_insert(
         "seed",
         shamir_query_builder::write::insert("items")
             .rows([shamir_query_builder::doc! {"marker" => "positive-seed"}]),
-    );
+        dict.as_ref(),
+    )
+    .expect("insert builder");
     admin
         .execute("default", seed.build())
         .await
         .expect("insert seed");
 
     let mut insert = Batch::new();
-    insert.insert(
-        "attempt",
-        shamir_query_builder::write::insert("items")
-            .rows([shamir_query_builder::doc! {"marker" => "must-not-commit"}]),
-    );
+    insert
+        .try_insert(
+            "attempt",
+            shamir_query_builder::write::insert("items")
+                .rows([shamir_query_builder::doc! {"marker" => "must-not-commit"}]),
+            dict.as_ref(),
+        )
+        .expect("insert builder");
     let body = shamir_query_types::wire::codec::wire_encode(&DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
@@ -303,7 +310,7 @@ async fn admin_revoke_invalidates_online_token() {
         db: "default".into(),
         batch: {
             let mut batch = Batch::new();
-            batch.query("rows", Query::from("items"));
+            batch.query("rows", Query::from("items").build().expect("query build"));
             batch.build()
         },
     };
@@ -327,7 +334,11 @@ async fn admin_revoke_invalidates_online_token() {
     else {
         panic!("expected batch response")
     };
-    let records = &response.results.get("rows").expect("rows result").records;
+    let records = &response
+        .results
+        .get(&OpSlot(0))
+        .expect("rows result")
+        .records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].get_value_str("marker"), Some("positive-seed"));
     drop(admin);

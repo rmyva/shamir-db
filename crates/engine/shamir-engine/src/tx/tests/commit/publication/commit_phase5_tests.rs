@@ -30,6 +30,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use shamir_query_types::admin::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -58,11 +59,18 @@ async fn field_id(tbl: &crate::table::TableManager, name: &str) -> u64 {
     }
 }
 
-fn fts_index_op() -> CreateIndexOp {
+async fn id_path(tbl: &crate::table::TableManager, name: &str) -> IdPath {
+    let id = field_id(tbl, name).await;
+    let fid = FieldId::new(id).unwrap_or_else(|| panic!("field id for {name} must be non-zero"));
+    IdPath::new(vec![fid]).unwrap_or_else(|| panic!("id path for {name} must not be empty"))
+}
+
+async fn fts_index_op(tbl: &crate::table::TableManager) -> CreateIndexOp {
+    let body = id_path(tbl, "body").await;
     CreateIndexOp {
         create_index: "body_fts".into(),
         table: "docs".into(),
-        fields: vec![vec!["body".into()]],
+        fields: vec![body],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -79,11 +87,12 @@ fn fts_index_op() -> CreateIndexOp {
     }
 }
 
-fn vector_index_op() -> CreateIndexOp {
+async fn vector_index_op(tbl: &crate::table::TableManager) -> CreateIndexOp {
+    let embedding = id_path(tbl, "embedding").await;
     CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![embedding],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -124,7 +133,9 @@ async fn committed_tx_index_postings_visible() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("docs"));
     let tbl = repo.get_table("docs").await.unwrap();
-    tbl.create_index_v2(&fts_index_op()).await.unwrap();
+    tbl.create_index_v2(&fts_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let body_id = field_id(&tbl, "body").await;
 
@@ -184,7 +195,9 @@ async fn committed_tx_hnsw_vector_searchable() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let name_id = field_id(&tbl, "vec_idx").await;
@@ -265,7 +278,9 @@ async fn aborted_tx_hnsw_staged_cleaned() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let name_id = field_id(&tbl, "vec_idx").await;
@@ -346,7 +361,9 @@ async fn dropped_tx_staged_vectors_freed_via_raii() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let name_id = field_id(&tbl, "vec_idx").await;
@@ -401,7 +418,9 @@ async fn in_tx_search_sees_own_staged_vector() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let name_id = field_id(&tbl, "vec_idx").await;
@@ -469,7 +488,9 @@ async fn failed_post_lock_vector_promote_is_committed_not_deferred() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
 
@@ -540,7 +561,9 @@ async fn failed_pre_publish_delta_append_is_deferred() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
 
@@ -603,11 +626,12 @@ async fn failed_pre_publish_delta_append_is_deferred() {
 /// prove the per-token borrow in `apply_vector_delta_phase`/`promote_vectors`
 /// resolves each table's OWN staged embedding, not a stale/mixed-up slice
 /// left over from another token's iteration.
-fn vector_index_op_2() -> CreateIndexOp {
+async fn vector_index_op_2(tbl: &crate::table::TableManager) -> CreateIndexOp {
+    let embedding = id_path(tbl, "embedding").await;
     CreateIndexOp {
         create_index: "vec_idx2".into(),
         table: "vecs2".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![embedding],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -643,8 +667,12 @@ async fn committed_tx_multi_table_hnsw_vectors_each_searchable() {
     repo.add_table_for_test(TableConfig::new("vecs2"));
     let tbl1 = repo.get_table("vecs").await.unwrap();
     let tbl2 = repo.get_table("vecs2").await.unwrap();
-    tbl1.create_index_v2(&vector_index_op()).await.unwrap();
-    tbl2.create_index_v2(&vector_index_op_2()).await.unwrap();
+    tbl1.create_index_v2(&vector_index_op(&tbl1).await)
+        .await
+        .unwrap();
+    tbl2.create_index_v2(&vector_index_op_2(&tbl2).await)
+        .await
+        .unwrap();
 
     let emb1_id = field_id(&tbl1, "embedding").await;
     let emb2_id = field_id(&tbl2, "embedding").await;
@@ -754,7 +782,9 @@ async fn rv_index_l3_delta_prune_failed_promote_never_acks_chunk() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
+    tbl.create_index_v2(&vector_index_op(&tbl).await)
+        .await
+        .unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let info_store = tbl.info_store_for_test();

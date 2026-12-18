@@ -43,10 +43,12 @@
  * (C4c-2); root payload variants behind `ROOT_ADAPTER_PAYLOAD_SEEDS`
  * (`generate-ids.ts`). A widened-eligibility struct without a pinning oracle
  * fails closed and stays out. Hand-written `indexed` types stay out of the
- * derived tables; the oracle-pinned ones join the adapter family instead.
- * `Option`/`Vec` wrappers are transparent for membership.
- *
- * The function FAILS CLOSED: an unpinned `skip_serializing_if` (only
+ * derived tables; the oracle-pinned ones join the adapter family instead
+ * (round fkts5: the STRICT NUMERIC oracle seeds — `InsertOp` `hand_written`
+ * with the tombstone member and `SubscriptionSource` `custom numeric codec`
+ * with the fixed `numeric_id` map — join the STRUCT tables behind
+ * `STRUCT_ORACLE_SEEDS`). `Option`/`Vec` wrappers are transparent for
+ * membership. The function FAILS CLOSED: an unpinned `skip_serializing_if` (only
  * `Option::is_none`, `is_false`, `Vec::is_empty`, `FkAction::is_no_action`
  * and the `QUALIFIED_SKIP_VALUES` aliases are pinned), an unpinned default
  * (see `DEFAULT_FNS`/`ENUM_DEFAULTS`) or a member outside the slice aborts
@@ -84,12 +86,12 @@ import {
   ROOT_ENUM_PAYLOAD_SEEDS,
   ROOT_ADAPTER_PAYLOAD_SEEDS,
   TUPLE_PAIR_STRUCT_SEEDS,
-  OPTIONAL_BIN_MEMBER_SEEDS,
   VEC_FIELD_PATH_MEMBER_SEEDS,
 } from './nested-seeds.js';
 import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../c4k-seeds.js';
 import { C4L_SLICE_ADDITIONS, C4L_ADAPTER_MODULE_NAMES, C4L_ADAPTER_ORACLE_SEEDS, C4L_ROOT_ENUM_ADAPTER_NAMES, C4M_ADAPTER_ORACLE_SEEDS, C4M_ADAPTER_IMPL, C4M_ADAPTER_MODULE_NAMES } from '../c4l-seeds.js'; // round C4m: the batch request graph adapter family (seeds + impl requirements + module names live beside the C4l ones)
 import { C4J2_SLICE_ADDITIONS, PINNED_DESERIALIZE_WITH, PINNED_WRITE_SLOT_OPERAND_HELPERS, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './pinned-member-facts.js';
+import { boxEnumSeedsComplete, fieldRidesOptionalBin } from './pinned-member-facts.js';
 export { ROOT_ADAPTER_PAYLOAD_SEEDS }; // round C4j2: the closure-gate additions set lives in ./pinned-member-facts.js (C4J2_SLICE_ADDITIONS)
 export { ROOT_ENUM_PAYLOAD_SEEDS };
 /** The EXTENDED closed adapter-owned set for member resolution: the C4k
@@ -126,6 +128,8 @@ export interface SnapshotField {
   readonly wire: string;
   readonly type: string;
   readonly serde?: readonly SnapshotSerdeFact[];
+  /** Fixed numeric member id of a `custom numeric codec` struct (fkts5). */
+  readonly numeric_id?: number;
 }
 interface Snapshot {
   readonly types: SnapshotTypes;
@@ -175,38 +179,8 @@ function structRidesBase58Member(fields: readonly SnapshotField[]): boolean {
   return fields.some(fieldRidesBase58Member);
 }
 
-/**
- * Round C4f audit fix (edge case 1): the GENERIC closed
- * `EXT_ENUM_BOX_MEMBER_SEEDS` key completeness for one enum — every seed key
- * of THIS enum must have exactly one struct-shape variant (missing,
- * duplicated, or to unit/newtype mutated seeded arithmetic variant fails).
- * It is enforced BEFORE the generic all-unit enum selection branch in
- * `selectSliceTypes`, so a `SelectExpr` mutation from named to all-unit can
- * no longer bypass Box-variant completeness into `SLICE_ENUMS` (and the
- * same gate inside `extEnumAdmissible` keeps the named form excluded).
- */
-function boxEnumSeedsComplete(
-  name: string,
-  variants: readonly { readonly wire: string; readonly shape: string }[],
-): boolean {
-  for (const key of Object.keys(EXT_ENUM_BOX_MEMBER_SEEDS)) {
-    if (!key.startsWith(`${name}::`)) continue;
-    const matches = variants.filter((variant) => variant.wire === key.slice(name.length + 2));
-    if (matches.length !== 1 || matches[0]!.shape !== 'struct') return false;
-  }
-  return true;
-}
 
-/** Exact owner/field-wire + member type + single `with` fact allowlist behind `OPTIONAL_BIN_MEMBER_SEEDS`; any unseeded owner key or mutated/extra fact fails closed. */
-function fieldRidesOptionalBin(field: SnapshotField, memberKey?: string): boolean { if (memberKey === undefined) return false; const seed = OPTIONAL_BIN_MEMBER_SEEDS[memberKey]; const facts = (field.serde ?? []).filter((fact) => fact.name === 'with'); return seed !== undefined && field.type === seed.type && facts.length === 1 && facts[0]!.value === seed.fact; }
-
-/**
- * Audit hardening: the exact parent + field wire + `with` fact + member type
- * allowlist behind `BASE58_MEMBER_STRUCT_SEEDS` (see
- * `BASE58_MEMBER_FIELD_SEEDS` in `./nested-seeds.ts`): a seeded parent carrying
- * ANY base58 rider other than its single pinned field (an extra/renamed member,
- * a different member wire, a duplicate or unsupported `with` fact) fails closed.
- */
+/** The exact allowlist behind `BASE58_MEMBER_STRUCT_SEEDS`; unseeded riders fail closed. */
 function base58FieldSeedsMatch(name: string, fields: readonly SnapshotField[]): boolean {
   const seeds = BASE58_MEMBER_FIELD_SEEDS[name];
   if (seeds === undefined) return false;
@@ -446,9 +420,27 @@ export function selectSliceTypes(snapshot: Snapshot): ReadonlySet<string> {
         continue;
       }
       if (entry.kind === 'struct') {
-        // The rule selects DERIVED plain structs only: a missing `impl` is
-        // not proof of `#[derive(Serialize, Deserialize)]`, so require it.
-        if (entry.impl !== 'derived') continue;
+        // Round fkts5: the STRICT NUMERIC oracle seeds are NOT derived —
+        // `InsertOp` is `hand_written` (`strict_numeric_keys`, tombstone
+        // member 1) and `SubscriptionSource` is the `custom numeric codec`
+        // with the fixed NONCONTIGUOUS `numeric_id` map 0/4/2 (§16).
+        if (entry.impl !== 'derived') {
+          const fields = entry.fields ?? [];
+          const seedOk =
+            STRUCT_ORACLE_SEEDS.has(name) && fields.length > 0 &&
+            fields.every((field) =>
+              (field.serde ?? []).some((fact) => fact.name === 'tombstone') ||
+              structMemberAdmissible(field, slice, `${name}.${field.wire}`));
+          const strictNumeric = entry.impl === 'hand_written' && seedOk &&
+            (entry.serde ?? []).some((fact) => fact.name === 'strict_numeric_keys');
+          const customNumeric = entry.impl === 'custom numeric codec' && seedOk &&
+            fields.every((field) => typeof field.numeric_id === 'number');
+          if (strictNumeric || customNumeric) {
+            slice.add(name);
+            changed = true;
+          }
+          continue;
+        }
         const fields = entry.fields ?? [];
         if (fields.length === 0) continue;
         let ok = true;
@@ -931,10 +923,16 @@ export function generateNestedTables(snapshot: unknown): string {
     if (!slice.has(name) || types[name]!.kind !== 'struct') continue;
     const entry = types[name]!;
     const deny = (entry.serde ?? []).some((fact) => fact.name === 'deny_unknown_fields');
-    const structRows = (entry.fields ?? []).map((field, index) => {
-      const { option, vec, tag, len, double } = memberTag(field, slice, `${name}.${field.wire}`);
-      return memberRowText(index, field, tag, option, vec, len, double);
-    });
+    // Round fkts5: the row index is the WIRE member id (the fixed
+    // `numeric_id`, else the declaration index); a `tombstone` member is
+    // NOT emitted as a row (`deny_unknown_fields` refuses its id).
+    const structRows = (entry.fields ?? [])
+      .map((field, index) => ({ field, index }))
+      .filter(({ field }) => !(field.serde ?? []).some((fact) => fact.name === 'tombstone'))
+      .map(({ field, index }) => {
+        const { option, vec, tag, len, double } = memberTag(field, slice, `${name}.${field.wire}`);
+        return memberRowText(field.numeric_id ?? index, field, tag, option, vec, len, double);
+      });
     if (C4GH_COMPACT_NAMES.has(name)) {
       out.push(`  '${name}': Object.freeze({ deny: ${deny ? 'true' : 'false'}, fields: Object.freeze([${structRows.join(', ')}]) }),\n`);
       continue;

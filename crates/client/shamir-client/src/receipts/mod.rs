@@ -5,7 +5,6 @@
 mod alias_receipt;
 mod client_ops;
 mod extract;
-mod nested_receipt;
 mod reconcile;
 
 pub use alias_receipt::AliasReceipt;

@@ -98,11 +98,14 @@ async fn three_inserts_one_delete_count_is_two() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let query = Query::with_repo("follower", "items")
-        .select([count_all("n")])
-        .build();
+        .select([count_all(0)])
+        .build()
+        .expect("count query builds");
     let result = table.read(&query, &ctx).await.unwrap();
     assert_eq!(result.records.len(), 1);
-    assert_eq!(result.records[0].get_value_u64("n"), Some(2));
+    // FK1: the aggregate's default output label is the function name
+    // (`count`), never the old test-local alias `n`.
+    assert_eq!(result.records[0].get_value_u64("count"), Some(2));
 }
 
 // Red before S4 at the first count; naive footprint counting fails at replay.

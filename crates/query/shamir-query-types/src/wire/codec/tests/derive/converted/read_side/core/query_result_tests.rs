@@ -1,10 +1,11 @@
-use crate::batch::{TransactionInfo, VisibilityState};
+use crate::batch::{TransactionInfo, TransactionStatus, VisibilityState};
+use crate::read::query_result::{QueryResultValue, QueryResultValueKind};
 use crate::read::{
     CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, QueryRecord, QueryResult, QueryStats,
 };
 use crate::wire::codec::{wire_decode, wire_encode};
+use crate::write::DVal;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
 
 fn id16() -> RecordId {
     RecordId::try_from_bytes(&[0; 16]).unwrap()
@@ -15,7 +16,7 @@ fn populated() -> QueryResult {
     QueryResult {
         receipt: Some(TransactionInfo {
             tx_id: 9,
-            status: "committed".into(),
+            status: TransactionStatus::Committed,
             reason: None,
             abort_code: None,
             error: None,
@@ -25,8 +26,8 @@ fn populated() -> QueryResult {
             visibility: Some(VisibilityState::Visible),
         }),
         records: vec![
-            QueryRecord::Direct(QueryValue::Int(7)),
-            QueryRecord::Direct(QueryValue::Str("x".into())),
+            QueryRecord::Result(DVal::Int(7), None),
+            QueryRecord::Result(DVal::String("x".into()), None),
         ],
         stats: Some(QueryStats {
             index_used: Some("idx".into()),
@@ -42,7 +43,7 @@ fn populated() -> QueryResult {
             has_next: true,
             has_prev: false,
         }),
-        value: Some(QueryValue::Str("answer".into())),
+        value: Some(QueryResultValue::Call(DVal::String("answer".into()))),
         explain: Some(ExplainPlan {
             plan_type: PlanType::IndexScan,
             index_used: Some("i3".into()),
@@ -66,95 +67,163 @@ fn query_result_empty_and_rows_have_exact_numeric_and_named_bytes() {
     const EMPTY_NAMED: &[u8] = &[0x81, 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x90];
     assert_eq!(wire_encode(&empty).unwrap(), EMPTY_NUMERIC);
     assert_eq!(wire_decode::<QueryResult>(EMPTY_NUMERIC).unwrap(), empty);
-    assert_eq!(rmp_serde::to_vec_named(&empty).unwrap(), EMPTY_NAMED);
-    assert_eq!(
-        rmp_serde::from_slice::<QueryResult>(EMPTY_NAMED).unwrap(),
-        empty
-    );
+    assert!(wire_decode::<QueryResult>(EMPTY_NAMED).is_err());
 
     let rows = QueryResult {
         records: vec![
-            QueryRecord::Direct(QueryValue::Int(7)),
-            QueryRecord::Direct(QueryValue::Str("x".into())),
+            QueryRecord::Result(DVal::Int(7), None),
+            QueryRecord::Result(DVal::String("x".into()), None),
         ],
         ..QueryResult::default()
     };
-    const ROWS_NUMERIC: &[u8] = &[0x81, 0x01, 0x92, 0x07, 0xa1, b'x'];
-    const ROWS_NAMED: &[u8] = &[
-        0x81, 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x92, 0x07, 0xa1, b'x',
+    // §14 row-tag encoding: each legal non-map data row travels as
+    // `{24: {0: resultValue}}` (member 1 `record_id` absent when None), so
+    // scalars 7 and "x" are wrapped, never bare.
+    const ROWS_NUMERIC: &[u8] = &[
+        0x81, 0x01, 0x92, 0x81, 0x18, 0x81, 0x00, 0x07, 0x81, 0x18, 0x81, 0x00, 0xa1, b'x',
     ];
+    // Old malformed frame: numeric outer member 1 (`records`) carrying bare
+    // `Direct` rows (`[7, "x"]`, the canonical non-wire row shape). Design §14
+    // defines no Direct row wire: the numeric decoder must refuse the whole
+    // frame, not unwrap the rows.
+    const ROWS_NAMED: &[u8] = &[0x81, 0x01, 0x92, 0x07, 0xa1, b'x'];
+    assert!(wire_decode::<QueryResult>(ROWS_NAMED).is_err());
+    // An outer-named frame that nonetheless embeds §14 numeric tag rows is
+    // refused as well (named key is not a legal QueryResult member).
+    const ROWS_NAMED_NUMERIC_TAG_ROWS: &[u8] = &[
+        0x81, 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x92, 0x81, 0x18, 0x81, 0x00, 0x07,
+        0x81, 0x18, 0x81, 0x00, 0xa1, b'x',
+    ];
+    assert!(wire_decode::<QueryResult>(ROWS_NAMED_NUMERIC_TAG_ROWS).is_err());
     assert_eq!(wire_encode(&rows).unwrap(), ROWS_NUMERIC);
     assert_eq!(wire_decode::<QueryResult>(ROWS_NUMERIC).unwrap(), rows);
-    assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), ROWS_NAMED);
-    assert_eq!(
-        rmp_serde::from_slice::<QueryResult>(ROWS_NAMED).unwrap(),
-        rows
-    );
 }
 
 #[test]
-fn query_result_fully_populated_has_exact_numeric_and_named_bytes() {
+fn query_result_fully_populated_has_exact_numeric_bytes() {
     let value = populated();
     const FULL_NUMERIC: &[u8] = &[
-        0x8b, 0x00, 0x86, 0x00, 0x09, 0x01, 0xa9, b'c', b'o', b'm', b'm', b'i', b't', b't', b'e',
-        b'd', 0x05, 0x04, 0x06, 0x05, 0x07, 0xc3, 0x08, 0x00, 0x01, 0x92, 0x07, 0xa1, b'x', 0x02,
-        0x84, 0x00, 0xa3, b'i', b'd', b'x', 0x01, 0x0a, 0x02, 0x02, 0x03, 0x03, 0x03, 0x86, 0x00,
-        0x04, 0x01, 0x01, 0x02, 0x01, 0x03, 0x02, 0x04, 0xc3, 0x05, 0xc2, 0x04, 0xa6, b'a', b'n',
-        b's', b'w', b'e', b'r', 0x05, 0x83, 0x00, 0x03, 0x01, 0xa2, b'i', b'3', 0x02, 0x0b, 0x06,
-        0xc3, 0x07, 0x92, 0x03, 0x04, 0x08, 0x91, 0x82, 0x00, 0xa1, b't', 0x01, 0xb0, 0x31, 0x31,
-        0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x09,
-        0xb0, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
-        0x31, 0x31, 0x0a, 0x81, 0x01, 0x81, 0x00, 0x07,
+        0x8b, 0x00, 0x86, 0x00, 0x09, 0x01, 0x00, 0x05, 0x04, 0x06, 0x05, 0x07, 0xc3, 0x08, 0x00,
+        0x01, 0x92, 0x81, 0x18, 0x81, 0x00, 0x07, 0x81, 0x18, 0x81, 0x00, 0xa1, b'x', 0x02, 0x84,
+        0x00, 0xa3, b'i', b'd', b'x', 0x01, 0x0a, 0x02, 0x02, 0x03, 0x03, 0x03, 0x86, 0x00, 0x04,
+        0x01, 0x01, 0x02, 0x01, 0x03, 0x02, 0x04, 0xc3, 0x05, 0xc2, 0x04, 0xa6, b'a', b'n', b's',
+        b'w', b'e', b'r', 0x05, 0x83, 0x00, 0x03, 0x01, 0xa2, b'i', b'3', 0x02, 0x0b, 0x06, 0xc3,
+        0x07, 0x92, 0x03, 0x04, 0x08, 0x91, 0x82, 0x00, 0xa1, b't', 0x01, 0xb0, 0x31, 0x31, 0x31,
+        0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x09, 0xb0,
+        0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
+        0x31, 0x0a, 0x81, 0x01, 0x81, 0x00, 0x07,
     ];
     assert_eq!(wire_encode(&value).unwrap(), FULL_NUMERIC);
-    assert_eq!(wire_decode::<QueryResult>(FULL_NUMERIC).unwrap(), value);
+    let mut decoded = wire_decode::<QueryResult>(FULL_NUMERIC).unwrap();
+    decoded.resolve_value(QueryResultValueKind::Call).unwrap();
+    assert_eq!(decoded, value);
+}
 
-    const FULL_NAMED: &[u8] = &[
-        0x8b, 0xa7, b'r', b'e', b'c', b'e', b'i', b'p', b't', 0x86, 0xa5, b't', b'x', b'_', b'i',
-        b'd', 0x09, 0xa6, b's', b't', b'a', b't', b'u', b's', 0xa9, b'c', b'o', b'm', b'm', b'i',
-        b't', b't', b'e', b'd', 0xb0, b's', b'n', b'a', b'p', b's', b'h', b'o', b't', b'_', b'v',
-        b'e', b'r', b's', b'i', b'o', b'n', 0x04, 0xae, b'c', b'o', b'm', b'm', b'i', b't', b'_',
-        b'v', b'e', b'r', b's', b'i', b'o', b'n', 0x05, 0xac, b'm', b'a', b't', b'e', b'r', b'i',
-        b'a', b'l', b'i', b'z', b'e', b'd', 0xc3, 0xaa, b'v', b'i', b's', b'i', b'b', b'i', b'l',
-        b'i', b't', b'y', 0x81, 0xa5, b's', b't', b'a', b't', b'e', 0xa7, b'v', b'i', b's', b'i',
-        b'b', b'l', b'e', 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x92, 0x07, 0xa1, b'x',
-        0xa5, b's', b't', b'a', b't', b's', 0x84, 0xaa, b'i', b'n', b'd', b'e', b'x', b'_', b'u',
-        b's', b'e', b'd', 0xa3, b'i', b'd', b'x', 0xaf, b'r', b'e', b'c', b'o', b'r', b'd', b's',
-        b'_', b's', b'c', b'a', b'n', b'n', b'e', b'd', 0x0a, 0xb0, b'r', b'e', b'c', b'o', b'r',
-        b'd', b's', b'_', b'r', b'e', b't', b'u', b'r', b'n', b'e', b'd', 0x02, 0xb1, b'e', b'x',
-        b'e', b'c', b'u', b't', b'i', b'o', b'n', b'_', b't', b'i', b'm', b'e', b'_', b'u', b's',
-        0x03, 0xaa, b'p', b'a', b'g', b'i', b'n', b'a', b't', b'i', b'o', b'n', 0x86, 0xab, b't',
-        b'o', b't', b'a', b'l', b'_', b'c', b'o', b'u', b'n', b't', 0x04, 0xab, b't', b'o', b't',
-        b'a', b'l', b'_', b'p', b'a', b'g', b'e', b's', 0x01, 0xac, b'c', b'u', b'r', b'r', b'e',
-        b'n', b't', b'_', b'p', b'a', b'g', b'e', 0x01, 0xa9, b'p', b'a', b'g', b'e', b'_', b's',
-        b'i', b'z', b'e', 0x02, 0xa8, b'h', b'a', b's', b'_', b'n', b'e', b'x', b't', 0xc3, 0xa8,
-        b'h', b'a', b's', b'_', b'p', b'r', b'e', b'v', 0xc2, 0xa5, b'v', b'a', b'l', b'u', b'e',
-        0xa6, b'a', b'n', b's', b'w', b'e', b'r', 0xa7, b'e', b'x', b'p', b'l', b'a', b'i', b'n',
-        0x83, 0xa9, b'p', b'l', b'a', b'n', b'_', b't', b'y', b'p', b'e', 0xa9, b'I', b'n', b'd',
-        b'e', b'x', b'S', b'c', b'a', b'n', 0xaa, b'i', b'n', b'd', b'e', b'x', b'_', b'u', b's',
-        b'e', b'd', 0xa2, b'i', b'3', 0xae, b'e', b's', b't', b'i', b'm', b'a', b't', b'e', b'd',
-        b'_', b'r', b'o', b'w', b's', 0x0b, 0xa7, b's', b'k', b'i', b'p', b'p', b'e', b'd', 0xc3,
-        0xa8, b'v', b'e', b'r', b's', b'i', b'o', b'n', b's', 0x92, 0x03, 0x04, 0xaf, b'c', b'o',
-        b'r', b'r', b'u', b'p', b't', b'_', b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x91, 0x82,
-        0xa5, b't', b'a', b'b', b'l', b'e', 0xa1, b't', 0xa2, b'i', b'd', 0xb0, 0x31, 0x31, 0x31,
-        0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0xa5, b'o',
-        b'p', b'_', b'i', b'd', 0xb0, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
-        0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0xaa, b'd', b'd', b'l', b'_', b's', b't', b'a', b't',
-        b'u', b's', 0x81, 0xa9, b's', b'u', b'c', b'c', b'e', b'e', b'd', b'e', b'd', 0x81, 0xac,
-        b'c', b'o', b'm', b'p', b'l', b'e', b't', b'e', b'd', b'_', b'a', b't', 0x07,
-    ];
-    assert_eq!(rmp_serde::to_vec_named(&value).unwrap(), FULL_NAMED);
+#[test]
+fn reflective_key_call_value_matches_ext_plus2_wire_shape() {
+    // Design §10: EXT +2 in computed result values carries exactly one
+    // `[R, F]` tuple. With R=300 and F=7 the CALL value is
+    // `c7 05 02 92 cd 01 2c 07` and the reflective map is
+    // `{1: [], 4: EXT}`, so the two-member QueryResult outer map is
+    // `82 01 90 04` prefixed (records is always a present member).
+    let f7 = crate::read::FieldId::new(7).unwrap();
+    // Built with explicit `records: Vec::new()` (not `with_value`) so the
+    // always-present `records` member is preserved and the outer numeric map
+    // is exactly the two-member `{1: [], 4: EXT}` shape.
+    let value = QueryResult {
+        value: Some(QueryResultValue::Call(DVal::ReflectiveKey {
+            scope: 300,
+            field: f7,
+        })),
+        records: Vec::new(),
+        ..QueryResult::default()
+    };
+    let bytes = wire_encode(&value).unwrap();
     assert_eq!(
-        rmp_serde::from_slice::<QueryResult>(FULL_NAMED).unwrap(),
-        value
+        bytes,
+        [0x82, 0x01, 0x90, 0x04, 0xc7, 0x05, 0x02, 0x92, 0xcd, 0x01, 0x2c, 0x07,]
+    );
+
+    // The decoded outer numeric shape is exactly the one-member map with the
+    // raw EXT at member 4, and request-directed CALL resolution succeeds.
+    let mut decoded = wire_decode::<QueryResult>(&bytes).unwrap();
+    assert_eq!(decoded.records, Vec::new());
+    assert_eq!(
+        decoded.value,
+        Some(QueryResultValue::Unresolved(rmpv::Value::Ext(
+            2,
+            vec![0x92, 0xcd, 0x01, 0x2c, 0x07]
+        )))
+    );
+    decoded
+        .resolve_value(QueryResultValueKind::Call)
+        .expect("reflective CALL value resolves");
+    assert_eq!(
+        decoded.value,
+        Some(QueryResultValue::Call(DVal::ReflectiveKey {
+            scope: 300,
+            field: f7,
+        }))
+    );
+
+    // Executable operands stay refused in result values, and non-integer
+    // inner-key scalars never gain the reflective meaning.
+    let executable = QueryResult::with_value(QueryResultValue::Call(DVal::Executable(
+        crate::read::filter::FilterValue::Param {
+            slot: crate::read::BindingSlot(1),
+        },
+    )));
+    assert!(wire_encode(&executable).is_err());
+    let plain_int = [0x82, 0x01, 0x90, 0x04, 0x07];
+    // §14: the request-directed Call outer map is the two-member
+    // `{1: records, 4: value}` shape (`records` always present), so a bare
+    // one-member `{4: 7}` frame is never a legal QueryResult encoding.
+    let mut resolved_plain = wire_decode::<QueryResult>(&plain_int).unwrap();
+    assert_eq!(resolved_plain.records, Vec::<QueryRecord>::new());
+    resolved_plain
+        .resolve_value(QueryResultValueKind::Call)
+        .unwrap();
+    assert_eq!(
+        resolved_plain.value,
+        Some(QueryResultValue::Call(DVal::Int(7)))
     );
 }
 
 #[test]
-fn query_result_named_bytes_are_not_numeric_bytes() {
-    let value = populated();
-    let named = rmp_serde::to_vec_named(&value).unwrap();
-    assert!(wire_decode::<QueryResult>(&named).is_err());
-    let numeric = wire_encode(&value).unwrap();
-    assert!(rmp_serde::from_slice::<QueryResult>(&numeric).is_err());
+fn query_result_value_resolution_is_request_directed() {
+    let absent = QueryResult::default();
+    let absent_decoded = wire_decode::<QueryResult>(&wire_encode(&absent).unwrap()).unwrap();
+    assert_eq!(absent_decoded.value, None);
+
+    let present_nil = QueryResult::with_value(QueryResultValue::Call(DVal::Null));
+    let encoded_nil = wire_encode(&present_nil).unwrap();
+    let mut decoded_nil = wire_decode::<QueryResult>(&encoded_nil).unwrap();
+    // §14: `None` and `Some(Unresolved(Nil))` remain distinct on the wire.
+    // The production `nil_preserving_query_result_value` field deserializer
+    // preserves the encoded Nil as `Some(Unresolved(Nil))`, so this strict
+    // assertion holds (former production mismatch is fixed).
+    assert_eq!(
+        decoded_nil.value,
+        Some(QueryResultValue::Unresolved(rmpv::Value::Nil))
+    );
+    decoded_nil
+        .resolve_value(QueryResultValueKind::Call)
+        .unwrap();
+    assert_eq!(decoded_nil.value, Some(QueryResultValue::Call(DVal::Null)));
+
+    let mut unresolved = QueryResult::with_value(QueryResultValue::Unresolved(
+        rmpv::Value::String("answer".into()),
+    ));
+    let original = unresolved.clone();
+    assert!(wire_encode(&unresolved).is_err());
+    assert!(unresolved
+        .resolve_value(QueryResultValueKind::Grant)
+        .is_err());
+    assert_eq!(unresolved, original);
+
+    let mut typed_call =
+        QueryResult::with_value(QueryResultValue::Call(DVal::String("answer".into())));
+    assert!(typed_call
+        .resolve_value(QueryResultValueKind::Grant)
+        .is_err());
 }

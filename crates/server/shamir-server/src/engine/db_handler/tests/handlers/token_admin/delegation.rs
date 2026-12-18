@@ -12,17 +12,17 @@ async fn non_superuser_cannot_create_or_list_for_another_user() {
     if let DbRequest::CreateApiToken { for_user, .. } = &mut create_other {
         *for_user = Some(OTHER.into());
     }
-    Fixture::assert_error(f.call(&f.other, &create_other).await, "permission_denied");
+    Fixture::assert_error(f.call(&f.other, &create_other).await, "access_denied");
     let list_owner = DbRequest::ListApiTokens {
         for_user: Some(super::common::OWNER.into()),
         hmac: None,
     };
-    Fixture::assert_error(f.call(&f.other, &list_owner).await, "permission_denied");
+    Fixture::assert_error(f.call(&f.other, &list_owner).await, "access_denied");
     let list_other = DbRequest::ListApiTokens {
         for_user: Some(OTHER.into()),
         hmac: None,
     };
-    Fixture::assert_error(f.call(&f.other, &list_other).await, "permission_denied");
+    Fixture::assert_error(f.call(&f.other, &list_other).await, "access_denied");
 }
 
 #[tokio::test]
@@ -77,7 +77,7 @@ async fn superuser_delegated_create_for_unknown_user_returns_not_found() {
         *for_user = Some("unknown-user".into());
     }
     Fixture::sign(&f.admin, &mut request);
-    Fixture::assert_error(f.call(&f.admin, &request).await, "not_found");
+    Fixture::assert_error(f.call(&f.admin, &request).await, "invalid_request");
     assert!(f
         .service
         .list(f.owner.user_id)
@@ -101,7 +101,7 @@ async fn superuser_delegated_list_for_unknown_user_returns_not_found() {
         hmac: None,
     };
     Fixture::sign(&f.admin, &mut request);
-    Fixture::assert_error(f.call(&f.admin, &request).await, "not_found");
+    Fixture::assert_error(f.call(&f.admin, &request).await, "invalid_request");
 }
 
 #[tokio::test]
@@ -111,7 +111,7 @@ async fn superuser_delegated_create_requires_valid_confirmation_hmac() {
     if let DbRequest::CreateApiToken { for_user, .. } = &mut request {
         *for_user = Some(OTHER.into());
     }
-    Fixture::assert_error(f.call(&f.admin, &request).await, "hmac_required");
+    Fixture::assert_error(f.call(&f.admin, &request).await, "access_denied");
     assert!(f
         .service
         .list(f.other.user_id)
@@ -129,7 +129,7 @@ async fn superuser_delegated_create_requires_valid_confirmation_hmac() {
     if let DbRequest::CreateApiToken { hmac, .. } = &mut wrong {
         *hmac = Some("00".repeat(32));
     }
-    Fixture::assert_error(f.call(&f.admin, &wrong).await, "hmac_mismatch");
+    Fixture::assert_error(f.call(&f.admin, &wrong).await, "access_denied");
     assert!(f
         .service
         .list(f.other.user_id)
@@ -161,12 +161,12 @@ async fn superuser_delegated_list_requires_confirmation_hmac() {
         for_user: Some(OTHER.into()),
         hmac: None,
     };
-    Fixture::assert_error(f.call(&f.admin, &request).await, "hmac_required");
+    Fixture::assert_error(f.call(&f.admin, &request).await, "access_denied");
     let mut wrong = request.clone();
     if let DbRequest::ListApiTokens { hmac, .. } = &mut wrong {
         *hmac = Some("ff".repeat(32));
     }
-    Fixture::assert_error(f.call(&f.admin, &wrong).await, "hmac_mismatch");
+    Fixture::assert_error(f.call(&f.admin, &wrong).await, "access_denied");
     Fixture::sign(&f.admin, &mut request);
     let DbResponse::ApiTokensListed { tokens } = f.call(&f.admin, &request).await else {
         panic!("delegated list")
@@ -219,18 +219,18 @@ async fn foreign_revoke_hides_existence_from_non_superuser_and_requires_admin_hm
             },
         )
         .await,
-        "token_not_found",
+        "invalid_request",
     );
     let mut request = DbRequest::RevokeApiToken {
         id: foreign_id.clone(),
         hmac: None,
     };
-    Fixture::assert_error(f.call(&f.admin, &request).await, "hmac_required");
+    Fixture::assert_error(f.call(&f.admin, &request).await, "access_denied");
     let mut wrong = request.clone();
     if let DbRequest::RevokeApiToken { hmac, .. } = &mut wrong {
         *hmac = Some("11".repeat(32));
     }
-    Fixture::assert_error(f.call(&f.admin, &wrong).await, "hmac_mismatch");
+    Fixture::assert_error(f.call(&f.admin, &wrong).await, "access_denied");
     Fixture::sign(&f.admin, &mut request);
     assert!(matches!(
         f.call(&f.admin, &request).await,
@@ -265,12 +265,12 @@ async fn foreign_revoke_user_requires_superuser_and_hmac() {
         user: Some(OTHER.into()),
         hmac: None,
     };
-    Fixture::assert_error(f.call(&f.admin, &request).await, "hmac_required");
+    Fixture::assert_error(f.call(&f.admin, &request).await, "access_denied");
     let mut wrong = request.clone();
     if let DbRequest::RevokeUserTokens { hmac, .. } = &mut wrong {
         *hmac = Some("22".repeat(32));
     }
-    Fixture::assert_error(f.call(&f.admin, &wrong).await, "hmac_mismatch");
+    Fixture::assert_error(f.call(&f.admin, &wrong).await, "access_denied");
     Fixture::sign(&f.admin, &mut request);
     assert!(matches!(
         f.call(&f.admin, &request).await,

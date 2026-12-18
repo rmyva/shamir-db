@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use shamir_funclib::agg::{Aggregator, DistinctWrapper};
-use shamir_storage::error::DbResult;
+use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::record_view::{RecordRef, RecordView, ScalarRef};
 use shamir_types::types::common::new_map_wc;
@@ -16,10 +16,9 @@ use crate::query::filter::{
     FilterValue, FnCall,
 };
 use crate::query::read::{AggregateField, Select, SelectItem};
+use shamir_query_types::read::{FieldTarget, IdPath, OutputSlot};
 
-use super::accumulator::{
-    intern_field_path_keys_with_overlay, step_aggregate_input, AggAccum, AggState,
-};
+use super::accumulator::{aggregate_field_keys, step_aggregate_input, AggAccum, AggState};
 use super::function_inputs::{
     aggregate_accumulation_error, make_aggregate_fn, resolve_aggregate_input,
 };
@@ -37,24 +36,56 @@ use super::function_inputs::{
 pub(in crate::query::read) fn build_aggregate_object(
     group_records: &[(RecordId, Bytes)],
     select: &Select,
-    group_key_values: Option<&[(String, QueryValue)]>,
+    group_key_values: Option<&[(String, IdPath, QueryValue)]>,
     interner: &Interner,
     ctx: &FilterContext<'_>,
 ) -> DbResult<QueryValue> {
+    let overlay = ctx.interner_overlay.as_deref();
     let mut obj: indexmap::IndexMap<String, QueryValue, shamir_collections::THasher> =
         new_map_wc(select.items.len());
 
-    // Add group key values if provided
+    // Fail closed on duplicate derived labels: this row carrier is a
+    // STRING-keyed `QueryValue::Map` (no typed slot carrier is available in
+    // the shared value type), so two select items deriving the same default
+    // label (e.g. two unaliased `expr` items) cannot both be represented —
+    // silently overwriting would let HAVING read the wrong value and would
+    // silently drop an output. Exact limit: grouped rows need a slot-keyed
+    // carrier (e.g. `QueryValue::SlotMap(TMap<u64, QueryValue>)`) in the
+    // shared crate before slot-native group output can exist.
+    fn checked_insert(
+        obj: &mut indexmap::IndexMap<String, QueryValue, shamir_collections::THasher>,
+        key: String,
+        value: QueryValue,
+    ) -> DbResult<()> {
+        if obj.contains_key(&key) {
+            return Err(DbError::Validation(format!(
+                "grouped SELECT derives the output label {:?} more than once; the \
+                 string-keyed grouped row cannot represent both — use distinct aliases",
+                key
+            )));
+        }
+        obj.insert(key, value);
+        Ok(())
+    }
+
+    // Add group key values if provided. Each entry carries the grouping
+    // field's actual source `IdPath` so a selected plain field over the SAME
+    // source reuses this already-projected value (output-slot reuse by
+    // source equality — validated by the executor — never by label text).
     if let Some(keys) = group_key_values {
-        for (key, val) in keys {
-            obj.insert(key.clone(), val.clone());
+        for (key, _source, val) in keys {
+            // A colliding label (e.g. a group key derived label `count`
+            // meeting a declared COUNT(*) item) is a validation error here —
+            // the string-keyed row cannot represent both, and overwriting
+            // would corrupt the other output.
+            checked_insert(&mut obj, key.clone(), val.clone())?;
         }
     }
 
     // First pass over select items: allocate accumulators and remember the
     // output key for each one.
     let mut agg_slots: Vec<(String, AggAccum, Option<&FilterValue>)> = Vec::new();
-    let mut field_slots: Vec<(String, &[String])> = Vec::new();
+    let mut field_slots: Vec<(String, &FieldTarget)> = Vec::new();
     #[allow(clippy::type_complexity)] // parallel to agg_slots; clarity over brevity
     let mut fn_slots: Vec<(
         String,
@@ -67,70 +98,70 @@ pub(in crate::query::read) fn build_aggregate_object(
 
     for item in &select.items {
         match item {
-            SelectItem::CountAll { alias } => {
-                let key = alias.as_deref().unwrap_or("count");
-                obj.insert(key.to_string(), QueryValue::Int(group_records.len() as i64));
+            SelectItem::CountAll { .. } => {
+                // Default label: `count` (slot = item ordinal; labels are
+                // presentation-only and never the slot number).
+                checked_insert(
+                    &mut obj,
+                    "count".to_string(),
+                    QueryValue::Int(group_records.len() as i64),
+                )?;
             }
             SelectItem::Aggregate {
                 func,
                 field,
                 input,
-                alias,
+                alias: _,
                 ..
             } => {
-                let key = match alias {
-                    Some(a) => a.clone(),
-                    None => match field {
-                        AggregateField::Field(f) => {
-                            format!("{:?}_{}", func, f.join(".")).to_lowercase()
-                        }
-                        AggregateField::All => format!("{:?}", func).to_lowercase(),
-                    },
+                let key = match field {
+                    AggregateField::Field(f) => {
+                        format!("{:?}_{}", func, path_spellings(interner, overlay, f)?)
+                            .to_lowercase()
+                    }
+                    AggregateField::All => format!("{:?}", func).to_lowercase(),
                 };
-                agg_slots.push((
-                    key,
-                    AggAccum::new_with_snapshots(
-                        *func,
-                        field,
-                        interner,
-                        ctx.interner_overlay_ids.as_deref(),
-                        ctx.interner_overlay.clone(),
-                    ),
-                    input.as_ref(),
-                ));
+                agg_slots.push((key, AggAccum::new(*func, field), input.as_ref()));
             }
-            SelectItem::Field { path, alias } => {
-                let default_key = path.last().map(|s| s.as_str()).unwrap_or("");
-                let key = alias.as_deref().unwrap_or(default_key);
-                if !obj.contains_key(key) {
-                    field_slots.push((key.to_string(), path));
+            SelectItem::Field { path, .. } => {
+                // Default label: registered spelling of the last path
+                // segment; output-slot / record-identity targets have no
+                // grouped-row field projection and are skipped.
+                let FieldTarget::Source(id_path) = path else {
+                    continue;
+                };
+                // Output-slot reuse by SOURCE equality: a selected plain
+                // field over the exact same `IdPath` as a grouping field is
+                // already present under the group key's entry — re-adding
+                // it would collide; reuse the group-key value instead.
+                if let Some(keys) = group_key_values {
+                    if keys.iter().any(|(_, source, _)| source == id_path) {
+                        continue;
+                    }
                 }
+                let key = last_segment_spelling(interner, overlay, id_path)?;
+                // No containment pre-filter: a colliding label must FAIL at
+                // insert time (see `checked_insert`), never silently drop
+                // this field projection.
+                field_slots.push((key, path));
             }
             SelectItem::AggregateFn {
                 name,
                 field,
                 args,
-                alias,
+                alias: _,
                 distinct,
                 input,
                 ..
             } => {
-                let key = match alias {
-                    Some(a) => a.clone(),
-                    None => match field {
-                        AggregateField::Field(f) => format!("{}_{}", name, f.join(".")),
-                        AggregateField::All => name.clone(),
-                    },
+                let key = match field {
+                    AggregateField::Field(f) => {
+                        format!("{}_{}", name, path_spellings(interner, overlay, f)?)
+                    }
+                    AggregateField::All => name.clone(),
                 };
                 let (field_path, all_field) = match field {
-                    AggregateField::Field(p) => (
-                        intern_field_path_keys_with_overlay(
-                            p,
-                            interner,
-                            ctx.interner_overlay_ids.as_deref(),
-                        ),
-                        false,
-                    ),
+                    AggregateField::Field(p) => (aggregate_field_keys(p), false),
                     AggregateField::All => (None, true),
                 };
                 let agg = make_aggregate_fn(name, args, ctx)?;
@@ -141,8 +172,8 @@ pub(in crate::query::read) fn build_aggregate_object(
                 };
                 fn_slots.push((key, field_path, all_field, agg, input.as_ref()));
             }
-            SelectItem::Function { name, args, alias } => {
-                let key = alias.clone().unwrap_or_else(|| name.clone());
+            SelectItem::Function { name, args, .. } => {
+                let key = name.clone();
                 let fv = FilterValue::FnCall {
                     call: FnCall::complex(name.clone(), args.clone()),
                 };
@@ -159,8 +190,8 @@ pub(in crate::query::read) fn build_aggregate_object(
             // expression is not itself an aggregate, so it has no per-group
             // accumulation semantics — same rationale `SelectItem::Field`
             // uses here).
-            SelectItem::Expression { expr, alias } => {
-                let key = alias.clone().unwrap_or_else(|| "expr".to_string());
+            SelectItem::Expression { expr, .. } => {
+                let key = "expr".to_string();
                 func_slots.push((key, expr.to_filter_value()));
             }
             SelectItem::All => {}
@@ -183,6 +214,7 @@ pub(in crate::query::read) fn build_aggregate_object(
     let input_ctx = FilterContext::new(interner, ctx.resolved_refs)
         .with_params(ctx.params)
         .with_scalars(ctx.scalars.clone())
+        .with_producer_interner(ctx.producer_interner)
         .with_overlay_snapshot(ctx.interner_overlay.clone())
         .with_overlay_ids_snapshot(ctx.interner_overlay_ids.clone())
         .with_cond_cache(&cond_cache)
@@ -266,7 +298,7 @@ pub(in crate::query::read) fn build_aggregate_object(
         } else {
             acc.finish(interner)
         };
-        obj.insert(key, value);
+        checked_insert(&mut obj, key, value)?;
     }
 
     for (key, _, _, agg, _) in fn_slots {
@@ -277,7 +309,7 @@ pub(in crate::query::read) fn build_aggregate_object(
             },
             None => QueryValue::Null,
         };
-        obj.insert(key, qv);
+        checked_insert(&mut obj, key, qv)?;
     }
 
     // Resolve field-projection fallbacks from the first record (rare path).
@@ -285,11 +317,12 @@ pub(in crate::query::read) fn build_aggregate_object(
         let val = group_records
             .first()
             .and_then(|(_, bytes)| {
-                let keys = intern_field_path_keys_with_overlay(
-                    path,
-                    interner,
-                    ctx.interner_overlay_ids.as_deref(),
-                )?;
+                let keys = match path {
+                    FieldTarget::Source(p) => aggregate_field_keys(p),
+                    // Output-slot / record-identity targets have no field
+                    // projection fallback inside a grouped row.
+                    _ => return None,
+                }?;
                 match RecordView::new(bytes) {
                     Ok(v) => v
                         .scalar_at(keys.as_slice())
@@ -310,7 +343,7 @@ pub(in crate::query::read) fn build_aggregate_object(
                 }
             })
             .unwrap_or(QueryValue::Null);
-        obj.insert(key, val);
+        checked_insert(&mut obj, key, val)?;
     }
 
     // Scalar functions in a group SELECT: evaluate against the group's first
@@ -327,6 +360,7 @@ pub(in crate::query::read) fn build_aggregate_object(
         let fn_ctx = FilterContext::new(interner, ctx.resolved_refs)
             .with_params(ctx.params)
             .with_scalars(ctx.scalars.clone())
+            .with_producer_interner(ctx.producer_interner)
             .with_overlay_snapshot(ctx.interner_overlay.clone())
             .with_overlay_ids_snapshot(ctx.interner_overlay_ids.clone())
             .with_cond_cache(&cond_cache)
@@ -346,7 +380,7 @@ pub(in crate::query::read) fn build_aggregate_object(
                     view.with_ref(|r| resolve_filter_query(&fv, r, &fn_ctx))
                 })
                 .unwrap_or(QueryValue::Null);
-            obj.insert(key, val);
+            checked_insert(&mut obj, key, val)?;
         }
     }
 
@@ -415,5 +449,105 @@ pub(super) fn scalar_ref_to_query(s: ScalarRef<'_>) -> QueryValue {
         ScalarRef::F64(f) => QueryValue::F64(f),
         ScalarRef::Str(s) => QueryValue::Str(s.into()),
         ScalarRef::Bin(b) => QueryValue::Bin(b.into()),
+    }
+}
+
+/// Registered spelling of a path's last segment (the default output label).
+pub(in crate::query::read) fn last_segment_spelling(
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+    path: &IdPath,
+) -> DbResult<String> {
+    path.segments()
+        .last()
+        .and_then(|&id| {
+            if id.get() >= shamir_tx::OVERLAY_ID_BASE {
+                return overlay.and_then(|o| o.get(&id.get()).cloned());
+            }
+            interner
+                .get_str(&InternerKey::new(id.get()))
+                .map(|spelling| spelling.to_string())
+        })
+        .ok_or_else(|| DbError::Validation("field_not_registered".into()))
+}
+
+/// Dot-joined registered spellings of a whole path (default aggregate
+/// labels like `sum_<path>`).
+pub(in crate::query::read) fn path_spellings(
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+    path: &IdPath,
+) -> DbResult<String> {
+    let mut out = String::new();
+    for (index, &id) in path.segments().iter().enumerate() {
+        if index > 0 {
+            out.push('.');
+        }
+        let spelling = if id.get() >= shamir_tx::OVERLAY_ID_BASE {
+            overlay
+                .and_then(|o| o.get(&id.get()).cloned())
+                .ok_or_else(|| DbError::Validation("field_not_registered".into()))?
+        } else {
+            interner
+                .get_str(&InternerKey::new(id.get()))
+                .ok_or_else(|| DbError::Validation("field_not_registered".into()))?
+                .to_string()
+        };
+        out.push_str(&spelling);
+    }
+    Ok(out)
+}
+
+/// Derived output labels for every select item keyed by its output slot
+/// (`OutputSlot::get()`). Used by the grouped executor to resolve HAVING
+/// slot references against each projected row.
+pub(in crate::query::read) fn select_output_keys(
+    select: &Select,
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+) -> DbResult<shamir_types::types::common::TMap<u64, String>> {
+    let mut keys = shamir_types::types::common::new_map_wc(select.items.len());
+    for item in &select.items {
+        let label = match item {
+            SelectItem::CountAll { .. } => "count".to_string(),
+            SelectItem::Aggregate { func, field, .. } => match field {
+                AggregateField::Field(f) => {
+                    format!("{:?}_{}", func, path_spellings(interner, overlay, f)?).to_lowercase()
+                }
+                AggregateField::All => format!("{:?}", func).to_lowercase(),
+            },
+            SelectItem::Field { path, .. } => {
+                let FieldTarget::Source(id_path) = path else {
+                    continue;
+                };
+                last_segment_spelling(interner, overlay, id_path)?
+            }
+            SelectItem::AggregateFn { name, field, .. } => match field {
+                AggregateField::Field(f) => {
+                    format!("{}_{}", name, path_spellings(interner, overlay, f)?)
+                }
+                AggregateField::All => name.clone(),
+            },
+            SelectItem::Function { name, .. } => name.clone(),
+            SelectItem::Expression { .. } => "expr".to_string(),
+            SelectItem::All => continue,
+        };
+        if let Some(slot) = item_alias_slot(item) {
+            keys.insert(slot.0, label);
+        }
+    }
+    Ok(keys)
+}
+
+/// The output slot declared by a select item, if any.
+pub(in crate::query::read) fn item_alias_slot(item: &SelectItem) -> Option<OutputSlot> {
+    match item {
+        SelectItem::Field { alias, .. }
+        | SelectItem::Aggregate { alias, .. }
+        | SelectItem::CountAll { alias }
+        | SelectItem::AggregateFn { alias, .. }
+        | SelectItem::Function { alias, .. }
+        | SelectItem::Expression { alias, .. } => Some(*alias),
+        SelectItem::All => None,
     }
 }

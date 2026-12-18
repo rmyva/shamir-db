@@ -4,6 +4,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_query_types::wire::WireFaultCode;
 
 use crate::replication::in_process::{
     InProcessReplSource, PullRetryHook, FAIL_PULL_HEAD_READ, PULL_RETRY_HOOK,
@@ -61,7 +62,7 @@ async fn in_process_hello_refuses_quarantined_subscription_before_advertising_re
     flip_quarantine(&db).await;
     assert!(matches!(
         source.hello("follower").await.unwrap(),
-        ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Validation
     ));
 }
 
@@ -88,7 +89,7 @@ async fn in_process_pull_returns_read_error_when_head_read_fails() {
         .unwrap();
     assert!(matches!(
         response,
-        ReplResponse::Error { code, .. } if code == "replication_read_error"
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Internal
     ));
 }
 
@@ -137,6 +138,6 @@ async fn pending_in_process_long_poll_refuses_after_quarantine_flip() {
     hook.release.notify_one();
     assert!(matches!(
         pending.await.unwrap().unwrap(),
-        ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Validation
     ));
 }

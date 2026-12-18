@@ -16,6 +16,13 @@ thread_local! {
 use super::quota::{QuotaCounters, QuotaRejection};
 use super::{InternerError, InternerKey, InternerQuota, TouchInd, UserKey};
 
+/// Complete reverse-spine dictionary view captured at one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionarySnapshot {
+    pub entries: Vec<(InternerKey, UserKey)>,
+    pub watermark: u64,
+}
+
 /// A thread-safe, two-way map for interning strings into compact binary IDs.
 ///
 /// **Reverse-lookup layout (Opt G + Op B + #501):** the `id → str`
@@ -223,7 +230,14 @@ impl Interner {
         label: String,
     ) -> Result<Self, InternerError> {
         let mut interner = Self::with_state(initial_data)?;
-        interner.quota = Some(quota);
+        interner.quota = Some(InternerQuota {
+            max_names: quota
+                .max_names
+                .min(super::quota::MAX_REPO_REGISTRATION_NAMES),
+            max_bytes: quota
+                .max_bytes
+                .min(super::quota::MAX_REPO_REGISTRATION_BYTES),
+        });
         interner.quota_label = label;
         Ok(interner)
     }
@@ -233,8 +247,19 @@ impl Interner {
         self.counters.snapshot()
     }
 
+    pub fn validate_registration_name(name: &str) -> Result<(), InternerError> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(InternerError::InvalidName);
+        }
+        if name == "*" {
+            return Err(InternerError::ReservedName);
+        }
+        Ok(())
+    }
+
     /// Gets an ID for a string, creating it if it doesn't exist.
     pub fn touch_ind<S: AsRef<str>>(&self, str: S) -> Result<TouchInd, InternerError> {
+        Self::validate_registration_name(str.as_ref())?;
         self.touch_ind_impl(str.as_ref(), true)
     }
 
@@ -265,6 +290,7 @@ impl Interner {
     }
 
     pub fn touch_ind_unmetered<S: AsRef<str>>(&self, str: S) -> Result<TouchInd, InternerError> {
+        Self::validate_registration_name(str.as_ref())?;
         self.touch_ind_impl(str.as_ref(), false)
     }
 
@@ -485,6 +511,21 @@ impl Interner {
         self.len() == 0
     }
 
+    /// Resolves an ID only if this interner has issued and published it.
+    /// This is the strict boundary for ID-bound operations; unlike replay
+    /// APIs it never allocates or mutates the dictionary.
+    pub fn require_issued_id(&self, id: u64) -> Result<UserKey, InternerError> {
+        let reverse = self.reverse.load();
+        let Some(name) = usize::try_from(id)
+            .ok()
+            .and_then(|index| reverse.get(index))
+            .and_then(OnceLock::get)
+        else {
+            return Err(InternerError::IdNotIssued { id });
+        };
+        Ok(UserKey::from_str(name))
+    }
+
     /// Create an InternedKey from a numeric ID.
     #[inline]
     pub fn make_key(&self, id: u64) -> InternerKey {
@@ -511,6 +552,36 @@ impl Interner {
             .iter()
             .rposition(|slot| slot.get().is_some())
             .unwrap_or(0) as u64
+    }
+
+    /// Capture all published entries and the contiguous watermark from one reverse-spine snapshot.
+    pub fn dictionary_snapshot(&self, since: u64) -> Result<DictionarySnapshot, InternerError> {
+        let _publication_guard = self
+            .reverse_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reverse = self.reverse.load_full();
+        let mut entries = Vec::new();
+        let mut watermark = 0u64;
+        let mut gap = false;
+        for (index, slot) in reverse.iter().enumerate().skip(1) {
+            match slot.get() {
+                Some(name) => {
+                    entries.push((InternerKey::new(index as u64), UserKey::from_str(name)));
+                    if !gap {
+                        watermark = index as u64;
+                    }
+                }
+                None => gap = true,
+            }
+        }
+        if since > watermark {
+            return Err(InternerError::IdCollision { id: since });
+        }
+        if since > 0 {
+            entries.retain(|(key, _)| key.id() > since);
+        }
+        Ok(DictionarySnapshot { entries, watermark })
     }
 
     /// Returns all interned entries as (InternerKey, UserKey) pairs.
@@ -569,6 +640,7 @@ impl Interner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        Self::validate_registration_name(name)?;
         if id == 0 {
             return Err(InternerError::ReservedId);
         }

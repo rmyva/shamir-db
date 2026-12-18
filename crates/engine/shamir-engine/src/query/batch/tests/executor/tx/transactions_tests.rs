@@ -1,13 +1,39 @@
 //! Tests for transactional batch execution (SI happy path, TxOutcome mapping).
 
+use std::rc::Rc;
+
+use futures::StreamExt;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::write;
-use shamir_query_builder::write::doc;
+use shamir_query_builder::write::{self, doc, LocalFieldDictionary};
+use shamir_query_types::batch::TransactionStatus;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_types::access::Actor;
+use shamir_types::core::interner::TouchInd;
 
 use crate::query::batch::execute_batch_unchecked as execute_batch;
+use crate::tx::tx_outcome::MaterializationState;
 
 use super::super::common::TxTestResolver;
+use crate::query::batch::tests::executor::common::test_repo_scope;
+
+// ── field-id dictionary scope ───────────────────────────────────────
+
+/// Builds a per-repo `LocalFieldDictionary` from the REAL `users` table
+/// interner: touches/persists only the `name` spelling the test writes and
+/// publishes its interner key id as the `FieldId` scope.
+async fn users_interner_scope(repo: &crate::repo::RepoInstance) -> Rc<LocalFieldDictionary> {
+    let tbl = repo.get_table("users").await.unwrap();
+    let interner = tbl.interner().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    let id = match interner.touch_ind("name").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    };
+    dict.touch("name", FieldId::new(id).expect("interner ids are nonzero"))
+        .expect("valid field id");
+    tbl.interner().persist().await.unwrap();
+    Rc::new(dict)
+}
 
 // ============================================================================
 // execute_batch — transactional SI happy path
@@ -15,8 +41,6 @@ use super::super::common::TxTestResolver;
 
 #[tokio::test]
 async fn execute_batch_transactional_si_happy_path() {
-    use futures::StreamExt;
-
     let factory = crate::repo::repo_types::BoxRepoFactory::in_memory();
     let repo = crate::repo::RepoInstance::from_factory(
         "test".into(),
@@ -26,25 +50,33 @@ async fn execute_batch_transactional_si_happy_path() {
     .await
     .unwrap();
 
+    let scope = users_interner_scope(&repo).await;
+
     let resolver = TxTestResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
 
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.insert(
+    b.try_insert(
         "ins",
         write::insert("users")
             .row(doc().set("name", "alice").unwrap())
             .row(doc().set("name", "bob").unwrap()),
-    );
-    let request = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let request = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
 
     let response = execute_batch(&request, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let info = response.transaction.expect("transaction info present");
-    assert_eq!(info.status, "committed");
+    assert_eq!(info.status, TransactionStatus::Committed);
     assert!(info.tx_id > 0);
     assert!(info.commit_version.unwrap_or(0) > 0);
     // Happy path: projections applied inline (`MaterializationState::Complete`)
@@ -112,12 +144,18 @@ fn published_durability_error_maps_to_committed_metadata() {
             };
             // Production helper: a default-visible mapping would lose pending.
             let info = error.into_transaction_info(11, 100);
-            assert_eq!(info.status, "committed");
+            assert_eq!(info.status, TransactionStatus::Committed);
             assert_eq!(info.tx_id, 11);
             assert_eq!(info.snapshot_version, Some(100));
             assert_eq!(info.commit_version, Some(107));
             assert_eq!(info.reason, None);
-            assert_eq!(info.error.as_deref(), Some("wal_durability"));
+            // `committed_with_error` publishes the commit error as the typed
+            // registered durability wire fault.
+            assert_eq!(
+                info.error,
+                Some(WireFault::code(WireFaultCode::WalDurability)),
+                "wal_durability must be published as the typed commit error"
+            );
             assert_eq!(info.visibility, Some(visibility));
             assert_eq!(
                 info.materialized,
@@ -126,8 +164,20 @@ fn published_durability_error_maps_to_committed_metadata() {
         }
     }
     let info = crate::tx::CommitError::WalRequiresReopen.into_transaction_info(12, 100);
-    assert_eq!(info.status, "aborted");
-    assert_eq!(info.reason.as_deref(), Some("wal_requires_reopen"));
+    assert_eq!(info.status, TransactionStatus::Aborted);
+    // The abort `reason` is typed as a `WireFault` carrying the
+    // classification set by `TransactionInfo::aborted`; the stable
+    // `wal_requires_reopen` code survives in `abort_code`.
+    assert_eq!(
+        info.reason,
+        Some(WireFault::code(WireFaultCode::WalRequiresReopen)),
+        "aborted outcome must carry the aborted-outcome wire fault reason"
+    );
+    assert_eq!(
+        info.abort_code,
+        Some(WireFaultCode::WalRequiresReopen as u64),
+        "wal_requires_reopen has a stable code and must publish abort_code"
+    );
     assert_eq!(info.error, None);
     assert_eq!(info.commit_version, None);
     assert_eq!(info.snapshot_version, None);
@@ -142,9 +192,19 @@ fn rv_types_2eb39dfd_interner_quota_storage_error_keeps_typed_abort_reason() {
             limit: 7,
         });
     let info = error.into_transaction_info(13, 100);
-    assert_eq!(info.status, "aborted");
-    assert_eq!(info.reason.as_deref(), Some("interner_quota_exceeded"));
-    assert_eq!(info.abort_code.as_deref(), Some("interner_quota_exceeded"));
+    assert_eq!(info.status, TransactionStatus::Aborted);
+    // `reason` is typed as a `WireFault` (constructor classification); the
+    // stable interner-quota classification must survive in `abort_code`.
+    assert_eq!(
+        info.reason,
+        Some(WireFault::code(WireFaultCode::Internal)),
+        "aborted outcome must carry the aborted-outcome wire fault reason"
+    );
+    assert_eq!(
+        info.abort_code,
+        Some(WireFaultCode::Internal as u64),
+        "interner quota aborts expose the fixed safe code through abort_code"
+    );
 }
 
 #[test]
@@ -153,18 +213,19 @@ fn uncoded_storage_abort_has_no_abort_code() {
         "invalid value".into(),
     ))
     .into_transaction_info(14, 100);
-    assert_eq!(info.status, "aborted");
+    assert_eq!(info.status, TransactionStatus::Aborted);
+    // Uncoded (commit-time validation) storage aborts carry the typed
+    // `validation` fault in `reason`; `abort_code` mirrors its code.
     assert_eq!(
-        info.reason.as_deref(),
-        Some("storage: Validation error: invalid value")
+        info.reason,
+        Some(WireFault::code(WireFaultCode::Validation)),
+        "aborted outcome must carry the aborted-outcome wire fault reason"
     );
-    assert_eq!(info.abort_code, None);
+    assert_eq!(info.abort_code, Some(WireFaultCode::Validation as u64));
 }
 
 #[test]
 fn deferred_outcome_maps_to_materialized_false() {
-    use crate::tx::tx_outcome::MaterializationState;
-
     let complete = crate::tx::TxOutcome {
         tx_id: 11,
         snapshot_version: 100,
@@ -209,12 +270,16 @@ fn rv_wal_3b29232e_unknown_outcome_is_indeterminate_not_aborted() {
         commit_version: 107,
     }
     .into_transaction_info(12, 100);
-    assert_eq!(info.status, "indeterminate");
+    assert_eq!(info.status, TransactionStatus::Indeterminate);
     assert_eq!(info.reason, None);
     assert_eq!(info.commit_version, Some(107));
     assert_eq!(info.snapshot_version, Some(100));
     assert_eq!(info.visibility, None);
-    assert_eq!(info.error.as_deref(), Some("wal_outcome_unknown"));
+    assert_eq!(
+        info.error,
+        Some(WireFault::code(WireFaultCode::Internal)),
+        "indeterminate outcome must carry the constructor wire fault error"
+    );
     assert_eq!(info.validate(), Ok(()));
     assert!(!info.is_committed());
     assert!(info.is_indeterminate());

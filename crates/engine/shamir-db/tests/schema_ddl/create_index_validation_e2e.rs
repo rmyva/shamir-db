@@ -34,9 +34,45 @@ async fn setup() -> ShamirDb {
 /// Build a one-op batch that creates an index, serialize through msgpack,
 /// and execute it — returning the raw `Result` so callers can assert Ok/Err.
 async fn exec_create(shamir: &ShamirDb, builder: ddl::CreateIndex) -> Result<(), String> {
+    // Mint the dictionary resolver + wire scope for the field spellings the
+    // index builders below reference (FK1: builders never allocate an ID
+    // implicitly — the test fixture is the in-process registration point).
+    let db = shamir
+        .get_db("testdb")
+        .expect("fixture db testdb not found");
+    let repo_instance = db.get_repo("main").expect("fixture repo main not found");
+    let permit = repo_instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("fixture write admission");
+    let fence = repo_instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("fixture dictionary fence");
+    let mgr = repo_instance
+        .repo_interner()
+        .await
+        .expect("fixture interner manager");
+    let interner = mgr.get().await.expect("fixture interner");
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    for field in ["embedding", "body", "score", "title", "label"] {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("fixture interner touch {field:?}: {e}"))
+            .into_key();
+        let id = shamir_query_types::read::FieldId::new(key.id())
+            .expect("fixture interner issued a zero id");
+        dict.touch(field, id).expect("fixture dictionary touch");
+    }
     let mut b = Batch::new();
     b.id(1);
-    b.create_index("mk", builder);
+    b.scopes([shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }]);
+    let built = builder.build(&dict).expect("build create_index");
+    b.create_index("mk", built);
     // Strict typed decode may reject a malformed option before the server
     // ever executes it; that rejection is the validation under test.
     let bytes = b.to_msgpack().expect("msgpack encode");

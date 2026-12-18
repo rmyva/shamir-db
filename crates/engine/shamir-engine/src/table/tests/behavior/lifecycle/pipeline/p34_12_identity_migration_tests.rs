@@ -29,7 +29,11 @@ use shamir_index::base_index::index_info::IndexInfo;
 use shamir_index::base_index::index_info_item::IndexInfoItem;
 use shamir_index::base_index::index_record_key::IndexRecordKey;
 use shamir_index::persistence::{load_index_identity_version, INDEX_IDENTITY_VERSION};
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::{select, Query};
+use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{FieldId, OutputSlot};
+use shamir_query_types::write::DVal;
 
 const K: u64 = 0xf1357aea2e62a9c5;
 type TestStream = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>>;
@@ -578,11 +582,21 @@ async fn p34_12_engine_count_fast_path_matches_scan() {
         map.insert(InternerKey::new(b), InnerValue::Str(bv.to_owned()));
         table.insert(&InnerValue::Map(map)).await.unwrap();
     }
-    let query = |field: &str, value: &str| {
+    // Builder scope over the fixture dictionary (`a`, `b`), resolved from
+    // the actual interner ids (FK1).
+    let pairs: Vec<(&str, FieldId)> = [("a", a), ("b", b)]
+        .into_iter()
+        .map(|(name, id)| (name, FieldId::new(id).expect("nonzero fixture field id")))
+        .collect();
+    let scope: std::rc::Rc<dyn FieldResolver> =
+        std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap());
+    let query = |scope: std::rc::Rc<dyn FieldResolver>, field: &str, value: &str| {
         Query::from("t")
-            .select([select::count_all("count")])
+            .with_scope(scope.clone())
+            .select([select::count_all(0)])
             .where_eq(field, value)
             .build()
+            .expect("query lowers through scope")
     };
     for (indexed_field, indexed_value, scan_field, scan_value, expected) in [
         ("a", "short-a", "b", "short-b", 1),
@@ -593,21 +607,23 @@ async fn p34_12_engine_count_fast_path_matches_scan() {
         let refs = new_map_wc(0);
         let ctx = crate::query::filter::FilterContext::new(interner, &refs);
         let indexed_result = table
-            .read(&query(indexed_field, indexed_value), &ctx)
+            .read(&query(scope.clone(), indexed_field, indexed_value), &ctx)
             .await
             .unwrap();
         let scan_result = table
-            .read(&query(scan_field, scan_value), &ctx)
+            .read(&query(scope.clone(), scan_field, scan_value), &ctx)
             .await
             .unwrap();
-        assert_eq!(
-            indexed_result.records[0].get_value_i64("count"),
-            Some(expected)
-        );
-        assert_eq!(
-            scan_result.records[0].get_value_i64("count"),
-            Some(expected)
-        );
+        let indexed_count = match &indexed_result.records[0] {
+            QueryRecord::Projection(values, _) => values.get(&OutputSlot(0)),
+            other => panic!("expected Projection row, got {other:?}"),
+        };
+        assert_eq!(indexed_count, Some(&DVal::Int(expected)));
+        let scan_count = match &scan_result.records[0] {
+            QueryRecord::Projection(values, _) => values.get(&OutputSlot(0)),
+            other => panic!("expected Projection row, got {other:?}"),
+        };
+        assert_eq!(scan_count, Some(&DVal::Int(expected)));
         assert!(
             indexed_result
                 .stats

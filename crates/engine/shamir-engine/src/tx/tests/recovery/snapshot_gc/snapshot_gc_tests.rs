@@ -113,7 +113,7 @@ async fn serializable_v11_footprint_survives_empty_snapshot_gc_and_rejects_commi
     let interner = b.interner().get().await.unwrap();
     let refs = new_map();
     let context = FilterContext::new(interner, &refs);
-    let query = Query::from("b").build();
+    let query = Query::from("b").build().unwrap();
     assert!(b
         .read_tx(&query, &context, Some(&reader))
         .await

@@ -48,6 +48,21 @@ pub struct RepoIdentity {
     pub history_epoch: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictionaryFence {
+    pub incarnation: [u8; 16],
+    pub identity: RepoIdentity,
+}
+
+impl DictionaryFence {
+    pub fn new(identity: RepoIdentity, incarnation: [u8; 16]) -> Self {
+        Self {
+            incarnation,
+            identity,
+        }
+    }
+}
+
 impl RepoIdentity {
     /// Public identifiers, not credentials. rand 0.9 OsRng uses OS entropy;
     /// entropy failures propagate rather than minting a predictable incarnation.

@@ -2,7 +2,10 @@ use super::state::HostState;
 use crate::runtime::error::{FnResult, FunctionError};
 use crate::wasm::bindings::batch::{host_batch_get, host_batch_put};
 use crate::wasm::bindings::call::{host_call, host_call_checked};
-use crate::wasm::bindings::db::{host_db_execute, host_db_get, host_db_insert, host_db_query};
+use crate::wasm::bindings::db::{
+    host_db_dictionary, host_db_execute, host_db_get, host_db_insert, host_db_query,
+    host_db_refresh, host_db_touch_fields,
+};
 use crate::wasm::bindings::globals::{host_global_get, host_global_set};
 use crate::wasm::bindings::http::host_http_fetch;
 use crate::wasm::bindings::raise::host_raise_error;
@@ -58,6 +61,15 @@ pub(crate) fn build_linker(engine: &Engine) -> FnResult<Linker<HostState>> {
     linker
         .func_wrap_async("shamir_host", "db_execute", host_db_execute)
         .map_err(|e| FunctionError::Compute(format!("linker db_execute: {e}")))?;
+    linker
+        .func_wrap_async("shamir_host", "db_dictionary", host_db_dictionary)
+        .map_err(|e| FunctionError::Compute(format!("linker db_dictionary: {e}")))?;
+    linker
+        .func_wrap_async("shamir_host", "db_touch_fields", host_db_touch_fields)
+        .map_err(|e| FunctionError::Compute(format!("linker db_touch_fields: {e}")))?;
+    linker
+        .func_wrap_async("shamir_host", "db_refresh", host_db_refresh)
+        .map_err(|e| FunctionError::Compute(format!("linker db_refresh: {e}")))?;
     linker
         .func_wrap_async("shamir_host", "http_fetch", host_http_fetch)
         .map_err(|e| FunctionError::Compute(format!("linker http_fetch: {e}")))?;

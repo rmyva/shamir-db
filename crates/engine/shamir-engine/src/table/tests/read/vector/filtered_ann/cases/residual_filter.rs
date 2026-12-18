@@ -19,6 +19,7 @@ async fn filtered_ann_no_match_terminates_with_empty() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = super::super::shared::scope::rows_scope(&tbl, &["embedding", "tag"]).await;
 
     let query_vec = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let k = 5u32;
@@ -27,8 +28,8 @@ async fn filtered_ann_no_match_terminates_with_empty() {
     let result = tbl
         .read(
             &ReadQuery::new("vecs").filter(qf::and(vec![
-                qf::vector_similarity("embedding", query_vec.clone(), k),
-                qf::eq("tag", "nonexistent"),
+                qf::vector_similarity(&*scope, "embedding", query_vec.clone(), k).unwrap(),
+                qf::eq(&*scope, "tag", "nonexistent").unwrap(),
             ])),
             &ctx,
         )
@@ -85,7 +86,8 @@ async fn oversample_higher_yields_at_least_as_many() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op(8)).await.unwrap();
+    let op = vector_index_op(&tbl, 8).await;
+    tbl.create_index_v2(&op).await.unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let tag_id = field_id(&tbl, "tag").await;
@@ -120,6 +122,7 @@ async fn oversample_higher_yields_at_least_as_many() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = super::super::shared::scope::rows_scope(&tbl, &["embedding", "tag"]).await;
 
     let query_vec = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let k = 4u32;
@@ -128,8 +131,16 @@ async fn oversample_higher_yields_at_least_as_many() {
     let result_low = tbl
         .read(
             &ReadQuery::new("vecs").filter(qf::and(vec![
-                qf::vector_similarity_opts("embedding", query_vec.clone(), k, None, Some(1.0)),
-                qf::eq("tag", "rare"),
+                qf::vector_similarity_opts(
+                    &*scope,
+                    "embedding",
+                    query_vec.clone(),
+                    k,
+                    None,
+                    Some(1.0),
+                )
+                .unwrap(),
+                qf::eq(&*scope, "tag", "rare").unwrap(),
             ])),
             &ctx,
         )
@@ -140,8 +151,16 @@ async fn oversample_higher_yields_at_least_as_many() {
     let result_high = tbl
         .read(
             &ReadQuery::new("vecs").filter(qf::and(vec![
-                qf::vector_similarity_opts("embedding", query_vec.clone(), k, None, Some(10.0)),
-                qf::eq("tag", "rare"),
+                qf::vector_similarity_opts(
+                    &*scope,
+                    "embedding",
+                    query_vec.clone(),
+                    k,
+                    None,
+                    Some(10.0),
+                )
+                .unwrap(),
+                qf::eq(&*scope, "tag", "rare").unwrap(),
             ])),
             &ctx,
         )
@@ -177,7 +196,8 @@ async fn tx_staged_vector_visible_and_filtered() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op(2)).await.unwrap();
+    let op = vector_index_op(&tbl, 2).await;
+    tbl.create_index_v2(&op).await.unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let tag_id = field_id(&tbl, "tag").await;
@@ -211,10 +231,11 @@ async fn tx_staged_vector_visible_and_filtered() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = super::super::shared::scope::rows_scope(&tbl, &["embedding", "tag"]).await;
 
     let query = ReadQuery::new("vecs").filter(qf::and(vec![
-        qf::vector_similarity("embedding", vec![1.0, 0.0], 10),
-        qf::eq("tag", "red"),
+        qf::vector_similarity(&*scope, "embedding", vec![1.0, 0.0], 10).unwrap(),
+        qf::eq(&*scope, "tag", "red").unwrap(),
     ]));
 
     let result = tbl.read_tx(&query, &ctx, Some(&tx)).await.unwrap();

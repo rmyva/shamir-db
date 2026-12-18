@@ -1,165 +1,59 @@
-//! Serde round-trip + accessor tests for the `Pagination::After` (keyset /
-//! seek-pagination) variant.
-//!
-//! Seek semantics ("return up to `limit` rows ordered after the tuple `key`")
-//! are handled by the planner in a later task; this test only covers the wire
-//! DTO: serde shape, constructor, and the `keyset()` accessor.
-
-use shamir_types::mpack;
-use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
+//! Numeric-wire round-trip and accessor tests for `Pagination::After`.
 
 use crate::read::Pagination;
+use crate::wire::codec::{wire_decode, wire_encode};
+use crate::write::DVal;
+use shamir_types::types::record_id::RecordId;
 
-fn to_qv<T: serde::Serialize>(v: &T) -> QueryValue {
-    let bytes = rmp_serde::to_vec_named(v).unwrap();
-    rmp_serde::from_slice(&bytes).unwrap()
-}
-
-fn from_qv<T: serde::de::DeserializeOwned>(qv: QueryValue) -> T {
-    let bytes = rmp_serde::to_vec_named(&qv).unwrap();
-    rmp_serde::from_slice(&bytes).unwrap()
-}
-
-/// `Pagination::After` with a `limit` round-trips with the exact wire shape
-/// `{ "mode": "After", "key": [...], "limit": <n> }`.
 #[test]
 fn after_with_limit_round_trip() {
-    let key = vec![QueryValue::Str("alice".to_string()), QueryValue::Int(42)];
-    let p = Pagination::after(key.clone(), Some(10));
+    let key = vec![DVal::String("alice".to_owned()), DVal::Int(42)];
+    let pagination = Pagination::after(key.clone(), Some(10));
+    let bytes = wire_encode(&pagination).unwrap();
+    assert_eq!(wire_decode::<Pagination>(&bytes).unwrap(), pagination);
+    assert_eq!(pagination.keyset().unwrap(), (key.as_slice(), Some(10)));
+}
 
-    let qv = to_qv(&p);
+#[test]
+fn after_id_remains_separate_and_round_trips() {
+    let id = RecordId::try_from_bytes(&[0u8; 16]).unwrap();
+    let pagination = Pagination::after_with_id(vec![DVal::Int(20)], Some(3), Some(id));
+    assert_eq!(pagination.after_id(), Some(&id));
     assert_eq!(
-        qv,
-        mpack!({
-            "mode": "After",
-            "key": [ @ QueryValue::Str("alice".to_string()), @ QueryValue::Int(42) ],
-            "limit": 10_i64
-        })
+        wire_decode::<Pagination>(&wire_encode(&pagination).unwrap()).unwrap(),
+        pagination
     );
-
-    let back: Pagination = from_qv(qv);
-    assert_eq!(back, p);
 }
 
-/// `Pagination::After` without a `limit` omits the `limit` field on serialize
-/// and still round-trips.
 #[test]
-fn after_without_limit_round_trip() {
-    let key = vec![QueryValue::Int(7)];
-    let p = Pagination::after(key.clone(), None);
-
-    let qv = to_qv(&p);
+fn after_literal_dval_tuple_round_trips_numeric_wire() {
+    let mut document = shamir_collections::TMap::default();
+    document.insert(
+        crate::read::FieldId::new(17).unwrap(),
+        DVal::Array(vec![DVal::Bool(true), DVal::Binary(vec![1, 2])]),
+    );
+    let pagination = Pagination::after(vec![DVal::Int(7), DVal::Map(document), DVal::Null], None);
+    let bytes = wire_encode(&pagination).unwrap();
     assert_eq!(
-        qv,
-        mpack!({
-            "mode": "After",
-            "key": [ @ QueryValue::Int(7) ]
-        })
+        bytes,
+        [
+            0x81, 0x02, 0x81, 0x00, 0x93, 0x07, 0x81, 0xc4, 0x01, 0x11, 0x92, 0xc3, 0xc4, 0x02,
+            0x01, 0x02, 0xc0
+        ]
     );
-
-    let back: Pagination = from_qv(qv);
-    assert_eq!(back, p);
+    assert_eq!(wire_decode::<Pagination>(&bytes).unwrap(), pagination);
 }
 
-/// `Pagination::After` deserializes from the exact wire shape (independent of
-/// the constructor).
 #[test]
-fn after_deserializes_from_wire_shape() {
-    let qv = mpack!({
-        "mode": "After",
-        "key": [ @ QueryValue::Str("z".to_string()) ],
-        "limit": 5_i64
-    });
-    let p: Pagination = from_qv(qv);
-    match p {
-        Pagination::After {
-            key,
-            limit,
-            after_id,
-        } => {
-            assert_eq!(key, vec![QueryValue::Str("z".to_string())]);
-            assert_eq!(limit, Some(5));
-            // Old-client wire shape (no after_id) → None, byte-identical.
-            assert_eq!(after_id, None);
-        }
-        other => panic!("expected After, got {other:?}"),
-    }
+fn after_is_not_none() {
+    assert!(!Pagination::after(vec![DVal::Int(1)], None).is_none());
 }
 
-// ── task #537: record-id tie-breaker (after_id) ─────────────────────────────
-
-/// `after(key, limit)` (the backward-compatible constructor) leaves
-/// `after_id` as `None` and serializes to the EXACT same wire shape as
-/// before task #537 — no `after_id` key emitted. Old clients that never
-/// send a tie-breaker are byte-for-byte unchanged.
 #[test]
-fn after_without_tiebreaker_wire_shape_unchanged() {
-    let key = vec![QueryValue::Int(30)];
-    let p = Pagination::after(key.clone(), Some(2));
-    assert_eq!(p.after_id(), None);
-
-    let qv = to_qv(&p);
-    // No `after_id` key — identical to the pre-#537 shape.
-    assert_eq!(
-        qv,
-        mpack!({
-            "mode": "After",
-            "key": [ @ QueryValue::Int(30) ],
-            "limit": 2_i64
-        })
-    );
-
-    let back: Pagination = from_qv(qv);
-    assert_eq!(back, p);
-}
-
-/// `after_with_id(key, limit, Some(id))` emits an `after_id` field on the
-/// wire and round-trips it losslessly.
-#[test]
-fn after_with_tiebreaker_round_trip() {
-    let id = RecordId::system("row-last-000");
-    let key = vec![QueryValue::Int(20)];
-    let p = Pagination::after_with_id(key.clone(), Some(3), Some(id));
-
-    assert_eq!(p.after_id(), Some(&id));
-
-    let qv = to_qv(&p);
-    let back: Pagination = from_qv(qv);
-    assert_eq!(back, p);
-    // The tie-breaker survives the round-trip.
-    assert_eq!(back.after_id(), Some(&id));
-}
-
-/// `after_with_id(.., None)` is equivalent to `after(..)` — no tie-breaker,
-/// backward-compatible wire shape.
-#[test]
-fn after_with_id_none_equals_plain_after() {
-    let key = vec![QueryValue::Int(7)];
-    let a = Pagination::after_with_id(key.clone(), Some(1), None);
-    let b = Pagination::after(key, Some(1));
-    assert_eq!(a, b);
-    assert_eq!(to_qv(&a), to_qv(&b));
-}
-
-/// `keyset()` returns the seek tuple and limit for `After`, and `None` for
-/// every other variant.
-#[test]
-fn keyset_accessor() {
-    // After → Some((&[...], limit))
-    let key = vec![QueryValue::Int(1), QueryValue::Int(2)];
-    let p = Pagination::after(key.clone(), Some(3));
-    let (k, limit) = p.keyset().expect("After should yield a keyset");
-    assert_eq!(k, &key[..]);
-    assert_eq!(limit, Some(3));
-
-    // After with no limit
-    let p = Pagination::after(vec![], None);
-    let (k, limit) = p.keyset().unwrap();
-    assert!(k.is_empty());
-    assert_eq!(limit, None);
-
-    // Non-After variants → None
+fn keyset_accessor_returns_dval_tuple() {
+    let key = vec![DVal::Int(1), DVal::String("second".to_owned())];
+    let pagination = Pagination::after(key.clone(), Some(3));
+    assert_eq!(pagination.keyset().unwrap(), (key.as_slice(), Some(3)));
     assert!(Pagination::None.keyset().is_none());
     assert!(Pagination::LimitOffset {
         limit: Some(10),
@@ -171,42 +65,93 @@ fn keyset_accessor() {
 }
 
 #[test]
+fn after_without_limit_round_trip() {
+    let key = vec![DVal::Int(7)];
+    let pagination = Pagination::after(key, None);
+    let bytes = wire_encode(&pagination).unwrap();
+    assert_eq!(wire_decode::<Pagination>(&bytes).unwrap(), pagination);
+}
+
+#[test]
+fn after_with_id_none_equals_plain_after() {
+    let a = Pagination::after_with_id(vec![DVal::Int(7)], Some(1), None);
+    let b = Pagination::after(vec![DVal::Int(7)], Some(1));
+    assert_eq!(a, b);
+    assert_eq!(wire_encode(&a).unwrap(), wire_encode(&b).unwrap());
+}
+
+#[test]
+fn after_without_tiebreaker_wire_shape_unchanged() {
+    let id = RecordId::try_from_bytes(&[0u8; 16]).unwrap();
+    let with_none = Pagination::after_with_id(vec![DVal::Int(30)], Some(2), None);
+    let plain = Pagination::after(vec![DVal::Int(30)], Some(2));
+    assert_eq!(with_none.after_id(), None);
+    assert_eq!(
+        wire_encode(&with_none).unwrap(),
+        wire_encode(&plain).unwrap()
+    );
+    let with_some = Pagination::after_with_id(vec![DVal::Int(30)], Some(2), Some(id));
+    assert_ne!(
+        wire_encode(&with_some).unwrap(),
+        wire_encode(&plain).unwrap()
+    );
+}
+
+#[test]
+fn dval_named_mode_is_rejected_for_pagination_key() {
+    let pagination = Pagination::after(vec![DVal::Int(1)], None);
+    assert!(rmp_serde::to_vec_named(&pagination).is_err());
+    assert!(rmp_serde::from_slice::<Pagination>(&[
+        0x81, 0xa4, b'm', b'o', b'd', b'e', 0xa5, b'A', b'f', b't', b'e', b'r', 0x81, 0xa3, b'k',
+        b'e', b'y', 0x91, 0x01
+    ])
+    .is_err());
+}
+
+#[test]
+fn after_equality_compares_wire_representation() {
+    assert_eq!(
+        Pagination::after(vec![DVal::Int(1), DVal::Float(0.0)], None),
+        Pagination::after(vec![DVal::Int(1), DVal::Float(0.0)], None)
+    );
+    assert_ne!(
+        Pagination::after(vec![DVal::Int(1), DVal::Float(0.0)], None),
+        Pagination::after(vec![DVal::Int(1), DVal::Float(-0.0)], None)
+    );
+}
+
+#[test]
 fn after_equality_matches_messagepack_cross_product() {
-    let mut map_a = shamir_types::types::common::new_map();
-    let mut map_b = shamir_types::types::common::new_map();
-    map_a.insert("a".to_owned(), QueryValue::Int(1));
-    map_a.insert("b".to_owned(), QueryValue::Int(2));
-    map_b.insert("b".to_owned(), QueryValue::Int(2));
-    map_b.insert("a".to_owned(), QueryValue::Int(1));
-    let mut set = Default::default();
-    let _: &mut shamir_types::types::common::TSet<QueryValue> = &mut set;
-    set.insert(QueryValue::Int(1));
+    let nan_a = DVal::Float(f64::from_bits(0x7ff8_0000_0000_0001));
+    let nan_b = DVal::Float(f64::from_bits(0x7ff8_0000_0000_0002));
+    let mut map_a = shamir_collections::TMap::default();
+    let mut map_b = shamir_collections::TMap::default();
+    map_a.insert(crate::read::FieldId::new(1).unwrap(), DVal::Int(1));
+    map_a.insert(crate::read::FieldId::new(2).unwrap(), DVal::Int(2));
+    map_b.insert(crate::read::FieldId::new(2).unwrap(), DVal::Int(2));
+    map_b.insert(crate::read::FieldId::new(1).unwrap(), DVal::Int(1));
     let values = vec![
-        QueryValue::Null,
-        QueryValue::Bool(false),
-        QueryValue::Int(1),
-        QueryValue::F64(0.0),
-        QueryValue::F64(-0.0),
-        QueryValue::F64(f64::from_bits(0x7ff8_0000_0000_0001)),
-        QueryValue::F64(f64::from_bits(0x7ff8_0000_0000_0002)),
-        QueryValue::Dec("1.0".parse().unwrap()),
-        QueryValue::Dec("1".parse().unwrap()),
-        QueryValue::Big(1.into()),
-        QueryValue::Big((-123456789_i64).into()),
-        QueryValue::Str("1".into()),
-        QueryValue::Str("1.0".into()),
-        QueryValue::Bin(vec![1]),
-        QueryValue::List(vec![QueryValue::Int(1)]),
-        QueryValue::Set(set),
-        QueryValue::Map(map_a),
-        QueryValue::Map(map_b),
-        QueryValue::List(vec![QueryValue::Str("1".into())]),
-        QueryValue::List(vec![QueryValue::Big(1.into())]),
+        DVal::Null,
+        DVal::Bool(false),
+        DVal::Int(1),
+        DVal::Uint(u64::MAX),
+        DVal::Float(0.0),
+        DVal::Float(-0.0),
+        nan_a.clone(),
+        nan_b.clone(),
+        DVal::Binary(vec![1]),
+        DVal::String("1".to_owned()),
+        DVal::String("1.0".to_owned()),
+        DVal::Array(vec![DVal::Int(1)]),
+        DVal::Array(vec![DVal::String("1".to_owned())]),
+        DVal::Map(map_a),
+        DVal::Map(map_b),
     ];
+    let wire_bytes =
+        |value: &DVal| wire_encode(&Pagination::after(vec![value.clone()], None)).unwrap();
     for a in &values {
         for b in &values {
-            let expected = rmp_serde::to_vec_named(&vec![a]).unwrap()
-                == rmp_serde::to_vec_named(&vec![b]).unwrap();
+            let expected = wire_bytes(a) == wire_bytes(b);
             assert_eq!(
                 Pagination::after(vec![a.clone()], None)
                     == Pagination::after(vec![b.clone()], None),
@@ -217,10 +162,31 @@ fn after_equality_matches_messagepack_cross_product() {
     }
 }
 
-/// `After` is NOT the default (it is not `None`), so `is_none()` is false.
-
 #[test]
-fn after_is_not_none() {
-    let p = Pagination::after(vec![QueryValue::Int(1)], None);
-    assert!(!p.is_none());
+fn after_rejects_write_and_reflective_extensions_recursively() {
+    let executable = DVal::Executable(crate::filter::FilterValue::Array(Vec::new()));
+    assert!(wire_encode(&Pagination::after(vec![executable.clone()], None)).is_err());
+    assert!(wire_encode(&Pagination::after(
+        vec![DVal::Array(vec![executable])],
+        None
+    ))
+    .is_err());
+
+    let reflective = DVal::ReflectiveKey {
+        scope: 0,
+        field: crate::read::FieldId::new(1).unwrap(),
+    };
+    assert!(wire_encode(&Pagination::after(vec![reflective.clone()], None)).is_err());
+    assert!(wire_encode(&Pagination::after(
+        vec![DVal::Map({
+            let mut map = shamir_collections::TMap::default();
+            map.insert(
+                crate::read::FieldId::new(1).unwrap(),
+                DVal::Array(vec![reflective]),
+            );
+            map
+        })],
+        None
+    ))
+    .is_err());
 }

@@ -14,7 +14,7 @@ use crate::{ApiToken, ClientError, TokenEndpoint, TokenHttpClient, TokenHttpOpti
 
 fn small_batch() -> crate::BatchRequest {
     let mut batch = Batch::new();
-    batch.query("u", Query::from("users"));
+    batch.query("u", Query::from("users").unwrap_build());
     batch.build()
 }
 
@@ -85,8 +85,11 @@ fn tx_and_cursor_requests_are_not_supported() {
         DbRequest::CreateCursor {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "db".into(),
-            query: Query::from("users").build(),
+            query: Query::from("users").unwrap_build(),
             page_size: 10,
+            // §B.6 scope fence; this request is refused before the scope
+            // table is consulted, so the empty fence is a valid fixture.
+            scopes: Vec::new(),
         },
         DbRequest::FetchNext {
             cursor_id: CursorId(1),
@@ -153,12 +156,14 @@ fn operator_status_and_point_read_are_denied_token_requests() {
             "main",
             "t",
             shamir_types::types::record_id::RecordId::new(),
+            [0u8; 16],
         ),
         shamir_query_builder::wire::admin::get_record(
             "outside",
             "main",
             "t",
             shamir_types::types::record_id::RecordId::new(),
+            [0u8; 16],
         ),
     ];
     for req in &denied {

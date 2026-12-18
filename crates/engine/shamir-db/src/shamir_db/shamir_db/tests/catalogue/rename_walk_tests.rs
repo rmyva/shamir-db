@@ -15,10 +15,12 @@ use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_builder::write::UpdateReturnMode;
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 #[tokio::test]
 async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
@@ -41,15 +43,19 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
         .await
         .unwrap();
 
+        // The rule path is a numeric IdPath (field-ID wire): mint the
+        // dictionary entry first, then lower `dept_id` through the resolver.
+        let rs0 = field_scope(&db, "fk-walk", "main", &["dept_id", "name"]).await;
+        let dept_id_field = rs0.resolver.field("dept_id").expect("dept_id interned");
         let fk_id = RecordId::system("fk_walk_child_schema");
         let rules = vec![shamir_engine::validator::schema::FieldRule {
-            path: vec!["dept_id".to_string()],
+            path: shamir_query_types::read::IdPath::new(vec![dept_id_field]).expect("one segment"),
             ty: shamir_engine::validator::schema::type_tag::TypeTag::Int,
             constraints: shamir_engine::validator::schema::constraints::Constraints {
                 foreign_key: Some(
                     shamir_engine::validator::schema::ForeignKeyRef::with_on_delete(
                         "departments",
-                        "dept_id",
+                        dept_id_field,
                         shamir_query_types::admin::FkAction::NoAction,
                     ),
                 ),
@@ -63,12 +69,22 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
             .expect("child FK schema activation must succeed");
 
         // Seed one parent row + one referencing child row via the public API.
+        let rs = rs0;
         let mut b = Batch::new();
         b.id(2);
-        b.insert(
+        b.scopes([rs.scope.clone()]);
+        b.try_insert(
             "ins_dept",
-            write::insert("departments").row(mpack!({ "dept_id": 100, "name": "Engineering" })),
-        );
+            write::insert("departments").row(
+                doc()
+                    .set("dept_id", 100)
+                    .expect("literal doc field interns")
+                    .set("name", "Engineering")
+                    .expect("literal doc field interns"),
+            ),
+            &*rs.resolver,
+        )
+        .unwrap();
         db.execute(
             "fk-walk",
             &b.to_request_via_msgpack().expect("batch request encoding"),
@@ -78,10 +94,19 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
 
         let mut b = Batch::new();
         b.id(3);
-        b.insert(
+        b.scopes([rs.scope.clone()]);
+        b.try_insert(
             "ins_emp",
-            write::insert("employees").row(mpack!({ "name": "Alice", "dept_id": 100 })),
-        );
+            write::insert("employees").row(
+                doc()
+                    .set("name", "Alice")
+                    .expect("literal doc field interns")
+                    .set("dept_id", 100)
+                    .expect("literal doc field interns"),
+            ),
+            &*rs.resolver,
+        )
+        .unwrap();
         db.execute(
             "fk-walk",
             &b.to_request_via_msgpack().expect("batch request encoding"),
@@ -120,7 +145,8 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
         b.try_update(
             "upd_dept",
             write::update("departments")
-                .where_(filter::eq("dept_id", 100))
+                .scoped(std::rc::Rc::clone(&rs.resolver))
+                .where_(filter::eq(&*rs.resolver, "dept_id", 100).unwrap())
                 .set(doc().set("name", "Platform").unwrap())
                 .returning(UpdateReturnMode::All),
         )
@@ -132,7 +158,7 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
             )
             .await
             .expect("parent update must succeed while the child is fenced");
-        assert_eq!(resp.results["upd_dept"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
 
         // Parent DELETE likewise: the read-only FK discovery walk must not
         // trip over the fence.
@@ -142,7 +168,7 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
         b.try_delete(
             "del_dept",
             write::delete("departments")
-                .where_(filter::eq("dept_id", 100))
+                .where_(filter::eq(&*rs.resolver, "dept_id", 100).unwrap())
                 .returning(),
         )
         .unwrap();
@@ -153,7 +179,7 @@ async fn parent_update_and_delete_succeed_while_child_rename_in_doubt() {
             )
             .await
             .expect("parent delete must succeed while the child is fenced");
-        assert_eq!(resp.results["del_dept"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     })
     .await
     .expect("fk walk test exceeded 30 seconds");

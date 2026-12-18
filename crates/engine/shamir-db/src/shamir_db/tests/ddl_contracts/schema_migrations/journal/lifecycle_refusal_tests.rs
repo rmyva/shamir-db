@@ -32,6 +32,7 @@ use super::super::helpers::{
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::query::batch::BatchError;
+use crate::shamir_db::dict_scope;
 use crate::shamir_db::system_store::{DatabaseIdentity, JournalEventKind};
 use crate::ShamirDb;
 
@@ -68,18 +69,21 @@ async fn assert_alpha_intact(db: &ShamirDb, alpha: &DatabaseIdentity, context: &
         "{context}: the real table sentinel must survive untouched"
     );
     // The in-doubt state still refuses an ordinary write on ALPHA: nothing
-    // in the refused lifecycle operations cleared the marker.
+    // in the refused lifecycle operations cleared the marker. The probe
+    // lowers through ALPHA's real dictionary scope (field-ID wire).
+    let scope = dict_scope::field_scope(db, "alpha", "main", &["id"]).await;
     let mut b = Batch::new();
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "w",
-        shamir_query_builder::write::insert("sentinel_items")
-            .row(
-                shamir_query_builder::write::doc()
-                    .set("id", 1i64)
-                    .expect("typed doc field"),
-            )
-            .build(),
-    );
+        shamir_query_builder::write::insert("sentinel_items").row(
+            shamir_query_builder::write::doc()
+                .set("id", 1i64)
+                .expect("typed doc field"),
+        ),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     let request = b.to_request_via_msgpack().unwrap();
     let error = db
         .execute_as(OWNER, "alpha", &request)
@@ -338,7 +342,8 @@ fn rename_and_drop_of_an_in_doubt_database_are_refused_and_identity_and_journal_
                     alpha,
                     0,
                     alpha_body.metadata.clone(),
-                    alpha_body,
+                    alpha_body.clone(),
+                    checksum(&alpha_body),
                     false,
                     &context(),
                 )

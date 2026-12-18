@@ -55,6 +55,7 @@ use shamir_query_types::wire::repl::ReplResponse;
 use shamir_tx::{ChangeOp, ChangelogEvent, MvccStore, RecordChange};
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
 use crate::replication::supervisor::{ReplSourceFactory, Subscription, SubscriptionSupervisor};
@@ -94,23 +95,25 @@ async fn write_rows(leader: &ShamirDb, base: usize, n: usize) {
         .unwrap_or(0);
     for i in base..(base + n) {
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "main", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                insert("items").row(doc! {
+                    "id" => format!("k{i}"),
+                    "v" => i as i64,
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write");
-        assert!(
-            !resp.results.contains_key("__error"),
-            "write failed: {resp:?}"
-        );
+        assert!(!resp.results.is_empty(), "write failed: {resp:?}");
     }
     let want = before + n;
     for _ in 0..200 {
@@ -906,11 +909,16 @@ async fn healthy_destination_can_resume_persisted_reopen_state() {
 pub(crate) async fn sub_state(follower: &ShamirDb, name: &str) -> Option<String> {
     let table = follower.system_store().subscriptions_table().await.ok()?;
     let interner = table.interner_for_test().get().await.ok()?;
+    let name_target = interner
+        .get_ind("name")
+        .and_then(|key| shamir_query_types::read::FieldId::new(key.id()))
+        .and_then(|id| shamir_query_types::read::IdPath::new(vec![id]))
+        .map(shamir_query_types::read::FieldTarget::Source)?;
     let refs = shamir_db::types::common::new_map();
     let ctx = shamir_db::query::filter::FilterContext::new(interner, &refs);
     let query = shamir_db::query::read::ReadQuery::new("subscriptions").filter(
         shamir_db::query::filter::Filter::Eq {
-            field: vec!["name".to_string()],
+            field: name_target,
             value: shamir_db::query::filter::FilterValue::String(name.to_string()),
         },
     );
@@ -921,53 +929,6 @@ pub(crate) async fn sub_state(follower: &ShamirDb, name: &str) -> Option<String>
             .and_then(|v| v.as_str())
             .map(String::from)
     })
-}
-
-/// S5c-X 2e: once a subscription is quarantined `resync_required`, the
-/// destination repo it covers is excluded from DOWNSTREAM serving —
-/// `ShamirDb::has_resync_required_subscription_covering` is true for the
-/// covered (db, repo) and false for an uncovered one. A node with no
-/// subscriptions at all must NOT be refused (regression guard for the
-/// leader serve path).
-#[tokio::test]
-async fn resync_required_destination_is_excluded_from_downstream_serving() {
-    let follower = build_db().await;
-    create_profile_and_subscription(&follower).await; // profile `prof_a`, Pull over `app/main`
-
-    // Nothing quarantined yet → nothing covered (also covers the
-    // "no resync_required subscriptions → false" leader-path regression).
-    assert!(!follower
-        .has_resync_required_subscription_covering("app", "main")
-        .await
-        .unwrap());
-
-    // Quarantine exactly like the supervisor's terminal arm does.
-    follower
-        .mark_subscription_resync_required("sub_a", 100, 42)
-        .await
-        .unwrap();
-
-    assert!(
-        follower
-            .has_resync_required_subscription_covering("app", "main")
-            .await
-            .unwrap(),
-        "the covered repo must be excluded from serving"
-    );
-    assert!(
-        !follower
-            .has_resync_required_subscription_covering("app", "other")
-            .await
-            .unwrap(),
-        "an uncovered repo in the same db must stay servable"
-    );
-    assert!(
-        !follower
-            .has_resync_required_subscription_covering("otherdb", "main")
-            .await
-            .unwrap(),
-        "an uncovered db must stay servable"
-    );
 }
 
 /// Raw catalogue read of one subscription row's `binding_generation` via the

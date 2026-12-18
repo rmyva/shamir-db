@@ -276,6 +276,19 @@ impl RepoInstance {
         self.repo_identity_admitted(&permit).await
     }
 
+    /// Load the durable identity and derive a process-lifetime dictionary fence under admission.
+    pub async fn dictionary_incarnation_admitted(
+        &self,
+        permit: &RepoWritePermit,
+    ) -> DbResult<crate::repo::meta::repo_identity::DictionaryFence> {
+        let identity = self.repo_identity_admitted(permit).await?;
+        let incarnation = self.write_domain().dictionary_incarnation(identity)?;
+        Ok(crate::repo::meta::repo_identity::DictionaryFence::new(
+            identity,
+            incarnation,
+        ))
+    }
+
     /// Load or create the identity while holding repository write admission.
     pub(crate) async fn repo_identity_admitted(
         &self,

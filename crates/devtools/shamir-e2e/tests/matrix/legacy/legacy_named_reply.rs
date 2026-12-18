@@ -5,8 +5,7 @@
 use std::time::Duration;
 
 use shamir_connect::common::envelope::ResponseEnvelope;
-use shamir_query_types::wire::db_message::DbRequest;
-use shamir_query_types::wire::preflight::{decode_db_request, BodyCodec as SniffCodec};
+use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_test_diag::FlakeGuard;
 
 use super::fixture::captured_named_ping_body;
@@ -27,9 +26,9 @@ async fn captured_named_fixture_is_refused_with_numeric_error_envelope() {
         let mut raw = RawNative::connect_plain(plain).expect("raw plain connect + SCRAM handshake");
         let fixture = captured_named_ping_body();
         assert_eq!(fixture, LEGACY_NAMED_PING);
-        let decoded = decode_db_request(fixture).expect("legacy decoder recognizes named Ping");
-        assert_eq!(decoded.codec, SniffCodec::Named);
-        assert!(matches!(decoded.request, DbRequest::Ping));
+        let refusal = decode_db_request(fixture)
+            .expect_err("numeric-only decoder refuses the captured named Ping");
+        assert_eq!(refusal.to_string(), "numeric-only request body");
 
         let numeric = raw.request(0, NUM_PING).expect("numeric success control");
         assert_eq!(numeric.res, NUM_PONG);
@@ -43,8 +42,8 @@ async fn captured_named_fixture_is_refused_with_numeric_error_envelope() {
         .expect("numeric refusal body decodes");
         assert!(matches!(
             response,
-            shamir_query_types::wire::DbResponse::Error { ref code, ref message }
-                if code == "invalid_request" && message == "numeric request required"
+            shamir_query_types::wire::DbResponse::Error { ref fault }
+                if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest
         ));
         raw.close();
     });

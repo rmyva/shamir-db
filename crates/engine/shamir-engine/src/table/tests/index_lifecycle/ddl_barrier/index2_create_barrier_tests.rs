@@ -29,17 +29,23 @@
 
 use crate::table::{PostBarrierPreWriteHook, TEST_POST_BARRIER_PRE_WRITE_HOOK};
 use shamir_storage::storage_in_memory::InMemoryStore;
+#[cfg(feature = "fjall")]
+use shamir_storage::types::Repo;
 use shamir_storage::types::Store;
 use tokio::sync::Notify;
 
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "fjall")]
+use tempfile::TempDir;
 
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
 
@@ -63,6 +69,22 @@ async fn key_id(tbl: &TableManager, name: &str) -> u64 {
         TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
     }
 }
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
+
+/// Builder scope over the fixture dictionary (`name`), resolved from the
+/// table's actual interner ids (FK1).
+async fn scope(tbl: &TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let id = key_id(tbl, "name").await;
+    let dict = LocalFieldDictionary::from_pairs([(
+        "name",
+        FieldId::new(id).expect("nonzero fixture field id"),
+    )])
+    .unwrap();
+    std::rc::Rc::new(dict)
+}
 
 fn record_with_str(key: u64, val: &str) -> InnerValue {
     let mut m = new_map_wc(1);
@@ -71,11 +93,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 }
 
 /// A functional `lower(<field>)` index create op.
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -151,9 +173,10 @@ async fn insert_during_index2_create_is_not_lost() {
 
     // Spawn the create; it will park at the backfill→register window.
     let tbl_create = tbl.clone();
+    let create_name_id = key_id(&tbl, "name").await;
     let create = tokio::spawn(async move {
         tbl_create
-            .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "people", create_name_id))
             .await
     });
 
@@ -219,9 +242,10 @@ async fn create_index_v2_acquires_write_barrier() {
     let guard = tbl.unique_write_lock().lock_owned().await;
 
     let tbl_create = tbl.clone();
+    let create_name_id = key_id(&tbl, "name").await;
     let create = tokio::spawn(async move {
         tbl_create
-            .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "people", create_name_id))
             .await
     });
 
@@ -270,9 +294,13 @@ async fn functional_backfill_indexes_preexisting_rows() {
         .await
         .unwrap();
 
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     // Both rows lower() to "carol" → both must be indexed under that key.
     let owners = functional_lookup(&tbl, key_id(&tbl, "lower_name").await, "carol").await;
@@ -284,51 +312,206 @@ async fn functional_backfill_indexes_preexisting_rows() {
 // Finding 2 — crash-orphan-id-reuse
 // ============================================================================
 
-/// Simulate a crash mid-create (id allocated, reserve-persist done, but the
-/// final metadata save never completed) followed by a restart, and assert the
-/// interrupted id is NOT handed out again.
+/// Disk-backed fjall fixture: a real `RepoInstance` over a tempdir with
+/// `BoxRepoFactory::fjall_raw` (bit-for-bit on-disk semantics, no MemBuffer
+/// buffering window). Built on the UNRECOVERED test-only constructor so the
+/// reopen below is a genuine restart over the persisted image, not a
+/// recovery-flushed one. The `TempDir` is declared before the repo handle,
+/// so it is dropped LAST and the on-disk image outlives every handle.
+#[cfg(feature = "fjall")]
+async fn disk_people_repo(backing: &std::path::Path) -> RepoInstance {
+    RepoInstance::from_factory_for_recovery_test(
+        "default".into(),
+        shamir_engine_repo::repo_types::BoxRepoFactory::fjall_raw(backing.to_path_buf()),
+        vec![TableConfig::new("people")],
+    )
+    .await
+    .unwrap()
+}
+
+/// Bounded-retry unrecovered reopen over the SAME backing directory: the
+/// fjall file lock releases lazily after the previous handles drop.
+#[cfg(feature = "fjall")]
+async fn reopen_disk_people_repo_unrecovered(backing: &std::path::Path) -> RepoInstance {
+    let mut repo = None;
+    for _attempt in 0..50 {
+        match RepoInstance::from_factory_for_recovery_test(
+            "default".into(),
+            shamir_engine_repo::repo_types::BoxRepoFactory::fjall_raw(backing.to_path_buf()),
+            vec![TableConfig::new("people")],
+        )
+        .await
+        {
+            Ok(opened) => {
+                repo = Some(opened);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    repo.expect("unrecovered reopen must succeed within the retry bound")
+}
+
+/// Simulate a crash mid-CREATE (real `create_index_v2`, deterministically
+/// interrupted at the backfill→register window) followed by a restart, and
+/// assert the reserved id is NOT handed out again and the `Building`
+/// descriptor is still on disk.
 ///
-/// The reserve-persist added by the fix (immediately after `allocate_id()`)
-/// advances the durable `next_id` watermark BEFORE backfill, so a reopen
-/// restores `next_id` PAST the dead id — it can never be reallocated.
+/// Production ordering (see `write_domain_index_admitted`): the FIRST
+/// `save_index2_metadata_with_pending` — which both advances the durable
+/// `next_id` watermark past the reserved id (#534 finding 2) and persists
+/// the in-flight `Building` descriptor as the crash-restart marker (F-50
+/// Step 3b) — runs BEFORE the backfill and the `create_index2_backfill_hook`
+/// park point. Aborting the parked create therefore leaves exactly the
+/// interrupted-CREATE disk state: reservation + `Building` descriptor
+/// persisted, final `Ready` persist never run.
 ///
-/// We drive the persistence + reopen paths directly (no full engine restart is
-/// needed): the fix's guarantee is entirely captured by "the watermark was
-/// persisted before the crash point", which `save_index2_metadata` /
-/// `load_index2_metadata` / `set_next_id` embody.
+/// The store is a REAL disk-backed fjall repo over a tempdir: every handle
+/// is dropped to simulate the interrupted process (no flush, no shutdown
+/// path), and the "restart" is a genuine unrecovered reopen of the same
+/// directory. The persisted metadata is read back through
+/// `seed_backing_repo()`'s raw backing repo (`__info__people` store), not
+/// through any surviving in-memory state.
+#[cfg(feature = "fjall")]
 #[tokio::test]
 async fn crashed_index2_id_is_not_reallocated_after_restart() {
-    let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let dir = TempDir::new().unwrap();
+    let backing = dir.path().join("repo");
+    std::fs::create_dir_all(&backing).unwrap();
 
-    // --- "process 1": allocate an id and reserve it durably (the fix). ---
-    let reg1 = shamir_index::IndexRegistry::new();
-    let crashed_id = reg1.allocate_id(); // e.g. 1
-                                         // Finding-2 fix: persist the reserved next_id watermark BEFORE any
-                                         // backfill/register would run.
-    shamir_index::persistence::save_index2_metadata(&reg1, &info_store)
+    // --- "process 1": run a REAL create_index_v2 and interrupt it. ---
+    let repo = disk_people_repo(&backing).await;
+    let tbl = repo.get_table("people").await.unwrap();
+    let name_field = key_id(&tbl, "name").await;
+    let _pre = tbl
+        .insert(&record_with_str(name_field, "Alice"))
         .await
         .unwrap();
-    // ...then the process "crashes" — the new backend is NEVER inserted and the
-    // FINAL save (post-register) never happens.
 
-    // --- "process 2": restart restores next_id from persisted metadata. ---
-    let reg2 = shamir_index::IndexRegistry::new();
+    // Install the deterministic pause hook: the create parks after the
+    // reservation/Building persist AND the backfill, BEFORE registry
+    // registration and the final Ready persist.
+    let hook = Arc::new(BackfillPauseHook::new());
+    tbl.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
+
+    let tbl_create = tbl.clone();
+    let create_name_id = key_id(&tbl, "name").await;
+    let create = tokio::spawn(async move {
+        tbl_create
+            .create_index_v2(&functional_lower_op("lower_name", "people", create_name_id))
+            .await
+    });
+    // Rendezvous with the parked create WITHOUT assuming it parks: poll the
+    // hook AND the JoinHandle together, so an early-exiting create (e.g. an
+    // admission/validation error) is detected instead of hanging forever on
+    // a `reached` notification that will never fire.
+    let mut parked = false;
+    for _ in 0..400 {
+        tokio::select! {
+            _ = hook.wait_until_parked() => {
+                parked = true;
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if create.is_finished() {
+                    break;
+                }
+            }
+        }
+    }
+    if !parked {
+        // The create exited without reaching the window (early error or
+        // panic). Release the hook FIRST — if the task is genuinely dead no
+        // waiter is parked on `resume`, but a racing park must never be left
+        // hanging — then fail with the task's ACTUAL outcome instead of the
+        // cancelled-join `Err(IsCancelled)` we would otherwise see below.
+        hook.release();
+        let outcome = create
+            .await
+            .expect("create_index_v2 task must not panic before parking");
+        panic!("create_index_v2 exited before reaching the backfill window: {outcome:?}");
+    }
+
+    // Interrupt: abort the parked create — the final `Ready` persist and the
+    // registry insert never run. The task was verifiably alive-and-parked
+    // above (checked BEFORE cancellation), so the join below can only yield
+    // a cancellation; awaiting it guarantees the task's guards
+    // (unique_write_lock, domain permit) are fully dropped before we
+    // simulate the crash.
+    create.abort();
+    let _ = create.await;
+
+    // Crash: drop every handle WITHOUT any flush or shutdown path.
+    drop(tbl);
+    drop(repo);
+
+    // --- "process 2": genuine unrecovered reopen over the same image. ---
+    let repo2 = reopen_disk_people_repo_unrecovered(&backing).await;
+    let info_store = repo2
+        .seed_backing_repo()
+        .store_get("__info__people")
+        .await
+        .unwrap();
     let (_envelope_version, persisted) =
         shamir_index::persistence::load_index2_metadata(&info_store)
             .await
             .unwrap()
-            .expect("reserved metadata must have been persisted");
-    reg2.set_next_id(persisted.next_id);
+            .expect("the interrupted create's reservation must be on disk");
 
-    // The next allocation MUST NOT reuse the crashed id.
-    let next = reg2.allocate_id();
+    // The Building descriptor survived: reserved id, name, and the
+    // crash-restart marker state that a later open uses to self-heal.
+    assert_eq!(
+        persisted.descriptors.len(),
+        1,
+        "exactly the interrupted index's descriptor must be persisted"
+    );
+    let descriptor = &persisted.descriptors[0];
+    assert_eq!(descriptor.name, "lower_name");
+    let reserved_id = descriptor.id;
+    assert_eq!(
+        descriptor.state,
+        shamir_index::state::IndexState::Building,
+        "the interrupted create's descriptor must still be Building on disk"
+    );
+    // The durable watermark advanced PAST the reserved id.
+    assert!(
+        persisted.next_id > reserved_id,
+        "next_id watermark must have advanced past the reserved id"
+    );
+
+    // Raw-marker inspection is complete; `repo2` has NOT had `get_table`
+    // called yet, so the on-disk `Building` marker has not triggered the
+    // open-path self-heal. Now open the REAL table manager on the same
+    // repository — its open path self-heals (rebuilds or removes) the
+    // persisted `Building` marker — and prove the id watermark survived the
+    // restart through the production create path, NOT a manually seeded
+    // registry: a genuine `create_index_v2` on the reopened manager must
+    // allocate an id strictly greater than the interrupted one.
+    let tbl2 = repo2.get_table("people").await.unwrap();
+    let create2_name_id = key_id(&tbl2, "name").await;
+    tbl2.create_index_v2(&functional_lower_op(
+        "lower_name_after_restart",
+        "people",
+        create2_name_id,
+    ))
+    .await
+    .expect("post-restart create_index_v2 must succeed on the reopened table");
+
+    let descriptors = tbl2.index2_registry().all_descriptors().await;
+    let created = descriptors
+        .iter()
+        .find(|d| d.name == "lower_name_after_restart")
+        .expect("the post-restart create must register its descriptor");
     assert_ne!(
-        next, crashed_id,
-        "a crashed-and-never-registered index2 id must not be reallocated after restart"
+        created.id, reserved_id,
+        "an interrupted-create index2 id must not be reallocated after restart"
     );
     assert!(
-        next > crashed_id,
-        "next_id watermark must have advanced past the crashed id"
+        created.id > reserved_id,
+        "the reopened table's next index id must be past the interrupted \
+         reservation (reserved {reserved_id}, allocated {}) — proves the \
+         persisted watermark was restored by the real open path",
+        created.id
     );
 }
 
@@ -430,9 +613,10 @@ async fn tx_commit_blocks_on_index2_create_barrier_part_a() {
     let hook = Arc::new(BackfillPauseHook::new());
     tbl.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
     let tbl_create = tbl.clone();
+    let create_name_id = key_id(&tbl, "name").await;
     let create = tokio::spawn(async move {
         tbl_create
-            .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "people", create_name_id))
             .await
     });
     hook.wait_until_parked().await;
@@ -449,8 +633,9 @@ async fn tx_commit_blocks_on_index2_create_barrier_part_a() {
     // exercises separately.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("people")
-        .rows([mpack!({ "name": "Bob" })])
-        .build();
+        .rows([doc().set("name", "Bob").unwrap()])
+        .build(scope(&tbl).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -458,6 +643,7 @@ async fn tx_commit_blocks_on_index2_create_barrier_part_a() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -531,9 +717,10 @@ async fn stage_and_commit_inside_window_now_indexes_new_index_part_b_closed() {
     let hook = Arc::new(BackfillPauseHook::new());
     tbl.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
     let tbl_create = tbl.clone();
+    let create_name_id = key_id(&tbl, "name").await;
     let create = tokio::spawn(async move {
         tbl_create
-            .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "people", create_name_id))
             .await
     });
     hook.wait_until_parked().await;
@@ -543,8 +730,9 @@ async fn stage_and_commit_inside_window_now_indexes_new_index_part_b_closed() {
     // tx-path entry point.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("people")
-        .rows([mpack!({ "name": "Carol" })])
-        .build();
+        .rows([doc().set("name", "Carol").unwrap()])
+        .build(scope(&tbl).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -552,6 +740,7 @@ async fn stage_and_commit_inside_window_now_indexes_new_index_part_b_closed() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -678,9 +867,10 @@ async fn f56_create_index_v2_drains_inflight_fast_path_writer() {
     //    fast-path writer holds NO lock), raises index2_create_barrier, and
     //    (post-fix) drains.
     let tbl_c = tbl.clone();
+    let create_name_id = key_id(&tbl, "name").await;
     let create = tokio::spawn(async move {
         tbl_c
-            .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "people", create_name_id))
             .await
     });
 

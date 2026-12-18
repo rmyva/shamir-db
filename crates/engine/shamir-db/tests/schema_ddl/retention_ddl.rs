@@ -17,8 +17,10 @@ use shamir_db::engine::table::table_manager::table_token_for;
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::Retention;
+use shamir_query_types::read::OpSlot;
 
 /// Standard in-memory test fixture: a database `testdb` with a `main`
 /// repo (in-memory engine) and a single `users` table.
@@ -79,11 +81,11 @@ async fn create_table_with_retention_applies_policy() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["ct"].records[0].get_value_str("created_table"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("created_table"),
         Some("events")
     );
     assert_eq!(
-        resp.results["ct"].records[0].get_value_bool("created"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("created"),
         Some(true)
     );
 
@@ -155,11 +157,11 @@ async fn set_retention_changes_live_table_policy() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["sr"].records[0].get_value_str("set_retention"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("set_retention"),
         Some("users")
     );
     assert_eq!(
-        resp.results["sr"].records[0].get_value_bool("ok"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("ok"),
         Some(true)
     );
 
@@ -220,7 +222,7 @@ async fn set_retention_waits_for_repository_write_admission() {
     drop(permit);
     let response = execution.await.unwrap();
     assert_eq!(
-        response.results["sr"].records[0].get_value_bool("ok"),
+        response.results[&OpSlot(0)].records[0].get_value_bool("ok"),
         Some(true)
     );
     assert_eq!(

@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::write::DVal;
 use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -501,8 +504,9 @@ where
 
 fn read_req(table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("rd");
-    b.query("rd", shamir_query_builder::Query::from(table));
+    b.id(1);
+    b.try_query("rd", shamir_query_builder::Query::from(table))
+        .expect("query registers");
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
@@ -512,7 +516,7 @@ fn read_req(table: &str) -> DbRequest {
 
 fn describe_req(table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("dsc");
+    b.id(2);
     b.describe_table("dsc", shamir_query_builder::ddl::describe_table(table));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -523,7 +527,7 @@ fn describe_req(table: &str) -> DbRequest {
 
 fn describe_function_req(name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("dfn");
+    b.id(3);
     b.describe_function("dfn", shamir_query_builder::ddl::describe_function(name));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -534,7 +538,7 @@ fn describe_function_req(name: &str) -> DbRequest {
 
 fn call_lang_fn_req(arg: i64) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("fn_call");
+    b.id(4);
     b.call(
         "fn_call",
         "ref_lang_fn",
@@ -549,7 +553,7 @@ fn call_lang_fn_req(arg: i64) -> DbRequest {
 
 fn access_tree_req() -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("tree");
+    b.id(5);
     b.access_tree("tree", shamir_query_builder::ddl::access_tree().depth(3));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -561,8 +565,8 @@ fn access_tree_req() -> DbRequest {
 fn rows_of(resp: &shamir_db::query::BatchResponse, alias: &str) -> Vec<(String, i64)> {
     let rd = resp
         .results
-        .get(alias)
-        .unwrap_or_else(|| panic!("alias {alias} missing"));
+        .get(&OpSlot(0))
+        .unwrap_or_else(|| panic!("result slot 0 ({alias}) missing"));
     let mut rows = Vec::new();
     for record in &rd.records {
         let k = record
@@ -581,8 +585,8 @@ fn rows_of(resp: &shamir_db::query::BatchResponse, alias: &str) -> Vec<(String, 
 fn describe_map(resp: &shamir_db::query::BatchResponse, alias: &str) -> QueryValue {
     let rd = resp
         .results
-        .get(alias)
-        .unwrap_or_else(|| panic!("alias {alias} missing"));
+        .get(&OpSlot(0))
+        .unwrap_or_else(|| panic!("result slot 0 ({alias}) missing"));
     rd.records[0].as_value().as_ref().clone()
 }
 
@@ -646,11 +650,14 @@ async fn open_and_observe(data_dir: &TempDir) -> SemanticView {
         let resp = execute(call_lang_fn_req(41), sid, 6, &mut w, &mut r).await;
         view.lang_fn_answer = resp
             .results
-            .get("fn_call")
+            .get(&OpSlot(0))
             .and_then(|qr| qr.value.as_ref())
-            .and_then(|v| v.as_i64());
+            .and_then(|v| match v {
+                QueryResultValue::Call(DVal::Int(i)) => Some(*i),
+                _ => None,
+            });
         let resp = execute(access_tree_req(), sid, 7, &mut w, &mut r).await;
-        view.access_tree_present = resp.results.contains_key("tree");
+        view.access_tree_present = resp.results.contains_key(&OpSlot(0));
         let _ = w.shutdown().await;
         let mut drain = [0u8; 1];
         let _ = r.read(&mut drain).await;

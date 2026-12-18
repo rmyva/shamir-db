@@ -277,6 +277,7 @@ pub(super) async fn exercise_native_session(harness: &Harness) {
     })
     .await
     .expect("native SCRAM session");
+    let dict = crate::common::repo_field_dict(&admin, "default", "main", &["n"]).await;
     let mut create = Batch::new();
     create.create_table("items", ddl::create_table("items"));
     admin
@@ -285,11 +286,13 @@ pub(super) async fn exercise_native_session(harness: &Harness) {
         .expect("create table");
     for value in 0..3 {
         let mut seed = Batch::new();
-        seed.insert(
+        seed.try_insert(
             format!("seed{value}"),
             shamir_query_builder::write::insert("items")
                 .rows([shamir_query_builder::doc! { "n" => value }]),
-        );
+            dict.as_ref(),
+        )
+        .expect("insert builder");
         admin
             .execute("default", seed.build())
             .await
@@ -318,11 +321,14 @@ pub(super) async fn exercise_native_session(harness: &Harness) {
         db: "default".into(),
         batch: {
             let mut batch = Batch::new();
-            batch.insert(
-                "i",
-                shamir_query_builder::write::insert("items")
-                    .rows([shamir_query_builder::doc! { "n" => 1 }]),
-            );
+            batch
+                .try_insert(
+                    "i",
+                    shamir_query_builder::write::insert("items")
+                        .rows([shamir_query_builder::doc! { "n" => 1 }]),
+                    dict.as_ref(),
+                )
+                .expect("insert builder");
             batch.build()
         },
     };
@@ -332,7 +338,7 @@ pub(super) async fn exercise_native_session(harness: &Harness) {
     let error = shamir_query_types::wire::codec::wire_decode::<DbResponse>(&response.res)
         .expect("scope response");
     assert!(
-        matches!(error, DbResponse::Error { ref code, ref message } if code == "token_read_only" && message == "token_read_only")
+        matches!(error, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
     assert_token_sid_rejected_over_scram(harness, sid).await;
     let report_close = ws.close(None).await;

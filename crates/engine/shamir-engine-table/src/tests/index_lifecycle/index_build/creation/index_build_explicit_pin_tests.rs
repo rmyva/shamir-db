@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use shamir_query_builder::ddl::create_index;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::FieldId;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tx::{MvccStore, RepoTxGate, VersionGuard};
@@ -189,8 +191,11 @@ async fn explicit_pin_index2_and_sorted_current_build_controls() {
     let (tbl, _mvcc, gate, parked, rid) = table_at_gap().await;
     // These families intentionally read the eager latest-state marker.
     gate.publish_committed(11);
+    let name_field = key_id(&tbl, "name").await;
+    let scope =
+        LocalFieldDictionary::from_pairs([("name", FieldId::new(name_field).unwrap())]).unwrap();
     let op = create_index("idx_lower", "target")
-        .functional(vec!["name".into()], "lower")
+        .functional(&scope, vec!["name".into()], "lower")
         .unwrap();
     let BatchOp::CreateIndex(op) = op else {
         panic!("functional builder must produce CreateIndex");

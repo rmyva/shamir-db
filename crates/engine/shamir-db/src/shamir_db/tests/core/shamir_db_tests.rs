@@ -3,6 +3,7 @@ use crate::engine::table::TableConfig;
 use crate::shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 
 /// Deterministic proof that `db_create_lock` actually brackets
 /// `handle_create_db`'s exists-check -> authorize -> create sequence.
@@ -30,7 +31,7 @@ async fn create_db_lock_actually_serialises_concurrent_callers() {
         .expect("task must not panic")
         .expect("create_db must succeed once the lock is free");
     assert_eq!(
-        resp.results["cd"].records[0].get_value_bool("created"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("created"),
         Some(true)
     );
     assert!(shamir.has_db("lockedb"));
@@ -67,7 +68,7 @@ async fn create_repo_lock_actually_serialises_concurrent_callers() {
         .expect("task must not panic")
         .expect("create_repo must succeed once the lock is free");
     assert_eq!(
-        resp.results["cr"].records[0].get_value_bool("created"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("created"),
         Some(true)
     );
     assert!(db.has_repo("lockedrepo"));

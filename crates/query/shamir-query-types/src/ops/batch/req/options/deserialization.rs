@@ -9,7 +9,11 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    let value = Option::<T>::deserialize(deserializer)
-        .map_err(|error| de::Error::custom(format!("field `{field}`: {error}")))?;
-    Ok(value)
+    // Task #2334: the refusal names the static member name but never
+    // echoes the offending value (serde's inner message can quote it).
+    Option::<T>::deserialize(deserializer).map_err(|_| {
+        de::Error::custom(format!(
+            "field `{field}`: value violates the member's numeric wire grammar"
+        ))
+    })
 }

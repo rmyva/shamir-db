@@ -36,3 +36,60 @@ pub(crate) fn pull_body_events(bytes: &[u8]) -> Vec<ReplicatedEvent> {
     crate::replication::follower_loop::loop_body::decode_events_strict(bytes)
         .expect("producer numeric events decode")
 }
+
+/// The field-dictionary resolver + wire scope for one repo, built together:
+/// every op built with `resolver` must run in a batch carrying `scope`,
+/// otherwise admission refuses with `unknown_repo_scope`. Panics on
+/// failure: a fixture that cannot register its own fields is a broken
+/// fixture. Mirrors the engine-lane `field_scope` fixtures.
+pub(crate) async fn field_scope(
+    db: &shamir_db::ShamirDb,
+    db_name: &str,
+    repo: &str,
+    fields: &[&str],
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    let database = db
+        .get_db(db_name)
+        .unwrap_or_else(|| panic!("fixture db {db_name} not found"));
+    let repo_instance = database
+        .get_repo(repo)
+        .unwrap_or_else(|| panic!("fixture repo {db_name}.{repo} not found"));
+    let permit = repo_instance
+        .write_domain()
+        .admit()
+        .await
+        .unwrap_or_else(|e| panic!("fixture write admission: {e}"));
+    let fence = repo_instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .unwrap_or_else(|e| panic!("fixture dictionary fence: {e}"));
+    let mgr = repo_instance
+        .repo_interner()
+        .await
+        .unwrap_or_else(|e| panic!("fixture interner manager: {e}"));
+    let interner = mgr
+        .get()
+        .await
+        .unwrap_or_else(|e| panic!("fixture interner: {e}"));
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("fixture interner touch {field:?}: {e}"))
+            .into_key();
+        let id = shamir_query_types::read::FieldId::new(key.id())
+            .expect("fixture interner issued a zero id");
+        dict.touch(field, id)
+            .expect("fixture dictionary touch failed");
+    }
+    (
+        std::rc::Rc::new(dict),
+        shamir_query_types::read::ScopeTable {
+            repo: repo.to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}

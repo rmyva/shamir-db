@@ -7,12 +7,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::{RecordKey, Repo, Store};
 use shamir_tx::changefeed::{clean_horizon_key, decode_clean_horizon};
 use shamir_tx::{ChangelogStore, RepoChangefeed};
-use shamir_types::codecs::interned::query_value_to_inner;
+use shamir_types::core::interner::{Interner, InternerKey};
+use shamir_types::types::common::new_map_wc;
+use shamir_types::types::value::InnerValue;
 use tokio::sync::Notify;
 
 use crate::repo::repo_instance::ChangefeedHandle;
@@ -23,6 +28,39 @@ use crate::tx::IsolationLevel;
 use shamir_tx::ChangelogError;
 
 type StoreStream = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>>;
+
+struct InternerScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for InternerScope<'_> {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+fn dval_to_inner(dval: DVal) -> InnerValue {
+    match dval {
+        DVal::Null => InnerValue::Null,
+        DVal::Bool(v) => InnerValue::Bool(v),
+        DVal::Int(v) => InnerValue::Int(v),
+        DVal::Float(v) => InnerValue::F64(v),
+        DVal::Binary(v) => InnerValue::Bin(v),
+        DVal::String(v) => InnerValue::Str(v),
+        DVal::Array(items) => InnerValue::List(items.into_iter().map(dval_to_inner).collect()),
+        DVal::Map(m) => {
+            let mut out = new_map_wc(m.len());
+            for (id, value) in m {
+                out.insert(InternerKey::new(id.get()), dval_to_inner(value));
+            }
+            InnerValue::Map(out)
+        }
+        other => panic!("unexpected executable DVal in a literal record: {other:?}"),
+    }
+}
 
 struct TrackingStore {
     inner: Arc<dyn Store>,
@@ -264,8 +302,14 @@ async fn never_installed_worker_flushes_and_checkpoints_committed_horizon() {
     );
     let table = repo.get_table("items").await.unwrap();
     let interner = table.interner().get().await.unwrap();
-    let value =
-        query_value_to_inner(&doc().set("name", "value").unwrap().build(), interner).unwrap();
+    interner.touch_ind("name").unwrap();
+    let value = dval_to_inner(
+        doc()
+            .set("name", "value")
+            .unwrap()
+            .build(&InternerScope { interner })
+            .unwrap(),
+    );
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     table.insert_tx(&value, Some(&mut tx)).await.unwrap();
     repo.commit_tx(tx).await.unwrap();

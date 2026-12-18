@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_types::access::Actor;
 use shamir_types::core::interner::{Interner, InternerKey};
 
@@ -35,6 +36,9 @@ use crate::validator::{
 pub struct ValidatorCtx<'a> {
     /// Who initiated the write.
     pub actor: &'a Actor,
+    /// Repo scope slot (§B/§15): every field-scoped fault this validator
+    /// emits is published under this slot.
+    pub repo: u64,
     /// Repo interner — **private**. Reached only through
     /// [`field_name`](Self::field_name); never exposed wholesale to validators.
     interner: &'a Interner,
@@ -49,11 +53,13 @@ pub struct ValidatorCtx<'a> {
 }
 
 impl<'a> ValidatorCtx<'a> {
-    /// Construct a validator context from the actor and the repo interner,
-    /// with **no** scalar resolver (scalar-bridge rules will be skipped).
-    pub fn new(actor: &'a Actor, interner: &'a Interner) -> Self {
+    /// Construct a validator context from the actor, the repo scope slot and
+    /// the repo interner, with **no** scalar resolver (scalar-bridge rules
+    /// will be skipped).
+    pub fn new(actor: &'a Actor, repo: u64, interner: &'a Interner) -> Self {
         Self {
             actor,
+            repo,
             interner,
             scalars: None,
             db: None,
@@ -67,11 +73,13 @@ impl<'a> ValidatorCtx<'a> {
     /// named scalar through this resolver.
     pub fn with_scalars(
         actor: &'a Actor,
+        repo: u64,
         interner: &'a Interner,
         scalars: &'a ScalarResolver,
     ) -> Self {
         Self {
             actor,
+            repo,
             interner,
             scalars: Some(scalars),
             db: None,
@@ -88,24 +96,38 @@ impl<'a> ValidatorCtx<'a> {
     /// snapshot without re-entering the write/commit pipeline.
     pub fn with_db(
         actor: &'a Actor,
+        repo: u64,
         interner: &'a Interner,
         scalars: &'a ScalarResolver,
         db: &'a dyn ValidatorDbProbe,
     ) -> Self {
         Self {
             actor,
+            repo,
             interner,
             scalars: Some(scalars),
             db: Some(db),
         }
     }
 
-    /// De-intern a field id back to its name, for error-message construction.
+    /// Resolve one field-name spelling to its published [`FieldId`] through
+    /// the repo interner.
     ///
-    /// This is the only interner capability a validator gets: it cannot iterate
-    /// keys, intern new names, or otherwise touch the full [`Interner`].
-    pub fn field_name(&self, id: &InternerKey) -> Option<Arc<str>> {
-        self.interner.get_str(id)
+    /// This is a local adapter capability for the unchanged guest ABI (§13):
+    /// guest answers still name fields, and only names that resolve in this
+    /// repo become typed faults. It cannot iterate keys, intern new names,
+    /// or otherwise touch the full [`Interner`] surface.
+    pub fn resolve_field(&self, name: &str) -> Option<FieldId> {
+        let key: InternerKey = self.interner.get_ind(name)?;
+        FieldId::new(key.id())
+    }
+
+    /// De-intern a field id back to its name, for the local WASM-ABI
+    /// adapters that must spell a typed path into the guest's named form.
+    /// This is the only interner capability a validator gets beyond
+    /// [`resolve_field`](Self::resolve_field).
+    pub fn field_name(&self, id: FieldId) -> Option<Arc<str>> {
+        self.interner.get_str(&InternerKey::new(id.get()))
     }
 
     /// The scalar resolver, if one was attached via [`with_scalars`](Self::with_scalars).
@@ -164,7 +186,7 @@ pub trait RecordValidator: Send + Sync {
     /// Each entry is `(field_path, fk_ref)`. The default implementation
     /// returns an empty vec — only `SchemaValidator` overrides this to
     /// expose its declarative FK rules (Phase D reverse-FK discovery).
-    fn fk_refs(&self) -> Vec<(Vec<String>, crate::validator::schema::ForeignKeyRef)> {
+    fn fk_refs(&self) -> Vec<(IdPath, crate::validator::schema::ForeignKeyRef)> {
         Vec::new()
     }
 
@@ -174,7 +196,7 @@ pub trait RecordValidator: Send + Sync {
     /// continues searching other validators.  Only `SchemaValidator`
     /// overrides this (Phase D.2 — SET NULL nullable enforcement).  The
     /// default returns `None` (no opinion → caller fails closed).
-    fn nullable_for_field(&self, _field: &str) -> Option<bool> {
+    fn nullable_for_field(&self, _field: FieldId) -> Option<bool> {
         None
     }
 
@@ -185,7 +207,7 @@ pub trait RecordValidator: Send + Sync {
     /// this (Phase ②.4c — the pre-encode INSERT stamp uses the aggregated
     /// list to fill absent fields before validation + storage).  The default
     /// returns an empty vec — native/WASM validators carry no defaults.
-    fn defaults(&self) -> Vec<(Vec<String>, shamir_types::types::value::QueryValue)> {
+    fn defaults(&self) -> Vec<(IdPath, shamir_types::types::value::QueryValue)> {
         Vec::new()
     }
 
@@ -196,7 +218,7 @@ pub trait RecordValidator: Send + Sync {
     /// INSERT pass applies computed-defaults and server-side timestamps).
     /// The default returns an empty vec — native/WASM validators carry no
     /// transforms.  Zеркало `defaults()`.
-    fn transforms(&self) -> Vec<(Vec<String>, crate::validator::TransformSpec)> {
+    fn transforms(&self) -> Vec<(IdPath, crate::validator::TransformSpec)> {
         Vec::new()
     }
 

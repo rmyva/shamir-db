@@ -17,9 +17,12 @@ use shamir_query_types::TableRef;
 use shamir_server::db_handler::ShamirDbHandler;
 use shamir_server::subscriptions::SubscriptionRegistry;
 
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::write::DVal;
+
 use super::common::{
-    capture, conn_with, decode, encode, execute_built, make_db_one_repo, next_event_for, settle,
-    sub_id_of, unwrap_batch, user_session,
+    capture, conn_with, decode, encode, execute_built, field_target, make_db_one_repo,
+    next_event_for, repo_scope_dict, settle, sub_id_of, unwrap_batch, user_session,
 };
 
 // ============================================================================
@@ -37,6 +40,8 @@ use super::common::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_via_macro() {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (dict, scope) =
+        repo_scope_dict(&shamir, "app", "main", &["_id", "thread_id", "body"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session();
 
@@ -47,10 +52,13 @@ async fn subscribe_via_macro() {
     // Seed before subscribing so the row exists at delete-time.
     let mut seed = Batch::new();
     seed.id(0);
-    seed.insert(
+    seed.scopes([scope.clone()]);
+    seed.try_insert(
         "seed",
         insert("messages").row(doc! { "_id" => "macro", "thread_id" => 7 }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", seed.build())), &conn)
         .await
@@ -60,7 +68,7 @@ async fn subscribe_via_macro() {
     let sub_op = shamir_query_builder::subscribe! {
         source: ("main", "messages"),
         where: Filter::Eq {
-            field: vec!["thread_id".into()],
+            field: field_target(&dict, "thread_id"),
             value: FilterValue::Int(7),
         },
         on: delete,
@@ -70,7 +78,7 @@ async fn subscribe_via_macro() {
     let manual = Subscribe::source(
         SourceBuilder::table(TableRef::with_repo("main", "messages"))
             .filter(Filter::Eq {
-                field: vec!["thread_id".into()],
+                field: field_target(&dict, "thread_id"),
                 value: FilterValue::Int(7),
             })
             .events(EventMask::Delete)
@@ -84,23 +92,25 @@ async fn subscribe_via_macro() {
 
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("m", sub_op);
     let request = execute_built("app", sb.build());
     let resp = unwrap_batch(decode(
         &request,
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     ));
-    let sub_id = sub_id_of(&resp, "m");
+    let sub_id = sub_id_of(&resp, OpSlot(0));
 
     settle().await;
 
     let mut db_op = Batch::new();
     db_op.id(2);
+    db_op.scopes([scope.clone()]);
     db_op
         .try_delete(
             "del",
             delete("messages").where_(Filter::Eq {
-                field: vec!["_id".into()],
+                field: field_target(&dict, "_id"),
                 value: FilterValue::String("macro".into()),
             }),
         )
@@ -136,6 +146,8 @@ async fn subscribe_via_macro() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn value_filter_on_put_is_respected() {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (dict, scope) =
+        repo_scope_dict(&shamir, "app", "main", &["_id", "thread_id", "body"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session();
 
@@ -146,7 +158,7 @@ async fn value_filter_on_put_is_respected() {
     // Subscribe to Put-only with thread_id == 42.
     let src = SourceBuilder::table(TableRef::with_repo("main", "messages"))
         .filter(Filter::Eq {
-            field: vec!["thread_id".into()],
+            field: field_target(&dict, "thread_id"),
             value: FilterValue::Int(42),
         })
         .events(EventMask::Put)
@@ -154,22 +166,26 @@ async fn value_filter_on_put_is_respected() {
     let sub_op = Subscribe::source(src).build();
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("m", sub_op);
     let request = execute_built("app", sb.build());
     let resp = unwrap_batch(decode(
         &request,
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     ));
-    let sub_id = sub_id_of(&resp, "m");
+    let sub_id = sub_id_of(&resp, OpSlot(0));
     settle().await;
 
     // INSERT with thread_id=7 — must NOT push (filter rejects it).
     let mut wb = Batch::new();
     wb.id(2);
-    wb.insert(
+    wb.scopes([scope.clone()]);
+    wb.try_insert(
         "ins7",
         insert("messages").row(doc! { "_id" => "k7", "thread_id" => 7, "body" => "no" }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb.build())), &conn)
         .await
@@ -185,10 +201,13 @@ async fn value_filter_on_put_is_respected() {
     // `data.value` contains the string-keyed object with thread_id: 42.
     let mut wb = Batch::new();
     wb.id(3);
-    wb.insert(
+    wb.scopes([scope.clone()]);
+    wb.try_insert(
         "ins42",
         insert("messages").row(doc! { "_id" => "k42", "thread_id" => 42, "body" => "yes" }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb.build())), &conn)
         .await
@@ -210,13 +229,16 @@ async fn value_filter_on_put_is_respected() {
         .value
         .as_ref()
         .expect("Event payload missing `value` field (interner-decode bug?)");
-    let obj = value
-        .as_object()
-        .expect("Event `value` is not a string-keyed object");
-    assert_eq!(
-        obj.get("thread_id").and_then(|n| n.as_i64()),
-        Some(42),
-        "Event `value` must contain de-interned thread_id=42, got {:?}",
-        obj
-    );
+    let thread_id = {
+        use shamir_query_builder::write::FieldResolver;
+        dict.field("thread_id").expect("thread_id in dictionary")
+    };
+    match value {
+        DVal::Map(m) => assert_eq!(
+            m.get(&thread_id),
+            Some(&DVal::Int(42)),
+            "Event `value` must contain thread_id=42 under its field id, got {m:?}"
+        ),
+        other => panic!("Event `value` is not a field-id map: {other:?}"),
+    }
 }

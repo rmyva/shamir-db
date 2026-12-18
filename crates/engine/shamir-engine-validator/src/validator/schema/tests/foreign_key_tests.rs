@@ -4,10 +4,13 @@
 //! path with a mock ValidatorDb.  The FK check requires ctx.db() == Some
 //! to fire; when ctx.db() == None, FK is silently skipped.
 
+use shamir_query_types::read::FieldId;
 use shamir_types::access::Actor;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
+
+use crate::validator::tests::support::{id_path, interner_with};
 
 use crate::validator::encode::Validation;
 use crate::validator::record_fields::OwnedFields;
@@ -28,9 +31,31 @@ fn fields_from(pairs: Vec<(&str, QueryValue)>) -> QueryValue {
     QueryValue::Map(m)
 }
 
-fn rule_with_fk(path: &str, ty: TypeTag, ref_table: &str, ref_field: &str) -> FieldRule {
+/// Build the FK fixture: interner publishing every name the rules and
+/// records use, plus the child-path id and the parent-field id.
+struct FkFixture {
+    interner: Interner,
+    child: FieldId,
+    parent_field: FieldId,
+}
+
+fn fk_fixture(child_name: &str, ref_field_name: &str) -> FkFixture {
+    let (interner, ids) = interner_with(&[child_name, ref_field_name]);
+    FkFixture {
+        interner,
+        child: ids[0],
+        parent_field: ids[1],
+    }
+}
+
+fn rule_with_fk(
+    segments: &[FieldId],
+    ty: TypeTag,
+    ref_table: &str,
+    ref_field: FieldId,
+) -> FieldRule {
     FieldRule {
-        path: vec![path.to_string()],
+        path: id_path(segments),
         ty,
         constraints: Constraints {
             foreign_key: Some(ForeignKeyRef::new(ref_table, ref_field)),
@@ -40,12 +65,18 @@ fn rule_with_fk(path: &str, ty: TypeTag, ref_table: &str, ref_field: &str) -> Fi
     }
 }
 
+/// Repo scope slot for these fixtures.
+const REPO: u64 = 4;
+
 /// Run the SchemaValidator with no ctx.db() (FK silently skipped).
-async fn validate_no_db(validator: &SchemaValidator, qv: &QueryValue) -> Validation {
-    let fields = OwnedFields { qv };
-    let interner = Interner::new();
+async fn validate_no_db(
+    validator: &SchemaValidator,
+    qv: &QueryValue,
+    interner: &Interner,
+) -> Validation {
+    let fields = OwnedFields::new(qv, interner);
     let actor = Actor::default();
-    let ctx = ValidatorCtx::new(&actor, &interner);
+    let ctx = ValidatorCtx::new(&actor, REPO, interner);
     validator
         .validate(
             Some(&fields as &dyn crate::validator::record_fields::RecordFields),
@@ -61,10 +92,11 @@ async fn validate_no_db(validator: &SchemaValidator, qv: &QueryValue) -> Validat
 
 #[tokio::test]
 async fn fk_no_db_context_skips_silently() {
-    let rule = rule_with_fk("dept_id", TypeTag::Int, "departments", "id");
+    let fx = fk_fixture("dept_id", "id");
+    let rule = rule_with_fk(&[fx.child], TypeTag::Int, "departments", fx.parent_field);
     let sv = SchemaValidator::new(vec![rule]);
     let qv = fields_from(vec![("dept_id", QueryValue::Int(999))]);
-    let v = validate_no_db(&sv, &qv).await;
+    let v = validate_no_db(&sv, &qv, &fx.interner).await;
     assert!(
         v.is_ok(),
         "FK with no db context should skip silently: {:?}",
@@ -78,18 +110,12 @@ async fn fk_no_db_context_skips_silently() {
 
 #[tokio::test]
 async fn fk_null_value_skips() {
-    let mut constraints = Constraints {
-        foreign_key: Some(ForeignKeyRef::new("departments", "id")),
-        nullable: true,
-        ..Default::default()
-    };
-    // nullable so Null is allowed at the field level
-    let _ = &mut constraints;
+    let fx = fk_fixture("dept_id", "id");
     let rule = FieldRule {
-        path: vec!["dept_id".to_string()],
+        path: id_path(&[fx.child]),
         ty: TypeTag::Int,
         constraints: Constraints {
-            foreign_key: Some(ForeignKeyRef::new("departments", "id")),
+            foreign_key: Some(ForeignKeyRef::new("departments", fx.parent_field)),
             nullable: true,
             ..Default::default()
         },
@@ -97,7 +123,7 @@ async fn fk_null_value_skips() {
     };
     let sv = SchemaValidator::new(vec![rule]);
     let qv = fields_from(vec![("dept_id", QueryValue::Null)]);
-    let v = validate_no_db(&sv, &qv).await;
+    let v = validate_no_db(&sv, &qv, &fx.interner).await;
     assert!(v.is_ok(), "FK on NULL value should skip: {:?}", v.errors);
 }
 
@@ -107,7 +133,9 @@ async fn fk_null_value_skips() {
 
 #[test]
 fn foreign_key_ref_new() {
-    let fk = ForeignKeyRef::new("orders", "customer_id");
+    let (_interner, ids) = interner_with(&["customer_id"]);
+    let fk = ForeignKeyRef::new("orders", ids[0]);
     assert_eq!(fk.ref_table, "orders");
-    assert_eq!(fk.ref_field, "customer_id");
+    // The parent field is a published field id, not a name.
+    assert_eq!(fk.ref_field, ids[0]);
 }

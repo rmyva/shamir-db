@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shamir_connect::common::kdf_params::KdfParams;
@@ -17,6 +18,7 @@ use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
+use shamir_client::builder::dict::LocalFieldDictionary;
 use shamir_client::builder::doc;
 use shamir_client::builder::write::insert;
 use shamir_client::builder::Query;
@@ -59,6 +61,9 @@ pub struct TokenFixture {
     pub plain: SocketAddr,
     pub read_write: String,
     pub read_only: String,
+    /// Local field dictionary for `default.main.items`, resolved through
+    /// the admin client's interner cache during fixture setup.
+    pub items_dict: Rc<LocalFieldDictionary>,
     cert_pem: Vec<u8>,
     owner: [u8; 16],
     owner_roles: Vec<String>,
@@ -450,7 +455,7 @@ async fn boot_with(login: Option<LoginSetup>) -> TokenFixture {
     let tls = handle.bound_addrs[0].expect("TLS listener bound");
     let plain = handle.bound_addrs[1].expect("plain listener bound");
     let native = handle.bound_addrs[2].expect("native listener bound");
-    create_items_table(native).await;
+    let items_dict = create_items_table(native).await;
     guard.mark("items table created");
     let cert_pem = std::fs::read(data_dir.join("cert.pem")).expect("generated cert");
 
@@ -460,6 +465,7 @@ async fn boot_with(login: Option<LoginSetup>) -> TokenFixture {
         plain,
         read_write: String::new(),
         read_only: String::new(),
+        items_dict,
         cert_pem,
         owner,
         owner_roles,
@@ -475,7 +481,7 @@ async fn boot_with(login: Option<LoginSetup>) -> TokenFixture {
 /// execute, close) — each is an explicit Tokio timeout, checked.
 const SETUP_AWAIT: Duration = Duration::from_secs(60);
 
-async fn create_items_table(native: SocketAddr) {
+async fn create_items_table(native: SocketAddr) -> Rc<LocalFieldDictionary> {
     let admin = tokio::time::timeout(
         SETUP_AWAIT,
         Client::connect(ConnectOptions {
@@ -497,41 +503,45 @@ async fn create_items_table(native: SocketAddr) {
         .await
         .expect("admin create-table timeout")
         .expect("create table");
+    let dict = crate::common::repo_field_dict(&admin, "default", "main", &["marker"]).await;
     tokio::time::timeout(SETUP_AWAIT, admin.close())
         .await
         .expect("admin close timeout");
+    dict
 }
 
 fn create_table_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("mk-items");
+    batch.id(1);
     batch.create_table("mk", ddl::create_table("items"));
     batch.build()
 }
 
-pub fn seed_batch() -> BatchRequest {
+pub fn seed_batch(dict: &LocalFieldDictionary) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("seed-items");
-    batch.insert(
-        "ins",
-        insert("items").rows([doc! { "marker" => "token-rest" }]),
-    );
+    batch.id(2);
+    let op = insert("items")
+        .rows([doc! { "marker" => "token-rest" }])
+        .build(dict)
+        .expect("insert build");
+    batch.insert("ins", op);
     batch.build()
 }
 
 pub fn read_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("rd-items");
-    batch.query("rd", Query::from("items"));
+    batch.id(3);
+    batch.query("rd", Query::from("items").build().expect("query build"));
     batch.build()
 }
 
-pub fn write_batch() -> BatchRequest {
+pub fn write_batch(dict: &LocalFieldDictionary) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("wr-items");
-    batch.insert(
-        "ins",
-        insert("items").rows([doc! { "marker" => "forbidden" }]),
-    );
+    batch.id(4);
+    let op = insert("items")
+        .rows([doc! { "marker" => "forbidden" }])
+        .build(dict)
+        .expect("insert build");
+    batch.insert("ins", op);
     batch.build()
 }

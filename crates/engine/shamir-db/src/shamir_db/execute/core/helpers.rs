@@ -7,6 +7,9 @@ use crate::query::FilterValue;
 use crate::types::common::TMap;
 use crate::types::value::QueryValue;
 use shamir_engine::index2::kind::IndexKind;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{NavStep, OpSlot};
+use shamir_query_types::write::DVal;
 use shamir_types::types::record_id::RecordId;
 
 /// Kind label and uniqueness of an index2-registry index (DESCRIBE / LIST).
@@ -332,7 +335,7 @@ pub(super) async fn resolve_table_mvcc(
 /// need `$cond`/`$expr`/`$fn`/`$ref` support.
 pub(super) fn filter_value_to_query_value(
     fv: &FilterValue,
-    resolved_refs: &TMap<String, QueryResult>,
+    resolved_refs: &TMap<OpSlot, QueryResult>,
 ) -> QueryValue {
     match fv {
         FilterValue::Null => QueryValue::Null,
@@ -346,49 +349,50 @@ pub(super) fn filter_value_to_query_value(
                 .map(|v| filter_value_to_query_value(v, resolved_refs))
                 .collect(),
         ),
-        FilterValue::QueryRef { alias, path } => {
-            let key = alias.strip_prefix('@').unwrap_or(alias.as_str());
-            let Some(qr) = resolved_refs.get(key) else {
+        FilterValue::QueryRef { reference } => {
+            let Some(qr) = resolved_refs.get(&reference.op) else {
                 return QueryValue::Null;
             };
-            // Same value-first / records-second rule as the filter evaluator:
-            // a Call result lives in `value`; a Read result lives in `records`.
+            // Same value-first / records-second rule as the filter
+            // evaluator: a Call result lives in `value` (a numeric `DVal`),
+            // a Read result lives in `records`.
             if let Some(value) = &qr.value {
-                navigate_query_value(value, path.as_deref())
-                    .cloned()
-                    .unwrap_or(QueryValue::Null)
-            } else if path.is_none() {
-                // No path + Read result: synthesize from the records array.
+                match value {
+                    QueryResultValue::Call(dval) => {
+                        let Some(dv) = navigate_dval(dval, &reference.steps) else {
+                            return QueryValue::Null;
+                        };
+                        return dval_to_query_value(&dv);
+                    }
+                    // Unresolved / sub-batch / loop / grant values have no
+                    // record-free interpretation for a positional param.
+                    _ => return QueryValue::Null,
+                }
+            }
+            if reference.steps.is_empty() {
+                // No navigation + Read result: synthesize from the records
+                // array.
                 let arr: Vec<QueryValue> = qr
                     .records
                     .iter()
                     .map(|r| r.as_value().into_owned())
                     .collect();
-                QueryValue::List(arr)
-            } else {
-                // Indexed/field path into records. Only the `[n]` form is
-                // meaningful without a record context; walk to the record
-                // then navigate.
-                let path = path.as_deref().unwrap_or("");
-                if let Some(rest) = path.strip_prefix('[') {
-                    if let Some(end) = rest.find(']') {
-                        if let Ok(idx) = rest[..end].parse::<usize>() {
-                            if let Some(record) = qr.records.get(idx) {
-                                let record_qv = record.as_value();
-                                let after = &rest[end + 1..];
-                                if let Some(field_path) = after.strip_prefix('.') {
-                                    return record_qv
-                                        .get(field_path)
-                                        .cloned()
-                                        .unwrap_or(QueryValue::Null);
-                                }
-                                return record_qv.into_owned();
-                            }
-                        }
-                    }
-                }
-                QueryValue::Null
+                return QueryValue::List(arr);
             }
+            // Indexed navigation into records. Only a leading numeric index
+            // selects a record; further field steps need a dictionary scope
+            // (none exists in this record-free resolver), so they stop here.
+            let Some(step) = reference.steps.first() else {
+                return QueryValue::Null;
+            };
+            let idx = match step {
+                NavStep::Index(i) => *i as usize,
+                _ => return QueryValue::Null,
+            };
+            let Some(record) = qr.records.get(idx) else {
+                return QueryValue::Null;
+            };
+            record.as_value().into_owned()
         }
         // $ref / $fn / $expr / $cond / $param — not meaningful as positional
         // params here (no record context to resolve against): collapse to
@@ -398,7 +402,11 @@ pub(super) fn filter_value_to_query_value(
         | FilterValue::FnCall { .. }
         | FilterValue::Expr { .. }
         | FilterValue::Cond { .. }
-        | FilterValue::Param { .. }) => {
+        | FilterValue::Param { .. }
+        | FilterValue::LiteralKey { .. }
+        | FilterValue::Navigation { .. }
+        | FilterValue::LiteralDocument { .. }
+        | FilterValue::Reactive { .. }) => {
             log::warn!(
                 "Call param resolver: {:?} marker is not supported here \
                  (no record context for $ref/$fn/$expr/$cond) — collapsing to \
@@ -410,34 +418,88 @@ pub(super) fn filter_value_to_query_value(
     }
 }
 
-/// Walk a path like `.field`, `[0]`, `[0].name` through a `QueryValue`.
-/// Returns `None` on any miss / unsupported syntax.
-/// `None` path returns the root value itself.
-fn navigate_query_value<'a>(mut cur: &'a QueryValue, path: Option<&str>) -> Option<&'a QueryValue> {
-    let Some(path) = path else {
-        return Some(cur);
-    };
-    let mut rest = path;
-    while !rest.is_empty() {
-        if let Some(after_dot) = rest.strip_prefix('.') {
-            let end = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
-            let field = &after_dot[..end];
-            cur = match cur {
-                QueryValue::Map(m) => m.get(field)?,
-                _ => return None,
-            };
-            rest = &after_dot[end..];
-        } else if rest.starts_with('[') {
-            let bracket_end = rest.find(']')?;
-            let idx: usize = rest[1..bracket_end].parse().ok()?;
-            cur = match cur {
-                QueryValue::List(l) => l.get(idx)?,
-                _ => return None,
-            };
-            rest = &rest[bracket_end + 1..];
-        } else {
-            return None;
-        }
+/// Navigate a numeric `DVal` through `$query` reference steps.
+///
+/// Returns `None` when a step cannot apply (wrong shape, missing key); an
+/// empty step list is the identity. `NestedResult` / `ProjectedColumn` have
+/// no meaning in this record-free resolver and stop navigation.
+pub(super) fn navigate_dval(dval: &DVal, steps: &[NavStep]) -> Option<DVal> {
+    let mut current = dval.clone();
+    for step in steps {
+        current = match (step, &current) {
+            (NavStep::Identity, _) => current,
+            (NavStep::Field(id), DVal::Map(entries)) => entries.get(id)?.clone(),
+            (NavStep::Index(_) | NavStep::IndexFromEnd(_), DVal::Array(items)) => {
+                let idx = match step {
+                    NavStep::Index(i) => usize::try_from(*i).ok()?,
+                    NavStep::IndexFromEnd(n) => {
+                        let off = usize::try_from(n.unsigned_abs()).ok()?;
+                        items.len().checked_sub(off)?
+                    }
+                    _ => unreachable!("arm guarded"),
+                };
+                items.get(idx)?.clone()
+            }
+            (NavStep::All, DVal::Array(items)) => DVal::Array(items.clone()),
+            (NavStep::Count, DVal::Array(items)) => DVal::Int(items.len() as i64),
+            _ => return None,
+        };
     }
-    Some(cur)
+    Some(current)
+}
+
+/// Lossless scalar/structural `DVal` → `QueryValue` conversion. `DVal::Map`
+/// keys are field ids this record-free resolver cannot name; they surface
+/// as `Null` entries rather than panicking. `Executable` operands and
+/// reflective keys have no query-value form and collapse to `Null`.
+pub(super) fn dval_to_query_value(dval: &DVal) -> QueryValue {
+    match dval {
+        DVal::Null => QueryValue::Null,
+        DVal::Bool(v) => QueryValue::Bool(*v),
+        DVal::Int(v) => QueryValue::Int(*v),
+        DVal::Uint(v) => QueryValue::from(*v),
+        DVal::Float(v) => QueryValue::F64(*v),
+        DVal::Binary(v) => QueryValue::Bin(v.clone()),
+        DVal::String(v) => QueryValue::Str(v.clone()),
+        DVal::Array(items) => QueryValue::List(items.iter().map(dval_to_query_value).collect()),
+        DVal::Map(_) | DVal::Executable(_) | DVal::ReflectiveKey { .. } => QueryValue::Null,
+    }
+}
+
+/// Total `QueryValue` → `DVal` conversion for a `Call` result value.
+///
+/// Scalars map one-to-one. A `Big` integer takes the canonical `DVal` form:
+/// within the signed range it is `DVal::Int`, above `i64::MAX` it is
+/// `DVal::Uint` (the canonical unsigned encoding) when it fits `u64`, and
+/// otherwise a typed refusal — no silent truncation. `Map` keys are field
+/// ids on the `DVal` side, so a string-keyed `QueryValue::Map`, a `Set` and
+/// a `Decimal` have no total target and are refused with their shape named.
+pub(super) fn query_value_to_dval(value: &QueryValue) -> Result<DVal, String> {
+    match value {
+        QueryValue::Null => Ok(DVal::Null),
+        QueryValue::Bool(v) => Ok(DVal::Bool(*v)),
+        QueryValue::Int(v) => Ok(DVal::Int(*v)),
+        QueryValue::F64(v) => Ok(DVal::Float(*v)),
+        QueryValue::Str(v) => Ok(DVal::String(v.clone())),
+        QueryValue::Bin(v) => Ok(DVal::Binary(v.clone())),
+        QueryValue::List(items) => items
+            .iter()
+            .map(query_value_to_dval)
+            .collect::<Result<Vec<_>, String>>()
+            .map(DVal::Array),
+        QueryValue::Big(big) => {
+            if let Ok(v) = i64::try_from(big.clone()) {
+                Ok(DVal::Int(v))
+            } else if let Ok(v) = u64::try_from(big.clone()) {
+                Ok(DVal::Uint(v))
+            } else {
+                Err(format!(
+                    "call result integer {big} exceeds the canonical u64 range"
+                ))
+            }
+        }
+        QueryValue::Map(_) => Err("call result map has no field-id-keyed DVal form".to_string()),
+        QueryValue::Set(_) => Err("call result set has no DVal form".to_string()),
+        QueryValue::Dec(_) => Err("call result decimal has no DVal form".to_string()),
+    }
 }

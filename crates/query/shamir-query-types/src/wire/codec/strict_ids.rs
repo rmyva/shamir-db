@@ -23,6 +23,48 @@ pub enum StrictIdsError<E> {
     /// A struct or struct-variant payload used positional array form.
     #[error("wire structs must use maps, not positional arrays")]
     PositionalStruct,
+    /// Structured strict-decode refusal (task #2334): names the containing
+    /// wire type, the offending member id, the static member name when the
+    /// grammar knows it, the nesting path, and the refusal class — never an
+    /// echo of untrusted bytes.
+    #[error("{context}: {cause}")]
+    Member {
+        /// Containing wire type name (e.g. `BatchRequest`).
+        type_name: &'static str,
+        /// Wire member id that was refused.
+        member: u64,
+        /// Static member name from the grammar dictionary, when known.
+        member_name: Option<&'static str>,
+        /// Nesting path in the request grammar (e.g. `DbRequest.Execute.batch`).
+        path: String,
+        /// Preformatted `Type member 13 (name) at path` context line.
+        context: String,
+        /// Refusal class text; carries no body bytes.
+        cause: String,
+    },
+}
+
+impl<E> StrictIdsError<E> {
+    /// Build a structured member refusal with the preformatted context line.
+    pub fn member(
+        type_name: &'static str,
+        member: u64,
+        member_name: Option<&'static str>,
+        path: impl Into<String>,
+        cause: impl Into<String>,
+    ) -> Self {
+        let path = path.into();
+        let cause = cause.into();
+        let name_suffix = member_name.map_or_else(String::new, |name| format!(" ({name})"));
+        StrictIdsError::Member {
+            type_name,
+            member,
+            member_name,
+            context: format!("{type_name} member {member}{name_suffix} at {path}"),
+            path,
+            cause,
+        }
+    }
 }
 
 /// Strict streaming wrapper that rejects non-unsigned identifiers and positional structs.

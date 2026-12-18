@@ -10,7 +10,9 @@ use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::{Action, Actor, ResourceMeta, ResourcePath};
 
 /// Helper: create a ShamirDb with database "testdb", repo "main", table "users".
@@ -47,7 +49,7 @@ async fn exec_op(
     b.op("op", op);
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    resp.results["op"].clone()
+    resp.results[&OpSlot(0)].clone()
 }
 
 // ============================================================================
@@ -492,7 +494,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
         .execute_as(creator.clone(), "testdb", &req)
         .await
         .unwrap();
-    let gid = resp.results["op"].records[0]
+    let gid = resp.results[&OpSlot(0)].records[0]
         .get_value_u64("group_id")
         .unwrap();
 

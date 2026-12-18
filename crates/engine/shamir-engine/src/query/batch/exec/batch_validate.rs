@@ -5,7 +5,7 @@ use crate::query::filter::FilterValue;
 use shamir_collections::{TFxSet, TMap};
 use shamir_query_types::batch::{BatchLimits, BatchTreeVisitor, LimitKind};
 use shamir_query_types::filter::Filter;
-use shamir_query_types::read::{ReadQuery, SelectExpr, SelectItem};
+use shamir_query_types::read::{OpSlot, ReadQuery, SelectExpr, SelectItem};
 use shamir_storage::error::DbError;
 
 /// Validate that all referenced tables exist before execution.
@@ -30,7 +30,7 @@ use shamir_storage::error::DbError;
 /// parsing the resolver's error text. Every non-read op is untouched
 /// (`code: None`, message unchanged).
 pub(in crate::query::batch) async fn validate_tables(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     resolver: &dyn BatchResolver,
     limits: &BatchLimits,
     root_limits: &BatchLimits,
@@ -71,7 +71,7 @@ pub(in crate::query::batch) async fn validate_tables(
                     return Err(table_unavailable());
                 }
                 return Err(BatchError::QueryError {
-                    alias: alias.clone(),
+                    alias: alias.0.to_string(),
                     message: format!(
                         "Table '{}' in repo '{}' not found: {}",
                         table_ref.table, table_ref.repo, error
@@ -85,14 +85,14 @@ pub(in crate::query::batch) async fn validate_tables(
 }
 
 pub(in crate::query::batch) fn validate_pagination(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     limits: &BatchLimits,
 ) -> Result<(), BatchError> {
     validate_pagination_with_root(queries, limits, limits)
 }
 
 fn validate_pagination_with_root(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     limits: &BatchLimits,
     root_limits: &BatchLimits,
 ) -> Result<(), BatchError> {
@@ -141,7 +141,7 @@ fn validate_pagination_with_root(
 ///  - `created_repos`: set of repo names for `CreateRepo` ops (any table
 ///    inside that repo is implicitly "being created").
 pub(in crate::query::batch) fn tables_created_in_batch(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
 ) -> (TFxSet<String>, TFxSet<String>) {
     let mut created_tables = TFxSet::default();
     let mut created_repos = TFxSet::default();
@@ -163,12 +163,12 @@ pub(in crate::query::batch) fn tables_created_in_batch(
 }
 
 pub(in crate::query::batch) fn validate_abort_on_skip_scope(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
 ) -> Result<(), BatchError> {
     for visit in BatchTreeVisitor::new(queries) {
         if visit.entry.abort_on_skip {
             return Err(BatchError::query_coded(
-                visit.alias,
+                visit.op.0.to_string(),
                 "validation",
                 "abort_on_skip requires a single-call transactional batch",
             ));
@@ -180,11 +180,11 @@ pub(in crate::query::batch) fn validate_abort_on_skip_scope(
 /// Validate every executable filter/value/select-expression surface in all
 /// nested batch and foreach bodies in one iterative batch-tree walk.
 pub(in crate::query::batch) fn validate_executable_guards(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
 ) -> Result<(), BatchError> {
     for visit in BatchTreeVisitor::new(queries) {
-        let alias = visit.alias;
-        validate_entry_surfaces(visit.entry, alias)?;
+        let alias = visit.op.0.to_string();
+        validate_entry_surfaces(visit.entry, &alias)?;
     }
     Ok(())
 }

@@ -17,11 +17,13 @@ use shamir_engine_query::query::filter::{Filter, FilterValue};
 use std::sync::Arc;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
 
 use crate::index2_backfill_hook::BackfillPauseHook;
+use crate::support::test_seams::test_support::filter_field_target;
 use crate::TableManager;
 use shamir_index::backend::{IndexQuery, IndexResult};
 use shamir_index::build_index2_backend_with_resolver;
@@ -55,11 +57,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 }
 
 /// A functional `lower(<field>)` index create op.
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: Vec<FieldId>) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![IdPath::new(field).expect("functional field path")],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -138,6 +140,14 @@ async fn building_index_self_heals_on_reopen() {
     .await
     .unwrap();
     let name_field = key_id(&mgr1, "name").await;
+    let name_id = mgr1
+        .interner()
+        .get()
+        .await
+        .unwrap()
+        .get_ind("name")
+        .unwrap()
+        .id();
     mgr1.insert(&record_with_str(name_field, "Alice"))
         .await
         .unwrap();
@@ -155,7 +165,11 @@ async fn building_index_self_heals_on_reopen() {
     let mgr1c = mgr1.clone();
     let create = tokio::spawn(async move {
         mgr1c
-            .create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+            .create_index_v2(&functional_lower_op(
+                "lower_name",
+                "people",
+                vec![FieldId::new(name_id).unwrap()],
+            ))
             .await
     });
 
@@ -262,15 +276,14 @@ async fn planner_ready_gate_hides_building_backend() {
         "backend must be in Building state"
     );
 
-    // The planner must NOT route to the Building backend.
+    let interner = mgr.interner().get().await.unwrap();
     let filter = Filter::Computed {
         expr_op: "lower".into(),
-        field: vec!["name".into()],
+        field: filter_field_target::field_target(interner, "name"),
         expr_args: None,
         cmp: "eq".into(),
         value: FilterValue::String("alice".into()),
     };
-    let interner = mgr.interner().get().await.unwrap();
     let plan = mgr.try_plan_index2(&filter, interner).await.unwrap();
     assert!(
         plan.is_none(),

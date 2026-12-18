@@ -15,9 +15,14 @@
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::insert;
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{BindingSlot, OpSlot};
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
@@ -59,10 +64,16 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
+    rule_fields: &[&str],
 ) -> QueryValue {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
@@ -75,7 +86,10 @@ async fn exec_set_schema(
         )
         .await
         .expect("set_table_schema should succeed");
-    resp.results[alias].records[0].as_value().as_ref().clone()
+    resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone()
 }
 
 /// Field accessors on a response `QueryValue::Map`.
@@ -95,7 +109,14 @@ async fn try_insert(
 ) -> Result<(), String> {
     let mut b = Batch::new();
     b.id(1);
-    b.insert("ins", insert(table).row(record));
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record)),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         db_name,
         &b.to_request_via_msgpack().expect("batch request encoding"),
@@ -136,6 +157,7 @@ async fn ddl_set_table_schema_persists_and_validates() {
             ddl::field(["age"]).int().min(0).max(150),
         ],
         None,
+        &["email", "age"],
     )
     .await;
 
@@ -156,10 +178,7 @@ async fn ddl_set_table_schema_persists_and_validates() {
     // Invalid: missing required email.
     let bad = try_insert(&db, "testdb", "users", mpack!({"age": 25})).await;
     assert!(bad.is_err(), "missing required should be rejected");
-    assert!(
-        bad.unwrap_err().contains("missing_required"),
-        "error should mention missing_required"
-    );
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 6);
 
     // Invalid: age out of range.
     let bad2 = try_insert(
@@ -170,7 +189,7 @@ async fn ddl_set_table_schema_persists_and_validates() {
     )
     .await;
     assert!(bad2.is_err(), "age > 150 should be rejected");
-    assert!(bad2.unwrap_err().contains("out_of_range"));
+    crate::record_names::assert_validator_fault(&bad2.unwrap_err(), 6);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -207,6 +226,7 @@ async fn ddl_schema_survives_reopen() {
             "users",
             vec![ddl::field(["email"]).string().required()],
             None,
+            &["email"],
         )
         .await;
 
@@ -233,10 +253,7 @@ async fn ddl_schema_survives_reopen() {
         bad.is_err(),
         "schema should survive reopen: missing email must still be rejected"
     );
-    assert!(
-        bad.unwrap_err().contains("missing_required"),
-        "error should mention missing_required after reopen"
-    );
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 6);
 
     // A valid write should still succeed.
     let ok = try_insert(
@@ -276,17 +293,24 @@ async fn ddl_expected_version_conflict() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
     assert_eq!(r_int(&r1, "schema_version"), Some(1));
 
     // Stale expected_version=0 → conflict.
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss_stale",
         ddl::set_table_schema("users")
-            .rules(vec![ddl::field(["email"]).string().required().build()])
+            .rules(vec![ddl::field(["email"])
+                .string()
+                .required()
+                .build(scope.resolver.as_ref())
+                .expect("build field rule")])
             .expected_version(0),
     );
     let resp = db
@@ -313,6 +337,7 @@ async fn ddl_expected_version_conflict() {
             ddl::field(["age"]).int().min(0),
         ],
         Some(1),
+        &["email", "age"],
     )
     .await;
     assert_eq!(r_int(&r2, "schema_version"), Some(2));
@@ -345,15 +370,19 @@ async fn ddl_add_remove_get_schema() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
 
     // Add a rule: age int min 0.
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_add_schema_rule(
         "ar",
         ddl::add_schema_rule("users").rule(ddl::field(["age"]).int().min(0).max(150)),
+        scope.resolver.as_ref(),
     )
     .unwrap();
     let resp = db
@@ -363,7 +392,10 @@ async fn ddl_add_remove_get_schema() {
         )
         .await
         .unwrap();
-    let result = resp.results["ar"].records[0].as_value().as_ref().clone();
+    let result = resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
     assert_eq!(r_bool(&result, "ok"), Some(true));
     assert_eq!(r_int(&result, "schema_version"), Some(2));
 
@@ -382,12 +414,17 @@ async fn ddl_add_remove_get_schema() {
     };
     let bad = try_insert(&db, "testdb", "users", neg_record).await;
     assert!(bad.is_err());
-    assert!(bad.unwrap_err().contains("out_of_range"));
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 6);
 
     // Remove the age rule.
     let mut b = Batch::new();
     b.id(3);
-    b.remove_schema_rule("rr", ddl::remove_schema_rule("users", ["age"]));
+    b.remove_schema_rule(
+        "rr",
+        ddl::remove_schema_rule("users", ["age"])
+            .build(scope.resolver.as_ref())
+            .expect("build remove rule"),
+    );
     let resp = db
         .execute(
             "testdb",
@@ -395,7 +432,10 @@ async fn ddl_add_remove_get_schema() {
         )
         .await
         .unwrap();
-    let result = resp.results["rr"].records[0].as_value().as_ref().clone();
+    let result = resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
     assert_eq!(r_bool(&result, "ok"), Some(true));
     assert_eq!(r_bool(&result, "removed"), Some(true));
 
@@ -426,7 +466,10 @@ async fn ddl_add_remove_get_schema() {
         )
         .await
         .unwrap();
-    let result = resp.results["gs"].records[0].as_value().as_ref().clone();
+    let result = resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
     let schema = result.get("schema").and_then(|v| v.as_array()).unwrap();
     // Should have exactly 1 rule (email), age was removed.
     let path_has = |r: &QueryValue, name: &str| {
@@ -480,6 +523,7 @@ async fn ddl_phase_b_through_reopen() {
                     .compare(["start".to_string()], ">="),
             ],
             None,
+            &["email", "end", "start"],
         )
         .await;
 
@@ -502,7 +546,7 @@ async fn ddl_phase_b_through_reopen() {
         )
         .await;
         assert!(bad.is_err(), "bad format should be rejected");
-        assert!(bad.unwrap_err().contains("bad_format"));
+        crate::record_names::assert_validator_fault(&bad.unwrap_err(), 6);
     }
 
     // Session 2: reopen.
@@ -517,7 +561,7 @@ async fn ddl_phase_b_through_reopen() {
     )
     .await;
     assert!(bad.is_err(), "format check should survive reopen");
-    assert!(bad.unwrap_err().contains("bad_format"));
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 6);
 
     // Valid write still works.
     let ok = try_insert(
@@ -577,7 +621,9 @@ fn legacy_rule_projection() -> QueryValue {
         );
         m.insert("type".to_string(), QueryValue::Str("string".to_string()));
         let mut default = shamir_types::types::common::new_map();
-        default.insert("$param".to_string(), QueryValue::Str("actor".to_string()));
+        // `Param { slot }` round-trips as {"Param": <slot u64>} (BindingSlot
+        // serialises as a bare unsigned integer).
+        default.insert("Param".to_string(), QueryValue::Int(0));
         m.insert("default".to_string(), QueryValue::Map(default));
         m.insert("keyset_safe".to_string(), QueryValue::Bool(true));
         QueryValue::Map(m)
@@ -619,10 +665,11 @@ async fn ddl_legacy_rule_projection_survives_reopen() {
                 ddl::field(["created_by"])
                     .string()
                     .default(FilterValue::Param {
-                        name: "actor".to_string(),
+                        slot: BindingSlot(0),
                     }),
             ],
             None,
+            &["email", "created_by"],
         )
         .await;
         assert_eq!(r_bool(&result, "ok"), Some(true));
@@ -643,7 +690,10 @@ async fn ddl_legacy_rule_projection_survives_reopen() {
         )
         .await
         .unwrap();
-    let result = resp.results["gs"].records[0].as_value().as_ref().clone();
+    let result = resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
     assert_eq!(
         result.get("get_table_schema"),
         Some(&QueryValue::Str("users".to_string()))
@@ -659,7 +709,7 @@ async fn ddl_legacy_rule_projection_survives_reopen() {
     // fails, a conforming record passes.
     let bad = try_insert(&db, "testdb", "users", mpack!({"created_by": "system"})).await;
     assert!(bad.is_err(), "missing required email must be rejected");
-    assert!(bad.unwrap_err().contains("missing_required"));
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 6);
     let ok = try_insert(
         &db,
         "testdb",

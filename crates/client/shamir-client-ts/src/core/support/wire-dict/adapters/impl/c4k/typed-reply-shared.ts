@@ -26,6 +26,11 @@ import { WireStrictError } from '../../../primitives/errors.js';
 import type { StrictReader } from '../../../primitives/reader.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import { normalizeInt } from '../../../root/common.js';
+// Direct sibling import: the registry imports this module (query-record →
+// typed-reply-shared), so a registry import here is a load-time cycle that
+// leaves QUERY_RECORD_ADAPTER undefined; the FieldRuleDto chain reaches no
+// registry import.
+import { FIELD_RULE_DTO_ADAPTER } from './field-rule-dto.js';
 
 /** The wire index → member spec of one typed reply payload struct. */
 export interface ReplyField {
@@ -65,7 +70,13 @@ export type ReplyKind =
   | 'optBinInts' // `Option<Vec<u8>>` via `serde_opt_bytes_compat`: nil | byte-int array
   | 'actor' // externally tagged `Actor`: "System" | {"Admin": id} | {"User": id}
   | { readonly bareNames: readonly string[] } // a plain unit-only enum by declaration index
-  | { readonly optionalStruct: readonly ReplyField[] }; // present-nil `Option<struct>`
+  | { readonly optionalStruct: readonly ReplyField[] } // present-nil `Option<struct>`
+  // ── the 13/18/25 family additions (schema-receipt numeric structs) ──
+  | 'optStrSkip' // skip-`Option<Option<String>>`: absent/nil decode `null`, written omitted
+  | 'optBoolSkip' // skip-`Option<Option<bool>>`: same omit-on-null rule
+  | 'optU32Skip' // skip-`Option<Option<u32>>`: same omit-on-null rule
+  | 'optNilOnly' // present-nil-only `Option` (retention/buffer): a value payload is unsupported
+  | 'fieldRuleVec'; // `Vec<FieldRuleDto>` via the registered FieldRuleDto adapter
 
 export const CHECKSUM_VALIDATION_NAMES: readonly string[] = [
   'valid', 'missing_body', 'mismatch', 'unknown_version', 'not_checked',
@@ -271,6 +282,25 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
     case 'optU64':
       if (readPresentNil(reader)) return null;
       return readU64Wire(reader, field.wire);
+    case 'optStrSkip':
+      if (readPresentNil(reader)) return null;
+      return reader.readStr();
+    case 'optBoolSkip':
+      if (readPresentNil(reader)) return null;
+      return reader.readBool();
+    case 'optU32Skip':
+      if (readPresentNil(reader)) return null;
+      return readBoundedInt(reader, 0xffff_ffffn, field.wire);
+    case 'optNilOnly':
+      if (readPresentNil(reader)) return null;
+      throw decodeError(`member "${field.wire}" has no TypeScript payload reader (migration consumer lane)`);
+    case 'fieldRuleVec': {
+      const count = reader.readArrayHeader();
+      const adapter = FIELD_RULE_DTO_ADAPTER;
+      const items: unknown[] = [];
+      for (let i = 0; i < count; i += 1) items.push(adapter.read(reader, depth - 1));
+      return items;
+    }
     case 'optStr':
       if (readPresentNil(reader)) return null;
       return reader.readStr();
@@ -408,6 +438,26 @@ export function writeMember(writer: WireWriter, field: ReplyField, raw: unknown,
       if (typeof raw !== 'string') throw new TypeError(`QueryRecord member "${field.wire}" requires a string`);
       writer.writeStr(raw);
       return;
+    case 'optStrSkip':
+      if (typeof raw !== 'string') throw new TypeError(`QueryRecord member "${field.wire}" requires a string`);
+      writer.writeStr(raw);
+      return;
+    case 'optBoolSkip':
+      if (typeof raw !== 'boolean') throw new TypeError(`QueryRecord member "${field.wire}" requires a boolean`);
+      writer.writeBool(raw);
+      return;
+    case 'optU32Skip':
+      writer.writeUnsigned(requireNumberOrBigint(raw, field.wire));
+      return;
+    case 'optNilOnly':
+      throw new TypeError(`QueryRecord member "${field.wire}" has no TypeScript payload writer (migration consumer lane)`);
+    case 'fieldRuleVec': {
+      if (!Array.isArray(raw)) throw new TypeError(`QueryRecord member "${field.wire}" requires an array`);
+      const adapter = FIELD_RULE_DTO_ADAPTER;
+      writer.writeArrayHeader(raw.length);
+      for (const item of raw) adapter.write(writer, item, depth - 1);
+      return;
+    }
     case 'string': case 'base58':
       if (typeof raw !== 'string') throw new TypeError(`QueryRecord member "${field.wire}" requires a string`);
       writer.writeStr(raw);

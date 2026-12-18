@@ -42,12 +42,14 @@ async fn names_schema_is_compiled_and_durable_before_complete() {
     .await
     .unwrap();
     writer.binding(700, "name").await.unwrap();
-    let rule: QueryValue = shamir_query_builder::doc! {
-        "path" => QueryValue::List(vec![QueryValue::Str("name".into())]),
-        "type" => "string",
-        "required" => true,
-    }
-    .into();
+    let mut rule_map = crate::types::common::new_map();
+    rule_map.insert(
+        "path".to_string(),
+        QueryValue::List(vec![QueryValue::Str("name".to_string())]),
+    );
+    rule_map.insert("type".to_string(), QueryValue::Str("string".to_string()));
+    rule_map.insert("required".to_string(), QueryValue::Bool(true));
+    let rule = QueryValue::Map(rule_map);
     let schema = QueryValue::List(vec![rule]);
     let store = home
         .prepare_seed_schema(&image, "app", "main", &[("items".into(), schema, 9)])
@@ -67,7 +69,10 @@ async fn names_schema_is_compiled_and_durable_before_complete() {
         Some(local as i64)
     );
     let rules = parse_schema(&records[0]["schema"], interner).unwrap();
-    assert_eq!(rules[0].path, vec!["name"]);
+    assert_eq!(
+        rules[0].path.segments(),
+        &[shamir_query_types::read::FieldId::new(local).unwrap()]
+    );
     assert_eq!(image.replication_bookmark().await.unwrap(), 0);
     writer.finish(&[store]).await.unwrap();
     assert_eq!(image.replication_bookmark().await.unwrap(), 73);

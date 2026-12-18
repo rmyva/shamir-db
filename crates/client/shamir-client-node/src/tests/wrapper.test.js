@@ -70,11 +70,11 @@ test('raw response methods preserve successes and throw typed errors', async () 
     0x65, 0x72, 0x72, 0x6f, 0x72]);
   response = truncated;
   assert.strictEqual(await client.repl(Buffer.alloc(0)), truncated);
-  response = Buffer.from(encode({ kind: 'error', code: 'timeout', message: 'late' }));
+  response = errorBuf(10, { 2: 3 });
   for (const call of [() => client.repl(Buffer.alloc(0)),
     () => client.createScramUser('u', 'p', []), () => client.setReplicator('u', true)]) {
     await assert.rejects(call, error => error instanceof wrapper.ShamirDbError &&
-      error.code === 'timeout' && error.detail === 'late' && error.retryable);
+      error.code === 'internal' && error.detail === ' repo=3' && !error.retryable);
   }
 });
 
@@ -184,7 +184,7 @@ test('execute decodes typed errors and ordinary success', async () => {
   const client = new wrapper.ShamirClient();
   response = Buffer.from(encode({ result: 3 }));
   assert.deepEqual(await client.execute('db', {}), { result: 3 });
-  response = Buffer.from(encode({ kind: 'error', code: 'validation', message: 'bad' }));
+  response = Buffer.from(encode({ 14: { 0: 6 } }));
   await assert.rejects(() => client.execute('db', {}), error =>
     error instanceof wrapper.ShamirDbError && error.code === 'validation');
 });
@@ -192,7 +192,14 @@ test('execute decodes typed errors and ordinary success', async () => {
 const SECRET = 'S3CR3T-distinct-value';
 const SECRET_BYTES = Buffer.from(SECRET);
 const PIN = Buffer.alloc(32, 1);
-const errorBuf = () => Buffer.from(encode({ kind: 'error', code: 'token_request_denied', message: 'no' }));
+// DbResponse::Error with numeric-key markers: {14: {0: faultCode, ...}}, as the Rust encoder emits them.
+const errorBuf = (code, extra = {}) => {
+  const members = { 0: code, ...extra };
+  const faultKeys = Object.keys(members).sort((a, b) => a - b);
+  const fault = Buffer.concat(faultKeys.map(k =>
+    Buffer.from([Number(k), members[k]])));
+  return Buffer.concat([Buffer.from([0x81, 0x0e, 0x80 + faultKeys.length]), fault]);
+};
 const tokenMap = () => ({
   token: 'tok', id: new Uint8Array(16).fill(5), owner: 'alice', label: 'l', mode: 'read_only',
   channels: 'ws', databases: null, created_at_ns: 5, expires_at_ns: 9007199254740993n,
@@ -287,9 +294,9 @@ test('createApiToken maps the success map and throws typed errors', async () => 
   assert.equal(created.createdAtNs, 5n);
   assert.equal(created.expiresAtNs, 9007199254740993n);
   assert.equal(created.id, 'abcdefghijklmnopqrstuv');
-  response = errorBuf();
+  response = errorBuf(3);
   await assert.rejects(() => client.createApiToken({ label: 'l' }), error =>
-    error instanceof wrapper.ShamirDbError && error.code === 'token_request_denied');
+    error instanceof wrapper.ShamirDbError && error.code === 'access_denied');
   nativeCalls = [];
   await assert.rejects(() => client.createApiToken({ label: 'l', mode: 'admin' }), TypeError);
   await assert.rejects(() => client.createApiToken({ label: '' }), TypeError);
@@ -308,9 +315,9 @@ test('login maps the success map and validates input', async () => {
   assert.equal(result.databases, null);
   assert.equal(result.createdAtNs, 5n);
   assert.equal(result.expiresAtNs, 9007199254740993n);
-  response = errorBuf();
+  response = errorBuf(3);
   await assert.rejects(() => wrapper.login(o), error =>
-    error instanceof wrapper.ShamirDbError && error.code === 'token_request_denied');
+    error instanceof wrapper.ShamirDbError && error.code === 'access_denied');
   nativeCalls = [];
   const bad = [{ mode: 'admin' }, { channels: 'all' }, { listenerId: Buffer.alloc(15) },
     { databases: 'x' }, { password: 1 }];
@@ -332,7 +339,7 @@ test('ShamirTokenHttpClient rewraps, encodes and decodes like ShamirClient', asy
   response = Buffer.from(encode({ result: 3 }));
   assert.deepEqual(await client.execute('db', { n: 4294967296 }), { result: 3 });
   assert.equal(codec.decode(requestBytes, { useBigInt64: true }).n, 4294967296n);
-  response = Buffer.from(encode({ kind: 'error', code: 'validation', message: 'bad' }));
+  response = Buffer.from(encode({ 14: { 0: 6 } }));
   await assert.rejects(() => client.execute('db', {}), error =>
     error instanceof wrapper.ShamirDbError && error.code === 'validation');
 });

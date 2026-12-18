@@ -1,20 +1,22 @@
-use crate::filter::{Filter, FilterValue};
+use crate::filter::{FieldId, Filter, FilterValue, IdPath};
+use crate::read::FieldTarget;
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
-use crate::write::{UpdateOp, UpdateReturnMode, UpdateSelect};
+use crate::write::{DVal, UpdateOp, UpdateReturnMode, UpdateSelect};
 use crate::TableRef;
-use shamir_types::types::value::QueryValue;
 
 fn filter_eq() -> Filter {
     Filter::Eq {
-        field: vec!["status".into()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap(),
+        ),
         value: FilterValue::String("active".into()),
     }
 }
 
 /// The numeric-vector scalar sample (`numeric_vectors.json`
 /// `updateop-minimal`): `UpdateOp {update: "users", set: "v"}` — scalar
-/// `QueryValue::Str` set, field ids 0 update, 1 where (skip-None hole),
+/// `DVal::String` set, member ids 0 update, 1 where (skip-None hole),
 /// 2 set, 3 select (skip hole), 4 expected_version (skip hole).
 /// 11 bytes; recount 1: 1 header + 7 + 3 = 11; recount 2:
 /// [00 + a5"users" = 7] + [02 + a1"v" = 3].
@@ -22,36 +24,30 @@ const UPDATE_MIN: &[u8] = &[
     0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0xa1, b'v',
 ];
 
-/// The R-O2 map control (NOT in the JSON vector list): `set` is a plain
-/// `QueryValue` MAP with a STRING key (`{"v": 1}`).
-/// 13 bytes; recount 1: 1 header + 7 + 5 = 13; recount 2:
-/// [00 + a5"users" = 7] + [02 + 81 a1"v" 01 = 5].
-const UPDATE_SET_PLAIN: &[u8] = &[
-    0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xa1, b'v', 0x01,
+/// Numeric document map keyed by field id 1. Its map key is BIN(01),
+/// never the previous string key `"v"`.
+/// 14 bytes: header 1 + table 7 + set member pair 1 + document 5.
+const UPDATE_SET_DOCUMENT: &[u8] = &[
+    0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xc4, 0x01, 0x01, 0x01,
 ];
 
-/// The R-O2 twin: `where` is a real Filter AND `set` is a `$`-slot data map
-/// (data terminal, `$` key verbatim) AND `expected_version` is present —
-/// field ids {0, 1, 2, 4} -> fixmap 0x84 (hole at 3 select).
-/// 39 bytes; recount 1: 1 header + 7 + 23 + 6 + 2 = 39; recount 2:
-/// [00 + a5"users" = 7] + [01 + the 22-byte Filter Eq golden of
-/// `read_side/filter/filter_tests.rs` / execute FRAME B = 23] + [02 + 81 a2"$x" 01 = 6]
-/// + [04 + 07 = 2].
-const UPDATE_WHERE_DOLLAR: &[u8] = &[
-    0x84, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x81, 0x00, 0x82, 0x00, 0x91, 0xa6, b's',
-    b't', b'a', b't', b'u', b's', 0x01, 0x81, 0x05, 0xa6, b'a', b'c', b't', b'i', b'v', b'e', 0x02,
-    0x81, 0xa2, 0x24, b'x', 0x01, 0x04, 0x07,
+/// `where` and expected_version with a field-id keyed set document.
+/// 33 bytes: 1 header + 7 table + 17 filter pair + 6 set pair + 2 version.
+const UPDATE_WHERE_DOCUMENT: &[u8] = &[
+    0x84, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x81, 0x00, 0x82, 0x00, 0x91, 0x15, 0x01,
+    0x81, 0x05, 0xa6, b'a', b'c', b't', b'i', b'v', b'e', 0x02, 0x81, 0xc4, 0x01, 0x01, 0x01, 0x04,
+    0x07,
 ];
 
 /// `select` present with an explicit projection: `UpdateSelect
-/// {return_mode: Changed(1), fields: Some(["a"])}` =
-/// {0: 01, 1: [a"a"]} = 82 00 01 01 91 a1"a" (8).
+/// {return_mode: Changed(1), fields: Some([Source([FieldId(1)])])} =
+/// {0: 01, 1: [[1]]} = 82 00 01 01 91 91 01 (8).
 /// 19 bytes; recount 1: 1 header + 7 + 3 + 8 = 19; recount 2:
 /// [00 + a5"users" = 7] + [02 + a1"v" = 3] +
-/// [03 + 82 00 01 01 91 a1"a" = 8].
+/// [03 + 82 00 01 01 91 91 01 = 8].
 const UPDATE_SELECT: &[u8] = &[
     0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0xa1, b'v', 0x03, 0x82, 0x00, 0x01, 0x01,
-    0x91, 0xa1, b'a',
+    0x91, 0x91, 0x01,
 ];
 
 /// `select` present with `return_mode` All (index 0, NOT the default
@@ -79,7 +75,7 @@ fn update_min() -> UpdateOp {
     UpdateOp {
         update: TableRef::new("users"),
         where_clause: None,
-        set: QueryValue::Str("v".into()),
+        set: DVal::String("v".into()),
         select: None,
         expected_version: None,
     }
@@ -87,9 +83,9 @@ fn update_min() -> UpdateOp {
 
 fn update_set_plain() -> UpdateOp {
     let mut set = shamir_collections::TMap::default();
-    set.insert("v".to_string(), QueryValue::Int(1));
+    set.insert(FieldId::new(1).unwrap(), DVal::Int(1));
     UpdateOp {
-        set: QueryValue::Map(set),
+        set: DVal::Map(set),
         ..update_min()
     }
 }
@@ -98,26 +94,28 @@ fn update_set_plain() -> UpdateOp {
 fn update_op_exact_numeric_bytes_skip_holes_and_dollar_slot() {
     let cases = [
         (update_min(), UPDATE_MIN, 11),
-        (update_set_plain(), UPDATE_SET_PLAIN, 13),
+        (update_set_plain(), UPDATE_SET_DOCUMENT, 14),
         (
             UpdateOp {
                 where_clause: Some(filter_eq()),
-                set: QueryValue::Map({
+                set: DVal::Map({
                     let mut map = shamir_collections::TMap::default();
-                    map.insert("$x".to_string(), QueryValue::Int(1));
+                    map.insert(FieldId::new(1).unwrap(), DVal::Int(1));
                     map
                 }),
                 expected_version: Some(7),
                 ..update_min()
             },
-            UPDATE_WHERE_DOLLAR,
-            39,
+            UPDATE_WHERE_DOCUMENT,
+            33,
         ),
         (
             UpdateOp {
                 select: Some(UpdateSelect {
                     return_mode: UpdateReturnMode::Changed,
-                    fields: Some(vec!["a".into()]),
+                    fields: Some(vec![FieldTarget::Source(
+                        IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap(),
+                    )]),
                 }),
                 ..update_min()
             },
@@ -153,22 +151,17 @@ fn update_op_exact_numeric_bytes_skip_holes_and_dollar_slot() {
         assert_eq!(wire_encode(&value).unwrap(), golden);
         assert_eq!(golden.len(), len, "hand-count mismatch");
         assert_eq!(wire_decode::<UpdateOp>(golden).unwrap(), value);
-        let named = rmp_serde::to_vec_named(&value).unwrap();
-        assert_eq!(rmp_serde::from_slice::<UpdateOp>(&named).unwrap(), value);
+        let named = rmp_serde::to_vec_named(&value);
+        assert!(named.is_err(), "DVal must reject named encoding");
         assert!(!is_wire_mode());
     }
-    // The `$`-slot data map travels verbatim in the NAMED form too.
-    let named = rmp_serde::to_vec_named(&UpdateOp {
+    // DVal's numeric-only contract intentionally rejects named serialization.
+    assert!(rmp_serde::to_vec_named(&UpdateOp {
         where_clause: None,
-        set: QueryValue::Map({
-            let mut map = shamir_collections::TMap::default();
-            map.insert("$x".to_string(), QueryValue::Int(1));
-            map
-        }),
+        set: DVal::String("v".into()),
         ..update_min()
     })
-    .unwrap();
-    assert!(named.windows(4).any(|w| w == [0xa2, 0x24, b'x', 0x01]));
+    .is_err());
 }
 
 #[test]
@@ -215,11 +208,12 @@ fn update_op_select_omitted_return_mode_defaults_to_changed() {
     // Input: `select` present but EMPTY ({}) — both UpdateSelect members
     // omitted (ops/write/types.rs lines 19-43: `return_mode` is member id 0
     // with `#[serde(default)]`, `fields` is skip-None). The numeric form is
-    // 83 00 a5"users" 02 81 a1"v" 01 03 80 = 15 bytes (recount 1:
-    // 1 header + 7 + 5 + 2 = 15; recount 2: [00 + a5"users" = 7]
-    // + [02 + 81 a1"v" 01 = 5] + [03 + 80 = 2]).
+    // 83 00 a5"users" 02 81 c4 01 15 01 03 80 = 16 bytes (recount 1:
+    // 1 header + 7 + 6 + 2 = 16; recount 2: [00 + a5"users" = 7]
+    // + [02 + 81 c4 01 15 01 = 6] + [03 + 80 = 2]).
     let input: &[u8] = &[
-        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xa1, b'v', 0x01, 0x03, 0x80,
+        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xc4, 0x01, 0x15, 0x01, 0x03,
+        0x80,
     ];
     let decoded = wire_decode::<UpdateOp>(input).unwrap();
     assert_eq!(
@@ -231,16 +225,17 @@ fn update_op_select_omitted_return_mode_defaults_to_changed() {
     );
     // Canonical re-encode: `return_mode` has NO skip attr, so the default
     // Changed(1) is ALWAYS written: `select` = {0: 01} = 81 00 01 ->
-    // 83 00 a5"users" 02 81 a1"v" 01 03 81 00 01 = 17 bytes (recount 1:
-    // 1 + 7 + 5 + 4 = 17; recount 2: [00 + a5"users" = 7]
-    // + [02 + 81 a1"v" 01 = 5] + [03 + 81 00 01 = 4]).
+    // 83 00 a5"users" 02 81 c4 01 15 01 03 81 00 01 = 18 bytes (recount 1:
+    // 1 + 7 + 6 + 4 = 18; recount 2: [00 + a5"users" = 7]
+    // + [02 + 81 c4 01 15 01 = 6] + [03 + 81 00 01 = 4]). The vector below
+    // holds 18 entries — the earlier "17" undercounted the six-byte set pair.
     let canonical: &[u8] = &[
-        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xa1, b'v', 0x01, 0x03, 0x81,
-        0x00, 0x01,
+        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x81, 0xc4, 0x01, 0x15, 0x01, 0x03,
+        0x81, 0x00, 0x01,
     ];
     assert_eq!(wire_encode(&decoded).unwrap(), canonical);
-    assert_eq!(input.len(), 15);
-    assert_eq!(canonical.len(), 17);
+    assert_eq!(input.len(), 16);
+    assert_eq!(canonical.len(), 18);
     assert!(!is_wire_mode());
 }
 
@@ -293,4 +288,36 @@ fn update_op_rejects_frames_with_derived_decode_classes() {
     assert_rejected(&trailing, Expected::Decode);
     // A scalar where the struct map is expected -> Decode.
     assert_rejected(&[0xc0], Expected::Decode);
+}
+
+#[test]
+fn update_select_serialize_refuses_invalid_returning_fields_and_keeps_valid() {
+    // Design row 5 (encode side): the serializer must refuse the same shapes
+    // the decoder refuses — multi-segment Source paths and output-alias
+    // targets {0:slot}.
+    let multi_segment = UpdateSelect {
+        return_mode: UpdateReturnMode::Changed,
+        fields: Some(vec![FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(1).unwrap(), FieldId::new(2).unwrap()]).unwrap(),
+        )]),
+    };
+    assert!(wire_encode(&multi_segment).is_err());
+
+    let output_alias = UpdateSelect {
+        return_mode: UpdateReturnMode::Changed,
+        fields: Some(vec![FieldTarget::Output(crate::read::OutputSlot(0))]),
+    };
+    assert!(wire_encode(&output_alias).is_err());
+
+    // One-segment Source and RecordIdentity targets keep encoding and
+    // round-tripping exactly as before.
+    let valid = UpdateSelect {
+        return_mode: UpdateReturnMode::Changed,
+        fields: Some(vec![
+            FieldTarget::Source(IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap()),
+            FieldTarget::RecordIdentity,
+        ]),
+    };
+    let bytes = wire_encode(&valid).unwrap();
+    assert_eq!(wire_decode::<UpdateSelect>(&bytes).unwrap(), valid);
 }

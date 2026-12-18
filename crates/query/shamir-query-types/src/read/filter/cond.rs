@@ -38,6 +38,7 @@ use super::{Filter, FilterValue};
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cond {
     /// Condition (uses Filter syntax)
     #[serde(rename = "if")]

@@ -1,11 +1,11 @@
 /**
  * Round C4m (task #2030) `BatchRequest` / `QueryEntry` / `BatchOp`
  * component oracles, byte-exact against the REAL Rust goldens:
- * - `request_tests.rs` 560-577: the 53-byte empty-queries
- *   `INNER_BATCH_NUMERIC`;
+ * - `fixtures.rs`: the 51-byte empty-queries `INNER_BATCH_NUMERIC`;
  * - `execute_oracle_tests.rs`: the QueryEntry keyed maps (keys {0, 1} for
  *   read/insert entries in FRAME A, keys {0, 1, 3} for the `when` entry),
- *   `BatchOp::Read` = `81 00`, `BatchOp::Insert` = `81 01`;
+ *   `BatchOp::Read` = `81 00`, `BatchOp::Insert` = `81 01`,
+ *   `FILTER_IS_NULL_NUMERIC` = `81 09 81 00 91 15` (field id 21);
  * - `request_tests.rs` 620-649: `Batch = 81 42`, `ForEach = 81 43`.
  *
  * The write direction is proven by the exact re-encode of each decoded
@@ -22,17 +22,18 @@ import { sliceDepthBudget, readSliceValue, writeSliceValue } from '../../root/ne
 import { StrictReader } from '../../primitives/reader.js';
 import { WireWriter } from '../../primitives/writer.js';
 
-/** request_tests.rs 572-577: the 53-byte empty-queries numeric batch. */
+/** fixtures.rs INNER_BATCH_NUMERIC: the 51-byte empty-queries numeric batch
+ * (ids {0, 2, 7, 8, 10}; nested batches inherit the outer scope table). */
 const INNER_BATCH = [
-  0x86, 0x00, 0xc0, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, 0x8a, 0x00, 0x32, 0x01, 0x0a, 0x02,
+  0x85, 0x00, 0x00, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, 0x8a, 0x00, 0x32, 0x01, 0x0a, 0x02,
   0x1e, 0x03, 0xce, 0x00, 0xa0, 0x00, 0x00, 0x04, 0x04, 0x05, 0xcd, 0x03, 0xe8, 0x06, 0xcd, 0x27,
   0x10, 0x07, 0xce, 0x00, 0x0f, 0x42, 0x40, 0x08, 0xce, 0x00, 0x01, 0x86, 0xa0, 0x09, 0xce, 0x00,
-  0x0f, 0x42, 0x40, 0x0c, 0x00,
+  0x0f, 0x42, 0x40,
 ];
 const READ_QUERY_PLAIN = [
   0x82, 0x00, 0xa5, 0x75, 0x73, 0x65, 0x72, 0x73, 0x01, 0x82, 0x00, 0x91, 0x00, 0x01, 0xc2,
 ];
-const FILTER_IS_NULL = [0x81, 0x09, 0x81, 0x00, 0x91, 0xa6, 0x61, 0x63, 0x74, 0x69, 0x76, 0x65];
+const FILTER_IS_NULL = [0x81, 0x09, 0x81, 0x00, 0x91, 0x15];
 
 function bytes(array: readonly number[]): Uint8Array {
   return new Uint8Array(array);
@@ -61,21 +62,19 @@ const WHEN_ENTRY = [
 ];
 
 describe('round C4m: the BatchRequest / QueryEntry / BatchOp components', () => {
-  it('the 53-byte empty-queries INNER_BATCH golden round trips with the pinned defaults', () => {
-    expect(INNER_BATCH.length).toBe(53);
+  it('the 51-byte empty-queries INNER_BATCH golden round trips with the pinned defaults', () => {
+    expect(INNER_BATCH.length).toBe(51);
     const batch = readSlice(INNER_BATCH, 'BatchRequest') as Record<string, unknown>;
     // The absent members decode through their pinned Rust defaults.
-    expect(batch['id']).toBeNull();
+    expect(batch['id']).toBe(0);
     expect(batch['transactional']).toBe(false);
     expect(batch['return_all']).toBe(false);
-    expect(batch['result_encoding']).toBe('name');
     expect(batch['isolation']).toBeNull();
     expect(batch['durability']).toBeNull();
     expect(batch['index_visibility']).toBeNull();
     expect(batch['visibility_wait']).toBeNull();
     expect(batch['return_only']).toBeNull();
-    expect(batch['interner_epochs']).toEqual({});
-    expect(batch['name']).toBeNull();
+    expect(batch['scopes']).toEqual([]);
     expect(batch['queries']).toEqual({});
     const limits = batch['limits'] as Record<string, unknown>;
     expect(limits).toEqual({
@@ -152,11 +151,11 @@ describe('round C4m: the BatchRequest / QueryEntry / BatchOp components', () => 
     })).toBe(hexOf(bytes(status)));
   });
 
-  it('BatchRequest denies unknown members, duplicates and missing required members', () => {
-    // Unknown member id 13 on a struct with `deny_unknown_fields` -> decode.
+  it('BatchRequest denies tombstones, unknown members, duplicates and missing required members', () => {
+    // The retired tombstone member 12 is refused -> decode.
     const unknown = [...INNER_BATCH];
-    unknown[0] = 0x87; // grow the header 0x86 -> 0x87
-    unknown.push(0x0d, 0xc0); // {13: nil}
+    unknown[0] = 0x86; // grow the header 0x85 -> 0x86
+    unknown.push(0x0c, 0xc0); // {12: nil}
     try {
       readSlice(unknown, 'BatchRequest');
       expect.unreachable();
@@ -164,7 +163,7 @@ describe('round C4m: the BatchRequest / QueryEntry / BatchOp components', () => 
       expect((error as WireStrictError).kind).toBe('decode');
     }
     // Duplicate member id 2 -> decode.
-    const duplicate = [0x87, 0x02, 0xc2, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, ...INNER_BATCH.slice(11)];
+    const duplicate = [0x86, 0x02, 0xc2, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, ...INNER_BATCH.slice(10)];
     try {
       readSlice(duplicate, 'BatchRequest');
       expect.unreachable();
@@ -173,14 +172,14 @@ describe('round C4m: the BatchRequest / QueryEntry / BatchOp components', () => 
     }
     // Missing `queries` (id 7, no Rust default) -> decode.
     try {
-      readSlice([0x85, 0x00, 0xc0, 0x02, 0xc2, 0x08, 0xc2, 0x0a, ...INNER_BATCH.slice(11)], 'BatchRequest');
+      readSlice([0x85, 0x00, 0x00, 0x02, 0xc2, 0x08, 0xc2, 0x0a, ...INNER_BATCH.slice(10)], 'BatchRequest');
       expect.unreachable();
     } catch (error) {
       expect((error as WireStrictError).kind).toBe('decode');
     }
     // Missing `id` (id 0, no Rust default) -> decode.
     try {
-      readSlice([0x85, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, ...INNER_BATCH.slice(11)], 'BatchRequest');
+      readSlice([0x85, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, ...INNER_BATCH.slice(10)], 'BatchRequest');
       expect.unreachable();
     } catch (error) {
       expect((error as WireStrictError).kind).toBe('decode');

@@ -2,15 +2,14 @@ use std::num::NonZeroU32;
 
 use shamir_query_types::admin::CreateIndexOp;
 use shamir_query_types::batch::BatchOp;
-use shamir_types::types::value::QueryValue;
-
-use crate::batch::IntoBatchOp;
+use shamir_query_types::write::DVal;
 
 use crate::ddl::create_index_build_error::CreateIndexBuildError;
 use crate::ddl::metric::Metric;
 use crate::ddl::quantization::Quantization;
 use crate::ddl::tokenizer::Tokenizer;
 use crate::ddl::IndexSpec;
+use crate::dict::{self, FieldResolver};
 
 /// Create an index on a table. Returns a builder for the many optional
 /// knobs (unique, sorted, FTS, vector, functional).
@@ -47,7 +46,7 @@ pub struct CreateIndex {
     fts_tokenizer: Option<String>,
     fts_language: Option<String>,
     functional_op: Option<String>,
-    functional_args: Option<Vec<QueryValue>>,
+    functional_args: Option<Vec<DVal>>,
     vector_dim: Option<u32>,
     vector_metric: Option<String>,
     vector_quantization: Option<String>,
@@ -183,6 +182,7 @@ impl CreateIndex {
     /// ```
     pub fn hash(
         self,
+        scope: &dyn FieldResolver,
         fields: impl Into<Vec<Vec<String>>>,
     ) -> Result<BatchOp, CreateIndexBuildError> {
         self.check_conflicting_state("hash", false, false)?;
@@ -201,7 +201,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Create a unique hash/btree index on one or more fields.
@@ -230,6 +231,7 @@ impl CreateIndex {
     /// ```
     pub fn unique_index(
         self,
+        scope: &dyn FieldResolver,
         fields: impl Into<Vec<Vec<String>>>,
     ) -> Result<BatchOp, CreateIndexBuildError> {
         self.check_conflicting_state("unique_index", true, false)?;
@@ -248,7 +250,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Create a sorted (value-ordered) index on a single field.
@@ -281,6 +284,7 @@ impl CreateIndex {
     /// ```
     pub fn sorted_index(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
     ) -> Result<BatchOp, CreateIndexBuildError> {
         self.check_conflicting_state("sorted_index", false, true)?;
@@ -299,7 +303,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Create a sorted index with covering (include) fields.
@@ -330,6 +335,7 @@ impl CreateIndex {
     /// ```
     pub fn sorted_with_include(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
         include: impl IntoIterator<Item = Vec<String>>,
     ) -> Result<BatchOp, CreateIndexBuildError> {
@@ -349,7 +355,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Create a full-text search index on a single field with a tokenizer.
@@ -374,10 +381,11 @@ impl CreateIndex {
     /// ```
     pub fn fts(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
         tokenizer: Tokenizer,
     ) -> Result<BatchOp, CreateIndexBuildError> {
-        self.fts_with_language(field, tokenizer, None)
+        self.fts_with_language(scope, field, tokenizer, None)
     }
 
     /// Create a full-text search index with a language hint.
@@ -404,6 +412,7 @@ impl CreateIndex {
     /// ```
     pub fn fts_with_language(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
         tokenizer: Tokenizer,
         language: Option<String>,
@@ -424,7 +433,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Create a functional (derived) index on a single field.
@@ -452,10 +462,11 @@ impl CreateIndex {
     /// ```
     pub fn functional(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
         func: impl Into<String>,
     ) -> Result<BatchOp, CreateIndexBuildError> {
-        self.functional_with_args(field, func, Vec::new())
+        self.functional_with_args(scope, field, func, Vec::new())
     }
 
     /// Create a functional index with arguments.
@@ -484,9 +495,10 @@ impl CreateIndex {
     /// ```
     pub fn functional_with_args(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
         func: impl Into<String>,
-        args: Vec<QueryValue>,
+        args: Vec<DVal>,
     ) -> Result<BatchOp, CreateIndexBuildError> {
         self.check_conflicting_state("functional_with_args", false, false)?;
         let field = field.into();
@@ -504,7 +516,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Create a vector index on a single field with dimension, metric, and quantization.
@@ -535,6 +548,7 @@ impl CreateIndex {
     /// ```
     pub fn vector(
         self,
+        scope: &dyn FieldResolver,
         field: impl Into<Vec<String>>,
         dim: NonZeroU32,
         metric: Metric,
@@ -557,7 +571,8 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
     /// Set the indexed field paths.
@@ -617,8 +632,9 @@ impl CreateIndex {
         self
     }
 
-    /// Set the functional index arguments.
-    pub fn functional_args(mut self, args: Vec<QueryValue>) -> Self {
+    /// Set the functional index arguments (admitted literal `DVal`s —
+    /// shapes not admitted by this op are refused by the types crate).
+    pub fn functional_args(mut self, args: Vec<DVal>) -> Self {
         self.functional_args = Some(args);
         self
     }
@@ -703,7 +719,7 @@ impl CreateIndex {
     /// from `try_build()` for one of those families followed by a server-side
     /// rejection on submit; that residual round-trip cost is a known, accepted
     /// scope gap, not an oversight.
-    pub fn try_build(self) -> Result<BatchOp, CreateIndexBuildError> {
+    pub fn try_build(self, scope: &dyn FieldResolver) -> Result<BatchOp, CreateIndexBuildError> {
         // Validate the builder into a typed `IndexSpec`, then flatten the
         // validated spec back into the wire `CreateIndexOp`. All 12 checks now
         // live in `TryFrom<&CreateIndex> for IndexSpec` (see below); this method
@@ -719,15 +735,25 @@ impl CreateIndex {
             self.table,
             self.repo,
             self.if_not_exists,
-        )))
+            scope,
+        )?))
     }
 
-    /// Finalize into a [`BatchOp`].
-    pub fn build(self) -> BatchOp {
-        BatchOp::CreateIndex(CreateIndexOp {
+    /// Finalize into a [`BatchOp`], resolving the textual field paths
+    /// through `scope` (FK1 row 11: `fields`/`include` are `[P…]`).
+    pub fn build(self, scope: &dyn FieldResolver) -> Result<BatchOp, CreateIndexBuildError> {
+        let mut fields = Vec::with_capacity(self.fields.len());
+        for path in &self.fields {
+            fields.push(dict::id_path(scope, path.clone())?);
+        }
+        let mut include = Vec::with_capacity(self.include.len());
+        for path in &self.include {
+            include.push(dict::id_path(scope, path.clone())?);
+        }
+        Ok(BatchOp::CreateIndex(CreateIndexOp {
             create_index: self.name,
             table: self.table,
-            fields: self.fields,
+            fields,
             unique: self.unique,
             sorted: self.sorted,
             repo: self.repo,
@@ -739,9 +765,9 @@ impl CreateIndex {
             vector_dim: self.vector_dim,
             vector_metric: self.vector_metric,
             vector_quantization: self.vector_quantization,
-            include: self.include,
+            include,
             if_not_exists: self.if_not_exists,
-        })
+        }))
     }
 }
 
@@ -873,14 +899,7 @@ impl TryFrom<&CreateIndex> for IndexSpec {
     }
 }
 
-impl From<CreateIndex> for BatchOp {
-    fn from(b: CreateIndex) -> Self {
-        b.build()
-    }
-}
-
-impl IntoBatchOp for CreateIndex {
-    fn into_batch_op(self) -> BatchOp {
-        self.build()
-    }
-}
+// Note: no `From<CreateIndex> for BatchOp` / `IntoBatchOp for CreateIndex`
+// impls — building a `BatchOp` requires a dictionary scope (`build(scope)`),
+// which these infallible conversions cannot supply. Use `build(scope)` or
+// `try_build(scope)` at the call site.

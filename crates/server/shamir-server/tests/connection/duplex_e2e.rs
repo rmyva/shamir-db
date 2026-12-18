@@ -16,12 +16,11 @@
 
 use crate::common;
 
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use shamir_client::{Client, ConnectOptions, ResumeOptions};
+use shamir_query_types::read::OpSlot;
 
 // ---------------------------------------------------------------------------
 // Test 1 — 8 concurrent pings all resolve
@@ -97,7 +96,7 @@ async fn concurrent_executes_return_correct_results() {
 
     // Create the table in the pre-existing `default` db / `main` repo.
     let mut mk = shamir_query_builder::batch::Batch::new();
-    mk.id("mk");
+    mk.id(1);
     mk.create_table("t", shamir_query_builder::ddl::create_table("items_e2e"));
     client
         .execute("default", mk.build())
@@ -110,11 +109,11 @@ async fn concurrent_executes_return_correct_results() {
         .iter()
         .map(|sku| {
             let mut b = shamir_query_builder::batch::Batch::new();
-            b.id("ins");
+            b.id(1);
             b.try_upsert(
                 "w",
                 shamir_query_builder::write::upsert("items_e2e")
-                    .key(mpack!({"sku": @(QueryValue::from(*sku))}))
+                    .key(shamir_query_builder::doc! { "sku" => *sku })
                     .value(shamir_query_builder::doc! {
                         "sku" => *sku,
                         "qty" => 1,
@@ -132,13 +131,18 @@ async fn concurrent_executes_return_correct_results() {
 
     // Read the table back and assert all 4 records are present.
     let mut read_b = shamir_query_builder::batch::Batch::new();
-    read_b.id("rd");
-    read_b.query("rows", shamir_query_builder::Query::from("items_e2e"));
+    read_b.id(2);
+    read_b.query(
+        "rows",
+        shamir_query_builder::Query::from("items_e2e")
+            .build()
+            .expect("query build"),
+    );
     let resp = client
         .execute("default", read_b.build())
         .await
         .expect("read");
-    let rows = &resp.results["rows"].records;
+    let rows = &resp.results[&OpSlot(0)].records;
     assert_eq!(rows.len(), 4, "all 4 records must be present");
 
     // Each SKU appears exactly once.

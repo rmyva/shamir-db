@@ -30,12 +30,19 @@ use shamir_index::backend::{IndexQuery, IndexResult};
 use std::sync::Arc;
 
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath, OpSlot};
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::access::Actor;
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::InnerValue;
 
@@ -73,11 +80,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
     InnerValue::Map(m)
 }
 
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -294,9 +301,13 @@ async fn insert_many_hoisted_index2_backends_apply_to_every_record() {
     let tbl = repo.get_table("t").await.unwrap();
     let name_key = key_id(&tbl, "name").await;
 
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "t",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     let idx_name = key_id(&tbl, "lower_name").await;
 
     let values = vec![
@@ -355,15 +366,18 @@ async fn execute_update_tx_hoisted_token_resolves_ryow_row_among_committed_rows(
         .await
         .unwrap();
 
+    let scope = scope(&tbl).await;
     let op = write::update("t")
-        .set(mpack!({ "tag": "updated" }))
+        .set(doc().set("tag", "updated").unwrap())
+        .scoped(scope)
         .build()
-        .unwrap();
-    let refs = new_map();
+        .expect("update lowers through scope");
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
 
     let result = tbl
-        .execute_update_tx(&op, &ctx, &mut tx, None, &Actor::System)
+        .execute_update_tx(&op, &ctx, &mut tx, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -392,6 +406,23 @@ async fn execute_update_tx_hoisted_token_resolves_ryow_row_among_committed_rows(
             "row {rid:?} must carry the UPDATE's tag field"
         );
     }
+}
+
+/// Builder scope over the fixture dictionary (`seq`, `tag`), resolved from
+/// the table's actual interner ids (FK1).
+async fn scope(tbl: &TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let interner = tbl.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = ["seq", "tag"]
+        .iter()
+        .map(|name| {
+            let id = match interner.touch_ind(name).unwrap() {
+                shamir_types::core::interner::TouchInd::Exists(k)
+                | shamir_types::core::interner::TouchInd::New(k) => k.id(),
+            };
+            (*name, FieldId::new(id).expect("nonzero id"))
+        })
+        .collect();
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
 }
 
 fn record_with_str_int(key: u64, val: i64) -> InnerValue {

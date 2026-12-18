@@ -361,8 +361,8 @@ fn validate_snapshot_model(snapshot: &Snapshot) -> Result<(), String> {
 /// or enum with EXACTLY that name is defined there. A missing definition
 /// fails, naming owner + helper + file. (This is what pins the
 /// function-local helpers the top-level scan cannot see: `Fields` inside
-/// `TransactionInfo::deserialize`, `StringOrSeq` inside `de_field_path`,
-/// `nonzero_u64_wire::Wire` inside the durability hook.)
+/// `TransactionInfo::deserialize`, and `nonzero_u64_wire::Wire` inside the
+/// durability hook.)
 pub(super) fn verify_decode_helpers(snapshot: &Snapshot) -> Result<(), String> {
     for (owner, t) in &snapshot.types {
         for h in &t.decode_helpers {

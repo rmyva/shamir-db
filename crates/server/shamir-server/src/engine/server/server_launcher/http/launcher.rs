@@ -8,6 +8,9 @@ use tracing::Instrument;
 
 use shamir_connect::server::admin::UserDirectory;
 use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::{
+    encode_reply, parse_body_codec_header, sniff_root, BodyCodec,
+};
 use shamir_query_types::wire::DbRequest;
 use shamir_transport_http::{
     serve_with_routes, BodyBudget, ConnAdmission, EndpointSet, NoLogin, RouteServices,
@@ -174,12 +177,31 @@ pub(in crate::engine::server::server_launcher) async fn start_http_listener(
         }
     };
     let forbidden_body = Arc::new(
-        |code: &str, _metadata: shamir_transport_http::RequestMetadata| {
-            let response = shamir_query_types::wire::DbResponse::Error {
-                code: code.to_string(),
-                message: code.to_string(),
+        |code: &str, metadata: shamir_transport_http::RequestMetadata| {
+            // O6 scope: the selector applies only to selector-eligible
+            // requests without a complete body; complete POST bytes stay
+            // authoritative for late denials; everything else falls back to
+            // the named encoding.
+            let codec = match metadata.request_body.as_deref() {
+                Some(body) => sniff_root(body).unwrap_or(BodyCodec::Named),
+                None if metadata.selector_eligible => {
+                    match parse_body_codec_header(
+                        metadata.body_codec_values.iter().map(Vec::as_slice),
+                    ) {
+                        Ok(Some(codec)) => codec,
+                        Ok(None) => BodyCodec::Named,
+                        Err(_) => {
+                            return shamir_transport_http::GateDenialResponse {
+                                status: axum::http::StatusCode::BAD_REQUEST,
+                                body: bytes::Bytes::new(),
+                            };
+                        }
+                    }
+                }
+                None => BodyCodec::Named,
             };
-            match wire_encode(&response) {
+            let response = crate::db_handler::db_error_response(code.to_string(), code.to_string());
+            match encode_reply(&response, codec) {
                 Ok(body) => shamir_transport_http::GateDenialResponse {
                     status: axum::http::StatusCode::FORBIDDEN,
                     body: bytes::Bytes::from(body),

@@ -449,13 +449,13 @@ fn data_count_head_get_goldens_and_refusals() {
         &["data", "get", DB_NAME, REPO_NAME, "no_such_table", real_id],
     );
     assert!(!get_missing.contains_canary(fixture.canary.as_str()));
-    refusal(&get_missing, "data", "unknown_table", 5);
+    refusal(&get_missing, "data", "invalid_request", 5);
     let count_missing = run_shell(
         fixture,
         &["data", "count", DB_NAME, REPO_NAME, "no_such_table"],
     );
     assert!(!count_missing.contains_canary(fixture.canary.as_str()));
-    refusal(&count_missing, "data", "unknown_table", 5);
+    refusal(&count_missing, "data", "invalid_request", 5);
 
     // malformed KEY: typed `invalid_record_id` (exit 1), PRE-NETWORK. The
     // profile points at a bound-then-dropped port; a dial would fail with
@@ -531,7 +531,7 @@ fn no_role_user_permission_denied() {
             "data" => "data",
             _ => "status",
         };
-        let value = refusal(&run, command_part, "permission_denied", 4);
+        let value = refusal(&run, command_part, "access_denied", 4);
         // A typed refusal must not echo the probed record id.
         let text = serde_json::to_string(&value).expect("refusal serializes");
         assert!(

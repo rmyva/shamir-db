@@ -34,6 +34,7 @@ use std::time::Duration;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
@@ -67,6 +68,11 @@ async fn within_budget<F: Future>(fut: F) -> F::Output {
         .expect("operation exceeded the 120s budget")
 }
 
+/// Resolver + wire scope for the fixture's published `age`/`email` fields.
+async fn schema_scope(db: &ShamirDb) -> crate::scope_util::RepoScope {
+    crate::scope_util::field_scope(db, DB, REPO, &["age", "email"]).await
+}
+
 fn request(batch: &Batch) -> shamir_db::query::batch::BatchRequest {
     batch
         .to_request_via_msgpack()
@@ -91,16 +97,26 @@ async fn fixture() -> Fixture {
         .await
         .expect("create_repo must succeed");
 
+    let scope = schema_scope(&db).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss",
-        ddl::set_table_schema(TABLE).rules([ddl::field(["age"]).int().min(0).max(150).build()]),
+        ddl::set_table_schema(TABLE).rules([ddl::field(["age"])
+            .int()
+            .min(0)
+            .max(150)
+            .build(scope.resolver.as_ref())
+            .unwrap()]),
     );
     let resp = within_budget(db.execute(DB, &request(&b)))
         .await
         .expect("set_table_schema must succeed");
-    let r = resp.results["ss"].records[0].as_value().as_ref().clone();
+    let r = resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
     assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(r.get("schema_version").and_then(|v| v.as_i64()), Some(1));
 
@@ -173,11 +189,16 @@ struct CatalogueSnapshot {
 async fn catalogue_snapshot(db: &ShamirDb) -> CatalogueSnapshot {
     let mut b = Batch::new();
     b.id(90);
+    let scope = schema_scope(db).await;
+    b.scopes([scope.scope.clone()]);
     b.get_table_schema("gs", ddl::get_table_schema(TABLE));
     let resp = within_budget(db.execute(DB, &request(&b)))
         .await
         .expect("get_table_schema must succeed");
-    let r = resp.results["gs"].records[0].as_value().as_ref().clone();
+    let r = resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
 
     let schema_version = r
         .get("schema_version")
@@ -257,9 +278,12 @@ async fn add_schema_rule_refuses_an_in_doubt_table_before_activating_or_replacin
 
     let mut b = Batch::new();
     b.id(10);
+    let scope = schema_scope(&fx.db).await;
+    b.scopes([scope.scope.clone()]);
     b.try_add_schema_rule(
         "ar",
         ddl::add_schema_rule(TABLE).rule(ddl::field(["email"]).string().required()),
+        scope.resolver.as_ref(),
     )
     .expect("add-schema-rule builder is complete");
     let message = expect_batch_error(&fx.db, &b).await;
@@ -317,7 +341,14 @@ async fn remove_schema_rule_refuses_an_in_doubt_table_before_activating_or_repla
 
     let mut b = Batch::new();
     b.id(20);
-    b.remove_schema_rule("rr", ddl::remove_schema_rule(TABLE, ["age"]));
+    let scope = schema_scope(&fx.db).await;
+    b.scopes([scope.scope.clone()]);
+    b.op(
+        "rr",
+        ddl::remove_schema_rule(TABLE, ["age"])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     let message = expect_batch_error(&fx.db, &b).await;
     assert!(
         message.contains("in doubt"),

@@ -22,10 +22,11 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::{insert, upsert};
-use shamir_types::mpack;
+use shamir_query_types::read::FieldId;
 
 use crate::db_handler::config::NodeMode;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
@@ -151,7 +152,7 @@ fn write_batch_upsert() -> shamir_query_builder::BatchRequest {
     b.try_upsert(
         "w1",
         upsert("items")
-            .key(mpack!({ "id": "k1" }))
+            .key(doc! { "id" => "k1" })
             .value(doc! { "id" => "k1", "v" => 1_i64 }),
     )
     .unwrap();
@@ -161,28 +162,34 @@ fn write_batch_upsert() -> shamir_query_builder::BatchRequest {
 /// A write batch: a single insert into `items`.
 fn write_batch_insert() -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.insert(
+    b.try_insert(
         "i1",
         insert("items").row(doc! { "id" => "k2", "v" => 2_i64 }),
-    );
+        &seed_dict(),
+    )
+    .expect("op registers");
     b.build()
 }
 
 /// A read-only batch: a single SELECT from `items`.
 fn read_batch_select() -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.query("r1", Query::from("items"));
+    b.try_query("r1", Query::from("items"))
+        .expect("query registers");
     b.build()
 }
 
 /// A mixed batch: a read (SELECT) followed by an insert.
 fn mixed_batch() -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.query("r1", Query::from("items"));
-    b.insert(
+    b.try_query("r1", Query::from("items"))
+        .expect("query registers");
+    b.try_insert(
         "i1",
         insert("items").row(doc! { "id" => "k3", "v" => 3_i64 }),
-    );
+        &seed_dict(),
+    )
+    .expect("insert registers");
     b.build()
 }
 
@@ -232,12 +239,9 @@ async fn readonly_rejects_write_batch() {
         .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "read_only_replica", "wrong code; message: {message}");
-            assert!(
-                message.contains("is a write") && message.contains("read-only replica"),
-                "unexpected message: {message}",
-            );
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied", "wrong code; message: {message}");
         }
         other => panic!("ReadOnly node should reject writes, got: {other:?}"),
     }
@@ -285,8 +289,9 @@ async fn readonly_rejects_mixed_batch() {
         .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "read_only_replica", "wrong code; message: {message}");
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied", "wrong code; message: {message}");
         }
         other => panic!("ReadOnly node should reject mixed batch, got: {other:?}"),
     }
@@ -364,8 +369,9 @@ fn rv_server_c73466a7_readonly_tx_execute_rejects_insert() {
             .await;
 
         match resp {
-            DbResponse::Error { code, message } => {
-                assert_eq!(code, "read_only_replica", "wrong code; message: {message}");
+            DbResponse::Error { fault } => {
+                let (code, message) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "access_denied", "wrong code; message: {message}");
             }
             other => panic!("ReadOnly node must reject TxExecute INSERT, got: {other:?}"),
         }
@@ -420,14 +426,23 @@ fn rv_server_c73466a7_readonly_tx_commit_with_staged_writes_rejected() {
         let resp = handler.tx_commit(&session, "app", handle).await;
 
         match resp {
-            DbResponse::Error { code, message } => {
-                assert_eq!(code, "read_only_replica", "wrong code; message: {message}");
-                assert!(
-                    message.contains("staged writes"),
-                    "commit gate must name the staged writes; message: {message}"
-                );
+            DbResponse::Error { fault } => {
+                let (code, message) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "access_denied", "wrong code; message: {message}");
             }
             other => panic!("ReadOnly node must refuse committing staged writes, got: {other:?}"),
         }
     });
+}
+
+fn seed_dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    for (i, field) in ["id", "v", "name", "_id", "n", "payload", "note", "tag"]
+        .iter()
+        .enumerate()
+    {
+        dict.touch(field, FieldId::new(i as u64 + 1).expect("nonzero field id"))
+            .expect("dictionary touch");
+    }
+    dict
 }

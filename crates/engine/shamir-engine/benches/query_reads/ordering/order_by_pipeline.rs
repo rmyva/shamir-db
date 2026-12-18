@@ -56,8 +56,9 @@ use shamir_engine::query::read::{
     OrderBy, OrderByItem, OrderDirection, Pagination, Select, SelectItem,
 };
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
-use shamir_types::types::common::new_map_wc;
+use shamir_types::types::common::{new_map, new_map_wc};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
@@ -65,6 +66,15 @@ fn touch(interner: &Interner, s: &str) -> InternerKey {
     match interner.touch_ind(s).unwrap() {
         TouchInd::Exists(k) | TouchInd::New(k) => k,
     }
+}
+
+fn fid(interner: &Interner, name: &str) -> FieldId {
+    FieldId::new(interner.touch_ind(name).unwrap().into_key().id())
+        .expect("interner ids are nonzero")
+}
+
+fn field(interner: &Interner, name: &str) -> FieldTarget {
+    FieldTarget::Source(IdPath::new(vec![fid(interner, name)]).expect("paths are nonempty"))
 }
 
 /// Build one record: `{ id, name, email, score, active, created_at }`.
@@ -98,10 +108,17 @@ fn main() {
     let mut h = Harness::new("order_by_pipeline", env!("CARGO_MANIFEST_DIR"));
 
     // ── Setup ─────────────────────────────────────────────────────
-    let interner = Interner::new();
+    // Leaked so the bench closures can borrow it for `'static`
+    // (same pattern as `select_pipeline.rs`).
+    let interner: &'static Interner = Box::leak(Box::new(Interner::new()));
     for k in ["id", "name", "email", "score", "active", "created_at"] {
         let _ = interner.touch_ind(k);
     }
+    // ORDER BY targets source fields, not projected output slots: the
+    // output-slot key map stays empty. Each bench below gets its own
+    // closure-owned clone — the `move` bench closures must not move the
+    // shared (non-`Copy`) map out from under the later scenarios.
+    let slot_keys = new_map();
 
     // 2_000 (was 100_000): see the module-level NOTE — the comparator-
     // lookup cost is linear in N, and every iteration also pays an
@@ -111,7 +128,7 @@ fn main() {
     // the relative phase breakdown.
     let n_records: u64 = 2_000;
     let raw_records: Vec<(RecordId, InnerValue)> = (0..n_records)
-        .map(|i| (RecordId::new(), make_record(&interner, i as u32)))
+        .map(|i| (RecordId::new(), make_record(interner, i as u32)))
         .collect();
 
     let select_all = Select {
@@ -123,14 +140,14 @@ fn main() {
     let projected: Vec<QueryValue> = apply_select_value(
         &raw_records,
         &select_all,
-        &interner,
+        interner,
         ScalarResolver::builtins_only(),
     )
     .unwrap();
 
     let order_by_score = OrderBy {
         items: vec![OrderByItem {
-            field: vec!["score".to_string()],
+            field: field(interner, "score"),
             direction: OrderDirection::Asc,
             nulls: None,
         }],
@@ -138,7 +155,7 @@ fn main() {
 
     let order_by_email = OrderBy {
         items: vec![OrderByItem {
-            field: vec!["email".to_string()],
+            field: field(interner, "email"),
             direction: OrderDirection::Asc,
             nulls: None,
         }],
@@ -148,11 +165,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_score = order_by_score.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_indexed_field_limit_100/score_asc_limit_100",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_score);
+                apply_order_by_qv(&mut recs, &order_by_score, interner, &slot_keys);
                 let limited = apply_pagination(
                     recs,
                     &Pagination::LimitOffset {
@@ -170,11 +188,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_email = order_by_email.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_non_indexed_field_limit_100/email_asc_limit_100",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_email);
+                apply_order_by_qv(&mut recs, &order_by_email, interner, &slot_keys);
                 let limited = apply_pagination(
                     recs,
                     &Pagination::LimitOffset {
@@ -192,11 +211,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_email = order_by_email.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_non_indexed_field_full/email_asc_full",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_email);
+                apply_order_by_qv(&mut recs, &order_by_email, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -208,14 +228,14 @@ fn main() {
 
     let order_by_id = OrderBy {
         items: vec![OrderByItem {
-            field: vec!["id".to_string()],
+            field: field(interner, "id"),
             direction: OrderDirection::Asc,
             nulls: None,
         }],
     };
     let order_by_active = OrderBy {
         items: vec![OrderByItem {
-            field: vec!["active".to_string()],
+            field: field(interner, "active"),
             direction: OrderDirection::Asc,
             nulls: None,
         }],
@@ -223,12 +243,12 @@ fn main() {
     let order_by_multi = OrderBy {
         items: vec![
             OrderByItem {
-                field: vec!["active".to_string()],
+                field: field(interner, "active"),
                 direction: OrderDirection::Asc,
                 nulls: None,
             },
             OrderByItem {
-                field: vec!["email".to_string()],
+                field: field(interner, "email"),
                 direction: OrderDirection::Asc,
                 nulls: None,
             },
@@ -238,11 +258,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_id = order_by_id.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_single_column_typed/id_i64_asc_full",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_id);
+                apply_order_by_qv(&mut recs, &order_by_id, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -250,11 +271,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_score = order_by_score.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_single_column_typed/score_f64_asc_full",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_score);
+                apply_order_by_qv(&mut recs, &order_by_score, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -262,11 +284,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_email = order_by_email.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_single_column_typed/email_str_asc_full",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_email);
+                apply_order_by_qv(&mut recs, &order_by_email, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -274,11 +297,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_active = order_by_active.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_single_column_typed/active_bool_asc_full",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_active);
+                apply_order_by_qv(&mut recs, &order_by_active, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -287,11 +311,12 @@ fn main() {
     // ── Multi-column / fallback path (must not regress) ───────────
     {
         let projected = projected.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "order_by_multi_column/active_then_email_asc_full",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_multi);
+                apply_order_by_qv(&mut recs, &order_by_multi, interner, &slot_keys);
                 black_box(recs);
             },
         );

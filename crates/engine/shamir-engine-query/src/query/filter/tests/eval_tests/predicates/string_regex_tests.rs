@@ -6,8 +6,11 @@ use shamir_types::core::interner::Interner;
 use crate::query::filter::compile::{
     compile_filter_with_context, try_compile_filter, try_compile_filter_with_context,
 };
-use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, make_alice_record};
+use crate::query::filter::tests::eval_tests::shared::helpers::{
+    empty_refs, id_path, make_alice_record, make_email_record,
+};
 use crate::query::filter::FilterNode;
+use shamir_query_types::read::FieldTarget;
 
 // ============================================================================
 // Like / ILike
@@ -21,7 +24,7 @@ fn test_like_prefix_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Like {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "Ali%".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -36,7 +39,7 @@ fn test_like_suffix_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Like {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "%ice".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -51,7 +54,7 @@ fn test_like_no_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Like {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "Bob%".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -66,7 +69,7 @@ fn test_like_underscore_single_char() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Like {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "Alic_".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -81,7 +84,7 @@ fn test_like_exact_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Like {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "Alice".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -96,7 +99,7 @@ fn test_like_case_sensitive() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Like {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "ali%".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -111,7 +114,7 @@ fn test_ilike_case_insensitive() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::ILike {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "ali%".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -126,7 +129,7 @@ fn test_ilike_no_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::ILike {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "bob%".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -145,7 +148,7 @@ fn test_regex_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Regex {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "^A[a-z]+e$".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -160,7 +163,7 @@ fn test_regex_no_match() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Regex {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "^[0-9]+$".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -176,7 +179,7 @@ fn test_regex_partial_match() {
 
     // Without anchors, regex matches partially
     let filter = Filter::Regex {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: "lic".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -191,7 +194,7 @@ fn test_regex_on_non_string_field() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Regex {
-        field: vec!["age".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["age"])),
         pattern: "\\d+".to_string(),
     };
     let cb = compile_filter(&filter, &interner);
@@ -215,7 +218,7 @@ fn rv_engine_2a18b647_try_compile_rejects_nested_invalid_and_oversized_regex() {
 
     let invalid = Filter::Not {
         filter: Box::new(Filter::Regex {
-            field: vec!["name".to_string()],
+            field: FieldTarget::Source(id_path(&interner, &["name"])),
             pattern: "(unbalanced".to_string(),
         }),
     };
@@ -223,7 +226,7 @@ fn rv_engine_2a18b647_try_compile_rejects_nested_invalid_and_oversized_regex() {
     assert!(!compile_filter(&invalid, &interner).matches(&record, &ctx));
 
     let oversized = Filter::Regex {
-        field: vec!["name".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["name"])),
         pattern: oversized_name,
     };
     assert!(try_compile_filter(&oversized, &interner).is_err());
@@ -247,12 +250,21 @@ fn unknown_field_patterns_are_validated_before_folding() {
     ];
     for (kind, pattern) in patterns {
         for field in ["missing", "name"] {
-            let field = vec![field.to_string()];
+            let field_target = FieldTarget::Source(id_path(&interner, &[field]));
             let pattern = pattern.to_string();
             let leaf = match kind {
-                0 => Filter::Regex { field, pattern },
-                1 => Filter::Like { field, pattern },
-                _ => Filter::ILike { field, pattern },
+                0 => Filter::Regex {
+                    field: field_target,
+                    pattern,
+                },
+                1 => Filter::Like {
+                    field: field_target,
+                    pattern,
+                },
+                _ => Filter::ILike {
+                    field: field_target,
+                    pattern,
+                },
             };
             let wrappers = [
                 leaf.clone(),
@@ -262,7 +274,7 @@ fn unknown_field_patterns_are_validated_before_folding() {
                 Filter::And {
                     filters: vec![
                         Filter::IsNull {
-                            field: vec!["missing".into()],
+                            field: FieldTarget::Source(id_path(&interner, &["missing"])),
                         },
                         leaf.clone(),
                     ],
@@ -270,7 +282,7 @@ fn unknown_field_patterns_are_validated_before_folding() {
                 Filter::Or {
                     filters: vec![
                         Filter::IsNull {
-                            field: vec!["missing".into()],
+                            field: FieldTarget::Source(id_path(&interner, &["missing"])),
                         },
                         leaf,
                     ],
@@ -289,33 +301,44 @@ fn unknown_field_patterns_are_validated_before_folding() {
 }
 
 #[test]
-fn valid_unknown_field_patterns_fold_to_false() {
+fn unknown_field_id_compiles_directly_and_matches_nothing() {
+    // Numeric successor of "valid unknown field patterns fold to false":
+    // field ids are direct, so compilation never folds on an unknown id —
+    // the pattern compiles and simply matches nothing against a record that
+    // lacks the field (absent-field semantics, unchanged).
     let interner = Interner::new();
     let refs = empty_refs();
-    let ctx = FilterContext::new(&interner, &refs)
-        .with_overlay_ids_snapshot(Some(std::sync::Arc::new(shamir_collections::new_fx_map())));
-    let field = vec!["missing".to_string()];
+    let record = make_email_record(&interner, "a@b.c");
+    let ctx = FilterContext::new(&interner, &refs);
+    // Field id u64::MAX is not present in the test record (and has no
+    // registered spelling — irrelevant, ids are direct).
+    let field =
+        shamir_query_types::read::IdPath::new(vec![shamir_query_types::read::FieldId::new(
+            u64::MAX,
+        )
+        .unwrap()])
+        .unwrap();
     for filter in [
         Filter::Regex {
-            field: field.clone(),
+            field: FieldTarget::Source(field.clone()),
             pattern: "abc".into(),
         },
         Filter::Like {
-            field: field.clone(),
+            field: FieldTarget::Source(field.clone()),
             pattern: "abc%".into(),
         },
         Filter::ILike {
-            field: field.clone(),
+            field: FieldTarget::Source(field.clone()),
             pattern: "abc%".into(),
         },
     ] {
         assert!(matches!(
             try_compile_filter(&filter, &interner),
-            Ok(FilterNode::False)
+            Ok(FilterNode::Regex { .. } | FilterNode::Like { .. })
         ));
-        assert!(matches!(
-            try_compile_filter_with_context(&filter, &ctx),
-            Ok(FilterNode::False)
-        ));
+        assert!(
+            !compile_filter(&filter, &interner).matches(&record, &ctx),
+            "absent field must not match for {filter:?}"
+        );
     }
 }

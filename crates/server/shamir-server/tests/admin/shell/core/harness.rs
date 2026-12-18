@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use base64::Engine as _;
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -773,7 +772,7 @@ pub fn run_shell_refused(fixture: &ShellFixture, args: &[&str]) -> ShellRun {
 async fn seed_expect(
     client: &Client,
     db: &str,
-    alias: &str,
+    _alias: &str,
     batch: BatchRequest,
     field: &str,
     expected: &str,
@@ -784,7 +783,7 @@ async fn seed_expect(
         .expect("seed batch executes");
     let result = response
         .results
-        .get(alias)
+        .get(&shamir_query_types::read::OpSlot(0))
         .expect("seed response carries the registered alias");
     assert_eq!(
         (result.records.len(), result.records[0].get_value_str(field)),
@@ -824,12 +823,10 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
         }
 
         let mut b = Batch::new();
-        b.id("mk_shell_db");
         b.create_db("mkdb", ddl::create_db(DB_NAME));
         seed_expect(&client, ROUTING_DB, "mkdb", b.build(), "db", DB_NAME).await;
 
         let mut b = Batch::new();
-        b.id("mk_shell_repo");
         b.create_repo(
             "mkrepo",
             ddl::create_repo(REPO_NAME)
@@ -843,12 +840,18 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
         // catalogue only through the typed `set_table_schema` op. Assert its
         // FULL actual echo (persist + activate; `admin_schema.rs:583-588`).
         let mut b = Batch::new();
-        b.id("mk_shell_schema_apply");
         b.set_table_schema(
             "mkset",
             ddl::set_table_schema(SCHEMA_TABLE).repo(REPO_NAME).rules([
-                ddl::field(["score"]).int().required().build(),
-                ddl::field(["label"]).string().build(),
+                ddl::field(["score"])
+                    .int()
+                    .required()
+                    .build(&super::seed_wasm::SeedStubDict)
+                    .expect("seed rule lowers"),
+                ddl::field(["label"])
+                    .string()
+                    .build(&super::seed_wasm::SeedStubDict)
+                    .expect("seed rule lowers"),
             ]),
         );
         let response = client
@@ -857,7 +860,7 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
             .expect("seed batch executes");
         let result = response
             .results
-            .get("mkset")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("seed response carries the alias");
         assert_eq!(
             result.records.len(),
@@ -871,33 +874,30 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
         assert_eq!(record.get_value_i64("schema_version"), Some(1));
 
         let mut b = Batch::new();
-        b.id("mk_shell_index");
-        b.create_index(
-            "mkindex",
-            ddl::create_index(INDEX_NAME, INDEXED_TABLE)
-                .repo(REPO_NAME)
-                .field("score"),
-        );
+        let built = ddl::create_index(INDEX_NAME, INDEXED_TABLE)
+            .repo(REPO_NAME)
+            .field("score")
+            .build(&super::seed_wasm::SeedStubDict)
+            .expect("seed index builds");
+        b.op("mkindex", built);
         seed_db(&client, "mkindex", b.build(), "created_index", INDEX_NAME).await;
 
         // Distinct field, so it never collides with `by_score` — escape it.
         let mut b = Batch::new();
-        b.id("mk_shell_odd_index");
-        b.create_index(
-            "mkoddindex",
-            ddl::create_index(INDEX_ODD_NAME, INDEXED_TABLE)
-                .repo(REPO_NAME)
-                .field("label"),
-        );
+        let built = ddl::create_index(INDEX_ODD_NAME, INDEXED_TABLE)
+            .repo(REPO_NAME)
+            .field("label")
+            .build(&super::seed_wasm::SeedStubDict)
+            .expect("seed index builds");
+        b.op("mkoddindex", built);
         let odd = INDEX_ODD_NAME;
         seed_db(&client, "mkoddindex", b.build(), "created_index", odd).await;
 
         let mut b = Batch::new();
-        b.id("mk_shell_function");
         b.create_function(
             "mkfn",
             ddl::create_function(FN_NAME)
-                .wasm(echo_wasm_b64())
+                .wasm(super::seed_wasm::echo_wasm_b64())
                 .build()
                 .expect("echo function builder"),
         );
@@ -905,28 +905,6 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
 
         client.close().await;
     }));
-}
-
-/// Identity-echo WASM (slice-2 ABI) — same no-toolchain shape as
-/// `create_function_gating.rs`.
-const FN_ECHO_WAT: &str = r#"
-(module
-  (memory (export "memory") 2)
-  (global $bump (mut i32) (i32.const 1024))
-  (func (export "shamir_alloc") (param $len i32) (result i32)
-    (local $ptr i32)
-    (local.set $ptr (global.get $bump))
-    (global.set $bump (i32.add (global.get $bump) (local.get $len)))
-    (local.get $ptr))
-  (func (export "shamir_call") (param $ptr i32) (param $len i32) (result i64)
-    (i64.or
-      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
-      (i64.extend_i32_u (local.get $len)))))
-"#;
-
-fn echo_wasm_b64() -> String {
-    let wasm = wat::parse_str(FN_ECHO_WAT).expect("echo WAT parses");
-    base64::engine::general_purpose::STANDARD.encode(&wasm)
 }
 
 /// Create the non-superuser shell account over the REAL wire and return
@@ -976,7 +954,6 @@ pub fn seed_shell_user_named_timeout(
             .build()
             .expect("typed create-user builder");
         let mut b = Batch::new();
-        b.id("mk_shell_user");
         b.create_user("mkuser", op);
         seed_expect(
             &client,

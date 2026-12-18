@@ -94,6 +94,7 @@ pub(super) fn assert_event_frame(
     payload: &[u8],
     push: &NumericPush,
     seq: u64,
+    marker_id: shamir_query_types::read::FieldId,
     marker: &str,
     version: u64,
 ) {
@@ -112,14 +113,18 @@ pub(super) fn assert_event_frame(
         shamir_query_types::subscription_wire::SubscriptionDataOp::Put
     );
     assert_eq!(record.commit_version, version);
-    assert_eq!(
-        record
-            .value
-            .as_ref()
-            .and_then(|value| value.get("marker"))
-            .and_then(shamir_types::types::value::Value::as_str),
-        Some(marker)
-    );
+    // DVal document maps are keyed by canonical FieldId (numeric field-ID
+    // wire §B); the marker id comes from the repo's local dictionary.
+    let shamir_query_types::write::DVal::Map(fields) = record.value.as_ref().expect("event value")
+    else {
+        panic!("event value is a document map, got {:?}", record.value);
+    };
+    let shamir_query_types::write::DVal::String(seen) =
+        fields.get(&marker_id).expect("marker field present")
+    else {
+        panic!("marker field is a string, got {:?}", fields.get(&marker_id));
+    };
+    assert_eq!(seen, marker);
 }
 
 pub(super) fn assert_numeric_reply(rid: u32, response: &[u8], frame: &[u8]) {

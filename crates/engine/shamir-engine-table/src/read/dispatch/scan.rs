@@ -12,7 +12,6 @@ use shamir_engine_query::query::read::{
     exec, CorruptRecordRef, QueryRecord, QueryResult, QueryStats, ReadQuery,
 };
 
-use shamir_query_types::batch::ResultEncoding;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
@@ -20,7 +19,10 @@ use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::read::dispatch::explain::apply_select_value_bytes;
 use crate::read::execution::dispatch::collect_versions;
-use crate::read::planning::read_planner::encode_query_value_for_sort;
+use crate::read::numeric_row::RowContract;
+use shamir_query_types::write::DVal;
+
+use crate::read::planning::read_planner::{encode_dval_for_sort, encode_query_value_for_sort};
 
 impl TableManager {
     #[allow(clippy::too_many_arguments)]
@@ -30,7 +32,7 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         interner: &Interner,
         tx: Option<&shamir_tx::TxContext>,
-        encoding: ResultEncoding,
+        contract: RowContract,
         batch_size: usize,
         start: Instant,
     ) -> DbResult<QueryResult> {
@@ -50,7 +52,6 @@ impl TableManager {
         if needs_full_collect {
             // S-read fallback: ORDER BY / GROUP BY / DISTINCT / aggregates
             // require in-memory collection and QueryValue-based post-processing.
-            // Id encoding is not applicable here — fall back to Name.
             self.read_collecting(
                 query,
                 ctx,
@@ -60,6 +61,7 @@ impl TableManager {
                 batch_size,
                 start,
                 tx,
+                contract,
             )
             .await
         } else if query.count_total {
@@ -72,6 +74,7 @@ impl TableManager {
                 batch_size,
                 start,
                 tx,
+                contract,
             )
             .await
         } else {
@@ -84,7 +87,7 @@ impl TableManager {
                 batch_size,
                 start,
                 tx,
-                encoding,
+                contract,
             )
             .await
         }
@@ -98,6 +101,7 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         interner: &Interner,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         let order = query.order_by.as_ref().ok_or_else(|| {
@@ -121,10 +125,13 @@ impl TableManager {
             .flatten()
             .zip(&order.items)
             .map(|(value, item)| {
-                if item.field.len() == 1 && item.field[0] == "_id" {
+                if matches!(
+                    item.field,
+                    shamir_query_types::read::FieldTarget::RecordIdentity
+                ) {
                     let id = match value {
-                        QueryValue::Str(value) => value.parse::<RecordId>().ok(),
-                        QueryValue::Bin(value) => RecordId::try_from_bytes(value),
+                        DVal::String(value) => value.parse::<RecordId>().ok(),
+                        DVal::Binary(value) => RecordId::try_from_bytes(value),
                         _ => None,
                     }
                     .ok_or_else(|| {
@@ -132,19 +139,22 @@ impl TableManager {
                     })?;
                     return Ok(id.as_bytes().to_vec());
                 }
-                encode_query_value_for_sort(value).ok_or_else(|| {
+                encode_dval_for_sort(value).ok_or_else(|| {
                     DbError::Validation("keyset values must be indexable scalars".to_string())
                 })
             })
             .collect::<DbResult<_>>()?;
-        let paths: Vec<_> = order
+        // Record-source paths only: output-slot targets have no record path
+        // and resolve as absent (row skipped), preserving prior behaviour for
+        // unresolvable ORDER BY fields.
+        let paths: Vec<Option<Vec<u64>>> = order
             .items
             .iter()
-            .map(|item| {
-                item.field
-                    .iter()
-                    .map(|name| ctx.resolve_interner_id(name))
-                    .collect::<Option<Vec<_>>>()
+            .map(|item| match &item.field {
+                shamir_query_types::read::FieldTarget::Source(p) => {
+                    Some(p.segments().iter().map(|id| id.get()).collect())
+                }
+                _ => None,
             })
             .collect();
         let compare = |left: &[Vec<u8>], right: &[Vec<u8>]| {
@@ -206,7 +216,10 @@ impl TableManager {
                 }
                 let mut values = Vec::with_capacity(paths.len());
                 for (path, item) in paths.iter().zip(&order.items) {
-                    if item.field.len() == 1 && item.field[0] == "_id" {
+                    if matches!(
+                        item.field,
+                        shamir_query_types::read::FieldTarget::RecordIdentity
+                    ) {
                         // RecordId's total order is its raw 16-byte order, not
                         // the lexicographic order of its Base58 display string.
                         values.push(id.as_bytes().to_vec());
@@ -267,17 +280,18 @@ impl TableManager {
             &mut corrupt,
         )?;
         let ids: Vec<_> = page.iter().map(|(id, _)| *id).collect();
-        let records: Vec<_> = ids
-            .iter()
-            .copied()
-            .zip(values)
-            .map(|(id, fields)| {
-                QueryRecord::Inserted(shamir_query_types::write::InsertedRecord {
-                    id: Some(id),
-                    fields,
-                })
-            })
-            .collect();
+        // SELECT identity is a read row, not a write-result row: carry the
+        // projected fields as an id-keyed `DVal` map with the record id kept
+        // in the row carrier (never `Inserted`).
+        let records: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
+            values,
+            contract,
+            &query.select,
+            None,
+            &ids,
+            interner,
+            ctx,
+        )?;
         let returned = records.len() as u64;
         Ok(QueryResult::with_stats(
             records,

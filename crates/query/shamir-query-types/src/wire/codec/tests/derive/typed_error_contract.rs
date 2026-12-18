@@ -1,3 +1,5 @@
+use crate::wire::codec::StrictIdsError;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Expected {
     InvalidIdentifier,
@@ -27,7 +29,6 @@ pub(crate) fn matches<E>(
     error: &crate::wire::codec::StrictIdsError<E>,
     expected: Expected,
 ) -> bool {
-    use crate::wire::codec::StrictIdsError;
     matches!(
         (error, expected),
         (

@@ -41,6 +41,7 @@ use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::db_message::DbResponse;
 use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_test_diag::FlakeGuard;
 
 use crate::common::{
@@ -623,8 +624,8 @@ async fn raw_plain_resume_first_post_resume_request_is_numeric_bytes() {
         assert_eq!(refusal.request_id, Some(3));
         assert!(matches!(
             wire_decode::<DbResponse>(&refusal.res),
-            Ok(DbResponse::Error { ref code, ref message })
-                if code == "invalid_request" && message == "numeric request required"
+            Ok(DbResponse::Error { ref fault })
+                if fault.code == WireFaultCode::InvalidRequest
         ));
 
         // Strict-invalid numeric body: exactly one numeric-coded error reply,
@@ -647,12 +648,8 @@ async fn raw_plain_resume_first_post_resume_request_is_numeric_bytes() {
                 .map_err(|e| e.to_string())?
                 .res,
         ) {
-            Ok(DbResponse::Error { code, message }) => {
-                assert_eq!(code, "invalid_request");
-                assert!(
-                    message.starts_with("numeric body failed strict decode: "),
-                    "refusal carries the strict-decode diagnostic: {message}"
-                );
+            Ok(DbResponse::Error { fault }) => {
+                assert_eq!(fault.code, WireFaultCode::InvalidRequest);
             }
             other => panic!("expected Error, got {other:?}"),
         }

@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use shamir_client::builder::batch::subscribe::Subscribe;
 use shamir_client::builder::batch::Batch;
+use shamir_client::builder::dict::LocalFieldDictionary;
 use shamir_client::builder::doc;
 use shamir_client::builder::write::insert;
 use shamir_client::{
@@ -22,10 +23,12 @@ use shamir_client::{
 use shamir_connect::common::envelope::RequestEnvelope;
 use shamir_connect::common::push_envelope::PushKind;
 use shamir_connect::server::token::TokenMode;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::subscription_wire::SubscriptionResultValue;
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::TableRef;
 use shamir_test_diag::FlakeGuard;
-use shamir_types::types::value::QueryValue;
 
 use crate::token::common::{boot, TokenFixture};
 
@@ -202,52 +205,49 @@ async fn read_http_head(stream: &mut TcpStream) -> String {
 /// fixture's `items` table.
 fn subscribe_batch(alias: &str) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("sub-req");
+    batch.id(1);
     let sub = Subscribe::table(TableRef::with_repo("main", "items")).with_initial();
     batch.subscribe(alias, sub.build());
     batch.build()
 }
 
 /// A batch inserting one row whose `k` and `marker` carry `marker`.
-fn insert_batch(marker: &str) -> BatchRequest {
+/// Textual keys are lowered through the fixture's local field dictionary.
+fn insert_batch(marker: &str, dict: &LocalFieldDictionary) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("mut-req");
-    batch.insert(
-        "ins",
-        insert("items").rows([doc! { "k" => marker, "marker" => marker }]),
-    );
+    batch.id(3);
+    let op = insert("items")
+        .rows([doc! { "k" => marker, "marker" => marker }])
+        .build(dict)
+        .expect("insert build");
+    batch.insert("ins", op);
     batch.build()
 }
 
 /// A batch with one unsubscribe op for a captured id.
 fn unsubscribe_batch(alias: &str, sub_id: u64) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("unsub-req");
+    batch.id(4);
     batch.unsubscribe(alias, sub_id);
     batch.build()
 }
 
 /// Reads the granted id from the typed client projection of the numeric reply.
-fn grant_sub_from_value(resp: &shamir_client::BatchResponse, alias: &str) -> u64 {
-    let result = resp.results.get(alias).expect("subscribe alias result");
-    let Some(QueryValue::Map(map)) = &result.value else {
+fn grant_sub_from_value(resp: &shamir_client::BatchResponse, _alias: &str) -> u64 {
+    let result = resp
+        .results
+        .get(&OpSlot(0))
+        .expect("subscribe alias result");
+    let Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant))) = &result.value
+    else {
         panic!(
-            "subscribe alias carries a value-slot grant map, got {:?}",
+            "subscribe alias carries a typed grant, got {:?}",
             result.value
         )
     };
-    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        ["subscription_grant", "sources_count", "sub"] as [&str; 3],
-        "numeric grant map key set"
-    );
-    assert_eq!(map["subscription_grant"], QueryValue::Bool(true));
-    assert_eq!(map["sources_count"], QueryValue::Int(1));
-    let QueryValue::Int(sub) = map["sub"] else {
-        panic!("sub id is an Int, got {:?}", map["sub"])
-    };
-    u64::try_from(sub).expect("sub id is non-negative")
+    assert!(grant.subscription_grant, "grant marker is true");
+    assert_eq!(grant.sources_count, 1, "sources_count");
+    grant.sub.expect("granted sub id")
 }
 
 /// Bound the fixture shutdown await like every other server await here.
@@ -327,10 +327,13 @@ async fn token_ws_numeric_subscription_lifecycle_with_pinned_request_bytes() {
     .await
     .expect("writer connect timeout")
     .expect("writer connect");
-    tokio::time::timeout(AWAIT, writer.execute("default", insert_batch("snap")))
-        .await
-        .expect("seed timeout")
-        .expect("seed row");
+    tokio::time::timeout(
+        AWAIT,
+        writer.execute("default", insert_batch("snap", &fixture.items_dict)),
+    )
+    .await
+    .expect("seed timeout")
+    .expect("seed row");
     guard.mark("seed row written before subscribe");
 
     // The subscribe IS the client's first request: its captured body is
@@ -375,10 +378,13 @@ async fn token_ws_numeric_subscription_lifecycle_with_pinned_request_bytes() {
     assert_eq!(ready.seq, 1);
     guard.mark("snapshot then ready observed in order");
 
-    tokio::time::timeout(AWAIT, writer.execute("default", insert_batch("live")))
-        .await
-        .expect("mutation timeout")
-        .expect("mutation ack");
+    tokio::time::timeout(
+        AWAIT,
+        writer.execute("default", insert_batch("live", &fixture.items_dict)),
+    )
+    .await
+    .expect("mutation timeout")
+    .expect("mutation ack");
     let event = tokio::time::timeout(AWAIT, handle.next())
         .await
         .expect("live push timeout")
@@ -405,28 +411,26 @@ async fn token_ws_numeric_subscription_lifecycle_with_pinned_request_bytes() {
     .await
     .expect("unsubscribe timeout")
     .expect("unsubscribe batch");
-    let result = resp.results.get("uns").expect("unsubscribe alias");
-    let Some(QueryValue::Map(map)) = &result.value else {
+    let result = resp.results.get(&OpSlot(0)).expect("unsubscribe result");
+    let Some(QueryResultValue::Grant(SubscriptionResultValue::Unsubscribe(grant))) = &result.value
+    else {
         panic!(
-            "unsubscribe alias carries a value map, got {:?}",
+            "unsubscribe alias carries a typed grant, got {:?}",
             result.value
         )
     };
-    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    assert!(grant.unsubscribe_grant, "unsubscribe grant marker is true");
     assert_eq!(
-        keys,
-        ["unsubscribe_grant", "sub_id"] as [&str; 2],
-        "numeric unsubscribe grant echoes the captured id"
+        grant.sub_id, sub,
+        "unsubscribe grant echoes the captured id"
     );
-    assert_eq!(map["unsubscribe_grant"], QueryValue::Bool(true));
-    assert_eq!(
-        map["sub_id"],
-        QueryValue::Int(i64::try_from(sub).expect("id fits"))
-    );
-    tokio::time::timeout(AWAIT, writer.execute("default", insert_batch("post-unsub")))
-        .await
-        .expect("post-unsub mutation timeout")
-        .expect("post-unsub mutation ack");
+    tokio::time::timeout(
+        AWAIT,
+        writer.execute("default", insert_batch("post-unsub", &fixture.items_dict)),
+    )
+    .await
+    .expect("post-unsub mutation timeout")
+    .expect("post-unsub mutation ack");
     tokio::time::timeout(AWAIT, client.ping())
         .await
         .expect("ping timeout")

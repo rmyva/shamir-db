@@ -22,7 +22,7 @@ import { StrictReader } from '../../support/wire-dict/primitives/reader.js';
 import { WireWriter } from '../../support/wire-dict/primitives/writer.js';
 
 const GOLDEN_URL = new URL(
-  '../../../../../../query/shamir-query-types/src/read/tests/core/query_record_unit_tests.rs',
+  '../../../../../../query/shamir-query-types/src/read/tests/core/results/query_record_unit_tests.rs',
   import.meta.url,
 );
 

@@ -665,24 +665,8 @@ export async function executeWithTouch(
     return execute(db, batch);
   }
 
-  // Ensure a FieldMap exists for every referenced repo. Explicitly attach
-  // interner_epochs (including epoch-0 cold repos) so the server returns
-  // deltas even for repos the client has never seen before.
-  const wireEpochs: Record<string, number> = {};
-  for (const repo of allRepos) {
-    const fm = internerCache.getOrCreate(db, repo);
-    wireEpochs[repo] = Number(fm.epoch());
-  }
-  // Also include any already-warm repos from prior requests.
-  const cached = internerCache.allEpochs(db);
-  for (const [repo, e] of Object.entries(cached)) {
-    if (!(repo in wireEpochs)) {
-      wireEpochs[repo] = Number(e);
-    }
-  }
-  if (Object.keys(wireEpochs).length > 0) {
-    batchObj['interner_epochs'] = wireEpochs;
-  }
+  // BatchRequest.interner_epochs (member 11) is a retired tombstone: the
+  // encoder refuses it, so no epoch attachment happens here.
 
   const response = await execute(db, batch);
   const repos = [...allRepos];

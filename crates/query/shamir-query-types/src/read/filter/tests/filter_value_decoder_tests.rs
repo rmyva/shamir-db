@@ -1,6 +1,7 @@
 //! Wire-contract and rejection tests for FilterValue decoding.
 
 use crate::filter::{Cond, Filter, FilterExpr, FilterValue, FnCall};
+use crate::read::{FieldId, IdPath};
 use serde::de::{Deserializer, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -8,33 +9,6 @@ use serde_json::{json, Value};
 #[test]
 fn marker_wire_shapes_and_round_trips() {
     let cases = vec![
-        (
-            json!({
-                "$ref": ["a", "b"]
-            }),
-            FilterValue::FieldRef {
-                path: vec!["a".into(), "b".into()],
-            },
-        ),
-        (
-            json!({
-                "$query": "q"
-            }),
-            FilterValue::query_ref("q"),
-        ),
-        (
-            json!({
-                "$query": "q",
-                "path": "x"
-            }),
-            FilterValue::query_ref_with_path("q", "x"),
-        ),
-        (
-            json!({
-                "$param": "p"
-            }),
-            FilterValue::Param { name: "p".into() },
-        ),
         (
             json!({
                 "$fn": "NOW"
@@ -65,30 +39,10 @@ fn marker_wire_shapes_and_round_trips() {
                 expr: FilterExpr::add(vec![FilterValue::Int(1)]),
             },
         ),
-        (
-            json!({
-                "$cond": {
-                    "if": {
-                        "op": "eq",
-                        "field": ["a"],
-                        "value": 1
-                    },
-                    "then": true,
-                    "else": false
-                }
-            }),
-            FilterValue::Cond {
-                cond: Box::new(Cond::new(
-                    Filter::Eq {
-                        field: vec!["a".into()],
-                        value: FilterValue::Int(1),
-                    },
-                    FilterValue::Bool(true),
-                    FilterValue::Bool(false),
-                )),
-            },
-        ),
     ];
+    // The `$cond` marker carries a `Filter`, which admits only the numeric
+    // grammar (see `marker_numeric_wire_shapes`); named/JSON channels refuse
+    // it, so it is exercised there and by the refusal test below.
     for (wire, expected) in cases {
         assert_eq!(
             serde_json::from_value::<FilterValue>(wire.clone()).unwrap(),
@@ -101,14 +55,17 @@ fn marker_wire_shapes_and_round_trips() {
             FilterValue::try_from_query_value_ref(&buffered).unwrap(),
             expected
         );
-        assert_eq!(
-            rmp_serde::from_slice::<FilterValue>(&bytes).unwrap(),
-            expected
-        );
         assert_eq!(serde_json::to_value(&expected).unwrap(), wire);
         assert_eq!(
             serde_json::from_str::<FilterValue>(&serde_json::to_string(&expected).unwrap())
                 .unwrap(),
+            expected
+        );
+        // The numeric-only wire round-trips marker maps; the named
+        // MessagePack channel stays available for marker-only literals.
+        let numeric = crate::wire::codec::wire_encode(&expected).unwrap();
+        assert_eq!(
+            crate::wire::codec::wire_decode::<FilterValue>(&numeric).unwrap(),
             expected
         );
         assert_eq!(
@@ -119,21 +76,129 @@ fn marker_wire_shapes_and_round_trips() {
     }
 }
 
+/// Numeric wire shapes for the marker payloads (§4/§10 slot table), and the
+/// named-form refusal for the `Filter`-carrying `$cond` marker.
 #[test]
-fn named_messagepack_marker_serialization_matches_wire_bytes() {
-    let cases: [(FilterValue, &[u8]); 8] = [
-        (FilterValue::field_ref("a"), b"\x81\xa4$ref\x91\xa1a"),
-        (FilterValue::query_ref("q"), b"\x81\xa6$query\xa1q"),
-        (FilterValue::query_ref_with_path("q", "x"), b"\x82\xa6$query\xa1q\xa4path\xa1x"),
-        (FilterValue::Param { name: "p".into() }, b"\x81\xa6$param\xa1p"),
-        (FilterValue::FnCall { call: FnCall::simple("NOW") }, b"\x81\xa3$fn\xa3NOW"),
-        (FilterValue::FnCall { call: FnCall::complex("F", vec![FilterValue::Int(1)]) }, b"\x81\xa3$fn\x82\xa4name\xa1F\xa4args\x91\x01"),
-        (FilterValue::Expr { expr: FilterExpr::add(vec![FilterValue::Int(1)]) }, b"\x81\xa5$expr\x82\xa2op\xa3add\xa4args\x91\x01"),
-        (FilterValue::Cond { cond: Box::new(Cond::new(Filter::Eq { field: vec!["a".into()], value: FilterValue::Int(1) }, FilterValue::Bool(true), FilterValue::Bool(false))) }, b"\x81\xa5$cond\x83\xa2if\x83\xa2op\xa2eq\xa5field\x91\xa1a\xa5value\x01\xa4then\xc3\xa4else\xc2"),
+fn marker_numeric_wire_shapes() {
+    let cases: [(FilterValue, &[u8]); 4] = [
+        (
+            FilterValue::FnCall {
+                call: FnCall::simple("NOW"),
+            },
+            b"\x81\x09\x81\x00\x81\x00\xa3NOW",
+        ),
+        (
+            FilterValue::FnCall {
+                call: FnCall::complex("F", vec![FilterValue::Int(1)]),
+            },
+            b"\x81\x09\x81\x00\x81\x01\x82\x00\xa1F\x01\x91\x81\x02\x01",
+        ),
+        (
+            FilterValue::Expr {
+                expr: FilterExpr::add(vec![FilterValue::Int(1)]),
+            },
+            b"\x81\x0a\x81\x00\x82\x00\x00\x01\x91\x81\x02\x01",
+        ),
+        (
+            FilterValue::Cond {
+                cond: Box::new(Cond::new(
+                    Filter::Eq {
+                        field: crate::read::FieldTarget::Source(
+                            IdPath::new(vec![FieldId::new(8).unwrap()]).unwrap(),
+                        ),
+                        value: FilterValue::Int(1),
+                    },
+                    FilterValue::Bool(true),
+                    FilterValue::Bool(false),
+                )),
+            },
+            b"\x81\x0b\x81\x00\x83\x00\x81\x00\x82\x00\x91\x08\x01\x81\x02\x01\x01\x81\x01\xc3\x02\x81\x01\xc2",
+        ),
     ];
     for (value, expected_bytes) in cases {
-        assert_eq!(rmp_serde::to_vec_named(&value).unwrap(), expected_bytes);
+        assert_eq!(
+            crate::wire::codec::wire_encode(&value).unwrap(),
+            expected_bytes
+        );
+        assert_eq!(
+            crate::wire::codec::wire_decode::<FilterValue>(expected_bytes).unwrap(),
+            value
+        );
+        if matches!(value, FilterValue::Cond { .. }) {
+            assert!(rmp_serde::to_vec_named(&value).is_err());
+        }
     }
+}
+
+#[test]
+fn named_query_and_parameter_references_are_refused() {
+    for input in [
+        r#"{"$query":"q"}"#,
+        r#"{"$query":"q","path":"x"}"#,
+        r#"{"$param":"p"}"#,
+    ] {
+        assert!(serde_json::from_str::<FilterValue>(input).is_err());
+    }
+    assert!(serde_json::to_value(FilterValue::query_ref(crate::read::OpSlot(1))).is_err());
+    assert!(serde_json::to_value(FilterValue::Param {
+        slot: crate::read::BindingSlot(1),
+    })
+    .is_err());
+}
+
+/// Obsolete named-form marker serialization is refused; the numeric wire
+/// bytes are covered by `marker_numeric_wire_shapes`.
+#[test]
+fn named_messagepack_marker_serialization_is_refused_for_filter_carriers() {
+    let cond = FilterValue::Cond {
+        cond: Box::new(Cond::new(
+            Filter::Eq {
+                field: crate::read::FieldTarget::Source(
+                    IdPath::new(vec![FieldId::new(8).unwrap()]).unwrap(),
+                ),
+                value: FilterValue::Int(1),
+            },
+            FilterValue::Bool(true),
+            FilterValue::Bool(false),
+        )),
+    };
+    let error = rmp_serde::to_vec_named(&cond).unwrap_err().to_string();
+    assert!(
+        error.contains("Filter requires numeric wire encoding"),
+        "{error}"
+    );
+    let bytes = rmp_serde::to_vec_named(&serde_json::json!({
+        "$cond": {
+            "if": {"op": "eq", "field": [8], "value": 1},
+            "then": true,
+            "else": false
+        }
+    }))
+    .unwrap();
+    let error = rmp_serde::from_slice::<FilterValue>(&bytes)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Filter requires numeric wire encoding"),
+        "{error}"
+    );
+}
+
+#[test]
+fn named_field_refs_are_refused_for_text_and_map_paths() {
+    for input in [r#"{"$ref":["a","b"]}"#, r#"{"$ref":{"a":1}}"#] {
+        assert!(
+            serde_json::from_str::<FilterValue>(input).is_err(),
+            "accepted named field reference: {input}"
+        );
+    }
+    let path = IdPath::new(vec![FieldId::new(8).unwrap()]).unwrap();
+    assert!(
+        serde_json::to_value(FilterValue::field_ref(crate::read::FieldTarget::Source(
+            path
+        )))
+        .is_err()
+    );
 }
 
 #[test]
@@ -169,59 +234,45 @@ fn literals_and_binary_preserve_wire_types() {
 }
 
 #[test]
-fn query_path_order_and_null() {
+fn named_query_references_are_refused() {
     for input in [
         r#"{"path":"x","$query":"q"}"#,
         r#"{"$query":"q","path":"x"}"#,
-    ] {
-        assert_eq!(
-            serde_json::from_str::<FilterValue>(input).unwrap(),
-            FilterValue::query_ref_with_path("q", "x")
-        );
-    }
-    for input in [
         r#"{"path":null,"$query":"q"}"#,
         r#"{"$query":"q","path":null}"#,
     ] {
-        assert_eq!(
-            serde_json::from_str::<FilterValue>(input).unwrap(),
-            FilterValue::query_ref("q")
-        );
+        assert!(serde_json::from_str::<FilterValue>(input).is_err());
+        let wire: Value = serde_json::from_str(input).unwrap();
+        let bytes = rmp_serde::to_vec_named(&wire).unwrap();
+        assert!(rmp_serde::from_slice::<FilterValue>(&bytes).is_err());
     }
-    // Manually encoded MessagePack keeps the path-first ordering.
-    for bytes in [
-        &b"\x82\xa4path\xa1x\xa6$query\xa1q"[..],
-        &b"\x82\xa6$query\xa1q\xa4path\xa1x"[..],
-    ] {
-        assert_eq!(
-            rmp_serde::from_slice::<FilterValue>(bytes).unwrap(),
-            FilterValue::query_ref_with_path("q", "x")
-        );
-    }
-    let bytes = b"\x82\xa4path\xc0\xa6$query\xa1q";
-    assert_eq!(
-        rmp_serde::from_slice::<FilterValue>(bytes).unwrap(),
-        FilterValue::query_ref("q")
-    );
 }
 
 #[test]
 fn unsigned_boundaries_remain_exact() {
-    for (number, expected) in [
-        (i64::MAX as u64, FilterValue::Int(i64::MAX)),
-        (
-            i64::MAX as u64 + 1,
-            FilterValue::String((i64::MAX as u64 + 1).to_string()),
-        ),
-        (u64::MAX, FilterValue::String(u64::MAX.to_string())),
-    ] {
+    // Only i64-range unsigned values remain integers on the wire; larger
+    // unsigned magnitudes must travel as decimal strings (JSON channel) and
+    // are refused as raw msgpack integers.
+    assert_eq!(
+        serde_json::from_str::<FilterValue>(&i64::MAX.to_string()).unwrap(),
+        FilterValue::Int(i64::MAX)
+    );
+    for number in [i64::MAX as u64 + 1, u64::MAX] {
         assert_eq!(
-            serde_json::from_str::<FilterValue>(&number.to_string()).unwrap(),
-            expected
+            serde_json::from_str::<FilterValue>(&format!("\"{number}\"")).unwrap(),
+            FilterValue::String(number.to_string())
         );
-        assert_eq!(
-            rmp_serde::from_slice::<FilterValue>(&rmp_serde::to_vec(&number).unwrap()).unwrap(),
-            expected
+    }
+    for number in [i64::MAX as u64 + 1, u64::MAX] {
+        let bytes = rmp_serde::to_vec(&number).unwrap();
+        let error = rmp_serde::from_slice::<FilterValue>(&bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("exceeds signed 64-bit range"),
+            "{}: {}",
+            number,
+            error
         );
     }
 }
@@ -231,24 +282,24 @@ fn rejects_ambiguous_or_invalid_marker_maps() {
     // The first two cases exposed discriminator fallback before this fix.
     // The empty map was already rejected; it remains a rejection control.
     let cases = [
-        (r#"{"$ref":42,"$query":"q"}"#, "$ref"),
-        (r#"{"$query":"q","$ref":["x"]}"#, "$ref"),
-        (r#"{"$ref":["a"],"path":["b"]}"#, "path"),
+        (r#"{"$ref":42,"$query":"q"}"#, "field references"),
+        (r#"{"$query":"q","$ref":["x"]}"#, "query references"),
+        (r#"{"$ref":["a"],"path":["b"]}"#, "field references"),
         // Well-typed `path` next to a non-query marker must still be refused.
-        (r#"{"$ref":["a"],"path":"b"}"#, "path"),
-        (r#"{"$param":"x","path":"b"}"#, "path"),
-        (r#"{"$ref":["a"],"path":null}"#, "path"),
-        (r#"{"$query":"q","extra":1}"#, "extra"),
+        (r#"{"$ref":["a"],"path":"b"}"#, "field references"),
+        (r#"{"$param":"x","path":"b"}"#, "parameter references"),
+        (r#"{"$ref":["a"],"path":null}"#, "field references"),
+        (r#"{"$query":"q","extra":1}"#, "query references"),
         (r#"{}"#, "discriminator"),
         (r#"{"path":null}"#, "path"),
-        (r#"{"$param":1}"#, "$param"),
-        (r#"{"$ref":42}"#, "$ref"),
-        (r#"{"$query":42}"#, "$query"),
+        (r#"{"$param":1}"#, "parameter references"),
+        (r#"{"$ref":42}"#, "field references"),
+        (r#"{"$query":42}"#, "query references"),
         (r#"{"$fn":42}"#, "$fn"),
         (r#"{"$expr":42}"#, "$expr"),
         (r#"{"$cond":42}"#, "$cond"),
         (r#"{"$unknown":1}"#, "$unknown"),
-        (r#"{"$query":"a","$query":"b"}"#, "$query"),
+        (r#"{"$query":"a","$query":"b"}"#, "query references"),
         (r#"{"path":null,"path":null,"$query":"q"}"#, "path"),
     ];
     for (input, key) in cases {
@@ -261,11 +312,11 @@ fn rejects_ambiguous_or_invalid_marker_maps() {
             && !input.contains("\"path\":null,\"path\"")
         {
             let wire: Value = serde_json::from_str(input).unwrap();
-            let error =
-                rmp_serde::from_slice::<FilterValue>(&rmp_serde::to_vec_named(&wire).unwrap())
-                    .unwrap_err()
-                    .to_string();
-            assert!(error.contains(key), "{input}: {error}");
+            let bytes = rmp_serde::to_vec_named(&wire).unwrap();
+            assert!(
+                rmp_serde::from_slice::<FilterValue>(&bytes).is_err(),
+                "{input}: MessagePack accepted malformed marker map"
+            );
         }
     }
 }

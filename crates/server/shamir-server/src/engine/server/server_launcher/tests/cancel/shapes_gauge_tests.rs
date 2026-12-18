@@ -11,8 +11,8 @@ use crate::db_handler::NodeMode;
 use crate::server::{BootstrapMode, ServerLauncher};
 
 use super::shape_gauge_support::{
-    boot_config, connect_cancel_client, http_get, on_big_stack, setup_cancel_table, CALL_TIMEOUT,
-    CANCEL_ADMIN, CANCEL_DB, CANCEL_PASSWORD,
+    boot_config, connect_cancel_client, http_get, on_big_stack, seam_scope, setup_cancel_table,
+    CALL_TIMEOUT, CANCEL_ADMIN, CANCEL_DB, CANCEL_PASSWORD,
 };
 
 /// Parse the `shamir_shapes_tracked{...}` series carrying both `db` and
@@ -115,6 +115,16 @@ async fn run_shapes_tracked_gauge() {
 
     let admin = connect_cancel_client(addr, None).await;
     setup_cancel_table(&admin).await;
+    let (resolver, scope) = seam_scope(
+        handle
+            .activity_test_seam
+            .as_ref()
+            .expect("boot activity seam")
+            .handler
+            .db(),
+        &["id", "v"],
+    )
+    .await;
 
     // INTERN the two field names the reads filter on. Unknown field names
     // fold to one shared shape key, so without this both filters would
@@ -123,7 +133,15 @@ async fn run_shapes_tracked_gauge() {
     // an admin op, so it records no data shape.
     for (index, field) in [("shapes_id_idx", "id"), ("shapes_v_idx", "v")] {
         let mut batch = Batch::new();
-        batch.create_index(index, ddl::create_index(index, "items").field(field));
+        batch.scopes([scope.clone()]);
+        batch.create_index(
+            index,
+            ddl::create_index(index, "items")
+                .repo("main")
+                .field(field)
+                .build(resolver.as_ref())
+                .expect("build CreateIndex"),
+        );
         tokio::time::timeout(CALL_TIMEOUT, admin.execute(CANCEL_DB, batch.build()))
             .await
             .expect("create-index DDL deadline")
@@ -162,12 +180,18 @@ async fn run_shapes_tracked_gauge() {
     ];
     for (alias, query) in reads {
         let mut batch = Batch::new();
-        batch.query(alias, query);
+        batch.scopes([scope.clone()]);
+        batch
+            .try_query(alias, query.with_scope(resolver.clone()))
+            .expect("read query");
         let reply = tokio::time::timeout(CALL_TIMEOUT, admin.execute(CANCEL_DB, batch.build()))
             .await
             .expect("read deadline")
             .expect("read must succeed");
-        let result = reply.results.get(alias).expect("read result");
+        let result = reply
+            .results
+            .get(&shamir_query_types::read::OpSlot(0))
+            .expect("read result");
         assert!(!result.skipped, "read {alias} must execute");
     }
     guard.mark("three real reads executed");

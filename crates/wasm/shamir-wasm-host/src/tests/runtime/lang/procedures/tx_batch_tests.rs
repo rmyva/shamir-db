@@ -7,14 +7,15 @@ use shamir_lang::{compile, CompileOptions, Stage};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::filter::value_eq;
 use shamir_query_builder::query::Query;
-use shamir_query_builder::shamir_query_types::batch::{
-    BatchRequest, BatchResponse, TransactionInfo,
-};
+use shamir_query_builder::shamir_query_types::batch::BatchRequest;
+use shamir_query_builder::shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_builder::shamir_query_types::read::{FieldId, OpSlot};
 use shamir_query_builder::shamir_query_types::wire::codec::wire_decode;
-use shamir_query_builder::val::{func, qref};
-use shamir_query_builder::write::{doc, insert};
+use shamir_query_builder::val::{func, qref, NavStepInput};
+use shamir_query_builder::write::{doc, insert, FieldResolver, LocalFieldDictionary};
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::QueryValue;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 const SKIP_MESSAGE: &str = "batch reference did not resolve to the expected scalar";
@@ -84,46 +85,25 @@ impl DbGateway for RecordingDb {
     }
 }
 
-fn response_with_transaction(transaction: Option<QueryValue>) -> Vec<u8> {
-    let transaction = transaction.map(|value| {
-        let QueryValue::Map(fields) = value else {
-            return TransactionInfo::aborted(0, "invalid");
-        };
-        match fields.get("status") {
-            Some(QueryValue::Str(status)) if status == "committed" => {
-                TransactionInfo::committed(0, 0, 0, true)
-            }
-            Some(QueryValue::Str(status)) if status == "indeterminate" => {
-                TransactionInfo::indeterminate(0, 0, 0)
-            }
-            _ => TransactionInfo::aborted(
-                0,
-                fields
-                    .get("reason")
-                    .and_then(|value| match value {
-                        QueryValue::Str(reason) => Some(reason.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or("invalid"),
-            ),
-        }
-    });
-    rmp_serde::to_vec_named(&BatchResponse {
-        id: QueryValue::Null,
-        results: Default::default(),
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        interner_delta: Default::default(),
-        transaction,
-    })
-    .expect("canned response encodes")
+fn test_scope() -> LocalFieldDictionary {
+    LocalFieldDictionary::from_pairs([("id", FieldId::new(1).expect("test field id is valid"))])
+        .expect("test dictionary builds")
 }
 
-/// A canned reply whose `transaction` member is an ARBITRARY value: the typed
-/// `TransactionInfo` cannot express malformed shapes, so the malformed-shape
-/// cases build the named reply map by hand (every other member is valid).
-fn raw_response_with_transaction(transaction: Option<QueryValue>) -> Vec<u8> {
+fn ref_field(op: u64, scope: &dyn FieldResolver, field: &str) -> FilterValue {
+    qref(
+        op,
+        scope,
+        [NavStepInput::Index(0), NavStepInput::Key(field.to_string())],
+    )
+    .expect("reference resolves in test scope")
+}
+
+/// A canned reply whose `transaction` member is an ARBITRARY value: the
+/// numeric `TransactionInfo` fault channel cannot express the string abort
+/// labels the runtime classifier matches, so every fixture builds the named
+/// reply map by hand (every other member is valid).
+fn response_with_transaction(transaction: Option<QueryValue>) -> Vec<u8> {
     let mut root = new_map();
     root.insert("id".to_string(), QueryValue::Null);
     root.insert("results".to_string(), QueryValue::Map(new_map()));
@@ -193,41 +173,70 @@ async fn call_with(
         .await
 }
 
-fn reference_guard(alias: &str) -> shamir_query_builder::shamir_query_types::filter::Filter {
-    value_eq(func("value_nav/type_of", [qref(alias, "[0].id")]), "int")
+fn reference_guard(scope: &dyn FieldResolver, op: u64) -> Filter {
+    value_eq(
+        func("value_nav/type_of", [ref_field(op, scope, "id")]),
+        "int",
+    )
 }
 
 fn native_tx_reference_plan() -> Batch {
+    let scope: Rc<dyn FieldResolver> = Rc::new(test_scope());
     let mut batch = Batch::new();
     batch.transactional();
-    batch.query("source", Query::from("people"));
-    batch.insert(
-        "plain_insert",
-        insert("sink").row(
-            doc()
-                .set("id", 7_i64)
-                .expect("native unguarded insert document builds"),
-        ),
-    );
-    batch.query("target_read", Query::from("people"));
-    batch.query("target_read_again", Query::from("people"));
-    let referenced_read = batch.query(
-        "target_filter",
-        Query::from("people").where_eq("id", qref("target_read", "[0].id")),
-    );
     batch
-        .when(&referenced_read, reference_guard("target_read"))
+        .try_query(
+            "source",
+            Query::from("people").with_scope(Rc::clone(&scope)),
+        )
+        .expect("source query builds");
+    batch
+        .try_insert(
+            "plain_insert",
+            insert("sink").row(
+                doc()
+                    .set("id", 7_i64)
+                    .expect("native unguarded insert document builds"),
+            ),
+            &*scope,
+        )
+        .expect("native unguarded insert builds");
+    batch
+        .try_query(
+            "target_read",
+            Query::from("people").with_scope(Rc::clone(&scope)),
+        )
+        .expect("target_read query builds");
+    batch
+        .try_query(
+            "target_read_again",
+            Query::from("people").with_scope(Rc::clone(&scope)),
+        )
+        .expect("target_read_again query builds");
+    let referenced_read = batch
+        .try_query(
+            "target_filter",
+            Query::from("people")
+                .with_scope(Rc::clone(&scope))
+                .where_eq("id", ref_field(2, &*scope, "id")),
+        )
+        .expect("target_filter query builds");
+    batch
+        .when(&referenced_read, reference_guard(&*scope, 2))
         .abort_on_skip(&referenced_read);
-    let guarded_insert = batch.insert(
-        "target_insert",
-        insert("sink").row(
-            doc()
-                .set("id", qref("target_filter", "[0].id"))
-                .expect("native reference insert document builds"),
-        ),
-    );
+    let guarded_insert = batch
+        .try_insert(
+            "target_insert",
+            insert("sink").row(
+                doc()
+                    .set("id", ref_field(4, &*scope, "id"))
+                    .expect("native reference insert document builds"),
+            ),
+            &*scope,
+        )
+        .expect("native reference insert builds");
     batch
-        .when(&guarded_insert, reference_guard("target_filter"))
+        .when(&guarded_insert, reference_guard(&*scope, 4))
         .abort_on_skip(&guarded_insert);
     batch
 }
@@ -265,53 +274,52 @@ async fn transactional_reference_read_and_insert_match_native_builder_bytes() {
 
     let requests = db.requests.lock().expect("requests lock");
     assert_eq!(requests.len(), 1);
-    let expected = native_tx_reference_plan()
+    let native_plan = native_tx_reference_plan();
+    let expected_wire_bytes = native_plan
         .to_msgpack()
-        .expect("native transactional batch encodes");
-    let expected_request: BatchRequest = wire_decode(&expected).expect("native request decodes");
-    let expected_named_bytes = rmp_serde::to_vec_named(&expected_request)
-        .expect("decoded native request encodes as named DTO");
+        .expect("native transactional request encodes as numeric wire bytes");
     assert_eq!(
-        requests[0], expected_named_bytes,
-        "gateway receives exact named bytes from the native numeric transactional request"
+        requests[0], expected_wire_bytes,
+        "gateway receives exact numeric wire bytes from the native transactional request"
     );
+    let native_request = native_plan.build();
     let decoded: BatchRequest =
-        rmp_serde::from_slice(&requests[0]).expect("gateway request is named BatchRequest");
+        wire_decode(&requests[0]).expect("gateway request decodes as numeric BatchRequest");
     assert_eq!(
-        decoded, expected_request,
-        "gateway receives the same typed transactional request as the numeric native builder"
+        decoded, native_request,
+        "gateway receives the same typed transactional request as the native builder"
     );
-    let queries = decoded.queries;
-    let source = queries.get("source").expect("source alias exists");
+    let queries = &decoded.queries;
+    let source = queries.get(&OpSlot(0)).expect("source occupies slot 0");
     assert!(
         !source.abort_on_skip,
         "unguarded reference-source read does not carry the abort flag"
     );
     let plain_insert = queries
-        .get("plain_insert")
-        .expect("plain_insert alias exists");
+        .get(&OpSlot(1))
+        .expect("plain_insert occupies slot 1");
     assert!(
         !plain_insert.abort_on_skip,
         "unguarded insert does not carry the abort flag"
     );
     let unguarded_read = queries
-        .get("target_read")
-        .expect("target_read alias exists");
+        .get(&OpSlot(2))
+        .expect("target_read occupies slot 2");
     assert!(
         !unguarded_read.abort_on_skip,
         "unguarded read does not carry abort_on_skip"
     );
     let unguarded_read_again = queries
-        .get("target_read_again")
-        .expect("target_read_again alias exists");
+        .get(&OpSlot(3))
+        .expect("target_read_again occupies slot 3");
     assert!(
         !unguarded_read_again.abort_on_skip,
         "second unguarded read does not carry abort_on_skip"
     );
-    for alias in ["target_filter", "target_insert"] {
+    for (slot, alias) in [(OpSlot(4), "target_filter"), (OpSlot(5), "target_insert")] {
         let entry = queries
-            .get(alias)
-            .unwrap_or_else(|| panic!("{alias} alias exists"));
+            .get(&slot)
+            .unwrap_or_else(|| panic!("{alias} occupies slot {}", slot.0));
         assert!(
             entry.abort_on_skip,
             "transactional guarded operation {alias} carries abort_on_skip"
@@ -397,18 +405,18 @@ async fn transaction_response_table_maps_commits_and_aborts_without_reason_leaka
 async fn malformed_transaction_and_invalid_reason_shapes_are_kind_three() {
     let function = compiled(TX_REFERENCE_PLAN).await;
     let malformed = [
-        ("missing transaction", raw_response_with_transaction(None)),
+        ("missing transaction", response_with_transaction(None)),
         (
             "non-map transaction",
-            raw_response_with_transaction(Some(QueryValue::Int(7))),
+            response_with_transaction(Some(QueryValue::Int(7))),
         ),
         (
             "missing status",
-            raw_response_with_transaction(Some(QueryValue::Map(new_map()))),
+            response_with_transaction(Some(QueryValue::Map(new_map()))),
         ),
         (
             "non-string status",
-            raw_response_with_transaction(Some({
+            response_with_transaction(Some({
                 let mut fields = new_map();
                 fields.insert("status".to_string(), QueryValue::Bool(true));
                 QueryValue::Map(fields)
@@ -416,23 +424,19 @@ async fn malformed_transaction_and_invalid_reason_shapes_are_kind_three() {
         ),
         (
             "unknown status",
-            raw_response_with_transaction(Some(transaction("pending", None, None))),
+            response_with_transaction(Some(transaction("pending", None, None))),
         ),
         (
             "aborted reason missing",
-            raw_response_with_transaction(Some(transaction("aborted", None, None))),
+            response_with_transaction(Some(transaction("aborted", None, None))),
         ),
         (
             "aborted reason non-string",
-            raw_response_with_transaction(Some(transaction(
-                "aborted",
-                Some(QueryValue::Int(9)),
-                None,
-            ))),
+            response_with_transaction(Some(transaction("aborted", Some(QueryValue::Int(9)), None))),
         ),
         (
             "committed present non-string reason",
-            raw_response_with_transaction(Some(transaction(
+            response_with_transaction(Some(transaction(
                 "committed",
                 Some(QueryValue::Int(9)),
                 None,
@@ -440,7 +444,7 @@ async fn malformed_transaction_and_invalid_reason_shapes_are_kind_three() {
         ),
         (
             "indeterminate present non-string reason",
-            raw_response_with_transaction(Some(transaction(
+            response_with_transaction(Some(transaction(
                 "indeterminate",
                 Some(QueryValue::Int(9)),
                 Some("wal_outcome_unknown"),
@@ -483,24 +487,37 @@ async fn nontransactional_execute_in_tx_using_module_accepts_missing_transaction
 
     let requests = db.requests.lock().expect("requests lock");
     assert_eq!(requests.len(), 2);
+    let scope: Rc<dyn FieldResolver> = Rc::new(test_scope());
     let mut native_tx = Batch::new();
     native_tx.transactional();
-    native_tx.query("tx_read", Query::from("people"));
+    native_tx
+        .try_query(
+            "tx_read",
+            Query::from("people").with_scope(Rc::clone(&scope)),
+        )
+        .expect("tx_read query builds");
     let mut native_plain = Batch::new();
-    native_plain.query("plain_read", Query::from("people"));
-    let expected_tx = rmp_serde::to_vec_named(&native_tx.build())
-        .expect("native tx request encodes as named DTO");
-    let expected_plain = rmp_serde::to_vec_named(&native_plain.build())
-        .expect("native ordinary request encodes as named DTO");
+    native_plain
+        .try_query(
+            "plain_read",
+            Query::from("people").with_scope(Rc::clone(&scope)),
+        )
+        .expect("plain_read query builds");
+    let expected_tx = native_tx
+        .to_msgpack()
+        .expect("native tx request encodes as numeric wire bytes");
+    let expected_plain = native_plain
+        .to_msgpack()
+        .expect("native ordinary request encodes as numeric wire bytes");
     assert_eq!(
         requests[0], expected_tx,
         "transactional request bytes match"
     );
     assert_eq!(requests[1], expected_plain, "ordinary request bytes match");
     let gateway_request_tx: BatchRequest =
-        rmp_serde::from_slice(&requests[0]).expect("named tx BatchRequest decodes");
+        wire_decode(&requests[0]).expect("numeric tx BatchRequest decodes");
     let gateway_request_plain: BatchRequest =
-        rmp_serde::from_slice(&requests[1]).expect("named ordinary BatchRequest decodes");
+        wire_decode(&requests[1]).expect("numeric ordinary BatchRequest decodes");
     assert_eq!(gateway_request_tx, native_tx.build());
     assert_eq!(gateway_request_plain, native_plain.build());
 }

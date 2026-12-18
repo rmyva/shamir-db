@@ -15,20 +15,15 @@
 //! `AlterSubscriptionOp`: 0=alter_subscription, 1=action.
 //! `SubscriptionSource`: 0=table (`TableRef`, whose wire form is a plain
 //! string or a 2-element array — pinned by
-//! `converted/batch_side/table_ref_tests.rs`), 1=filter (skip `None`;
-//! nested bytes reused verbatim from the `Filter::Eq` golden in
-//! `converted/read_side/filter/filter_tests.rs`), 2=events (`default`
-//! decode hole but NO `skip_serializing_if`, so the encoder ALWAYS emits
-//! id 2). The adapter rules live in `wire/codec/indexed_keys.rs` and
-//! `wire/codec/strict_ids.rs`; `wire_encode`/`wire_decode` are
-//! `wire/codec/entry.rs` over plain serde derives and rmp-serde 1.3.1.
-//!
+//! `converted/batch_side/table_ref_tests.rs`), 2=events (defaulted when absent),
+//! 4=filter (optional and omitted when `None`); members 1 and 3 are forbidden.
+//! Its custom numeric codec is pinned below.
 //! INTEGER WIDTHS: N/A — none of these four types declares a serialized
 //! numeric integer field (all enum payloads are unit variants or strings,
 //! all struct fields are strings, `TableRef`, `Option<Filter>` or enums).
 
 use crate::admin::{AlterSubscriptionOp, SubAction};
-use crate::read::filter::Filter;
+use crate::read::filter::{FieldId, Filter, IdPath};
 use crate::subscribe::{EventMask, SubscriptionSource};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{wire_decode, wire_encode};
@@ -56,22 +51,20 @@ const ALTER_SUB_RESUME: &[u8] = &[0x82, 0x00, 0xa1, b's', 0x01, 0x01];
 // payload is the bare string, no array); recount 2: 1+3+5=9.
 const ALTER_SUB_SET_PROFILE: &[u8] = &[0x82, 0x00, 0xa1, b's', 0x01, 0x81, 0x02, 0xa1, b'p'];
 
-// 10 bytes; recount 1: 1 header (fixmap2 — the actual serialized entry
-// count; the filter hole id 1 is skipped so the declared 3 is patched down)
-// + 7 (id0: a5+5 "users") + 2 (id2: bare unit id 0); recount 2: 1+7+2=10.
+/// 10 bytes; recount 1: 1 header + 7 (id0) + 2 (id2); recount 2: 1+7+2=10.
 const SOURCE_MINIMAL: &[u8] = &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x00];
 // 10 bytes; recount 1: same as SOURCE_MINIMAL with id2 = bare unit id 1;
 // recount 2: 1+7+2=10.
 const SOURCE_EVENTS_PUT: &[u8] = &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x01];
 
-// 23 bytes; recount 1: 1 header + 7 (id0) + 13 (id1: the Filter::Eq golden,
-// 12 bytes, reused verbatim from
-// `converted/read_side/filter/filter_tests.rs`) + 2 (id2); recount 2: 1+7+13+2=23.
+// 23 bytes; recount 1: 1 header + 7 (id0) + 2 (id2) + 13 (id4: the Filter::Eq
+// golden with source path [17] — FieldId 17 encodes as 0x11);
+// recount 2: 1+7+2+13=23.
 const SOURCE_WITH_FILTER: &[u8] = &[
     0x83, //
     0x00, 0xa5, b'u', b's', b'e', b'r', b's', //
-    0x01, 0x81, 0x00, 0x82, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x05, 0xa1, b'y', //
-    0x02, 0x00,
+    0x02, 0x00, //
+    0x04, 0x81, 0x00, 0x82, 0x00, 0x91, 0x11, 0x01, 0x81, 0x05, 0xa1, b'y', //
 ];
 
 #[test]
@@ -195,7 +188,9 @@ fn subscription_source_has_exact_numeric_bytes() {
 
     let with_filter = SubscriptionSource {
         filter: Some(Filter::Eq {
-            field: vec!["x".into()],
+            field: crate::read::FieldTarget::Source(
+                IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap(),
+            ),
             value: crate::read::filter::FilterValue::String("y".into()),
         }),
         ..minimal.clone()
@@ -217,47 +212,40 @@ fn subscription_source_has_exact_numeric_bytes() {
     );
 }
 
-/// Named (`rmp_serde` named-mode) behavior of all four types is untouched:
-/// the named bytes decode back to an equal value and re-encode stably.
+/// The field-bearing named legacy frame (string member keys) is refused by the
+/// numeric wire decoder as `InvalidIdentifier`; the string segment inside the
+/// filter path sequence reaches `FieldId`, which accepts no strings in wire
+/// mode, so that decode fails as `Decode(Syntax(_))`. Generic
+/// `rmp_serde::to_vec_named` refusals are NOT asserted: local named
+/// serialization of these values is allowed and not on the numeric contract.
 #[test]
-fn subscription_types_named_forms_round_trip_unchanged() {
-    for action in [
-        SubAction::Pause,
-        SubAction::Resume,
-        SubAction::SetProfile("p".into()),
-    ] {
-        let named = rmp_serde::to_vec_named(&action).unwrap();
-        let back: SubAction = rmp_serde::from_slice(&named).unwrap();
-        assert_eq!(back, action);
-        assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), named);
-    }
-    for mask in [EventMask::All, EventMask::Put, EventMask::Delete] {
-        let named = rmp_serde::to_vec_named(&mask).unwrap();
-        let back: EventMask = rmp_serde::from_slice(&named).unwrap();
-        assert_eq!(back, mask);
-        assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), named);
-    }
-    let alter = AlterSubscriptionOp {
-        alter_subscription: "s".into(),
-        action: SubAction::SetProfile("p".into()),
-    };
-    let named = rmp_serde::to_vec_named(&alter).unwrap();
-    let back: AlterSubscriptionOp = rmp_serde::from_slice(&named).unwrap();
-    assert_eq!(back, alter);
-    assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), named);
+fn subscription_types_named_forms_refuse_numeric_nested_source_paths() {
+    // Named legacy frame: string member keys ("alter_subscription", "action")
+    // at a numeric-map position. The 18-character key uses the fixstr
+    // marker 0xb2 (string map key), never the array marker 0x92.
+    let named_alter = [
+        0x82, 0xb2, b'a', b'l', b't', b'e', b'r', b'_', b's', b'u', b'b', b's', b'c', b'r', b'i',
+        b'p', b't', b'i', b'o', b'n', 0xa1, b's', 0xa6, b'a', b'c', b't', b'i', b'o', b'n', 0x00,
+    ];
+    let error = wire_decode::<AlterSubscriptionOp>(&named_alter).unwrap_err();
+    assert!(
+        typed_error_contract::matches(&error, Expected::InvalidIdentifier),
+        "{error:?}"
+    );
 
-    let source = SubscriptionSource {
-        table: crate::TableRef::new("users"),
-        filter: Some(Filter::Eq {
-            field: vec!["x".into()],
-            value: crate::read::filter::FilterValue::String("y".into()),
-        }),
-        events: EventMask::Put,
-    };
-    let named = rmp_serde::to_vec_named(&source).unwrap();
-    let back: SubscriptionSource = rmp_serde::from_slice(&named).unwrap();
-    assert_eq!(back, source);
-    assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), named);
+    // Numeric keys, but the filter path sequence carries a string segment.
+    let named_source = [
+        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x01, 0x04, 0x81, 0x00, 0x82, 0x00,
+        0x91, 0xa1, b'x', 0x01, 0x81, 0x05, 0xa1, b'y',
+    ];
+    let error = wire_decode::<SubscriptionSource>(&named_source).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::wire::codec::StrictIdsError::Decode(rmp_serde::decode::Error::Syntax(_))
+        ),
+        "{error:?}"
+    );
 }
 
 fn assert_sub_action_rejected(bytes: &[u8], expected: Expected) {
@@ -345,19 +333,37 @@ fn subscription_source_rejects_plain_serde_decode_classes() {
             "{error:?}"
         );
     };
-    // Undeclared member id 3 (declared ids are 0..=2): a COMPLETE
-    // otherwise-valid frame — required valid table id0 ("users") and
-    // required events id2 (EventMask::All = bare index 0x00; the id1 filter
-    // hole is legitimately skipped when None) — plus the next undeclared
-    // key id3 = nil, so the rejection exercises ONLY plain derived serde
-    // `deny_unknown_fields` (→ Decode via `entry.rs:47-59`). Map header
-    // counts all 3 present entries.
+    // Undeclared member id 5 (declared members are 0, 2, and 4): an otherwise
+    // valid source with undeclared id5 = nil exercises unknown-member rejection.
     decode(&[
         0x83, //
         0x00, 0xa5, b'u', b's', b'e', b'r', b's', //
         0x02, 0x00, //
-        0x03, 0xc0, // undeclared id3 (declared ids are 0..=2)
+        0x05, 0xc0, // undeclared id5 (declared ids are 0, 2, and 4)
     ]);
+    // Forbidden former filter member 1, even with an otherwise valid map.
+    decode(&[
+        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0xc0, 0x02, 0x00,
+    ]);
+    // Forbidden reserved member 3.
+    decode(&[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x03, 0xc0]);
+    // A text key is not an alias for numeric member 4.
+    let error = wire_decode::<SubscriptionSource>(&[
+        0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0xa6, b'f', b'i', b'l', b't', b'e', b'r',
+        0xc0,
+    ])
+    .unwrap_err();
+    assert!(
+        typed_error_contract::matches(&error, Expected::InvalidIdentifier),
+        "{error:?}"
+    );
+    // Duplicate numeric member 0 is refused.
+    decode(&[
+        0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x00, 0xa5, b'u', b's', b'e', b'r', b's',
+        0x02, 0x00,
+    ]);
+    // Truncated numeric map is malformed.
+    decode(&[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02]);
     // Wrong member type for `events`: an explicit nil is NOT a valid
     // EventMask value (the enum field is NOT Option-wrapped, and rmp-serde
     // enum decode of nil fails inside rmp-serde's decoder) → Decode.
@@ -374,10 +380,16 @@ fn subscription_source_rejects_plain_serde_decode_classes() {
     decode(&trailing);
     // Scalar where a struct map is expected.
     decode(&[0x00]);
-    // Positional array where a struct map is expected.
+    // Positional array where a struct map expected: the numeric sequence
+    // class is Decode(Syntax(_)) — plain rmp-serde rejects the array shape
+    // inside the numeric wire decoder; the retired PositionalStruct class
+    // no longer applies here.
     let error = wire_decode::<SubscriptionSource>(&[0x90]).unwrap_err();
     assert!(
-        matches!(error, crate::wire::codec::StrictIdsError::PositionalStruct),
+        matches!(
+            error,
+            crate::wire::codec::StrictIdsError::Decode(rmp_serde::decode::Error::Syntax(_))
+        ),
         "{error:?}"
     );
     // Signed member identifier.

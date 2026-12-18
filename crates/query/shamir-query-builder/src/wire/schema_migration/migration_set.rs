@@ -1,7 +1,8 @@
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationError;
 #[cfg(feature = "crypto")]
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body, canonical_body_checksum, SchemaMigrationCanonicalError,
+    canonical_body_checksum_with, canonical_body_with, MigrationDictionaries,
+    SchemaMigrationCanonicalError,
 };
 
 /// An ordinal-ordered, locally validated set of migration bodies.
@@ -26,15 +27,29 @@ impl SchemaMigrationSet {
         &self.bodies
     }
 
-    /// Canonical version-1 body bytes for each migration, in set order.
+    /// Canonical version-1 body bytes for each migration, in set order;
+    /// DDL field paths resolve through each operation's pinned dictionary.
     #[cfg(feature = "crypto")]
-    pub fn canonical_bytes(&self) -> Result<Vec<Vec<u8>>, SchemaMigrationCanonicalError> {
-        self.bodies.iter().map(canonical_body).collect()
+    pub fn canonical_bytes(
+        &self,
+        dictionaries: &MigrationDictionaries,
+    ) -> Result<Vec<Vec<u8>>, SchemaMigrationCanonicalError> {
+        self.bodies
+            .iter()
+            .map(|body| canonical_body_with(body, dictionaries))
+            .collect()
     }
 
-    /// SHA-256 checksums for each migration, in set order.
+    /// SHA-256 checksums for each migration, in set order; DDL field paths
+    /// resolve through each operation's pinned dictionary.
     #[cfg(feature = "crypto")]
-    pub fn checksums(&self) -> Result<Vec<[u8; 32]>, SchemaMigrationCanonicalError> {
-        self.bodies.iter().map(canonical_body_checksum).collect()
+    pub fn checksums(
+        &self,
+        dictionaries: &MigrationDictionaries,
+    ) -> Result<Vec<[u8; 32]>, SchemaMigrationCanonicalError> {
+        self.bodies
+            .iter()
+            .map(|body| canonical_body_checksum_with(body, dictionaries))
+            .collect()
     }
 }

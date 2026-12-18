@@ -10,31 +10,31 @@ use crate::batch::BatchResponse;
 use crate::wire::codec::wire_decode;
 use crate::wire::db_message::DbResponse;
 use shamir_collections::TMap;
-use shamir_types::types::value::QueryValue;
 
 // --- (a) NAMED PARITY -------------------------------------------------------
 
-/// Aggregate every mismatch of one sample into a message string.
-fn parity_mismatch(name: &str, value: &impl Serialize) -> Option<String> {
-    let via_encoder = match encode_reply(value, BodyCodec::Named) {
-        Ok(bytes) => bytes,
+/// Aggregate every refusal failure of one sample into a message string:
+/// the named body codec is removed, so every sample must be refused
+/// without serializing the body.
+fn named_refusal_mismatch(name: &str, value: &impl Serialize) -> Option<String> {
+    match encode_reply(value, BodyCodec::Named) {
+        Ok(bytes) => Some(format!(
+            "{name}: encode_reply(Named) unexpectedly succeeded: {:02x?}",
+            bytes
+        )),
         Err(error) => {
-            return Some(format!("{name}: encode_reply(Named) failed: {error}"));
+            let expected = "serialize data model is invalid: named body codec is not supported";
+            if error.to_string() != expected {
+                return Some(format!("{name}: refusal text {error:?} != {expected:?}"));
+            }
+            if error.codec != BodyCodec::Named {
+                return Some(format!(
+                    "{name}: refusal must report the Named codec, got {:?}",
+                    error.codec
+                ));
+            }
+            None
         }
-    };
-    let direct = match rmp_serde::to_vec_named(value) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Some(format!("{name}: rmp_serde::to_vec_named failed: {error}"));
-        }
-    };
-    if via_encoder == direct {
-        None
-    } else {
-        Some(format!(
-            "{name}: encode_reply(Named) = {:02x?}, rmp_serde::to_vec_named = {:02x?}",
-            via_encoder, direct
-        ))
     }
 }
 
@@ -45,15 +45,16 @@ struct OptionalDto {
 }
 
 #[test]
-fn named_parity_table_matches_to_vec_named_exactly() {
+fn named_body_codec_is_refused_for_every_reply_sample() {
     let error = DbResponse::Error {
-        code: "query".to_string(),
-        message: "boom".to_string(),
+        fault: Box::new(crate::wire::WireFault::code(
+            crate::wire::WireFaultCode::Internal,
+        )),
     };
     let pong = DbResponse::Pong;
     let batch = DbResponse::Batch {
         response: BatchResponse {
-            id: QueryValue::Null,
+            id: 0,
             results: TMap::default(),
             execution_plan: Vec::new(),
             edge_provenance: TMap::default(),
@@ -65,10 +66,10 @@ fn named_parity_table_matches_to_vec_named_exactly() {
     let optional = OptionalDto { note: None };
 
     let failures: Vec<String> = [
-        parity_mismatch("DbResponse::Error", &error),
-        parity_mismatch("DbResponse::Pong", &pong),
-        parity_mismatch("DbResponse::Batch", &batch),
-        parity_mismatch("OptionalDto", &optional),
+        named_refusal_mismatch("DbResponse::Error", &error),
+        named_refusal_mismatch("DbResponse::Pong", &pong),
+        named_refusal_mismatch("DbResponse::Batch", &batch),
+        named_refusal_mismatch("OptionalDto", &optional),
     ]
     .into_iter()
     .flatten()
@@ -76,7 +77,7 @@ fn named_parity_table_matches_to_vec_named_exactly() {
 
     assert!(
         failures.is_empty(),
-        "{} of 4 named parity samples failed:\n{}",
+        "{} of 4 named refusal samples failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -100,12 +101,6 @@ fn numeric_on_num_dto_int_5_has_exact_bytes_and_round_trips() {
         wire_decode::<NumDto>(&numeric).expect("numeric round trip failed"),
         value,
         "numeric bytes did not decode back to NumDto::Int(5)"
-    );
-
-    let named = encode_reply(&value, BodyCodec::Named).expect("named encode failed");
-    assert_ne!(
-        named, numeric,
-        "named bytes of NumDto::Int(5) must differ from the numeric ones"
     );
 }
 
@@ -136,12 +131,11 @@ fn failing_serialize_errors_under_both_codecs_with_the_requested_codec() {
 
 #[test]
 fn reply_encode_error_display_equals_inner_serde_error_text() {
-    let inner = rmp_serde::to_vec_named(&AlwaysFails)
-        .expect_err("AlwaysFails unexpectedly encoded")
-        .to_string();
-    let error =
-        encode_reply(&AlwaysFails, BodyCodec::Named).expect_err("AlwaysFails unexpectedly encoded");
-    assert_eq!(error.to_string(), inner);
+    let error = encode_reply(&AlwaysFails, BodyCodec::Numeric)
+        .expect_err("AlwaysFails unexpectedly encoded");
+    // Display is EXACTLY the inner serde error text.
+    assert_eq!(error.to_string(), error.source.to_string());
+    assert!(!error.to_string().is_empty());
 }
 
 // --- (e) Header parser ------------------------------------------------------

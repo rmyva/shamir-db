@@ -10,7 +10,7 @@ use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::token::Endpoint;
 use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
 use shamir_query_types::wire::preflight::{decode_db_request, encode_reply, BodyCodec};
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::WebSocketStream;
@@ -61,12 +61,36 @@ async fn send_internal_error(sender: &mpsc::Sender<WriterMsg>, rid: Option<u32>)
 fn denied_body(code: &'static str, codec: BodyCodec) -> Option<Vec<u8>> {
     encode_reply(
         &DbResponse::Error {
-            code: code.to_owned(),
-            message: code.to_owned(),
+            fault: Box::new(wire_fault(code)),
         },
         codec,
     )
     .ok()
+}
+
+/// Legacy string classification -> numeric fault code (FK1 §15). Unknown
+/// classifications use the fixed safe code `InvalidRequest`.
+fn wire_fault(code: &str) -> WireFault {
+    let fault_code = match code {
+        "access_denied"
+        | "permission_denied"
+        | "auth_failed"
+        | "denied_repo"
+        | "hmac_required"
+        | "hmac_mismatch"
+        | "tx_forbidden"
+        | "read_only_replica"
+        | "token_database_denied"
+        | "token_read_only"
+        | "token_plaintext_write_denied"
+        | "token_request_denied" => WireFaultCode::AccessDenied,
+        "validation" => WireFaultCode::Validation,
+        "unique_violation" => WireFaultCode::UniqueViolation,
+        "fk_violation" => WireFaultCode::FkViolation,
+        "internal_error" | "encode_error" => WireFaultCode::Internal,
+        _ => WireFaultCode::InvalidRequest,
+    };
+    WireFault::code(fault_code)
 }
 
 /// Lingering close: after our Close frame went out, keep reading (and discarding) until the

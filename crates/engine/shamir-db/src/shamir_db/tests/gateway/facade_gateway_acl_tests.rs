@@ -24,6 +24,8 @@ use crate::engine::table::TableConfig;
 use crate::ShamirDb;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
+use crate::shamir_db::dict_scope::field_scope;
+
 /// Helper: create an in-memory ShamirDb with `testdb` / `main` / `items`.
 async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
@@ -65,8 +67,11 @@ async fn execute_as_user_denied_on_restricted_database() {
         .unwrap();
 
     let mut b = Batch::new();
-    b.id("gw_read");
-    b.query("r", Query::from("items"));
+    b.id(0);
+    let rs = field_scope(&shamir, "testdb", "main", &["name"]).await;
+    b.scopes([rs.scope]);
+    b.try_query("r", Query::from("items").with_scope(rs.resolver))
+        .expect("fixture query build");
     let read_req = b.to_request_via_msgpack().expect("batch request encoding");
 
     // System bypasses — must succeed.
@@ -129,8 +134,11 @@ async fn execute_as_user_denied_on_restricted_table() {
         .unwrap();
 
     let mut b = Batch::new();
-    b.id("gw_read");
-    b.query("r", Query::from("items"));
+    b.id(0);
+    let rs = field_scope(&shamir, "testdb", "main", &["name"]).await;
+    b.scopes([rs.scope]);
+    b.try_query("r", Query::from("items").with_scope(rs.resolver))
+        .expect("fixture query build");
     let read_req = b.to_request_via_msgpack().expect("batch request encoding");
 
     // System bypasses.

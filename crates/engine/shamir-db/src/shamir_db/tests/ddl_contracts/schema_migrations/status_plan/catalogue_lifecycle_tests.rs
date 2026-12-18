@@ -1,8 +1,10 @@
 //! R1c target admission through the embedded admin batch entry point.
 
+use shamir_query_types::read::OpSlot;
 use std::{future::Future, path::Path, time::Duration};
 
 use shamir_query_builder::{batch::Batch, ddl, write, Query};
+use shamir_query_types::read::ScopeTable;
 use shamir_query_types::{batch::BatchOp, WriteOp};
 use shamir_test_diag::FlakeGuard;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath, OWNER_SYSTEM};
@@ -14,6 +16,7 @@ use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
 
+use crate::shamir_db::dict_scope;
 const SERVING: &str = "serving";
 const TARGET: &str = "target";
 const EMPTY: &str = "empty_target";
@@ -60,12 +63,18 @@ async fn register_validators(db: &ShamirDb) {
     }
 }
 
-fn insert(value: &str) -> BatchOp {
-    BatchOp::Insert(
+/// Build the sentinel insert for `name`'s default repo, lowering the textual
+/// `marker` key through that database's own field dictionary. Returns the
+/// `ScopeTable` the batch carrying the op must stamp.
+async fn insert(db: &ShamirDb, name: &str, value: &str) -> (BatchOp, ScopeTable) {
+    let scope = dict_scope::field_scope(db, name, REPO, &["marker"]).await;
+    let op = BatchOp::Insert(
         write::insert(TABLE)
             .row(write::doc().set("marker", value).unwrap())
-            .build(),
-    )
+            .build(scope.resolver.as_ref())
+            .expect("sentinel insert build"),
+    );
+    (op, scope.scope)
 }
 
 async fn create_with_sentinel(db: &ShamirDb, root: &Path, name: &str, suffix: &str) {
@@ -77,16 +86,20 @@ async fn create_with_sentinel(db: &ShamirDb, root: &Path, name: &str, suffix: &s
     let mut batch = Batch::new();
     batch.op("table", ddl::create_table(TABLE).repo(REPO).build());
     execute(db, name, &batch).await.unwrap();
+    let (seed, seed_scope) = insert(db, name, name).await;
     let mut batch = Batch::new();
-    batch.op("seed", insert(name));
+    batch.scopes([seed_scope]);
+    batch.op("seed", seed);
     execute(db, name, &batch).await.unwrap();
 }
 
 async fn assert_sentinel(db: &ShamirDb, name: &str, value: &str) {
     let mut batch = Batch::new();
-    batch.op("read", Query::from(TABLE));
+    batch
+        .try_query("read", Query::from(TABLE))
+        .expect("sentinel read build");
     let result = execute(db, name, &batch).await.unwrap();
-    let records = &result.results["read"].records;
+    let records = &result.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1, "{name}: sentinel row count");
     assert_eq!(records[0].as_value()["marker"].as_str(), Some(value));
 }
@@ -353,8 +366,10 @@ async fn assert_foreign_effects(
     // tree walk. It must reject before even the foreign DDL takes effect.
     if let Some(code) = serving_code {
         let mut inner = Batch::new();
+        let (local_write, write_scope) = insert(db, SERVING, "must not be inserted").await;
+        inner.scopes([write_scope]);
         inner.op("foreign_bind", bind(NEW_GUARD));
-        inner.op("local_write", insert("must not be inserted"));
+        inner.op("local_write", local_write);
         let mut outer = Batch::new();
         outer.sub_batch_no_bind("mixed", inner.build());
         let error = execute(db, SERVING, &outer)
@@ -407,7 +422,9 @@ async fn assert_foreign_effects(
             .unwrap(),
     );
     let mut outer = Batch::new();
-    outer.op("read", Query::from(TABLE));
+    outer
+        .try_query("read", Query::from(TABLE))
+        .expect("read build");
     outer.sub_batch_no_bind("foreign_only", inner.build());
     execute(db, SERVING, &outer).await.unwrap();
     let table = ResourcePath::table(TARGET, REPO, TABLE);
@@ -647,7 +664,9 @@ fn same_target_ddl_refuses_transactional_and_interactive_transactions_before_fir
             // state code; the earlier CREATE must not appear anywhere.
             let mut batch = Batch::new();
             batch.transactional();
-            batch.op("data_anchor", Query::from(TABLE));
+            batch
+                .try_query("data_anchor", Query::from(TABLE))
+                .expect("read build");
             batch.op("create_c", ddl::create_db(&fresh).build());
             batch.op(
                 "chmod_b",

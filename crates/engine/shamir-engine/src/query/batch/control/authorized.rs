@@ -321,6 +321,10 @@ impl<'a> Authorized<'a> {
         )
         .with_read_visibility_timeout(self.policy.read_visibility_timeout_ms)
         .with_root_metadata(self.metadata.clone())
+        // FK1 §B: the root request's repo scope table fences the whole
+        // execution; nested bodies inherit this scope via the shared
+        // `ExecScope` and must not re-declare their own.
+        .with_scopes(self.request.scopes.clone())
         .with_cancel_handle(self.cancel.clone());
         match self.deadline_cap {
             Some((deadline, cap)) => scope.with_deadline_cap(deadline, cap),

@@ -252,8 +252,8 @@ const RESULTS_KEY_LEN: u32 = 7;
 const RECORDS_KEY_LEN: u32 = 7;
 const STATS_KEY_LEN: u32 = 5;
 const RECORDS_SCANNED_KEY_LEN: u32 = 15;
-/// Number of cells in the BatchRequest record (`id` .. `result_encoding`).
-const REQUEST_FIELDS: u32 = 6;
+/// Number of cells in the BatchRequest record (`id` .. `limits`).
+const REQUEST_FIELDS: u32 = 5;
 /// Field position of `queries` in the BatchRequest record.
 const QUERIES_FIELD: u32 = 2;
 
@@ -456,7 +456,7 @@ pub(crate) fn emit_batch_append_helper(plan: &EmissionPlan) -> Result<Function, 
         function.instruction(&Instruction::I64Load(mem64(8)));
         function.instruction(&Instruction::I64Store(mem64(to_offset + 8)));
     }
-    // new plan region: a copy of the six cells with `queries` replaced
+    // new plan region: a copy of the five cells with `queries` replaced
     function.instruction(&Instruction::I32Const((REQUEST_FIELDS * 16) as i32));
     function.instruction(&Instruction::Call(plan.alloc_index));
     function.instruction(&Instruction::LocalSet(region_new));

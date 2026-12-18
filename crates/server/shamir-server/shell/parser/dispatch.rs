@@ -246,11 +246,13 @@ pub(super) fn dispatch(
                         repo,
                         table,
                         key,
+                        scope,
                     } => StateCommand::Get {
                         db: database,
                         repo,
                         table,
                         key,
+                        scope,
                     },
                 },
             )

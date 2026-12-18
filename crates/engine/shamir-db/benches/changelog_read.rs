@@ -34,15 +34,16 @@ use std::sync::Arc;
 include!("bench_allocator.rs");
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
-
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::write;
+
+#[path = "engine_perf/scope_util.rs"]
+mod scope_util;
 
 const DB: &str = "bench";
 const REPO: &str = "main";
@@ -90,17 +91,24 @@ fn seed_commits() -> usize {
 
 /// One-row, transactional insert batch. Each `execute` call yields one
 /// `commit_version` → one journal entry.
-fn one_row_insert(i: usize) -> shamir_db::query::batch::BatchRequest {
+fn one_row_insert(
+    i: usize,
+    resolver: &dyn FieldResolver,
+    scope: &shamir_query_types::read::ScopeTable,
+) -> shamir_db::query::batch::BatchRequest {
     let mut b = Batch::new();
-    b.id("ins").transactional();
-    b.insert(
+    b.id(1).transactional();
+    b.try_insert(
         "i",
-        write::insert(TABLE).row(mpack!({
-            "id":   @(QueryValue::from(format!("u{:08}", i))),
-            "name": "x",
-            "age":  @(QueryValue::from((i % 90) as i64)),
-        })),
-    );
+        write::insert(TABLE).row(shamir_query_builder::doc! {
+            "id" => format!("u{:08}", i),
+            "name" => "x",
+            "age" => (i % 90) as i64,
+        }),
+        resolver,
+    )
+    .expect("seed insert build");
+    b.scopes([scope.clone()]);
     b.build()
 }
 
@@ -111,9 +119,10 @@ async fn seeded_journal() -> Arc<ShamirDb> {
     shamir.create_db(DB).await.expect("create_db");
     let cfg = RepoConfig::new(REPO, BoxRepoFactory::in_memory()).add_table(TableConfig::new(TABLE));
     shamir.add_repo(DB, cfg).await.expect("add_repo");
+    let (resolver, scope) = scope_util::acquire(&shamir, DB, REPO, &["id", "name", "age"]).await;
 
     for i in 0..seed_commits() {
-        let req = one_row_insert(i);
+        let req = one_row_insert(i, resolver.as_ref(), &scope);
         shamir.execute(DB, &req).await.expect("seed insert");
     }
     shamir

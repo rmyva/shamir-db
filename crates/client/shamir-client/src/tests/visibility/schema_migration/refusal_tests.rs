@@ -32,12 +32,12 @@ async fn scripted_status_peer(
     let (rid, request) = bound(read_request(&mut server_reader))
         .await
         .expect("peer reads the preflight status request");
-    let (alias, op) = single_admin_op(&request);
+    let (slot, op) = single_admin_op(&request);
     assert!(
         is_status(&op),
         "the only send is the typed status operation"
     );
-    respond_admin_payload(&mut server_writer, rid, &alias, payload).await;
+    respond_admin_payload(&mut server_writer, rid, slot, &op, payload).await;
     // The client has been dropped by the test (its refusal happened before
     // any send): the peer must observe EOF with an EMPTY buffer — no
     // replayed, retried or otherwise unexpected send.
@@ -368,7 +368,7 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
         let (rid, request) = bound(read_request(&mut server_reader))
             .await
             .expect("peer reads the status request");
-        let (_alias, op) = single_admin_op(&request);
+        let (_slot, op) = single_admin_op(&request);
         assert!(
             is_status(&op),
             "the status operation is what the old peer refuses"
@@ -379,13 +379,11 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
     let error = bound(client.status(DB, target, &set))
         .await
         .expect_err("the old server's refusal surfaces typed");
-    let MigrationError::UnsupportedServer { message } = &error else {
-        panic!("typed unsupported-server error, got {error:?}")
+    let MigrationError::Server { code, message } = &error else {
+        panic!("definitive typed server rejection, got {error:?}")
     };
-    assert_eq!(
-        message, "Unknown operation type",
-        "decoder text preserved verbatim"
-    );
+    assert_eq!(code, "invalid_request");
+    assert_eq!(message, "");
     drop(client);
     bound(peer).await.expect("peer task");
 
@@ -399,7 +397,7 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
         let (rid, request) = bound(read_request(&mut server_reader))
             .await
             .expect("peer reads the apply path's first request");
-        let (_alias, op) = single_admin_op(&request);
+        let (_slot, op) = single_admin_op(&request);
         assert!(is_status(&op));
         respond_old_server_decoder_refusal(&mut server_writer, rid).await;
     });
@@ -407,107 +405,96 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
     let error = bound(client.apply_next(DB, target, &set))
         .await
         .expect_err("the old server's refusal surfaces typed on the apply path too");
-    let MigrationError::UnsupportedServer { message } = &error else {
-        panic!("typed unsupported-server error, got {error:?}")
-    };
-    assert_eq!(message, "Unknown operation type");
-    drop(client);
-    bound(peer).await.expect("peer task");
-}
-
-/// The REAL deferred response shape: a deferred admission inside a batch
-/// surfaces as a `BatchError::QueryError` whose Display is
-/// `Query '<alias>' failed: schema_migration_operation_deferred: <reason>`
-/// carried with the coarse `query` code. The client recognizes the exact
-/// wrapped prefix (code `query`), preserves the FULL server message in the
-/// typed `DeferredOperation` and never treats it as an uncertain outcome
-/// of a write.
-#[tokio::test]
-async fn rust_migration_wrapped_deferred_query_error_maps_to_deferred_operation() {
-    let set = migration_set(&["mig_items"]);
-    let target = super::harness::target();
-    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
-    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
-    let client = client_on(client_reader, client_to_server);
-    let wrapped: &str = "Query 'application_schema_status' failed: \
-         schema_migration_operation_deferred: admission backlog";
-    let peer = tokio::spawn(async move {
-        let (rid, request) = bound(read_request(&mut server_reader))
-            .await
-            .expect("peer reads the status request");
-        let (_alias, op) = single_admin_op(&request);
-        assert!(is_status(&op));
-        respond_db_error(&mut server_writer, rid, "query", wrapped).await;
-    });
-
-    let error = bound(client.status(DB, target, &set))
-        .await
-        .expect_err("the deferred admission surfaces typed");
-    let MigrationError::DeferredOperation { message } = &error else {
-        panic!("typed deferred-operation error, got {error:?}")
-    };
-    assert_eq!(
-        message, wrapped,
-        "the FULL server message is preserved verbatim"
-    );
-    drop(client);
-    bound(peer).await.expect("peer task");
-}
-
-/// The RAW deferred shape (no batch wrapper): the message itself starts
-/// with the exact `schema_migration_operation_deferred:` prefix. A
-/// `query`-coded message without that exact prefix is NOT deferred — it
-/// stays a generic typed `Server` error.
-#[tokio::test]
-async fn rust_migration_deferred_prefix_recognized_raw_and_not_over_broad() {
-    let set = migration_set(&["mig_items"]);
-    let target = super::harness::target();
-
-    // RAW prefix: no wrapper.
-    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
-    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
-    let client = client_on(client_reader, client_to_server);
-    let raw: &str = "schema_migration_operation_deferred: admission backlog";
-    let peer = tokio::spawn(async move {
-        let (rid, request) = bound(read_request(&mut server_reader))
-            .await
-            .expect("peer reads the status request");
-        let (_alias, op) = single_admin_op(&request);
-        assert!(is_status(&op));
-        respond_db_error(&mut server_writer, rid, "query", raw).await;
-    });
-    let error = bound(client.status(DB, target, &set))
-        .await
-        .expect_err("the raw deferred prefix surfaces typed");
-    let MigrationError::DeferredOperation { message } = &error else {
-        panic!("typed deferred-operation error, got {error:?}")
-    };
-    assert_eq!(message, raw);
-    drop(client);
-    bound(peer).await.expect("peer task");
-
-    // NOT over-broad: a `query` code with the deferred text NOT in the
-    // exact wrapped position stays a generic typed server error.
-    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
-    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
-    let client = client_on(client_reader, client_to_server);
-    let unrelated: &str = "Query 'x' failed: unrelated failure mentioning deferred text";
-    let peer = tokio::spawn(async move {
-        let (rid, request) = bound(read_request(&mut server_reader))
-            .await
-            .expect("peer reads the status request");
-        let (_alias, op) = single_admin_op(&request);
-        assert!(is_status(&op));
-        respond_db_error(&mut server_writer, rid, "query", unrelated).await;
-    });
-    let error = bound(client.status(DB, target, &set))
-        .await
-        .expect_err("a query-coded unrelated failure surfaces typed");
     let MigrationError::Server { code, message } = &error else {
-        panic!("generic typed server error, got {error:?}")
+        panic!("definitive typed server rejection, got {error:?}")
     };
-    assert_eq!(code, "query");
-    assert_eq!(message, unrelated);
+    assert_eq!(code, "invalid_request");
+    assert_eq!(message, "");
+    drop(client);
+    bound(peer).await.expect("peer task");
+}
+
+/// A generic server-level typed fault on the read path: with typed wire
+/// faults the code travels numerically and the client preserves the
+/// rendered stable code as a definitive `Server` rejection.
+#[tokio::test]
+async fn rust_migration_typed_fault_maps_to_definitive_server_rejection() {
+    use shamir_query_types::wire::WireFaultCode;
+    let set = migration_set(&["mig_items"]);
+    let target = super::harness::target();
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let (rid, request) = bound(read_request(&mut server_reader))
+            .await
+            .expect("peer reads the status request");
+        let (_slot, op) = single_admin_op(&request);
+        assert!(is_status(&op));
+        respond_db_error(&mut server_writer, rid, WireFaultCode::Validation).await;
+    });
+
+    let error = bound(client.status(DB, target, &set))
+        .await
+        .expect_err("the typed fault surfaces definitively");
+    let MigrationError::Server { code, message } = &error else {
+        panic!("definitive typed server rejection, got {error:?}")
+    };
+    assert_eq!(code, "validation");
+    assert_eq!(message, "");
+    drop(client);
+    bound(peer).await.expect("peer task");
+}
+
+/// Distinct typed fault codes stay distinct definitive rejections: two
+/// different fault codes surface two different rendered stable codes.
+#[tokio::test]
+async fn rust_migration_distinct_typed_fault_codes_render_distinctly() {
+    use shamir_query_types::wire::WireFaultCode;
+    let set = migration_set(&["mig_items"]);
+    let target = super::harness::target();
+
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let (rid, request) = bound(read_request(&mut server_reader))
+            .await
+            .expect("peer reads the status request");
+        let (_slot, op) = single_admin_op(&request);
+        assert!(is_status(&op));
+        respond_db_error(&mut server_writer, rid, WireFaultCode::AccessDenied).await;
+    });
+    let error = bound(client.status(DB, target, &set))
+        .await
+        .expect_err("the typed fault surfaces definitively");
+    let MigrationError::Server { code, message } = &error else {
+        panic!("definitive typed server rejection, got {error:?}")
+    };
+    assert_eq!(code, "access_denied");
+    assert_eq!(message, "");
+    drop(client);
+    bound(peer).await.expect("peer task");
+
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let (rid, request) = bound(read_request(&mut server_reader))
+            .await
+            .expect("peer reads the status request");
+        let (_slot, op) = single_admin_op(&request);
+        assert!(is_status(&op));
+        respond_db_error(&mut server_writer, rid, WireFaultCode::UnsupportedOperation).await;
+    });
+    let error = bound(client.status(DB, target, &set))
+        .await
+        .expect_err("the typed fault surfaces definitively");
+    let MigrationError::Server { code, message } = &error else {
+        panic!("definitive typed server rejection, got {error:?}")
+    };
+    assert_eq!(code, "unsupported_operation");
+    assert_eq!(message, "");
     drop(client);
     bound(peer).await.expect("peer task");
 }
@@ -518,6 +505,7 @@ async fn rust_migration_deferred_prefix_recognized_raw_and_not_over_broad() {
 /// and the peer's drained buffer proves NO replay was ever sent.
 #[tokio::test]
 async fn rust_migration_result_too_large_after_apply_is_unknown_outcome_without_replay() {
+    use shamir_query_types::wire::WireFaultCode;
     let set = migration_set(&["mig_items"]);
     let checksums: Vec<[u8; 32]> = set.checksums().to_vec();
     let target = super::harness::target();
@@ -529,26 +517,20 @@ async fn rust_migration_result_too_large_after_apply_is_unknown_outcome_without_
         let (rid, request) = bound(read_request(&mut server_reader))
             .await
             .expect("peer reads the preflight status request");
-        let (alias, op) = single_admin_op(&request);
+        let (slot, op) = single_admin_op(&request);
         assert!(is_status(&op));
-        respond_admin_payload(&mut server_writer, rid, &alias, empty_journal_value()).await;
+        respond_admin_payload(&mut server_writer, rid, slot, &op, empty_journal_value()).await;
         // The apply was RECEIVED and EXECUTED, but the final response was
         // replaced by the response-budget rejection.
         let (rid, request) = bound(read_request(&mut server_reader))
             .await
             .expect("peer reads the apply request");
-        let (_alias, op) = single_admin_op(&request);
+        let (_slot, op) = single_admin_op(&request);
         assert!(matches!(
             op,
             SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_)
         ));
-        respond_db_error(
-            &mut server_writer,
-            rid,
-            "result_too_large",
-            "encoded response is 1048577 bytes; maximum is 1048576",
-        )
-        .await;
+        respond_db_error(&mut server_writer, rid, WireFaultCode::Internal).await;
         server_writer
             .shutdown()
             .await

@@ -120,7 +120,8 @@ describe('grant slot reader (context_tests.rs)', () => {
     );
     if (checked.kind !== 'subscribe') throw new Error('expected subscribe');
     expect(checked.sub).toBeUndefined();
-    expect(checked.grant.error).toBe('subscription limit reached (1 per connection)');
+    // The typed refusal carries the NUMERIC WireFault {0: code 10} (grant_tests.rs).
+    expect(checked.grant.error).toEqual({ code: 10 });
   });
 
   it('unsubscribe_slot_echoes_the_original_id', () => {

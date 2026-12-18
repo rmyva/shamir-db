@@ -13,6 +13,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::read::OpSlot;
 use shamir_server::db_handler::ShamirDbHandler;
 
 /// Build a fresh in-memory ShamirDb for HMAC-gate rejection tests. Task
@@ -62,7 +63,7 @@ async fn grant_role_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -92,7 +93,7 @@ async fn grant_role_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 // Task #559: `grant_role_with_correct_hmac_accepted` and
@@ -137,7 +138,7 @@ async fn revoke_role_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -167,7 +168,7 @@ async fn revoke_role_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 // --------------------------------------------------------------------------
@@ -203,7 +204,7 @@ async fn chmod_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -234,7 +235,7 @@ async fn chmod_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -275,7 +276,7 @@ async fn chmod_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["c"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_i64("mode"), Some(0o700));
 }
 
@@ -308,7 +309,7 @@ async fn chown_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -339,7 +340,7 @@ async fn chown_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -380,7 +381,7 @@ async fn chown_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    assert!(!resp.results["c"].records.is_empty());
+    assert!(!resp.results[&OpSlot(0)].records.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -416,7 +417,7 @@ async fn chgrp_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -451,7 +452,7 @@ async fn chgrp_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -496,5 +497,5 @@ async fn chgrp_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    assert!(!resp.results["c"].records.is_empty());
+    assert!(!resp.results[&OpSlot(0)].records.is_empty());
 }

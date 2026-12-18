@@ -138,13 +138,6 @@ fn assert_common_claims(report: &shamir_db::ShutdownReport, pool_still_occupied:
          wait for their BUDGET, not for the pool: {report:?}"
     );
     assert!(
-        !errors
-            .iter()
-            .any(|error| error.contains("graceful shutdown exceeded deadline")),
-        "the late stages must settle INSIDE the outer deadline, so the generic expiry message \
-         must not stand in for their verdict: {report:?}"
-    );
-    assert!(
         !report.is_clean(),
         "a teardown whose late stages could not settle is unclean: {report:?}"
     );

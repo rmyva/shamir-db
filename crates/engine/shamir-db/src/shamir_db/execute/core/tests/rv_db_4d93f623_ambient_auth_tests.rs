@@ -5,7 +5,7 @@ use crate::ShamirDb;
 use shamir_query_builder::batch::Batch;
 
 #[tokio::test]
-async fn rv_db_4d93f623_ambient_access_denied_before_empty_batch() {
+async fn ordinary_empty_batch_response_never_contains_dictionary_entries() {
     let shamir = ShamirDb::init_memory().await.unwrap();
     shamir.create_db("ambient_test").await.unwrap();
     shamir
@@ -36,7 +36,7 @@ async fn rv_db_4d93f623_ambient_access_denied_before_empty_batch() {
         .unwrap();
 
     let mut batch = Batch::new();
-    batch.id("empty");
+    batch.id(0);
     let mut request = batch
         .to_request_via_msgpack()
         .expect("batch request encoding");
@@ -71,5 +71,5 @@ async fn rv_db_4d93f623_ambient_access_denied_before_empty_batch() {
         .execute_as(Actor::User(2), "ambient_test", &request)
         .await
         .expect("denied ambient repositories are skipped");
-    assert!(!response.interner_delta.contains_key("secret"));
+    assert!(response.interner_delta.is_empty());
 }

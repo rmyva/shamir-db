@@ -24,6 +24,7 @@
 use std::sync::Arc;
 
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::read::{FieldTarget, OpSlot};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -35,7 +36,8 @@ use crate::query::filter::{Cond, Filter, FilterValue, FnCall};
 use crate::query::read::select_projection::SelectProjection;
 use crate::query::read::{QueryResult, Select, SelectItem};
 
-fn empty_refs() -> TMap<String, QueryResult> {
+use crate::query::filter::tests::eval_tests::shared::helpers::{fv_field_ref, id_path};
+fn empty_refs() -> TMap<OpSlot, QueryResult> {
     new_map()
 }
 
@@ -68,7 +70,7 @@ fn prescan_populates_simple_field_ref() {
     let interner = Interner::new();
     interner.touch_ind("name").unwrap();
 
-    let fv = FilterValue::field_ref("name");
+    let fv = fv_field_ref(&interner, &["name"]);
 
     let mut cache: FieldPathCache = new_map();
     prescan_field_path_cache(&fv, &interner, &mut cache);
@@ -76,7 +78,7 @@ fn prescan_populates_simple_field_ref() {
     // Look up via the SAME content-derived key `prescan_field_path_cache`
     // inserted — see `FieldPathCache`'s doc comment.
     assert!(
-        cache.get(&(fv_ref_addr(&fv))).is_some(),
+        cache.get(&fv_ref_addr(&fv)).is_some(),
         "prescan_field_path_cache must populate the cache for the FieldRef's node"
     );
 }
@@ -92,14 +94,14 @@ fn cache_hits_structurally_identical_field_ref_from_a_different_allocation() {
     let interner = Interner::new();
     interner.touch_ind("name").unwrap();
 
-    let first = FilterValue::field_ref("name");
-    let second = FilterValue::field_ref("name"); // identical content, DIFFERENT allocation
+    let first = fv_field_ref(&interner, &["name"]);
+    let second = fv_field_ref(&interner, &["name"]); // identical content, DIFFERENT allocation
 
     let mut cache: FieldPathCache = new_map();
     prescan_field_path_cache(&first, &interner, &mut cache);
 
     assert!(
-        cache.get(&(fv_ref_addr(&second))).is_some(),
+        cache.get(&fv_ref_addr(&second)).is_some(),
         "cache must HIT for a FieldRef node with IDENTICAL content, even from \
          an entirely separate allocation — the key is derived from content"
     );
@@ -113,14 +115,14 @@ fn cache_misses_a_genuinely_different_field_ref_node() {
     interner.touch_ind("name").unwrap();
     interner.touch_ind("age").unwrap();
 
-    let first = FilterValue::field_ref("name");
-    let different = FilterValue::field_ref("age");
+    let first = fv_field_ref(&interner, &["name"]);
+    let different = fv_field_ref(&interner, &["age"]);
 
     let mut cache: FieldPathCache = new_map();
     prescan_field_path_cache(&first, &interner, &mut cache);
 
     assert!(
-        cache.get(&(fv_ref_addr(&different))).is_none(),
+        cache.get(&fv_ref_addr(&different)).is_none(),
         "cache must miss for a FieldRef with genuinely different content \
          (different path) that was never prescanned"
     );
@@ -138,7 +140,7 @@ fn prescan_recurses_into_all_documented_shapes() {
 
     // Case 1: inside FilterValue::FnCall's args (the SELECT upper(name) shape).
     {
-        let nested_fv = FilterValue::field_ref("name");
+        let nested_fv = fv_field_ref(&interner, &["name"]);
         let fv = FilterValue::FnCall {
             call: FnCall::complex("strings/upper", vec![nested_fv]),
         };
@@ -148,14 +150,14 @@ fn prescan_recurses_into_all_documented_shapes() {
             unreachable!()
         };
         assert!(
-            cache.get(&(fv_ref_addr(&call.args()[0]))).is_some(),
+            cache.get(&fv_ref_addr(&call.args()[0])).is_some(),
             "FnCall arg FieldRef must be prescanned"
         );
     }
 
     // Case 2: inside FilterValue::Expr's args.
     {
-        let nested_fv = FilterValue::field_ref("name");
+        let nested_fv = fv_field_ref(&interner, &["name"]);
         let fv = FilterValue::Expr {
             expr: crate::query::filter::FilterExpr::concat(vec![
                 nested_fv,
@@ -168,17 +170,17 @@ fn prescan_recurses_into_all_documented_shapes() {
             unreachable!()
         };
         assert!(
-            cache.get(&(fv_ref_addr(&expr.args[0]))).is_some(),
+            cache.get(&fv_ref_addr(&expr.args[0])).is_some(),
             "Expr arg FieldRef must be prescanned"
         );
     }
 
     // Case 3: inside a Cond's `then` branch (a $cond whose then is a FieldRef).
     {
-        let inner_fv = FilterValue::field_ref("name");
+        let inner_fv = fv_field_ref(&interner, &["name"]);
         let outer = Cond::new(
             Filter::IsNotNull {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
             },
             inner_fv,
             FilterValue::String("else".to_string()),
@@ -192,17 +194,17 @@ fn prescan_recurses_into_all_documented_shapes() {
             unreachable!()
         };
         assert!(
-            cache.get(&(fv_ref_addr(&cond.then))).is_some(),
+            cache.get(&fv_ref_addr(&cond.then)).is_some(),
             "Cond's own `then` branch nested FieldRef must be prescanned"
         );
     }
 
     // Case 4: inside a Cond's `or_else` branch.
     {
-        let inner_fv = FilterValue::field_ref("name");
+        let inner_fv = fv_field_ref(&interner, &["name"]);
         let outer = Cond::new(
             Filter::IsNotNull {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
             },
             FilterValue::String("then".to_string()),
             inner_fv,
@@ -216,7 +218,7 @@ fn prescan_recurses_into_all_documented_shapes() {
             unreachable!()
         };
         assert!(
-            cache.get(&(fv_ref_addr(&cond.or_else))).is_some(),
+            cache.get(&fv_ref_addr(&cond.or_else)).is_some(),
             "Cond's own `or_else` branch nested FieldRef must be prescanned"
         );
     }
@@ -225,10 +227,10 @@ fn prescan_recurses_into_all_documented_shapes() {
     // operand — Filter::Eq { value: <nested FieldRef> }. Exercises
     // prescan_filter's walk.
     {
-        let inner_fv = FilterValue::field_ref("name");
+        let inner_fv = fv_field_ref(&interner, &["name"]);
         let outer = Cond::new(
             Filter::Eq {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
                 value: inner_fv,
             },
             FilterValue::String("then".to_string()),
@@ -246,16 +248,18 @@ fn prescan_recurses_into_all_documented_shapes() {
             unreachable!()
         };
         assert!(
-            cache.get(&(fv_ref_addr(value))).is_some(),
+            cache.get(&fv_ref_addr(value)).is_some(),
             "FieldRef embedded inside Filter::Eq's `value` operand must be prescanned \
              via prescan_filter"
         );
     }
 }
 
-fn fv_ref_addr(fv: &FilterValue) -> Vec<String> {
+fn fv_ref_addr(fv: &FilterValue) -> shamir_query_types::read::IdPath {
     match fv {
-        FilterValue::FieldRef { path } => path.clone(),
+        FilterValue::FieldRef {
+            path: shamir_query_types::read::FieldTarget::Source(path),
+        } => path.clone(),
         _ => unreachable!(),
     }
 }
@@ -286,7 +290,7 @@ fn cached_and_uncached_field_ref_produce_identical_results() {
     // rather than a second cache, so a fresh clone would still be a valid
     // (if redundant) way to exercise the miss/fallback branch.
     let fv = FilterValue::FnCall {
-        call: FnCall::complex("strings/upper", vec![FilterValue::field_ref("name")]),
+        call: FnCall::complex("strings/upper", vec![fv_field_ref(&interner, &["name"])]),
     };
 
     // --- Path (a): cache populated via prescan_field_path_cache ---
@@ -339,7 +343,7 @@ fn cached_path_evaluates_per_record_not_stale() {
     interner.touch_ind("name").unwrap();
 
     let fv = FilterValue::FnCall {
-        call: FnCall::complex("strings/upper", vec![FilterValue::field_ref("name")]),
+        call: FnCall::complex("strings/upper", vec![fv_field_ref(&interner, &["name"])]),
     };
 
     let mut cache: FieldPathCache = new_map();
@@ -387,8 +391,8 @@ fn select_projection_caches_field_ref_and_evaluates_per_record() {
     let select = Select {
         items: vec![SelectItem::Function {
             name: "strings/upper".to_string(),
-            args: vec![FilterValue::field_ref("name")],
-            alias: Some("upper_name".to_string()),
+            args: vec![fv_field_ref(&interner, &["name"])],
+            alias: shamir_query_types::read::OutputSlot(0),
         }],
         distinct: false,
     };
@@ -406,7 +410,7 @@ fn select_projection_caches_field_ref_and_evaluates_per_record() {
     match &qval_a {
         QueryValue::Map(m) => {
             assert_eq!(
-                m.get("upper_name"),
+                m.get("strings/upper"),
                 Some(&QueryValue::Str("ALICE".to_string())),
                 "first record (name=alice) must project to \"ALICE\" via the cached FieldRef path"
             );
@@ -416,7 +420,7 @@ fn select_projection_caches_field_ref_and_evaluates_per_record() {
     match &qval_b {
         QueryValue::Map(m) => {
             assert_eq!(
-                m.get("upper_name"),
+                m.get("strings/upper"),
                 Some(&QueryValue::Str("BOB".to_string())),
                 "second record (name=bob) must project to \"BOB\" via the SAME cached \
                  FieldRef path — proving the cache is genuinely re-resolved per record, \
@@ -433,16 +437,16 @@ fn cached_field_path_accepts_borrowed_segments_after_source_drop() {
     interner.touch_ind("name").unwrap();
     let mut cache: FieldPathCache = new_map();
     {
-        let source = FilterValue::field_ref("name");
+        let source = fv_field_ref(&interner, &["name"]);
         prescan_field_path_cache(&source, &interner, &mut cache);
     }
-    let path = vec!["name".to_string()];
-    assert!(cache.get(path.as_slice()).is_some());
+    let path = id_path(&interner, &["name"]);
+    assert!(cache.get(&path).is_some());
     let refs = empty_refs();
     let ctx = FilterContext::new(&interner, &refs).with_field_path_cache(&cache);
     assert_eq!(
         resolve_filter_query(
-            &FilterValue::field_ref("name"),
+            &fv_field_ref(&interner, &["name"]),
             &make_name_record(&interner, "alice"),
             &ctx,
         ),

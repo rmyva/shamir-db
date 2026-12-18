@@ -245,9 +245,9 @@ impl ShamirAdminExecutor {
             visible_through,
         };
         Ok(QueryResult {
-            records: vec![QueryRecord::TypedReply(
+            records: vec![QueryRecord::TypedReply(Box::new(
                 shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(response),
-            )],
+            ))],
             ..QueryResult::default()
         })
     }

@@ -15,6 +15,7 @@ use shamir_query_builder::ddl;
 use shamir_storage::types::Store;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 /// Count every key under `prefix` in `store` (drains the whole stream).
 async fn count_prefix(store: &std::sync::Arc<dyn Store>, prefix: bytes::Bytes) -> usize {
@@ -37,17 +38,21 @@ async fn count_prefix(store: &std::sync::Arc<dyn Store>, prefix: bytes::Bytes) -
 #[tokio::test]
 async fn drop_index2_backend_by_name_via_ddl() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     // 1. Create a functional index2 backend on "users.name".
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
             ddl::create_index("func_idx", "users")
                 .field("name")
                 .index_type("functional")
-                .functional_op("lower"),
+                .functional_op("lower")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         db.execute("testdb", &req)
@@ -58,13 +63,16 @@ async fn drop_index2_backend_by_name_via_ddl() {
     // 2. Insert records so the backend has postings to clean up.
     {
         let mut b = Batch::new();
-        b.id("ins");
+        b.id(2);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "op",
             shamir_query_builder::write::insert("users")
                 .row(shamir_query_builder::doc! { "name" => "Alice" })
                 .row(shamir_query_builder::doc! { "name" => "Bob" })
-                .row(shamir_query_builder::doc! { "name" => "Charlie" }),
+                .row(shamir_query_builder::doc! { "name" => "Charlie" })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         db.execute("testdb", &req).await.expect("insert rows");
@@ -104,7 +112,7 @@ async fn drop_index2_backend_by_name_via_ddl() {
     // 4. DROP INDEX via the DDL path.
     let removed = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(3);
         b.drop_index(
             "op",
             ddl::drop_index("func_idx", "users")
@@ -114,7 +122,7 @@ async fn drop_index2_backend_by_name_via_ddl() {
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop index");
-        resp.results["op"].records[0].get_value_bool("existed")
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed")
     };
     assert_eq!(
         removed,
@@ -157,16 +165,20 @@ async fn drop_index2_backend_by_name_via_ddl() {
 #[tokio::test]
 async fn drop_sorted_index_by_name_via_ddl() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["score"]).await;
 
     // 1. Create a sorted index on "users.score".
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
             ddl::create_index("score_sorted", "users")
                 .field("score")
-                .sorted(),
+                .sorted()
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         db.execute("testdb", &req)
@@ -177,12 +189,15 @@ async fn drop_sorted_index_by_name_via_ddl() {
     // 2. Insert a couple records so the index has entries.
     {
         let mut b = Batch::new();
-        b.id("ins");
+        b.id(2);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "op",
             shamir_query_builder::write::insert("users")
                 .row(shamir_query_builder::doc! { "score" => 10 })
-                .row(shamir_query_builder::doc! { "score" => 20 }),
+                .row(shamir_query_builder::doc! { "score" => 20 })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         db.execute("testdb", &req).await.expect("insert rows");
@@ -200,7 +215,7 @@ async fn drop_sorted_index_by_name_via_ddl() {
     // 4. DROP INDEX via the DDL path.
     let removed = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(3);
         b.drop_index(
             "op",
             ddl::drop_index("score_sorted", "users")
@@ -210,7 +225,7 @@ async fn drop_sorted_index_by_name_via_ddl() {
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop sorted index");
-        resp.results["op"].records[0].get_value_bool("existed")
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed")
     };
     assert_eq!(
         removed,
@@ -246,23 +261,30 @@ async fn drop_sorted_index_by_name_via_ddl() {
 #[tokio::test]
 async fn drop_index_if_exists_reports_existed_true_for_index2_and_sorted() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name", "score"]).await;
 
     // Create one index2 (functional) and one sorted index.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "f",
             ddl::create_index("func_idx", "users")
                 .field("name")
                 .index_type("functional")
-                .functional_op("lower"),
+                .functional_op("lower")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "s",
             ddl::create_index("score_sorted", "users")
                 .field("score")
-                .sorted(),
+                .sorted()
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         db.execute("testdb", &req).await.expect("create indexes");
@@ -271,7 +293,7 @@ async fn drop_index_if_exists_reports_existed_true_for_index2_and_sorted() {
     // DROP INDEX ... IF EXISTS on the index2 backend → existed:true (recognized).
     let removed_index2 = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(3);
         b.drop_index(
             "op",
             ddl::drop_index("func_idx", "users")
@@ -282,7 +304,7 @@ async fn drop_index_if_exists_reports_existed_true_for_index2_and_sorted() {
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop index2");
-        resp.results["op"].records[0].get_value_bool("existed")
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed")
     };
     assert_eq!(
         removed_index2,
@@ -293,7 +315,7 @@ async fn drop_index_if_exists_reports_existed_true_for_index2_and_sorted() {
     // DROP INDEX ... IF EXISTS on the sorted index → existed:true (recognized).
     let removed_sorted = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(3);
         b.drop_index(
             "op",
             ddl::drop_index("score_sorted", "users")
@@ -304,7 +326,7 @@ async fn drop_index_if_exists_reports_existed_true_for_index2_and_sorted() {
         );
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop sorted");
-        resp.results["op"].records[0].get_value_bool("existed")
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed")
     };
     assert_eq!(
         removed_sorted,
@@ -332,7 +354,7 @@ async fn drop_index_nonexistent_without_if_exists_returns_error() {
     let db = setup_db().await;
 
     let mut b = Batch::new();
-    b.id("di");
+    b.id(3);
     // No if_exists → must error (new semantics: if_exists:false on missing index
     // is a hard error, mirroring DROP TABLE).
     b.drop_index(

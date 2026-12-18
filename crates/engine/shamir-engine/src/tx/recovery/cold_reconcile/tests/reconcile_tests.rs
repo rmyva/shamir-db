@@ -7,12 +7,59 @@ use crate::tx::cold_reconcile::algorithm::reconcile_with_hook;
 use crate::tx::drainer::Drainer;
 use bytes::Bytes;
 use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 use shamir_query_types::{ReplicationServe, RetentionOverflow, WalCommitTier};
 use shamir_tx::changefeed::{ChangeOp, ChangelogEvent, RecordChange};
 use shamir_types::access::Actor;
-use shamir_types::codecs::interned::query_value_to_inner;
+use shamir_types::core::interner::Interner;
+use shamir_types::types::common::new_map_wc;
+use shamir_types::types::value::InnerValue;
 use shamir_wal::{WalEntryV2, WalEventHeader};
 use std::io::Write as _;
+
+struct InternerScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for InternerScope<'_> {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+fn dval_to_inner(dval: DVal, interner: &Interner) -> Result<InnerValue, String> {
+    Ok(match dval {
+        DVal::Null => InnerValue::Null,
+        DVal::Bool(v) => InnerValue::Bool(v),
+        DVal::Int(v) => InnerValue::Int(v),
+        DVal::Float(v) => InnerValue::F64(v),
+        DVal::Binary(v) => InnerValue::Bin(v),
+        DVal::String(v) => InnerValue::Str(v),
+        DVal::Array(items) => InnerValue::List(
+            items
+                .into_iter()
+                .map(|item| dval_to_inner(item, interner))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        DVal::Map(m) => {
+            let mut out = new_map_wc(m.len());
+            for (id, value) in m {
+                out.insert(interner.make_key(id.get()), dval_to_inner(value, interner)?);
+            }
+            InnerValue::Map(out)
+        }
+        other => {
+            return Err(format!(
+                "unexpected executable DVal in a literal record: {other:?}"
+            ))
+        }
+    })
+}
 
 fn event(version: u64) -> ChangelogEvent {
     ChangelogEvent {
@@ -94,13 +141,23 @@ async fn seeded_retention_repo(path: &std::path::Path, action: RetentionOverflow
             .begin_tx(crate::tx::IsolationLevel::Snapshot)
             .await
             .unwrap();
+        let table = repo.get_table("items").await.unwrap();
+        table
+            .interner()
+            .get()
+            .await
+            .unwrap()
+            .touch_ind("payload")
+            .unwrap();
+        table.interner().persist().await.unwrap();
+        let interner = table.interner().get().await.unwrap();
+        let scope = InternerScope { interner };
         let user_record = doc()
             .set("payload", format!("row-{i}-{}", "x".repeat(512)))
             .unwrap()
-            .build();
-        let table = repo.get_table("items").await.unwrap();
-        let interner = table.interner().get().await.unwrap();
-        let record = query_value_to_inner(&user_record, interner).unwrap();
+            .build(&scope)
+            .unwrap();
+        let record = dval_to_inner(user_record, interner).unwrap();
         table.insert_tx(&record, Some(&mut tx)).await.unwrap();
         repo.commit_tx(tx).await.unwrap();
     }
@@ -231,9 +288,22 @@ fn reconcile_crash_child_entrypoint() {
             .expect("open live-commit child repo");
             repo.disable_background_drainer_for_test();
             let table = repo.get_table("items").await.unwrap();
-            let user_record = doc().set("payload", "crash-row").unwrap().build();
+            table
+                .interner()
+                .get()
+                .await
+                .unwrap()
+                .touch_ind("payload")
+                .unwrap();
+            table.interner().persist().await.unwrap();
             let interner = table.interner().get().await.unwrap();
-            let record = query_value_to_inner(&user_record, interner).unwrap();
+            let scope = InternerScope { interner };
+            let user_record = doc()
+                .set("payload", "crash-row")
+                .unwrap()
+                .build(&scope)
+                .unwrap();
+            let record = dval_to_inner(user_record, interner).unwrap();
             let (mut tx, _guard) = repo
                 .begin_tx(crate::tx::IsolationLevel::Snapshot)
                 .await

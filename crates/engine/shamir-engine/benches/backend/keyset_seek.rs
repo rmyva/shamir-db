@@ -20,18 +20,22 @@
 //! index fixture is built ONCE per N at registration time and shared read-only
 //! (a keyset read never mutates it) → `bench_async`.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
 use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::query::read::ReadQuery;
 use shamir_engine::table::table_manager::TableManager;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::query::Query;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::{new_map, new_map_wc};
-use shamir_types::types::value::{InnerValue, QueryValue};
+use shamir_types::types::value::InnerValue;
 
 fn parse_bool_env(name: &str) -> bool {
     std::env::var(name)
@@ -89,13 +93,28 @@ async fn build_table(n: usize) -> TableManager {
     mgr
 }
 
+/// Dictionary scope lowered from the fixture interner — the builder refuses
+/// unknown textual spellings rather than minting ids, so `order_by_asc("y")`
+/// must resolve through the same ids the fixture interned.
+async fn dict_scope(mgr: &TableManager) -> Rc<dyn FieldResolver> {
+    let interner = mgr.interner_for_test().get().await.unwrap();
+    let key = match interner.touch_ind("y").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k,
+    };
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("y", FieldId::new(key.id()).unwrap()).unwrap();
+    Rc::new(dict)
+}
+
 /// `ORDER BY y ASC AFTER [seek] LIMIT k` — one keyset page. `seek = 5` pins
 /// the seek near the start so the remaining half-plane is ~N (worst case).
-fn query_page(k: u64) -> ReadQuery {
+fn query_page(k: u64, scope: Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
+        .with_scope(Rc::clone(&scope))
         .order_by_asc("y")
-        .after(vec![QueryValue::Int(5)], Some(k))
+        .after(vec![DVal::Int(5)], Some(k))
         .build()
+        .expect("keyset page builds against the fixture scope")
 }
 
 fn main() {
@@ -104,7 +123,8 @@ fn main() {
 
     for &n in &table_sizes() {
         let mgr = rt.block_on(build_table(n));
-        let q = query_page(10);
+        let scope = rt.block_on(dict_scope(&mgr));
+        let q = query_page(10, Rc::clone(&scope));
         h.bench_async(&format!("page_cost/{n}"), move || {
             let mgr = mgr.clone();
             let q = q.clone();

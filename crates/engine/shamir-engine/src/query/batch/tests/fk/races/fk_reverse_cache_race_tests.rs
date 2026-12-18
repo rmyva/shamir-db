@@ -72,6 +72,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::{FieldId, IdPath};
 use tokio::sync::Notify;
 
 use crate::repo::fk_reverse_cache::{FkReverseCache, ReverseFkEntry, TaggedReverseFkEntry};
@@ -155,8 +156,8 @@ async fn post_publish_invalidate_preserves_returned_entries() {
 fn entry(child: &str) -> ReverseFkEntry {
     ReverseFkEntry {
         child_table: child.to_string(),
-        child_field: "parent_id".to_string(),
-        parent_ref_field: "id".to_string(),
+        child_field: IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap(),
+        parent_ref_field: FieldId::new(2).unwrap(),
         on_delete: FkAction::NoAction,
         on_update: FkAction::NoAction,
     }

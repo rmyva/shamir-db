@@ -71,7 +71,9 @@ async fn handler(cap: QueryLimitsCap) -> ShamirDbHandler {
 fn read() -> BatchRequest {
     let mut batch = Batch::new();
     batch.limits(BatchLimits::CEILING);
-    batch.query("r", Query::from("items"));
+    batch
+        .try_query("r", Query::from("items"))
+        .expect("query registers");
     batch.build()
 }
 
@@ -95,7 +97,7 @@ fn repeated() -> BatchRequest {
     batch.for_each(
         "loop",
         FilterValue::Array(vec![1.into(), 2.into(), 3.into()]),
-        "row",
+        0,
         read(),
     );
     batch.build()
@@ -162,7 +164,10 @@ fn server_policy_rejects_total_queries_in_execute_and_tx_execute() {
 
 fn assert_code(response: DbResponse, expected: &str) {
     match response {
-        DbResponse::Error { code, .. } => assert_eq!(code, expected),
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, expected)
+        }
         other => panic!("expected {expected}, got {other:?}"),
     }
 }
@@ -203,7 +208,7 @@ async fn server_policy_rejects_pagination_body() {
         ] {
             let mut batch = Batch::new();
             batch.limits(BatchLimits::CEILING);
-            batch.query("r", query);
+            batch.try_query("r", query).expect("query registers");
             assert_code(
                 run(&handler, batch.build(), tx).await,
                 "pagination_too_large",
@@ -242,7 +247,9 @@ async fn default_config_keeps_client_raised_limits_body() {
     for tx in [false, true] {
         let mut pagination = Batch::new();
         pagination.limits(BatchLimits::CEILING);
-        pagination.query("r", Query::from("items").limit(100_000).offset(1_000_000));
+        pagination
+            .try_query("r", Query::from("items").limit(100_000).offset(1_000_000))
+            .expect("query registers");
         let mut iterations = Batch::new();
         iterations.limits(BatchLimits::CEILING);
         let mut body = Batch::new();
@@ -250,7 +257,7 @@ async fn default_config_keeps_client_raised_limits_body() {
         iterations.for_each(
             "loop",
             FilterValue::Array(vec![1.into(); 1001]),
-            "row",
+            0,
             body.build(),
         );
         for request in [

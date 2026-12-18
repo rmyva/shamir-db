@@ -24,6 +24,11 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::Insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::{OpSlot, ScopeTable};
+
+mod scope_util;
+
+use scope_util::field_scope;
 
 /// Boot an in-memory ShamirDb with an empty `main` repo.
 async fn setup_shamir() -> ShamirDb {
@@ -74,12 +79,17 @@ async fn rename_repo_preserves_table_data_and_index() {
     .await;
 
     // Insert 3 rows so the table is populated.
+    let scope = field_scope(&shamir, "testdb", "analytics", &["name"]).await;
     for name in ["Alice", "Bob", "Carol"] {
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "ins",
-            Insert::with_repo("analytics", "events").row(doc! { "name" => name }),
+            Insert::with_repo("analytics", "events")
+                .row(doc! { "name" => name })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let _ = exec(
             &shamir,
@@ -91,11 +101,14 @@ async fn rename_repo_preserves_table_data_and_index() {
     // Build a secondary index on `name` under analytics/events.
     let mut b = Batch::new();
     b.id(4);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "ix",
         ddl::create_index("idx_name", "events")
             .repo("analytics")
-            .field("name"),
+            .field("name")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let _ = exec(
         &shamir,
@@ -113,20 +126,24 @@ async fn rename_repo_preserves_table_data_and_index() {
     )
     .await;
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("renamed_repo"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("renamed_repo"),
         Some("analytics")
     );
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("to"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("to"),
         Some("telemetry")
     );
 
     // Old repo name no longer resolves — insert under `analytics` must fail.
     let mut b = Batch::new();
     b.id(6);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
-        Insert::with_repo("analytics", "events").row(doc! { "name" => "Ghost" }),
+        Insert::with_repo("analytics", "events")
+            .row(doc! { "name" => "Ghost" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let err = exec_err(
         &shamir,
@@ -140,15 +157,21 @@ async fn rename_repo_preserves_table_data_and_index() {
     );
 
     // New repo name resolves — query ALL rows back.
+    let post_scope = ScopeTable {
+        repo: "telemetry".to_string(),
+        incarnation: scope.scope.incarnation.clone(),
+    };
     let mut b = Batch::new();
     b.id(7);
-    b.query("all", Query::with_repo("telemetry", "events"));
+    b.scopes([post_scope.clone()]);
+    b.try_query("all", Query::with_repo("telemetry", "events"))
+        .unwrap();
     let resp = exec(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["all"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         3,
@@ -172,7 +195,7 @@ async fn rename_repo_preserves_table_data_and_index() {
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let rec = resp.results["ixs"]
+    let rec = resp.results[&OpSlot(0)]
         .records
         .first()
         .expect("list_indexes must return a record")
@@ -193,9 +216,13 @@ async fn rename_repo_preserves_table_data_and_index() {
     // Append a new row under the new repo name — must be readable.
     let mut b = Batch::new();
     b.id(10);
+    b.scopes([post_scope.clone()]);
     b.insert(
         "ins",
-        Insert::with_repo("telemetry", "events").row(doc! { "name" => "Dave" }),
+        Insert::with_repo("telemetry", "events")
+            .row(doc! { "name" => "Dave" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let _ = exec(
         &shamir,
@@ -205,13 +232,15 @@ async fn rename_repo_preserves_table_data_and_index() {
 
     let mut b = Batch::new();
     b.id(11);
-    b.query("final", Query::with_repo("telemetry", "events"));
+    b.scopes([post_scope]);
+    b.try_query("final", Query::with_repo("telemetry", "events"))
+        .unwrap();
     let resp = exec(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["final"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         4,

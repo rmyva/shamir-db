@@ -2,12 +2,14 @@ use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Filter, FilterValue};
 use crate::query::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::{NavStep, OpSlot};
 use shamir_types::core::interner::Interner;
 use shamir_types::mpack;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::InnerValue;
 
-use crate::query::filter::tests::eval_tests::shared::helpers::empty_refs;
+use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, fid, id_path};
+use shamir_query_types::read::FieldTarget;
 
 #[test]
 fn test_query_ref_eq() {
@@ -20,9 +22,9 @@ fn test_query_ref_eq() {
     let record = InnerValue::Map(map);
 
     // QueryResult: users => [{id: 42, name: "Alice"}]
-    let mut refs: TMap<String, QueryResult> = new_map();
+    let mut refs: TMap<OpSlot, QueryResult> = new_map();
     refs.insert(
-        "users".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![QueryRecord::Direct(
             mpack!({"id": 42, "name": "Alice"}),
         )]),
@@ -31,11 +33,11 @@ fn test_query_ref_eq() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Eq {
-        field: vec!["user_id".to_string()],
-        value: FilterValue::QueryRef {
-            alias: "users".to_string(),
-            path: Some("[0].id".to_string()),
-        },
+        field: FieldTarget::Source(id_path(&interner, &["user_id"])),
+        value: FilterValue::query_ref_with_path(
+            OpSlot(0),
+            vec![NavStep::Index(0), NavStep::Field(fid(&interner, "id"))],
+        ),
     };
     let cb = compile_filter(&filter, &interner);
     assert!(cb.matches(&record, &ctx));
@@ -50,20 +52,20 @@ fn test_query_ref_no_match() {
     map.insert(k_user_id, InnerValue::Int(99));
     let record = InnerValue::Map(map);
 
-    let mut refs: TMap<String, QueryResult> = new_map();
+    let mut refs: TMap<OpSlot, QueryResult> = new_map();
     refs.insert(
-        "users".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"id": 42}))]),
     );
 
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Eq {
-        field: vec!["user_id".to_string()],
-        value: FilterValue::QueryRef {
-            alias: "users".to_string(),
-            path: Some("[0].id".to_string()),
-        },
+        field: FieldTarget::Source(id_path(&interner, &["user_id"])),
+        value: FilterValue::query_ref_with_path(
+            OpSlot(0),
+            vec![NavStep::Index(0), NavStep::Field(fid(&interner, "id"))],
+        ),
     };
     let cb = compile_filter(&filter, &interner);
     assert!(!cb.matches(&record, &ctx)); // 99 != 42
@@ -82,11 +84,11 @@ fn test_query_ref_missing_alias() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Eq {
-        field: vec!["user_id".to_string()],
-        value: FilterValue::QueryRef {
-            alias: "nonexistent".to_string(),
-            path: Some("[0].id".to_string()),
-        },
+        field: FieldTarget::Source(id_path(&interner, &["user_id"])),
+        value: FilterValue::query_ref_with_path(
+            OpSlot(9),
+            vec![NavStep::Index(0), NavStep::Field(fid(&interner, "id"))],
+        ),
     };
     let cb = compile_filter(&filter, &interner);
     // Missing alias => resolve returns None => Eq fails

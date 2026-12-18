@@ -8,6 +8,7 @@ use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::db_message::DbResponse;
 use shamir_query_types::wire::preflight::sniff_root;
 use shamir_query_types::wire::preflight::BodyCodec as SniffCodec;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_test_diag::FlakeGuard;
 
 use super::fixture::captured_named_ping_body;
@@ -46,8 +47,8 @@ async fn named_and_numeric_interleaved_on_one_connection_no_codec_leak() {
         assert_eq!(response.request_id, Some(1));
         assert!(matches!(
             wire_decode::<DbResponse>(&response.res),
-            Ok(DbResponse::Error { ref code, ref message })
-                if code == "invalid_request" && message == "numeric request required"
+            Ok(DbResponse::Error { ref fault })
+                if fault.code == WireFaultCode::InvalidRequest
         ));
         let r2 = raw.request(2, NUM_PING).expect("numeric ping reply");
         assert_numeric_reply(2, &r2.res_envelope_bytes);
@@ -59,8 +60,8 @@ async fn named_and_numeric_interleaved_on_one_connection_no_codec_leak() {
         assert_eq!(response.request_id, Some(3));
         assert!(matches!(
             wire_decode::<DbResponse>(&response.res),
-            Ok(DbResponse::Error { ref code, ref message })
-                if code == "invalid_request" && message == "numeric request required"
+            Ok(DbResponse::Error { ref fault })
+                if fault.code == WireFaultCode::InvalidRequest
         ));
         let r4 = raw.request(4, NUM_PING).expect("numeric ping reply again");
         assert_numeric_reply(4, &r4.res_envelope_bytes);

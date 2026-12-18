@@ -71,13 +71,68 @@ fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
     }
 }
 
+/// Live scope fence for the fixture repo (`app.main`), built the public
+/// write-admission way.
+async fn cursor_scopes(db: &ShamirDb) -> Vec<shamir_query_types::read::ScopeTable> {
+    let database = db.get_db("app").expect("db exists");
+    let repo = database.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    vec![shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }]
+}
+
+/// Live dictionary resolver (`items.n`) and scope fence for seeding.
+async fn seed_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let database = db.get_db("app").expect("db exists");
+    let repo = database.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    let key = interner
+        .touch_ind("n")
+        .expect("interner touch n")
+        .into_key();
+    let id = FieldId::new(key.id()).expect("nonzero field id");
+    dict.touch("n", id).expect("dictionary touch failed");
+    (
+        std::rc::Rc::new(dict),
+        shamir_query_types::read::ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}
+
 async fn seed_rows(handler: &ShamirDbHandler, owner: &Session) {
+    let (resolver, scope) = seed_scope(handler.db()).await;
     let mut batch = Batch::new();
-    batch.id("seed");
-    batch.insert(
-        "rows",
-        write::insert("items").rows((0..11).map(|n| doc! { "n" => n })),
-    );
+    batch.scopes([scope]);
+    batch.id(1);
+    batch
+        .try_insert(
+            "rows",
+            write::insert("items").rows((0..11).map(|n| doc! { "n" => n })),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
     assert!(
         matches!(
             wire(handler, owner, execute(batch.build())).await,
@@ -105,6 +160,7 @@ async fn final_page_fetch_preserves_replacement_cursor() {
                 "app",
                 ReadQuery::with_repo("main", "items"),
                 10,
+                cursor_scopes(_db.as_ref()).await,
                 shamir_query_types::wire::preflight::BodyCodec::Named,
             )
             .await
@@ -163,7 +219,7 @@ async fn final_page_fetch_preserves_replacement_cursor() {
         );
         assert!(matches!(
             fetch_result,
-            DbResponse::Error { code, .. } if code == "cursor_not_found"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest
         ));
         assert!(handler
             .cursor_registry()
@@ -382,6 +438,7 @@ async fn cross_user_admin_cancel_blocks_nonfinal_page_publication() {
             "app",
             ReadQuery::with_repo("main", "items"),
             1,
+            cursor_scopes(_db.as_ref()).await,
             shamir_query_types::wire::preflight::BodyCodec::Named,
         )
         .await
@@ -460,7 +517,7 @@ async fn cross_user_admin_cancel_blocks_nonfinal_page_publication() {
     );
     assert!(resumed, "page publication gate resumes within deadline");
     assert!(matches!(fetch_result,
-        DbResponse::Error { code, .. } if code == "cursor_not_found"));
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest));
     assert!(matches!(
         admin_result.expect("admin ran after page was built"),
         DbResponse::CancelOutcome {

@@ -31,6 +31,7 @@ import {
 import { MigrationError } from '../client/error.js';
 import { mapMigrationServerError } from '../client/error.js';
 import { ApplicationMigrationSet } from '../canonical/set.js';
+import { MigrationDictionaries, PinnedFieldDictionary } from '../canonical/dictionary.js';
 import {
   schemaMigration,
   migrationDdl,
@@ -189,9 +190,28 @@ const M1 = 'ts-mig-create-items';
 const M2 = 'ts-mig-create-index';
 const M3 = 'ts-mig-create-audit';
 
+/** Hash-based deterministic field id — mirrors the Rust test's `ddl_fid`. */
+function ddlFid(name: string): bigint {
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  for (const byte of new TextEncoder().encode(name)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x0000_0100_0000_01b3n) & 0xffff_ffff_ffff_ffffn;
+  }
+  return hash;
+}
+
+/** The pinned repo dictionary for the set's DDL path spellings (FK1 §11). */
+function pinnedDicts(...spellings: string[]): MigrationDictionaries {
+  return new MigrationDictionaries().pin(
+    'main',
+    PinnedFieldDictionary.fromPairs(spellings.map((s) => [ddlFid(s), s] as const)),
+  );
+}
+
 /** The typed set under test: three ordered bodies, three op kinds. */
 function makeSet(): ApplicationMigrationSet {
-  return new ApplicationMigrationSet([
+  return new ApplicationMigrationSet(
+    [
     schemaMigration(M1, 1n, 'create items table', [
       migrationDdl.createTable('mig_items'),
     ]),
@@ -201,7 +221,9 @@ function makeSet(): ApplicationMigrationSet {
     schemaMigration(M3, 3n, 'create audit table', [
       migrationDdl.createTable('mig_audit'),
     ]),
-  ]);
+    ],
+    pinnedDicts('id'),
+  );
 }
 
 /** Runner over the fixture transport. */

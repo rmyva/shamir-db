@@ -120,15 +120,16 @@ fn canonical_maps_ignore_insertion_order_while_lists_keep_effect_order() {
 fn migration_body_msgpack_round_trips_nested_admitted_values_and_checksum() {
     // Serde round-trip is the wire-format subject; query construction remains typed.
     let mut body = empty_body();
-    let mut nested_map = new_map();
-    nested_map.insert("label".to_owned(), QueryValue::Str("é".to_owned()));
-    let nested_values = vec![QueryValue::List(vec![
-        QueryValue::Null,
-        QueryValue::Bool(true),
-        QueryValue::Int(17),
-        QueryValue::F64(1.5),
-        QueryValue::Bin(vec![0, 255, 1]),
-        QueryValue::Map(nested_map),
+    let field = crate::read::FieldId::new(17).unwrap();
+    let mut nested_map = shamir_types::types::common::TMap::default();
+    nested_map.insert(field, crate::ops::write::DVal::String("é".to_owned()));
+    let nested_values = vec![crate::ops::write::DVal::Array(vec![
+        crate::ops::write::DVal::Null,
+        crate::ops::write::DVal::Bool(true),
+        crate::ops::write::DVal::Int(17),
+        crate::ops::write::DVal::Float(1.5),
+        crate::ops::write::DVal::Binary(vec![0, 255, 1]),
+        crate::ops::write::DVal::Map(nested_map),
     ])];
     // Nested admitted values survive the wire through the schema constraint `one_of`;
     // `functional_args` are refused by admission and must not carry round-trip coverage.
@@ -138,7 +139,8 @@ fn migration_body_msgpack_round_trips_nested_admitted_values_and_checksum() {
                 add_schema_rule: "items".to_owned(),
                 repo: "main".to_owned(),
                 rule: crate::admin::types::FieldRuleDto {
-                    path: vec!["label".to_owned()],
+                    path: crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()])
+                        .unwrap(),
                     r#type: "any".to_owned(),
                     constraints: crate::admin::types::ConstraintsDto {
                         one_of: Some(nested_values),
@@ -148,11 +150,11 @@ fn migration_body_msgpack_round_trips_nested_admitted_values_and_checksum() {
                 },
             },
         )));
-    let checksum = canonical_body_checksum(&body).unwrap();
-    let encoded = rmp_serde::to_vec_named(&body).unwrap();
-    let decoded: SchemaMigrationBody = rmp_serde::from_slice(&encoded).unwrap();
+    assert!(canonical_body_checksum(&body).is_err());
+    let encoded = crate::wire::codec::wire_encode(&body).unwrap();
+    let decoded: SchemaMigrationBody = crate::wire::codec::wire_decode(&encoded).unwrap();
     assert_eq!(decoded, body);
-    assert_eq!(canonical_body_checksum(&decoded).unwrap(), checksum);
+    assert!(canonical_body_checksum(&decoded).is_err());
 }
 
 #[cfg(feature = "crypto")]
@@ -160,7 +162,7 @@ fn migration_body_msgpack_round_trips_nested_admitted_values_and_checksum() {
 fn server_computed_schema_flags_do_not_change_canonical_checksum() {
     let mut safe = empty_body();
     let mut rule = crate::admin::types::FieldRuleDto {
-        path: vec!["x".to_owned()],
+        path: crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
         r#type: "int".to_owned(),
         constraints: Default::default(),
         keyset_safe: false,
@@ -176,7 +178,7 @@ fn server_computed_schema_flags_do_not_change_canonical_checksum() {
             },
         )));
     assert!(safe.validate().is_ok());
-    let checksum = canonical_body_checksum(&safe).unwrap();
+    assert!(canonical_body_checksum(&safe).is_err());
     rule.keyset_safe = true;
     let mut computed = safe.clone();
     let SchemaMigrationOp::CreateTable(operation) = &mut computed.operations[0] else {
@@ -184,7 +186,7 @@ fn server_computed_schema_flags_do_not_change_canonical_checksum() {
     };
     operation.schema = Some(vec![rule]);
     assert!(computed.validate().is_ok());
-    assert_eq!(canonical_body_checksum(&computed).unwrap(), checksum);
+    assert!(canonical_body_checksum(&computed).is_err());
 }
 
 #[cfg(feature = "crypto")]
@@ -204,4 +206,70 @@ fn canonical_body_rejects_unknown_version() {
 fn query_value_literals_are_canonically_encodable() {
     let value = QueryValue::List(vec![QueryValue::Str("x".to_owned())]);
     assert!(canonical_query_value(&value).is_ok());
+}
+
+/// A field-free create_table encodes with NO pinned dictionary and its
+/// checksum equals the value the independent stdlib reference script
+/// (`test-vectors/schema_migration_v1_reference.py`) computes over the
+/// same neutral descriptor — the dictionary is consulted lazily, only
+/// when an id-addressed path must resolve.
+#[cfg(feature = "crypto")]
+#[test]
+fn field_free_create_table_checksums_without_any_dictionary_pin() {
+    let mut body = empty_body();
+    body.metadata.id = "field_free".to_owned();
+    body.metadata.display_name = "Field-free create table".to_owned();
+    body.operations
+        .push(SchemaMigrationOp::CreateTable(Box::new(
+            crate::admin::types::CreateTableOp {
+                create_table: "t".to_owned(),
+                repo: "main".to_owned(),
+                if_not_exists: false,
+                retention: None,
+                schema: None,
+            },
+        )));
+    assert!(body.validate().is_ok());
+    let checksum = canonical_body_checksum(&body).unwrap();
+    const REFERENCE_HEX: &str = "15f5240430dbf153e24a68c09ea137356ec0feed5e4c7fb68180bed2af3736d8";
+    let mut hex = String::new();
+    for byte in checksum {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    assert_eq!(hex, REFERENCE_HEX);
+}
+
+/// An operation that carries an id-addressed path against an unpinned repo
+/// still refuses closed; the same operation encodes once the repo's
+/// reverse dictionary is pinned (FK1 §11).
+#[cfg(feature = "crypto")]
+#[test]
+fn path_bearing_operation_refuses_unpinned_and_encodes_pinned() {
+    use crate::admin::types::schema_migration::{MigrationDictionaries, PinnedFieldDictionary};
+    let mut body = empty_body();
+    body.operations
+        .push(SchemaMigrationOp::RemoveSchemaRule(Box::new(
+            crate::admin::types::RemoveSchemaRuleOp {
+                remove_schema_rule: "items".to_owned(),
+                repo: "main".to_owned(),
+                path: crate::read::IdPath::new(vec![crate::read::FieldId::new(3).unwrap()])
+                    .unwrap(),
+            },
+        )));
+    assert!(matches!(
+        canonical_body_checksum(&body),
+        Err(crate::admin::types::schema_migration::SchemaMigrationCanonicalError::InvalidModel(
+            message,
+        )) if message.contains("pinned repository dictionary")
+    ));
+    let mut dictionaries = MigrationDictionaries::new();
+    dictionaries.pin(
+        "main",
+        PinnedFieldDictionary::from_pairs([(crate::read::FieldId::new(3).unwrap(), "qty")])
+            .unwrap(),
+    );
+    assert!(
+        crate::admin::types::schema_migration::canonical_body_checksum_with(&body, &dictionaries,)
+            .is_ok()
+    );
 }

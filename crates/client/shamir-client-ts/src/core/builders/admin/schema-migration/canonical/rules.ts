@@ -1,16 +1,20 @@
 /**
  * Canonical field-rule encoding for the schema-migration canonical format v1
- * — TypeScript mirror of `encode_rule` / `encode_rules` / `encode_num` /
- * `encode_fk_action` in
+ * — TypeScript mirror of `encode_rule` in
  * `crates/query/shamir-query-types/src/admin/types/schema_migration/canonical/ddl.rs`.
  *
  * Field order inside a rule is FIXED (mirrors the Rust destructuring of
  * `FieldRuleDto { path, r#type, constraints }` where `constraints` is
  * serde-flattened):
- *   `path` (count || str*), `type`, then in order: required, nullable,
- *   unsigned, min, max, len, max_len, min_len, one_of, default, array_of,
- *   format, foreign_key, unique, auto_now, auto_now_add — every constraint
- *   optional (`0`, or `1 || value`), `auto_now`/`auto_now_add` plain booleans.
+ *   `path` (count || str*, each segment verified against the repo's pinned
+ *   dictionary), `type`, then in order: required, nullable, unsigned, min,
+ *   max, len, max_len, min_len, one_of, default, array_of, format,
+ *   foreign_key, unique, auto_now, auto_now_add — every constraint optional
+ *   (`0`, or `1 || value`), `auto_now`/`auto_now_add` plain booleans.
+ *
+ * Refusals mirror the Rust narrow admission exactly: `one_of`, `scalar` +
+ * `compare`, `foreign_key` + `unique`, and non-literal `default` values are
+ * NOT admitted into the canonical encoding and refuse closed.
  *
  * `min` / `max` use the migration widened bound ({@link MigrationNumBound}):
  * a plain safe-integer `number` or `bigint` is `NumDto::Int(i64)` (tag byte
@@ -21,24 +25,34 @@
  * PLATFORM-AGNOSTIC.
  */
 
-import type { FkAction } from '../../../../types/schema/ddl.js';
 import type {
   MigrationFieldRuleDto,
   MigrationNumBound,
 } from '../../../../types/schema/migration-body.js';
 import { MigrationFloat } from '../model/float.js';
 import { CanonicalEncodeError, Encoder } from './encoder.js';
-import { encodeFilterValue, encodeQueryValue } from './values.js';
+import { encodePinnedPath } from './dictionary.js';
+import { encodeDefaultValue } from './values.js';
 
 /** `rules = count || rule*` (authored order preserved). */
-export function encodeRules(e: Encoder, rules: readonly MigrationFieldRuleDto[]): void {
+export function encodeRules(
+  e: Encoder,
+  rules: readonly MigrationFieldRuleDto[],
+  repo: string | undefined,
+  dictionaries: MigrationDictionaries,
+): void {
   e.count(rules.length);
-  for (const rule of rules) encodeRule(e, rule);
+  for (const rule of rules) encodeRule(e, rule, repo, dictionaries);
 }
 
 /** One `FieldRuleDto` in the exact canonical field order. */
-export function encodeRule(e: Encoder, rule: MigrationFieldRuleDto): void {
-  e.strings(rule.path);
+export function encodeRule(
+  e: Encoder,
+  rule: MigrationFieldRuleDto,
+  repo: string | undefined,
+  dictionaries: MigrationDictionaries,
+): void {
+  encodePinnedPath(e, rule.path, repo, dictionaries);
   e.str(rule.type);
   optBool(e, rule.required);
   optBool(e, rule.nullable);
@@ -49,32 +63,29 @@ export function encodeRule(e: Encoder, rule: MigrationFieldRuleDto): void {
   optU64(e, rule.max_len);
   optU64(e, rule.min_len);
   if (rule.one_of !== undefined) {
-    const values = rule.one_of;
-    e.u8(1);
-    e.count(values.length);
-    for (const v of values) encodeQueryValue(e, v, 0);
-  } else {
-    e.u8(0);
+    throw new CanonicalEncodeError('one_of is not admitted in the canonical encoding');
   }
+  e.u8(0);
   if (rule.default !== undefined) {
     e.u8(1);
-    encodeFilterValue(e, rule.default, 0);
+    encodeDefaultValue(e, rule.default, 0);
   } else {
     e.u8(0);
   }
   e.opt(rule.array_of, (v) => e.str(v));
   e.opt(rule.format, (v) => e.str(v));
-  if (rule.foreign_key !== undefined) {
-    const key = rule.foreign_key;
-    e.u8(1);
-    e.str(key.ref_table);
-    e.str(key.ref_field);
-    e.u8(fkActionByte(key.on_delete));
-    e.u8(fkActionByte(key.on_update));
-  } else {
-    e.u8(0);
+  if (rule.scalar !== undefined || rule.compare !== undefined) {
+    throw new CanonicalEncodeError(
+      'scalar and compare constraints are not admitted in the canonical encoding',
+    );
   }
-  optBool(e, rule.unique);
+  if (rule.foreign_key !== undefined || rule.unique !== undefined) {
+    throw new CanonicalEncodeError(
+      'foreign_key and unique constraints are not admitted in the canonical encoding',
+    );
+  }
+  e.u8(0);
+  e.u8(0);
   e.bool(rule.auto_now === true);
   e.bool(rule.auto_now_add === true);
 }
@@ -146,23 +157,4 @@ function optNum(e: Encoder, value: MigrationNumBound | undefined): void {
   e.u8(1);
   e.u8(0);
   e.i64(value);
-}
-
-/** `FkAction` tag bytes; a missing action is the serde default `no_action`. */
-function fkActionByte(action: FkAction | undefined): number {
-  switch (action) {
-    case undefined:
-    case 'no_action':
-      return 0;
-    case 'restrict':
-      return 1;
-    case 'cascade':
-      return 2;
-    case 'set_null':
-      return 3;
-    default: {
-      const exhaustive: never = action;
-      throw new CanonicalEncodeError(`unknown FK action: ${String(exhaustive)}`);
-    }
-  }
 }

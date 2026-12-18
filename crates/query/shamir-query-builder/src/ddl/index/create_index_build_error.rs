@@ -139,4 +139,9 @@ pub enum CreateIndexBuildError {
         /// The builder field carrying stale state (e.g. `"unique"`).
         field: &'static str,
     },
+    /// A textual field spelling could not be resolved against the
+    /// dictionary scope. Refresh (BatchOps 60/61) and retry the lowering;
+    /// builders never allocate implicitly.
+    #[error("{0}")]
+    Dictionary(#[from] crate::dict::DictError),
 }

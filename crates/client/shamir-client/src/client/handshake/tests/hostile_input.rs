@@ -879,8 +879,9 @@ fn binding_wire_hostile_matrix() {
 #[test]
 fn login_failure_reply_bytes_are_refused_or_safely_mapped() {
     let seed = rmp_serde::to_vec_named(&DbResponse::Error {
-        code: "bad_request".to_owned(),
-        message: "invalid request".to_owned(),
+        fault: Box::new(shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::InvalidRequest,
+        )),
     })
     .unwrap();
     let control_reply = TokenReply {

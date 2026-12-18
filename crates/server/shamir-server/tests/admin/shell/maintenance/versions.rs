@@ -173,8 +173,10 @@ fn identity_mismatch_is_not_an_empty_journal() {
 }
 
 /// A follower has no consistent journal+schema view, so the status READ is
-/// refused on the server with the stable
-/// `schema_migration_follower_read_only` code and §5 exit 5.
+/// refused on the server; the flat numeric fault folds the historical
+/// `schema_migration_follower_read_only` classification to
+/// `WireFaultCode::InvalidRequest`, surfaced by the shell as the generic
+/// §5 server refusal (exit 5).
 #[test]
 fn follower_refuses_the_status_read() {
     let fixture = boot_follower("follower_refuses_the_status_read");
@@ -191,10 +193,5 @@ fn follower_refuses_the_status_read() {
             FOREIGN_DATABASE_ID,
         ],
     );
-    refusal(
-        &run,
-        "schema-migration",
-        "schema_migration_follower_read_only",
-        5,
-    );
+    refusal(&run, "schema-migration", "server_error", 5);
 }

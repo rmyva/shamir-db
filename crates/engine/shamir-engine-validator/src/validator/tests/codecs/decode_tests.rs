@@ -1,6 +1,10 @@
-use crate::validator::{decode_validation_result, ValidationError, ValidatorDecodeError};
+use crate::validator::{decode_validation_result, ValidatorDecodeError};
+use shamir_query_types::validator::ValidationError;
+use shamir_query_types::wire::WireFault;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
+
+use crate::validator::tests::support::{interner_with, resolver_of};
 
 /// Helper: build a `QueryValue::Map` from key-value pairs.
 fn qmap(pairs: Vec<(&str, QueryValue)>) -> QueryValue {
@@ -11,11 +15,19 @@ fn qmap(pairs: Vec<(&str, QueryValue)>) -> QueryValue {
     QueryValue::Map(m)
 }
 
+/// Repo scope slot used by all decode fixtures.
+const REPO: u64 = 3;
+
+/// Record-level refusal: fixed Validation code, no path, no repo scope.
+fn record_fault() -> ValidationError {
+    ValidationError(WireFault::code(crate::validator::encode::RULE_FAULT))
+}
+
 // ----- null => valid --------------------------------------------------------
 
 #[test]
 fn null_is_valid() {
-    let out = decode_validation_result(&QueryValue::Null).unwrap();
+    let out = decode_validation_result(&QueryValue::Null, REPO, &|_| None).unwrap();
     assert!(out.errors.is_empty());
     assert!(!out.stop);
 }
@@ -24,7 +36,7 @@ fn null_is_valid() {
 
 #[test]
 fn empty_list_is_valid() {
-    let out = decode_validation_result(&QueryValue::List(vec![])).unwrap();
+    let out = decode_validation_result(&QueryValue::List(vec![]), REPO, &|_| None).unwrap();
     assert!(out.errors.is_empty());
     assert!(!out.stop);
 }
@@ -33,6 +45,9 @@ fn empty_list_is_valid() {
 
 #[test]
 fn list_of_map_errors() {
+    let (interner, ids) = interner_with(&["address", "zip"]);
+    let resolve = resolver_of(&interner);
+
     let items = QueryValue::List(vec![
         qmap(vec![
             (
@@ -47,30 +62,31 @@ fn list_of_map_errors() {
         qmap(vec![("code", QueryValue::Str("missing_name".into()))]),
     ]);
 
-    let out = decode_validation_result(&items).unwrap();
+    let out = decode_validation_result(&items, REPO, &resolve).unwrap();
     assert_eq!(out.errors.len(), 2);
     assert!(!out.stop);
 
-    assert_eq!(
-        out.errors[0],
-        ValidationError {
-            field: Some(vec!["address".into(), "zip".into()]),
-            code: "invalid_zip".into(),
-        }
-    );
-    assert_eq!(
-        out.errors[1],
-        ValidationError {
-            field: None,
-            code: "missing_name".into(),
-        }
-    );
+    // Field path resolved to ids root-to-leaf, stamped with the repo scope;
+    // the guest code string never reaches the numeric fault.
+    let e0 = &out.errors[0].0;
+    assert_eq!(e0.repo, Some(REPO));
+    assert_eq!(e0.path.as_ref().unwrap().segments(), &[ids[0], ids[1]]);
+    assert_eq!(e0.code, crate::validator::encode::RULE_FAULT);
+    let e1 = &out.errors[1].0;
+    // A record-level (pathless) map error carries no repo scope, exactly
+    // like the encoder's record_fault.
+    assert_eq!(e1.repo, None);
+    assert_eq!(e1.path, None);
+    assert_eq!(e1, &record_fault().0);
 }
 
 // ----- list with a bare-string error ----------------------------------------
 
 #[test]
 fn list_with_bare_string_error() {
+    let (interner, ids) = interner_with(&["email"]);
+    let resolve = resolver_of(&interner);
+
     let items = QueryValue::List(vec![
         QueryValue::Str("too_short".into()),
         qmap(vec![
@@ -82,22 +98,13 @@ fn list_with_bare_string_error() {
         ]),
     ]);
 
-    let out = decode_validation_result(&items).unwrap();
+    let out = decode_validation_result(&items, REPO, &resolve).unwrap();
     assert_eq!(out.errors.len(), 2);
-    assert_eq!(
-        out.errors[0],
-        ValidationError {
-            field: None,
-            code: "too_short".into(),
-        }
-    );
-    assert_eq!(
-        out.errors[1],
-        ValidationError {
-            field: Some(vec!["email".into()]),
-            code: "invalid_format".into(),
-        }
-    );
+    // A bare guest string is a record-level refusal (no path).
+    assert_eq!(out.errors[0], record_fault());
+    let e1 = &out.errors[1].0;
+    assert_eq!(e1.repo, Some(REPO));
+    assert_eq!(e1.path.as_ref().unwrap().segments(), &[ids[0]]);
 }
 
 // ----- map { errors, stop: true } -------------------------------------------
@@ -112,9 +119,8 @@ fn map_with_errors_and_stop_true() {
         ("stop", QueryValue::Bool(true)),
     ]);
 
-    let out = decode_validation_result(&v).unwrap();
+    let out = decode_validation_result(&v, REPO, &|_| None).unwrap();
     assert_eq!(out.errors.len(), 1);
-    assert_eq!(out.errors[0].code, "fatal");
     assert!(out.stop);
 }
 
@@ -130,7 +136,7 @@ fn malformed_non_bool_stop() {
         ("stop", QueryValue::Str("true".into())),
     ]);
 
-    let err = decode_validation_result(&v).unwrap_err();
+    let err = decode_validation_result(&v, REPO, &|_| None).unwrap_err();
     assert!(
         matches!(err, ValidatorDecodeError::BadStopType),
         "expected BadStopType, got: {err}"
@@ -146,7 +152,7 @@ fn map_with_errors_stop_defaults_false() {
         QueryValue::List(vec![QueryValue::Str("warn".into())]),
     )]);
 
-    let out = decode_validation_result(&v).unwrap();
+    let out = decode_validation_result(&v, REPO, &|_| None).unwrap();
     assert_eq!(out.errors.len(), 1);
     assert!(!out.stop);
 }
@@ -159,21 +165,50 @@ fn map_error_with_field_null() {
         ("field", QueryValue::Null),
         ("code", QueryValue::Str("record_level".into())),
     ]);
-    let out = decode_validation_result(&QueryValue::List(vec![item])).unwrap();
-    assert_eq!(out.errors[0].field, None);
+    let out = decode_validation_result(&QueryValue::List(vec![item]), REPO, &|_| None).unwrap();
+    assert_eq!(out.errors[0].0.path, None);
+    assert_eq!(out.errors[0].0.repo, None);
+}
+
+// ----- malformed: field segment unknown to the dictionary --------------------
+
+#[test]
+fn malformed_unknown_field_segment() {
+    let (interner, _ids) = interner_with(&["address"]);
+    let resolve = resolver_of(&interner);
+
+    let item = qmap(vec![
+        (
+            "field",
+            QueryValue::List(vec![
+                QueryValue::Str("address".into()),
+                QueryValue::Str("not_registered".into()),
+            ]),
+        ),
+        ("code", QueryValue::Str("x".into())),
+    ]);
+    let v = QueryValue::List(vec![item]);
+
+    let err = decode_validation_result(&v, REPO, &resolve).unwrap_err();
+    assert!(
+        matches!(err, ValidatorDecodeError::UnresolvedField),
+        "expected UnresolvedField, got: {err}"
+    );
 }
 
 // ----- malformed: missing code in map item ----------------------------------
 
 #[test]
 fn malformed_missing_code() {
+    let (interner, _ids) = interner_with(&["x"]);
+    let resolve = resolver_of(&interner);
     let item = qmap(vec![(
         "field",
         QueryValue::List(vec![QueryValue::Str("x".into())]),
     )]);
     let v = QueryValue::List(vec![item]);
 
-    let err = decode_validation_result(&v).unwrap_err();
+    let err = decode_validation_result(&v, REPO, &resolve).unwrap_err();
     assert!(
         matches!(err, ValidatorDecodeError::MissingCode),
         "expected MissingCode, got: {err}"
@@ -187,7 +222,7 @@ fn malformed_non_string_code() {
     let item = qmap(vec![("code", QueryValue::Int(42))]);
     let v = QueryValue::List(vec![item]);
 
-    let err = decode_validation_result(&v).unwrap_err();
+    let err = decode_validation_result(&v, REPO, &|_| None).unwrap_err();
     assert!(
         matches!(err, ValidatorDecodeError::NonStringCode),
         "expected NonStringCode, got: {err}"
@@ -198,7 +233,7 @@ fn malformed_non_string_code() {
 
 #[test]
 fn malformed_wrong_root_type() {
-    let err = decode_validation_result(&QueryValue::Int(1)).unwrap_err();
+    let err = decode_validation_result(&QueryValue::Int(1), REPO, &|_| None).unwrap_err();
     assert!(
         matches!(err, ValidatorDecodeError::UnexpectedRootType),
         "expected UnexpectedRootType, got: {err}"
@@ -207,7 +242,8 @@ fn malformed_wrong_root_type() {
 
 #[test]
 fn malformed_root_string() {
-    let err = decode_validation_result(&QueryValue::Str("nope".into())).unwrap_err();
+    let err =
+        decode_validation_result(&QueryValue::Str("nope".into()), REPO, &|_| None).unwrap_err();
     assert!(matches!(err, ValidatorDecodeError::UnexpectedRootType));
 }
 
@@ -216,7 +252,7 @@ fn malformed_root_string() {
 #[test]
 fn malformed_bad_item_type() {
     let v = QueryValue::List(vec![QueryValue::Bool(true)]);
-    let err = decode_validation_result(&v).unwrap_err();
+    let err = decode_validation_result(&v, REPO, &|_| None).unwrap_err();
     assert!(
         matches!(err, ValidatorDecodeError::BadItemType),
         "expected BadItemType, got: {err}"
@@ -228,6 +264,6 @@ fn malformed_bad_item_type() {
 #[test]
 fn malformed_map_without_errors_key() {
     let v = qmap(vec![("stop", QueryValue::Bool(true))]);
-    let err = decode_validation_result(&v).unwrap_err();
+    let err = decode_validation_result(&v, REPO, &|_| None).unwrap_err();
     assert!(matches!(err, ValidatorDecodeError::UnexpectedRootType));
 }

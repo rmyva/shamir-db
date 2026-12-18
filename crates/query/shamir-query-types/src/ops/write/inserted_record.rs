@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{QueryValue, Value};
 
+use crate::wire::codec::is_wire_mode;
+
 /// A single record returned inside [`WriteResult`](super::WriteResult).
 ///
 /// Wire shape is a msgpack map of fields plus `_id` — built directly from
@@ -27,6 +29,12 @@ pub struct InsertedRecord {
 
 impl Serialize for InsertedRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if is_wire_mode() {
+            return Err(serde::ser::Error::custom(
+                "InsertedRecord requires numeric wire encoding",
+            ));
+        }
+
         let InsertedRecord { id, fields } = self;
         // Emit in sorted-key order so wire bytes are deterministic.
         let id_str = id.as_ref().map(|r| r.to_string());
@@ -80,6 +88,12 @@ impl Serialize for InsertedRecord {
 
 impl<'de> Deserialize<'de> for InsertedRecord {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if is_wire_mode() {
+            return Err(serde::de::Error::custom(
+                "InsertedRecord requires numeric wire encoding",
+            ));
+        }
+
         let fields = QueryValue::deserialize(d)?;
         Ok(InsertedRecord { id: None, fields })
     }

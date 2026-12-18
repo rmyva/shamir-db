@@ -102,8 +102,8 @@ fn describe_ok(from_version: u64, response: &ReplResponse) -> String {
                 "pull(from={from_version}) -> events={versions:?} gap_at={gap_at:?} head={current_version}"
             )
         }
-        ReplResponse::Error { code, message, .. } => {
-            format!("pull(from={from_version}) -> structured error {code}: {message}")
+        ReplResponse::Error { fault_code, .. } => {
+            format!("pull(from={from_version}) -> structured error {fault_code:?}")
         }
         ReplResponse::Hello { .. } => {
             format!("pull(from={from_version}) -> unexpected Hello reply")

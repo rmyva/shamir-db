@@ -8,6 +8,9 @@
 //! One-line derivations per assertion cite the compiler/adapter/decoder
 //! behavior that produces the expected value.
 use shamir_lang::{compile, CompileOptions};
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_query_types::validator::ValidationError;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_types::access::Actor;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map, TMap};
@@ -15,8 +18,23 @@ use shamir_types::types::value::QueryValue;
 use std::sync::Arc;
 
 use crate::validator::{
-    OwnedFields, RecordValidator, Validation, ValidationError, ValidatorCtx, WasmRecordValidator,
+    OwnedFields, RecordValidator, Validation, ValidatorCtx, WasmRecordValidator,
 };
+
+/// Repo scope slot for these fixtures; every field fault carries it.
+const REPO: u64 = 0;
+
+/// Field fault at `["name"]` under the fixture's repo scope, fixed
+/// Validation code (guest code strings carry no numeric mapping). The id is
+/// the one the fixture's interner published for "name".
+fn name_fault(interner: &Interner) -> ValidationError {
+    let id = FieldId::new(interner.get_ind("name").unwrap().id()).unwrap();
+    ValidationError(WireFault {
+        repo: Some(REPO),
+        path: Some(IdPath::new(vec![id]).unwrap()),
+        ..WireFault::code(WireFaultCode::Validation)
+    })
+}
 use shamir_wasm_host::{
     AdmissionPolicy, ShamirFunction, TierMode, WasmEngine, WasmFunction, WasmLimits,
 };
@@ -82,8 +100,11 @@ fn record_map(entries: &[(&str, QueryValue)]) -> QueryValue {
 async fn adapter_insert_accepts_a_named_record() {
     let validator = WasmRecordValidator::new(compiled_validator(REQUIRE_NAME).await);
     let interner = Interner::new();
+    let _ = interner
+        .touch_ind_unmetered("name")
+        .expect("fixture name interns");
     let actor = Actor::System;
-    let ctx = ValidatorCtx::new(&actor, &interner);
+    let ctx = ValidatorCtx::new(&actor, REPO, &interner);
 
     // Extra undeclared `id` field proves the adapter projects the whole map
     // and the guest ignores undeclared keys (schema-typed record projection).
@@ -91,7 +112,7 @@ async fn adapter_insert_accepts_a_named_record() {
         ("name", QueryValue::Str("ada".to_string())),
         ("id", QueryValue::Int(7)),
     ]);
-    let fields = OwnedFields { qv: &qv };
+    let fields = OwnedFields::new(&qv, &interner);
 
     // Derivation: INSERT has old_record absent → adapter passes
     // `QueryValue::Null` for `old_record` → `accept()` → empty errors,
@@ -104,28 +125,30 @@ async fn adapter_insert_accepts_a_named_record() {
 async fn adapter_update_rejects_an_empty_name() {
     let validator = WasmRecordValidator::new(compiled_validator(REQUIRE_NAME).await);
     let interner = Interner::new();
+    let _ = interner
+        .touch_ind_unmetered("name")
+        .expect("fixture name interns");
     let actor = Actor::System;
-    let ctx = ValidatorCtx::new(&actor, &interner);
+    let ctx = ValidatorCtx::new(&actor, REPO, &interner);
 
     let qv_new = record_map(&[("name", QueryValue::Str("".to_string()))]);
     let qv_old = record_map(&[("name", QueryValue::Str("bob".to_string()))]);
-    let fields_new = OwnedFields { qv: &qv_new };
-    let fields_old = OwnedFields { qv: &qv_old };
+    let fields_new = OwnedFields::new(&qv_new, &interner);
+    let fields_old = OwnedFields::new(&qv_old, &interner);
 
     // Derivation: the worked example returns reject("name", "name_empty")
     // for the empty name; the compiler emits error maps key-ordered
-    // code-then-field and the decoder decodes `field` as the one-segment
-    // path `["name"]` (wire form `List<Str>`, validation_error.rs:15).
+    // code-then-field; the decoder resolves the guest's one-segment path
+    // `["name"]` to the published FieldId and stamps the repo scope. Guest
+    // code strings carry no numeric mapping, so the fault is the fixed
+    // Validation code.
     let got = validator
         .validate(Some(&fields_new), Some(&fields_old), &ctx)
         .await;
     assert_eq!(
         got,
         Validation {
-            errors: vec![ValidationError {
-                field: Some(vec!["name".to_string()]),
-                code: "name_empty".to_string(),
-            }],
+            errors: vec![name_fault(&interner)],
             stop: false,
         }
     );
@@ -135,23 +158,23 @@ async fn adapter_update_rejects_an_empty_name() {
 async fn adapter_delete_reports_a_record_level_error() {
     let validator = WasmRecordValidator::new(compiled_validator(REQUIRE_NAME).await);
     let interner = Interner::new();
+    let _ = interner
+        .touch_ind_unmetered("name")
+        .expect("fixture name interns");
     let actor = Actor::System;
-    let ctx = ValidatorCtx::new(&actor, &interner);
+    let ctx = ValidatorCtx::new(&actor, REPO, &interner);
 
     let qv = record_map(&[("name", QueryValue::Str("ada".to_string()))]);
-    let fields = OwnedFields { qv: &qv };
+    let fields = OwnedFields::new(&qv, &interner);
 
     // Derivation: DELETE passes record=null → `record_error` branch emits a
-    // code-only error, so the decoded `field` is `None` (no field path on
-    // record-level errors, validation_error.rs:14).
+    // code-only error, so the decoded fault has no path (record-level
+    // faults carry no field path, §15).
     let got = validator.validate(None, Some(&fields), &ctx).await;
     assert_eq!(
         got,
         Validation {
-            errors: vec![ValidationError {
-                field: None,
-                code: "record_required".to_string(),
-            }],
+            errors: vec![ValidationError(WireFault::code(WireFaultCode::Validation))],
             stop: false,
         }
     );
@@ -161,24 +184,24 @@ async fn adapter_delete_reports_a_record_level_error() {
 async fn adapter_stop_propagates_through_the_decoder() {
     let validator = WasmRecordValidator::new(compiled_validator(STOPPER).await);
     let interner = Interner::new();
+    let _ = interner
+        .touch_ind_unmetered("name")
+        .expect("fixture name interns");
     let actor = Actor::System;
-    let ctx = ValidatorCtx::new(&actor, &interner);
+    let ctx = ValidatorCtx::new(&actor, REPO, &interner);
 
     let qv = record_map(&[("name", QueryValue::Str("ada".to_string()))]);
-    let fields = OwnedFields { qv: &qv };
+    let fields = OwnedFields::new(&qv, &interner);
 
     // Derivation: stop(with_error(accept(), "name", "stopped")) preserves the
-    // appended field-bound error and sets stop=true; the decoder maps the
-    // guest's "stop" bool to ValidationOutcome.stop (adapter
-    // wasm_record_validator.rs:86-89).
+    // appended field-bound error and sets stop=true; the decoder resolves
+    // the path to the published FieldId and maps the guest's "stop" bool to
+    // ValidationOutcome.stop (adapter wasm_record_validator.rs:86-89).
     let got = validator.validate(Some(&fields), None, &ctx).await;
     assert_eq!(
         got,
         Validation {
-            errors: vec![ValidationError {
-                field: Some(vec!["name".to_string()]),
-                code: "stopped".to_string(),
-            }],
+            errors: vec![name_fault(&interner)],
             stop: true,
         }
     );

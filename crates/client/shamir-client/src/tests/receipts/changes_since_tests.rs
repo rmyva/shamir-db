@@ -4,7 +4,8 @@
 
 use shamir_query_types::admin::{ChangesSinceOp, ChangesSinceResponse};
 use shamir_query_types::batch::{BatchOp, BatchRequest, ResultEncoding};
-use shamir_query_types::read::TypedReplyDto;
+use shamir_query_types::read::{OpSlot, TypedReplyDto};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_types::types::common::TMap;
 use shamir_types::types::value::QueryValue;
@@ -19,11 +20,9 @@ const BIG: u64 = 9_007_199_254_740_993; // 2^53 + 1
 #[test]
 fn changes_since_request_is_built_by_the_builder() {
     let mut batch = Batch::new();
-    batch
-        .id("changes_since")
-        .changes_since("changes_since", changes_since(BIG).repo("archive").limit(7));
+    batch.changes_since("changes_since", changes_since(BIG).repo("archive").limit(7));
     let request: BatchRequest = batch.build();
-    let entry = request.queries.get("changes_since").unwrap();
+    let entry = request.queries.get(&OpSlot(0)).unwrap();
     let BatchOp::ChangesSince(op) = &entry.op else {
         panic!("expected ChangesSince op: {:?}", entry.op);
     };
@@ -50,21 +49,19 @@ const WIRE_CURSOR_MAX: u64 = i64::MAX as u64;
 #[test]
 fn changes_since_cursor_survives_the_wire_losslessly() {
     let mut builder = Batch::new();
-    builder
-        .id("changes_since")
-        .changes_since("changes_since", changes_since(WIRE_CURSOR_MAX));
+    builder.changes_since("changes_since", changes_since(WIRE_CURSOR_MAX));
     let request = builder.build();
     let wire = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "db".into(),
         batch: request,
     };
-    let bytes = rmp_serde::to_vec_named(&wire).unwrap();
-    let decoded: DbRequest = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&wire).unwrap();
+    let decoded: DbRequest = wire_decode(&bytes).unwrap();
     let DbRequest::Execute { batch, .. } = decoded else {
         panic!("wrong request: {decoded:?}");
     };
-    let BatchOp::ChangesSince(op) = &batch.queries.get("changes_since").unwrap().op else {
+    let BatchOp::ChangesSince(op) = &batch.queries.get(&OpSlot(0)).unwrap().op else {
         panic!("expected ChangesSince op");
     };
     assert_eq!(
@@ -74,23 +71,23 @@ fn changes_since_cursor_survives_the_wire_losslessly() {
 }
 
 fn payload(response: &ChangesSinceResponse) -> QueryValue {
-    let bytes = rmp_serde::to_vec_named(response).unwrap();
-    rmp_serde::from_slice(&bytes).unwrap()
+    let bytes = wire_encode(response).unwrap();
+    wire_decode(&bytes).unwrap()
 }
 
 fn typed_batch_response(typed: &ChangesSinceResponse) -> shamir_query_types::batch::BatchResponse {
     let mut results = TMap::default();
     results.insert(
-        "changes_since".to_string(),
+        OpSlot(0),
         shamir_query_types::read::QueryResult {
-            records: vec![shamir_query_types::read::QueryRecord::TypedReply(
+            records: vec![shamir_query_types::read::QueryRecord::TypedReply(Box::new(
                 TypedReplyDto::ChangesSinceResponse(typed.clone()),
-            )],
+            ))],
             ..Default::default()
         },
     );
     shamir_query_types::batch::BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results,
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),
@@ -103,14 +100,14 @@ fn typed_batch_response(typed: &ChangesSinceResponse) -> shamir_query_types::bat
 fn batch_response(payload: QueryValue) -> shamir_query_types::batch::BatchResponse {
     let mut results = shamir_collections::TMap::default();
     results.insert(
-        "changes_since".to_string(),
+        OpSlot(0),
         shamir_query_types::read::QueryResult {
             records: vec![shamir_query_types::read::QueryRecord::Direct(payload)],
             ..Default::default()
         },
     );
     shamir_query_types::batch::BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results,
         execution_plan: Vec::new(),
         edge_provenance: shamir_collections::TMap::default(),
@@ -128,8 +125,34 @@ fn decode_reads_visible_through_when_present() {
         gap_at: None,
         visible_through: Some(BIG),
     };
-    let decoded = decode_changes_since(&typed_batch_response(&typed), BodyCodec::Numeric).unwrap();
+    let decoded =
+        decode_changes_since(&typed_batch_response(&typed), OpSlot(0), BodyCodec::Numeric).unwrap();
     assert_eq!(decoded, typed);
+}
+
+#[test]
+fn decode_refuses_a_wrong_slot_response() {
+    // Results are keyed by the builder-assigned numeric slot; a response that
+    // parks the record anywhere else must be refused, not silently accepted.
+    let typed = ChangesSinceResponse {
+        changes_since: 41,
+        events: Vec::new(),
+        gap_at: None,
+        visible_through: Some(BIG),
+    };
+    let wrong_slot = OpSlot(7);
+    let result = decode_changes_since(
+        &typed_batch_response(&typed),
+        wrong_slot,
+        BodyCodec::Numeric,
+    );
+    assert!(matches!(
+        result,
+        Err(ClientError::Protocol(message))
+            if message.contains("missing from batch response")
+                && message.contains("slot OpSlot(7)")
+                && message.contains("changes_since"),
+    ));
 }
 
 #[test]
@@ -140,7 +163,11 @@ fn numeric_changes_since_refuses_direct_payload() {
         gap_at: None,
         visible_through: None,
     };
-    let result = decode_changes_since(&batch_response(payload(&typed)), BodyCodec::Numeric);
+    let result = decode_changes_since(
+        &batch_response(payload(&typed)),
+        OpSlot(0),
+        BodyCodec::Numeric,
+    );
     assert!(matches!(
         result,
         Err(ClientError::Protocol(message)) if message.contains("expected typed reply")
@@ -157,7 +184,8 @@ fn decode_defaults_visible_through_when_absent() {
     })
     .unwrap();
     let payload: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    let decoded = decode_changes_since(&batch_response(payload), BodyCodec::Named).unwrap();
+    let decoded =
+        decode_changes_since(&batch_response(payload), OpSlot(0), BodyCodec::Named).unwrap();
     assert_eq!(decoded.visible_through, None);
     assert_eq!(decoded.gap_at, Some(38));
     assert_eq!(decoded.changes_since, 41);
@@ -181,37 +209,29 @@ fn fail_closed_bounded_rejections_map_to_their_typed_variants() {
     // known pending-with-reopen surfaces as
     // "write_committed_visibility_pending". The client maps each to its
     // typed variant WITHOUT retrying or parsing messages.
-    for (code, expected) in [
-        ("validation", "validation"),
-        ("visibility_wait_invalid", "visibility_wait_invalid"),
-        (
-            "write_committed_visibility_pending",
-            "write_committed_visibility_pending",
-        ),
+    for fault_code in [
+        shamir_query_types::wire::WireFaultCode::Validation,
+        shamir_query_types::wire::WireFaultCode::AccessDenied,
+        shamir_query_types::wire::WireFaultCode::Internal,
     ] {
+        let expected = match fault_code {
+            shamir_query_types::wire::WireFaultCode::Validation => "validation",
+            shamir_query_types::wire::WireFaultCode::AccessDenied => "access_denied",
+            _ => "internal",
+        };
         let mapped = crate::visibility::map_response(DbResponse::Error {
-            code: code.into(),
-            message: "opaque".into(),
+            fault: Box::new(shamir_query_types::wire::WireFault::code(fault_code)),
         });
-        match (expected, mapped) {
-            ("validation", Err(ClientError::Db { code, message })) => {
-                assert_eq!(code, "validation");
-                assert_eq!(message, "opaque");
+        match mapped {
+            Err(ClientError::Db { code, message }) => {
+                assert_eq!(code, expected);
+                assert_eq!(message, "");
             }
-            ("visibility_wait_invalid", Err(ClientError::VisibilityWaitInvalid { message })) => {
-                assert_eq!(message, "opaque");
-            }
-            (
-                "write_committed_visibility_pending",
-                Err(ClientError::WriteCommittedVisibilityPending { message }),
-            ) => {
-                assert_eq!(message, "opaque");
-            }
-            (expected, other) => panic!("unexpected mapping for {expected}: {other:?}"),
+            other => panic!("unexpected mapping for {expected}: {other:?}"),
         }
     }
 }
 
-// `ResultEncoding` import guard: the batch builder default encoding must
-// remain name-based for the admin payload path.
-const _: ResultEncoding = ResultEncoding::Name;
+// `ResultEncoding` import guard: the encoding marker's sole remaining
+// variant is `Id` (§14 pinned the wire; the `Name` selector is removed).
+const _: ResultEncoding = ResultEncoding::Id;

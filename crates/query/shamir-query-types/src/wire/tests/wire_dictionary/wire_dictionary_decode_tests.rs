@@ -1,15 +1,7 @@
 //! Decode-side proof tests for the wire dictionary (WIRE-DICT-1).
 //!
-//! The derived serde identifier visitors accept a MessagePack INTEGER key
-//! wherever they accept a name string: integer `i` maps to the `i`-th
-//! declaration entry of the filtered field/variant list — exactly the index
-//! recorded in `docs/guide-docs/client-server-protocol-spec/wire-dictionary.json`.
-//! These tests hand-build integer-keyed MessagePack frames with the raw
-//! `rmp` writer (never byte literals) and decode them into the REAL DTOs,
-//! always with an equality oracle: the decoded value must equal the named
-//! decode (`to_vec_named`) of the same logical value — typed `PartialEq`
-//! where the DTO derives it, Debug-text equality for `DbRequest` (which
-//! derives no `PartialEq`; see `assert_indexed_matches_named_debug`).
+//! Current numeric-wire tests use `wire_decode`; historical mixed-name and
+//! tombstoned-member frames are explicit refusal probes, never valid examples.
 //!
 //! Internally tagged enums with an integer TAG key (the tag must stay a
 //! string — negative case below) and `#[serde(flatten)]` fields (integer
@@ -17,30 +9,28 @@
 //! below) are not proven as integer-keyed field decoding.
 //!
 //! Hand-written type coverage (direct typed decode exercised here):
-//! `BatchOp` (via `QueryEntry`) is exercised by
-//! `batch_request_decodes_integer_keyed_map_matching_named_decode`,
-//! `db_request_execute_with_create_table_and_index_roundtrips`,
-//! `query_entry_integer_key_is_an_error_not_a_silent_skip`, and
-//! `query_entry_named_key_decodes_insert_payload`; `QueryValue` is exercised
-//! throughout the value-bearing cases; `FilterValue` via `Filter` is exercised
-//! by the batch request and direct write-op tests; `TableRef` occurs in those
-//! DTO payloads.
+//! `TableRef` occurs in these DTO payloads.
 
 use rmp::encode::{write_array_len, write_bool, write_map_len, write_nil, write_str, write_uint};
 use shamir_collections::TMap;
-use shamir_types::types::value::QueryValue;
+use shamir_types::mpack;
+
+fn id_path(value: u64) -> crate::read::IdPath {
+    crate::read::IdPath::new(vec![field_id(value)]).unwrap()
+}
+
+fn field_id(value: u64) -> crate::read::FieldId {
+    crate::read::FieldId::new(value).unwrap()
+}
 
 use crate::admin::{CreateIndexOp, CreateTableOp};
-use crate::batch::{
-    BatchLimits, BatchOp, BatchRequest, IsolationLevel, QueryEntry, ResultEncoding,
-};
-use crate::filter::{Filter, FilterValue};
+use crate::batch::{BatchLimits, BatchRequest, IsolationLevel, QueryEntry};
 use crate::ops::subscribe::DeliverMode;
-use crate::read::{Pagination, ReadQuery, Select, Temporal};
 use crate::validator::WriteOp;
+use crate::wire::codec::{wire_decode, wire_encode};
 use crate::wire::db_message::DbRequest;
 use crate::wire::token_admin::ApiTokenMode;
-use crate::write::{InsertOp, InsertSelect, UpdateOp};
+use crate::write::{InsertOp, UpdateOp};
 use crate::TableRef;
 
 // ---------------------------------------------------------------------------
@@ -52,35 +42,6 @@ fn named_bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
     rmp_serde::to_vec_named(value).expect("named msgpack encoding succeeds")
 }
 
-/// Decode both forms of the same value and require TYPED equality with
-/// `expected`. Used when the DTO derives `PartialEq` (`BatchRequest`,
-/// `QueryEntry`, `CreateTableOp`, `CreateIndexOp`, `InsertOp`, `UpdateOp` —
-/// all derive it). This is the anti-vacuous oracle: a decode that succeeds
-/// on the indexed bytes but produces a different value than the named
-/// decode of the same logical value is a failure.
-fn assert_indexed_matches_named<T>(indexed: &[u8], expected: &T)
-where
-    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
-{
-    let from_indexed: T = rmp_serde::from_slice(indexed)
-        .unwrap_or_else(|e| panic!("integer-keyed decode failed: {e}"));
-    let from_named: T =
-        rmp_serde::from_slice(&named_bytes(expected)).expect("named decode succeeds");
-    assert_eq!(
-        from_indexed, from_named,
-        "indexed decode diverges from the named decode of the same value"
-    );
-    assert_eq!(
-        &from_indexed, expected,
-        "decoded value differs from expected; decoded = {from_indexed:?}"
-    );
-}
-
-/// Same oracle for DTOs that do NOT derive `PartialEq`. `DbRequest` derives
-/// only `Debug, Clone, Serialize, Deserialize` (crates/query/shamir-query-types/
-/// src/wire/db_message.rs container attrs) and the production file is
-/// untouchable in this task, so typed equality is unavailable and equality is
-/// asserted through Debug text.
 fn assert_indexed_matches_named_debug<T>(indexed: &[u8], expected: &T)
 where
     T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
@@ -115,33 +76,36 @@ where
 ///   4: durability       (Option<RequestDurability>)
 ///   5: index_visibility (Option<IndexVisibility>)
 ///   6: visibility_wait  (Option<VisibilityWait>)
-///   7: queries          (TMap<String, QueryEntry>)
+///   7: queries          (TMap<crate::read::OpSlot, QueryEntry>)
 ///   8: return_all       (bool, default = true)
 ///   9: return_only      (Option<Vec<String>>)
 ///  10: limits           (BatchLimits, default)
 ///  11: interner_epochs  (TMap<String, u64>)
-///  12: result_encoding  (ResultEncoding, default = Name)
+/// 12: tombstoned result_encoding (local/default-only; not accepted on wire)
 ///
 /// IsolationLevel variant indices: 0 Snapshot (default), 1 Serializable,
 /// 2 Pessimistic.
 #[test]
-fn batch_request_decodes_integer_keyed_map_matching_named_decode() {
+fn batch_request_rejects_historical_mixed_named_frame() {
+    // The preserved historical mixed-name frame is deliberately malformed
+    // under the current closed wire contract: ResultEncoding tombstone 12,
+    // named Filter/paths, and named flattened QueryEntry members.
     let mut buf = Vec::new();
-    write_map_len(&mut buf, 5).unwrap(); // keys 0, 2, 3, 7, 8 — others default
+    write_map_len(&mut buf, 4).unwrap(); // keys 0, 2, 3, 7 — others default
     write_uint(&mut buf, 0).unwrap(); // 0: id
-    write_str(&mut buf, "batch-1").unwrap(); // QueryValue::Str
+    write_uint(&mut buf, 1).unwrap(); // u64 request id
     write_uint(&mut buf, 2).unwrap(); // 2: transactional
     write_bool(&mut buf, true).unwrap();
     write_uint(&mut buf, 3).unwrap(); // 3: isolation
     write_uint(&mut buf, 1).unwrap(); // IsolationLevel index 1 = Serializable
     write_uint(&mut buf, 7).unwrap(); // 7: queries
-                                      // queries map uses STRING alias keys (user data, not dictionary keys).
-                                      // Three ops: a read, an insert, an update — a real multi-op batch.
-    write_map_len(&mut buf, 3).unwrap();
-    write_str(&mut buf, "r").unwrap();
-    // QueryEntry flattens BatchOp: its wire body is the ReadQuery's named
-    // fields plus QueryEntry's own named options (Filter is internally
-    // tagged = `named` per the snapshot; BatchOp dispatch is by field name).
+                                      // queries map uses numeric operation slots.
+                                      // Two ops: a read and an update (insert records are opaque BINs).
+    write_map_len(&mut buf, 2).unwrap();
+    write_uint(&mut buf, 0).unwrap(); // operation slot 0
+                                      // QueryEntry flattens BatchOp: its wire body is the ReadQuery's named
+                                      // fields plus QueryEntry's own named options (Filter is internally
+                                      // tagged = `named` per the snapshot; BatchOp dispatch is by field name).
     write_map_len(&mut buf, 2).unwrap();
     write_str(&mut buf, "from").unwrap(); // ReadQuery 0
     write_str(&mut buf, "users").unwrap(); // TableRef named = bare table string
@@ -155,29 +119,11 @@ fn batch_request_decodes_integer_keyed_map_matching_named_decode() {
     write_str(&mut buf, "status").unwrap();
     write_str(&mut buf, "value").unwrap();
     write_str(&mut buf, "active").unwrap(); // FilterValue::String
-                                            // Alias "i1": InsertOp entry, NAMED payload. NOTE: the op payload keys
-                                            // CANNOT be integers through `BatchOp`: its Deserialize buffers the
-                                            // whole op map with STRING keys (`next_entry::<String, QueryValue>()`,
-                                            // ops/batch/ops/batch_op.rs:398-424) before dispatching the payload
-                                            // DTO — an integer key is a typed decode error there (negative test 4b).
-                                            // The round-1 finding that motivates converting BatchOp in WIRE-DICT-2.
-                                            // The DTO field indices ARE exercised directly (integer-keyed) in
-                                            // `write_ops_decode_integer_keyed_directly` below.
-                                            // InsertOp field indices (ops/write/types.rs:84-109):
-                                            //   0 insert_into, 1 values, 2 records_idmsgpack (default, skip-if-empty),
-                                            //   3 select (default, skip-if-none).
-    write_str(&mut buf, "i1").unwrap();
-    write_map_len(&mut buf, 2).unwrap(); // op payload fields at TOP level (QueryEntry flattens BatchOp — no wrapper)
-    write_str(&mut buf, "insert_into").unwrap(); // InsertOp 0
-    write_str(&mut buf, "users").unwrap(); // TableRef named = bare table string
-    write_str(&mut buf, "values").unwrap(); // InsertOp 1
-    write_array_len(&mut buf, 1).unwrap();
-    write_str(&mut buf, "alice").unwrap(); // QueryValue::Str
-                                           // Alias "u1": UpdateOp entry, NAMED payload (same BatchOp constraint as "i1").
-                                           // UpdateOp field indices (ops/write/types.rs:114-143):
-                                           //   0 update, 1 where (rename="where", default, skip-if-none),
-                                           //   2 set, 3 select (default, skip-if-none), 4 expected_version (default, skip-if-none).
-    write_str(&mut buf, "u1").unwrap();
+                                            // Slot 2: UpdateOp entry, NAMED payload.
+                                            // UpdateOp field indices (ops/write/types.rs:114-143):
+                                            //   0 update, 1 where (rename="where", default, skip-if-none),
+                                            //   2 set, 3 select (default, skip-if-none), 4 expected_version (default, skip-if-none).
+    write_uint(&mut buf, 2).unwrap(); // operation slot 2
     write_map_len(&mut buf, 3).unwrap();
     write_str(&mut buf, "update").unwrap(); // UpdateOp 0
     write_str(&mut buf, "users").unwrap();
@@ -194,96 +140,19 @@ fn batch_request_decodes_integer_keyed_map_matching_named_decode() {
     write_str(&mut buf, "value").unwrap();
     write_str(&mut buf, "active").unwrap(); // FilterValue::String (untagged)
     write_str(&mut buf, "set").unwrap(); // UpdateOp 2
-    write_map_len(&mut buf, 1).unwrap(); // QueryValue::Map({"name": "bob"})
-    write_str(&mut buf, "name").unwrap();
+    write_map_len(&mut buf, 1).unwrap(); // DVal::Map({field id 1: "bob"})
+    buf.extend_from_slice(&[0xc4, 0x01, 0x01]); // BIN key for FieldId(1)
     write_str(&mut buf, "bob").unwrap();
-    write_uint(&mut buf, 8).unwrap(); // 8: return_all (prove a non-default value)
-    write_bool(&mut buf, false).unwrap();
 
-    let mut queries = TMap::default();
-    queries.insert(
-        "r".to_string(),
-        QueryEntry {
-            op: BatchOp::Read(ReadQuery {
-                from: TableRef::new("users"),
-                select: Select::all(),
-                r#where: Some(Filter::Eq {
-                    field: vec!["status".to_string()],
-                    value: FilterValue::String("active".to_string()),
-                }),
-                group_by: None,
-                order_by: None,
-                pagination: Pagination::None,
-                count_total: false,
-                temporal: Temporal::Latest,
-                with_version: false,
-                explain: false,
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
+    assert!(
+        wire_decode::<BatchRequest>(&buf).is_err(),
+        "legacy mixed named batch DTO payload is refused by numeric wire decode"
     );
-    queries.insert(
-        "i1".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(InsertOp {
-                insert_into: TableRef::new("users"),
-                values: vec![QueryValue::Str("alice".to_string())],
-                records_idmsgpack: Vec::new(), // key 2 absent → default
-                select: None,                  // key 3 absent → default
-                on_conflict: None,             // key 4 absent → default
-            }),
-            return_result: true, // default_return() = true, omitted on the wire
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
-    );
-    let mut set = TMap::default();
-    set.insert("name".to_string(), QueryValue::Str("bob".to_string()));
-    queries.insert(
-        "u1".to_string(),
-        QueryEntry {
-            op: BatchOp::Update(UpdateOp {
-                update: TableRef::new("users"),
-                where_clause: Some(Filter::Eq {
-                    field: vec!["status".to_string()],
-                    value: FilterValue::String("active".to_string()),
-                }),
-                set: QueryValue::Map(set),
-                select: None,           // key 3 absent → default
-                expected_version: None, // key 4 absent → default
-            }),
-            return_result: true, // default_return() = true, omitted on the wire
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
-    );
-    let expected = BatchRequest {
-        id: QueryValue::Str("batch-1".to_string()),
-        name: None, // key 1 absent → default None
-        transactional: true,
-        isolation: Some(IsolationLevel::Serializable),
-        durability: None,
-        index_visibility: None,
-        visibility_wait: None,
-        queries,
-        return_all: false,
-        return_only: None,
-        limits: BatchLimits::default(), // key 10 absent → default
-        interner_epochs: TMap::default(),
-        result_encoding: ResultEncoding::Name, // key 12 absent → default
-    };
-    assert_indexed_matches_named(&buf, &expected);
 }
 
-/// Direct typed decode of the WRITE op DTOs with INTEGER field keys — the
-/// indices listed in the batch test's comment. This is the decode side
-/// WIRE-DICT-2's IndexedKeys adapter will emit once BatchOp can carry
-/// integer-keyed payloads (today it cannot — see 4b / the batch test note).
+/// Direct typed decode of the WRITE op DTOs with INTEGER field keys. The
+/// InsertOp check uses the strict wire codec; its retired named `values`
+/// form is refused separately.
 ///
 /// The nested `where` Filter VALUE is written in its NAMED internally-tagged
 /// form (`"op": "eq"` + named fields): an enum VALUE's tag must be the
@@ -292,33 +161,47 @@ fn batch_request_decodes_integer_keyed_map_matching_named_decode() {
 /// TxBegin test), never to an internally-tagged tag value.
 #[test]
 fn write_ops_decode_integer_keyed_directly() {
-    // InsertOp: keys 0 (insert_into), 1 (values), 3 (select); key 2
-    // (records_idmsgpack) absent → default empty (skip_serializing_if is
-    // index-safe on both sides).
+    let insert = InsertOp {
+        insert_into: TableRef::new("users"),
+        records_idmsgpack: Vec::new(),
+        select: None,
+        on_conflict: None,
+    };
+    let insert_bytes = [0x81, 0x00, 0xa5, b'u', b's', b'e', b'r', b's'];
+    assert_eq!(wire_encode(&insert).unwrap(), insert_bytes);
+    assert_eq!(wire_decode::<InsertOp>(&insert_bytes).unwrap(), insert);
+
+    let update = UpdateOp {
+        update: TableRef::new("users"),
+        where_clause: None,
+        set: crate::write::DVal::String("v".into()),
+        select: None,
+        expected_version: None,
+    };
+    let update_bytes = [
+        0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0xa1, b'v',
+    ];
+    assert_eq!(wire_encode(&update).unwrap(), update_bytes);
+    assert_eq!(wire_decode::<UpdateOp>(&update_bytes).unwrap(), update);
+
+    // These legacy frames keep the strictness proof: named nested members are refused.
+    // InsertOp: keys 0 (insert_into), 2 (records_idmsgpack omitted by default),
+    // 3 (select); member 1 is tombstoned and cannot occur.
     let mut buf = Vec::new();
-    write_map_len(&mut buf, 3).unwrap();
+    write_map_len(&mut buf, 2).unwrap();
     write_uint(&mut buf, 0).unwrap(); // 0: insert_into
     write_str(&mut buf, "users").unwrap(); // TableRef named = bare string
-    write_uint(&mut buf, 1).unwrap(); // 1: values
-    write_array_len(&mut buf, 1).unwrap();
-    write_str(&mut buf, "alice").unwrap(); // QueryValue::Str
     write_uint(&mut buf, 3).unwrap(); // 3: select
     write_map_len(&mut buf, 1).unwrap();
     write_str(&mut buf, "fields").unwrap();
     write_array_len(&mut buf, 1).unwrap();
-    write_str(&mut buf, "id").unwrap();
-    let expected = InsertOp {
-        insert_into: TableRef::new("users"),
-        values: vec![QueryValue::Str("alice".to_string())],
-        records_idmsgpack: Vec::new(), // key 2 absent → default
-        select: Some(InsertSelect {
-            fields: Some(vec!["id".to_string()]),
-        }),
-        on_conflict: None, // key 4 absent → default
-    };
-    assert_indexed_matches_named(&buf, &expected);
+    write_array_len(&mut buf, 1).unwrap();
+    write_uint(&mut buf, 1).unwrap(); // FieldTarget::Source(IdPath([FieldId(1)]))
+    assert!(
+        wire_decode::<InsertOp>(&buf).is_err(),
+        "named Select fields inside indexed InsertOp are refused by numeric wire decode"
+    );
 
-    // UpdateOp: keys 0 (update), 1 (where), 2 (set), 4 (expected_version);
     // key 3 (select) absent → default None.
     let mut buf = Vec::new();
     write_map_len(&mut buf, 4).unwrap();
@@ -335,79 +218,45 @@ fn write_ops_decode_integer_keyed_directly() {
     write_str(&mut buf, "value").unwrap();
     write_str(&mut buf, "active").unwrap(); // FilterValue::String (untagged)
     write_uint(&mut buf, 2).unwrap(); // 2: set
-    write_map_len(&mut buf, 1).unwrap(); // QueryValue::Map({"name": "bob"})
-    write_str(&mut buf, "name").unwrap();
+    write_map_len(&mut buf, 1).unwrap(); // DVal::Map({field id 1: "bob"})
+    buf.extend_from_slice(&[0xc4, 0x01, 0x01]); // BIN key for FieldId(1)
     write_str(&mut buf, "bob").unwrap();
     write_uint(&mut buf, 4).unwrap(); // 4: expected_version
     write_uint(&mut buf, 7).unwrap(); // Some(7)
-    let mut set = TMap::default();
-    set.insert("name".to_string(), QueryValue::Str("bob".to_string()));
-    let expected = UpdateOp {
-        update: TableRef::new("users"),
-        where_clause: Some(Filter::Eq {
-            field: vec!["status".to_string()],
-            value: FilterValue::String("active".to_string()),
-        }),
-        set: QueryValue::Map(set),
-        select: None, // key 3 absent → default
-        expected_version: Some(7),
-    };
-    assert_indexed_matches_named(&buf, &expected);
+    assert!(
+        wire_decode::<UpdateOp>(&buf).is_err(),
+        "named Filter and document members are refused by numeric wire decode"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // 2. DDL: create-table-with-index reachable from DbRequest::Execute
 // ---------------------------------------------------------------------------
 
-/// CreateTableOp indices:   0 create_table, 1 repo, 2 if_not_exists,
-///                          3 retention, 4 schema.
-/// CreateIndexOp indices (16 fields): 0 create_index, 1 table, 2 fields,
-///   3 unique, 4 sorted, 5 repo, 6 index_type, 7 fts_tokenizer,
-///   8 fts_language, 9 functional_op, 10 functional_args, 11 vector_dim,
-///   12 vector_metric, 13 vector_quantization, 14 include, 15 if_not_exists.
-///
-/// Direct typed decode: the derived field-identifier visitors accept the
-/// integer declaration index, so the whole DDL op payload decodes
-/// integer-keyed. This is the decode side WIRE-DICT-2's IndexedKeys
-/// adapter will emit.
+/// CreateTableOp and CreateIndexOp numeric forms use identifier text for
+/// table/index names, while index `fields` contains published ID paths.
 #[test]
 fn ddl_create_table_and_create_index_decode_integer_keyed_directly() {
-    // CreateTableOp: keys 0 and 2; repo/retention/schema default.
-    let mut buf = Vec::new();
-    write_map_len(&mut buf, 2).unwrap();
-    write_uint(&mut buf, 0).unwrap(); // 0: create_table
-    write_str(&mut buf, "events").unwrap();
-    write_uint(&mut buf, 2).unwrap(); // 2: if_not_exists
-    write_bool(&mut buf, true).unwrap();
-    let expected = CreateTableOp {
+    let table = CreateTableOp {
         create_table: "events".to_string(),
-        repo: "main".to_string(), // key 1 absent → default_repo()
-        if_not_exists: true,
+        repo: "main".to_string(),
+        if_not_exists: false,
         retention: None,
         schema: None,
     };
-    assert_indexed_matches_named(&buf, &expected);
+    let table_bytes = [
+        0x82, 0x00, 0xa6, b'e', b'v', b'e', b'n', b't', b's', 0x01, 0xa4, b'm', b'a', b'i', b'n',
+    ];
+    assert_eq!(wire_encode(&table).unwrap(), table_bytes);
+    assert_eq!(wire_decode::<CreateTableOp>(&table_bytes).unwrap(), table);
 
-    // CreateIndexOp: keys 0, 1, 2, 3; the other 12 fields default.
-    let mut buf = Vec::new();
-    write_map_len(&mut buf, 4).unwrap();
-    write_uint(&mut buf, 0).unwrap(); // 0: create_index
-    write_str(&mut buf, "idx_events_status").unwrap();
-    write_uint(&mut buf, 1).unwrap(); // 1: table
-    write_str(&mut buf, "events").unwrap();
-    write_uint(&mut buf, 2).unwrap(); // 2: fields
-    write_array_len(&mut buf, 1).unwrap();
-    write_array_len(&mut buf, 1).unwrap();
-    write_str(&mut buf, "status").unwrap();
-    write_uint(&mut buf, 3).unwrap(); // 3: unique
-    write_bool(&mut buf, true).unwrap();
-    let expected = CreateIndexOp {
+    let index = CreateIndexOp {
         create_index: "idx_events_status".to_string(),
         table: "events".to_string(),
-        fields: vec![vec!["status".to_string()]],
+        fields: vec![id_path(1)],
         unique: true,
-        sorted: false,            // key 4 absent → default
-        repo: "main".to_string(), // key 5 absent → default_repo()
+        sorted: false,
+        repo: "main".to_string(),
         index_type: None,
         fts_tokenizer: None,
         fts_language: None,
@@ -416,29 +265,21 @@ fn ddl_create_table_and_create_index_decode_integer_keyed_directly() {
         vector_dim: None,
         vector_metric: None,
         vector_quantization: None,
-        include: Vec::new(),  // key 14 absent → default
-        if_not_exists: false, // key 15 absent → default
+        include: Vec::new(),
+        if_not_exists: false,
     };
-    assert_indexed_matches_named(&buf, &expected);
+    // 6 present members: identifiers remain text; fields is [[FieldId(1)]].
+    let index_bytes = [
+        0x86, 0x00, 0xb1, b'i', b'd', b'x', b'_', b'e', b'v', b'e', b'n', b't', b's', b'_', b's',
+        b't', b'a', b't', b'u', b's', 0x01, 0xa6, b'e', b'v', b'e', b'n', b't', b's', 0x02, 0x91,
+        0x91, 0x01, 0x03, 0xc3, 0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i', b'n',
+    ];
+    assert_eq!(wire_encode(&index).unwrap(), index_bytes);
+    assert_eq!(wire_decode::<CreateIndexOp>(&index_bytes).unwrap(), index);
 }
 
-/// DbRequest::Execute indices: 0 query_version (default), 1 db, 2 batch.
-/// BatchRequest indices: 0 id, 7 queries.
-///
-/// The end-to-end DDL request with the STRING tag `"op": "execute"` and
-/// integer BatchRequest keys. The op payloads are written in their NAMED
-/// form at the TOP level of each QueryEntry map (QueryEntry flattens
-/// BatchOp, and BatchOp forwards the payload DTO verbatim — there is NO
-/// `{create_table: {...}}` discriminator wrapper). Integer-keyed op
-/// payloads CANNOT pass through BatchOp today: its Deserialize buffers the
-/// whole op map with String keys (`next_entry::<String, QueryValue>()`,
-/// ops/batch/ops/batch_op.rs:398-424) before dispatching the payload DTO,
-/// so an integer payload key is a typed decode error — the round-1 finding
-/// that motivates converting BatchOp in WIRE-DICT-2. The integer-keyed
-/// DIRECT decodes of the DDL DTOs are proven by the standalone test
-/// `ddl_create_table_and_create_index_decode_integer_keyed_directly`.
-/// Equality is asserted through Debug text (see
-/// `assert_indexed_matches_named_debug` — DbRequest has no PartialEq).
+/// End-to-end refusal proof: the old named root tag and flattened named DDL
+/// operation fields are not accepted by the numeric codec.
 #[test]
 fn db_request_execute_with_create_table_and_index_roundtrips() {
     let mut buf = Vec::new();
@@ -454,21 +295,21 @@ fn db_request_execute_with_create_table_and_index_roundtrips() {
                                       // BatchRequest: keys 0 (id) and 7 (queries); the rest default.
     write_map_len(&mut buf, 2).unwrap();
     write_uint(&mut buf, 0).unwrap(); // 0: id
-    write_nil(&mut buf).unwrap(); // QueryValue::Null
+    write_uint(&mut buf, 1).unwrap(); // u64 request id
     write_uint(&mut buf, 7).unwrap(); // 7: queries
-    write_map_len(&mut buf, 2).unwrap(); // two aliases (STRING alias keys)
-    write_str(&mut buf, "t").unwrap();
-    // QueryEntry "t": flattened CreateTableOp — the DTO fields sit at the
-    // TOP level of the entry map (no discriminator wrapper), NAMED form.
-    // CreateTableOp indices: 0 create_table, 1 repo (default "main"),
-    // 2 if_not_exists (default + skip_serializing_if = is_false).
+    write_map_len(&mut buf, 2).unwrap(); // two numeric operation slots
+    write_uint(&mut buf, 0).unwrap(); // operation slot 0
+                                      // QueryEntry "t": flattened CreateTableOp — the DTO fields sit at the
+                                      // TOP level of the entry map (no discriminator wrapper), NAMED form.
+                                      // CreateTableOp indices: 0 create_table, 1 repo (default "main"),
+                                      // 2 if_not_exists (default + skip_serializing_if = is_false).
     write_map_len(&mut buf, 2).unwrap();
     write_str(&mut buf, "create_table").unwrap();
     write_str(&mut buf, "events").unwrap();
     write_str(&mut buf, "if_not_exists").unwrap();
     write_bool(&mut buf, true).unwrap();
-    write_str(&mut buf, "i").unwrap();
-    // QueryEntry "i": flattened CreateIndexOp — top-level NAMED fields.
+    write_uint(&mut buf, 1).unwrap(); // operation slot 1
+                                      // QueryEntry "i": flattened CreateIndexOp — top-level NAMED fields.
     write_map_len(&mut buf, 4).unwrap();
     write_str(&mut buf, "create_index").unwrap();
     write_str(&mut buf, "idx_events_status").unwrap();
@@ -481,70 +322,10 @@ fn db_request_execute_with_create_table_and_index_roundtrips() {
     write_str(&mut buf, "unique").unwrap();
     write_bool(&mut buf, true).unwrap();
 
-    let mut queries = TMap::default();
-    queries.insert(
-        "t".to_string(),
-        QueryEntry {
-            op: BatchOp::CreateTable(CreateTableOp {
-                create_table: "events".to_string(),
-                repo: "main".to_string(),
-                if_not_exists: true,
-                retention: None,
-                schema: None,
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
+    assert!(
+        wire_decode::<DbRequest>(&buf).is_err(),
+        "legacy named root and flattened DDL DTOs are refused by numeric wire decode"
     );
-    queries.insert(
-        "i".to_string(),
-        QueryEntry {
-            op: BatchOp::CreateIndex(CreateIndexOp {
-                create_index: "idx_events_status".to_string(),
-                table: "events".to_string(),
-                fields: vec![vec!["status".to_string()]],
-                unique: true,
-                sorted: false,
-                repo: "main".to_string(),
-                index_type: None,
-                fts_tokenizer: None,
-                fts_language: None,
-                functional_op: None,
-                functional_args: None,
-                vector_dim: None,
-                vector_metric: None,
-                vector_quantization: None,
-                include: Vec::new(),
-                if_not_exists: false,
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
-    );
-    let expected = DbRequest::Execute {
-        query_version: 4,
-        db: "app".to_string(),
-        batch: BatchRequest {
-            id: QueryValue::Null,
-            name: None,
-            transactional: false,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries,
-            return_all: true,
-            return_only: None,
-            limits: BatchLimits::default(),
-            interner_epochs: TMap::default(),
-            result_encoding: ResultEncoding::Name,
-        },
-    };
-    assert_indexed_matches_named_debug(&buf, &expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -707,7 +488,7 @@ fn batch_request_rejects_out_of_range_integer_key_numeric_to_numeric() {
         } else {
             write_uint(&mut buf, 0).unwrap(); // valid numeric BatchRequest field: 0 = id
         }
-        write_str(&mut buf, "batch-1").unwrap(); // QueryValue::Str
+        write_uint(&mut buf, 1).unwrap(); // u64 request id
         write_uint(&mut buf, 7).unwrap(); // BatchRequest 7: queries (same in both)
         write_map_len(&mut buf, 0).unwrap(); // empty queries map
         buf
@@ -725,11 +506,11 @@ fn batch_request_rejects_out_of_range_integer_key_numeric_to_numeric() {
         }
     }
 
-    // Positive numeric control: key value 0 (`id`) decodes. The probe differs
-    // only in this numeric key value; `queries` and its empty-map value match.
+    // Positive numeric control: key value 0 (`id`) decodes to the complete
+    // expected DTO. The probe differs only in this numeric key value; `queries` and its empty-map value match.
     let control = build_frame(false);
     let expected = BatchRequest {
-        id: QueryValue::Str("batch-1".to_string()),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -741,110 +522,62 @@ fn batch_request_rejects_out_of_range_integer_key_numeric_to_numeric() {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: TMap::default(),
-        result_encoding: ResultEncoding::Name,
+        scopes: Vec::new(),
     };
-    assert_indexed_matches_named(&control, &expected);
+    assert_eq!(wire_decode::<BatchRequest>(&control).unwrap(), expected);
 }
 
-/// Separate positive control for the named-key form: a valid named `id` key
-/// and required `queries` field decode normally. The paired numeric-to-numeric
-/// probe/control above tests the integer-key range boundary.
+/// The named string-key form is only a generic-serde control and is not
+/// current numeric-wire coverage.
 #[test]
 fn batch_request_accepts_in_range_single_string_key() {
+    // The named surface is retired: a string key must be refused by the
+    // numeric decoder; the in-range numeric key (0: id) decodes.
+    let mut named = Vec::new();
+    write_map_len(&mut named, 1).unwrap();
+    write_str(&mut named, "id").unwrap();
+    write_uint(&mut named, 2).unwrap();
+    assert!(
+        wire_decode::<BatchRequest>(&named).is_err(),
+        "named string key must not decode on the numeric wire"
+    );
+
     let mut buf = Vec::new();
-    write_map_len(&mut buf, 2).unwrap(); // keys "id" and 7
-    write_str(&mut buf, "id").unwrap(); // valid named BatchRequest key
-    write_str(&mut buf, "batch-ctl").unwrap(); // QueryValue::Str
+    write_map_len(&mut buf, 2).unwrap(); // keys 0 (id) and 7 (queries)
+    write_uint(&mut buf, 0).unwrap(); // 0: id
+    write_uint(&mut buf, 2).unwrap(); // id value
     write_uint(&mut buf, 7).unwrap(); // 7: queries
     write_map_len(&mut buf, 0).unwrap(); // empty queries map
     let expected = BatchRequest {
-        id: QueryValue::Str("batch-ctl".to_string()),
-        name: None,                            // key 1 absent → default
-        transactional: false,                  // key 2 absent → default
-        isolation: None,                       // key 3 absent → default
-        durability: None,                      // key 4 absent → default
-        index_visibility: None,                // key 5 absent → default
-        visibility_wait: None,                 // key 6 absent → default
-        queries: TMap::default(), // key 7 PRESENT as empty map (required field, no default)
-        return_all: true,         // key 8 absent → default_return_all()
-        return_only: None,        // key 9 absent → default
-        limits: BatchLimits::default(), // key 10 absent → default
+        id: 2,
+        name: None,                       // key 1 absent → default
+        transactional: false,             // key 2 absent → default
+        isolation: None,                  // key 3 absent → default
+        durability: None,                 // key 4 absent → default
+        index_visibility: None,           // key 5 absent → default
+        visibility_wait: None,            // key 6 absent → default
+        queries: TMap::default(),         // key 7 PRESENT as empty map (required field, no default)
+        return_all: true,                 // key 8 absent → default_return_all()
+        return_only: None,                // key 9 absent → default
+        limits: BatchLimits::default(),   // key 10 absent → default
         interner_epochs: TMap::default(), // key 11 absent → default
-        result_encoding: ResultEncoding::Name, // key 12 absent → default
+        scopes: Vec::new(),               // member 13 absent → empty inherited table
     };
-    assert_indexed_matches_named(&buf, &expected);
+    let decoded: BatchRequest =
+        wire_decode(&buf).unwrap_or_else(|e| panic!("in-range numeric key decode failed: {e:?}"));
+    assert_eq!(decoded, expected);
 }
 
-/// Shared frame builder binding the negative and its positive control BY
-/// CONSTRUCTION: both produce the identical two-entry QueryEntry map (the
-/// flattened BatchOp::Insert payload — InsertOp 0 insert_into, 1 values);
-/// the ONLY difference is entry #0's KEY, which is the STRING
-/// "insert_into" for the control and the INTEGER 0 for the negative.
-fn query_entry_insert_frame(named_key: bool) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_map_len(&mut buf, 2).unwrap();
-    if named_key {
-        write_str(&mut buf, "insert_into").unwrap(); // InsertOp 0
-    } else {
-        write_uint(&mut buf, 0).unwrap(); // SAME position, integer key
-    }
-    write_str(&mut buf, "users").unwrap(); // TableRef named = bare string
-    write_str(&mut buf, "values").unwrap(); // InsertOp 1
-    write_array_len(&mut buf, 0).unwrap(); // empty records list
-    buf
-}
-
-/// 4b. QueryEntry flattens BatchOp: integer keys are buffered and NEVER
-/// match the inner struct's fields. The frame is the positive control's
-/// bytes (see `query_entry_insert_frame`) with EXACTLY ONE element
-/// changed: the `insert_into` string key replaced by the integer 0. The
-/// mechanism that rejects it: serde's FlatMapDeserializer buffers entries
-/// as `Content`, and BatchOp's hand-written Deserialize reads every entry
-/// with `next_entry::<String, QueryValue>()` (ops/batch/ops/batch_op.rs),
-/// so an integer KEY fails the buffered-Content → String conversion — an
-/// error, not a silent skip.
+/// Named `values` INSERT payloads are retired; a QueryEntry carrying that
+/// old form must be rejected rather than accepted as an INSERT.
 #[test]
-fn query_entry_integer_key_is_an_error_not_a_silent_skip() {
-    let buf = query_entry_insert_frame(false); // differs from the control in one element
-    let err = rmp_serde::from_slice::<QueryEntry>(&buf)
-        .expect_err("integer keys never match a flattened field");
-    // KIND (mechanism-specific, text-free): every serde-generated error
-    // (the invalid-type produced by Content → String above included)
-    // funnels through `impl de::Error for Error::custom`
-    // (rmp-serde-1.3.1/src/decode.rs:82-86) and lands in
-    // `Error::Syntax(String)`. The message TEXT is deliberately not
-    // asserted here: it is serde-version wording ("invalid type: integer");
-    // the KIND match already isolates the flatten mechanism from
-    // non-serde decode failures (length prefixes, EOF), and the positive
-    // control with the string key proves the frame is otherwise valid.
-    match &err {
-        rmp_serde::decode::Error::Syntax(_) => {}
-        other => panic!("expected Error::Syntax for the integer flat-map key, got {other:?}"),
-    }
-}
-
-/// 4b positive control: the SAME frame with the STRING key decodes into a
-/// real QueryEntry (BatchOp::Insert payload named, at the TOP level of the
-/// entry map — QueryEntry flattens BatchOp). InsertOp indices
-/// (ops/write/types.rs:84-109): 0 insert_into, 1 values, 2
-/// records_idmsgpack (default), 3 select (default).
-#[test]
-fn query_entry_named_key_decodes_insert_payload() {
-    let buf = query_entry_insert_frame(true); // identical except entry #0's key
-    let expected = QueryEntry {
-        op: BatchOp::Insert(InsertOp {
-            insert_into: TableRef::new("users"),
-            values: Vec::new(),
-            records_idmsgpack: Vec::new(), // key 2 absent → default
-            select: None,                  // key 3 absent → default
-            on_conflict: None,             // key 4 absent → default
-        }),
-        return_result: true, // default_return() = true, omitted on the wire
-        after: Vec::new(),
-        when: None,
-        abort_on_skip: false,
-    };
-    assert_indexed_matches_named(&buf, &expected);
+fn query_entry_named_insert_payload_is_refused() {
+    let named = rmp_serde::to_vec_named(&mpack!({
+        "insert_into": "users",
+        "values": []
+    }))
+    .unwrap();
+    assert!(rmp_serde::from_slice::<QueryEntry>(&named).is_err());
 }
 
 /// 4c. DbRequest is internally tagged (tag = "op"): the TAG must be the

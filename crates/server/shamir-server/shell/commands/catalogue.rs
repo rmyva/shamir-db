@@ -55,7 +55,7 @@ use shamir_query_builder::ddl::{
     list_repos, list_tables,
 };
 use shamir_query_types::batch::BatchOp;
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_types::types::value::QueryValue;
 
 /// R5a catalogue commands.
@@ -142,21 +142,26 @@ impl Catalogue {
         op: BatchOp,
     ) -> Result<Value, ShellError> {
         let mut batch = Batch::new();
-        batch.insert(RESULT_ALIAS, op);
+        let handle = batch.insert(RESULT_ALIAS, op);
         // Client-side validation failure is a local usage problem, not a
         // server outcome — never forged into a `ClientError`.
         let request = batch.try_build().map_err(|_| ShellError::Usage)?;
         let response = client.execute(db, request).await.map_err(request_error)?;
-        let projected = self.extract(response, db)?;
+        let projected = self.extract(response, handle.slot(), db)?;
         client.check_catalogue_output(&projected)?;
         Ok(projected)
     }
 
     /// Validate the response shape and project the allowlisted fields.
-    fn extract(&self, mut response: BatchResponse, db: &str) -> Result<Value, ShellError> {
+    fn extract(
+        &self,
+        mut response: BatchResponse,
+        slot: u64,
+        db: &str,
+    ) -> Result<Value, ShellError> {
         let result = response
             .results
-            .get_mut(RESULT_ALIAS)
+            .get_mut(&OpSlot(slot))
             .ok_or(ShellError::Server)?;
         if result.skipped {
             return Err(ShellError::Server);

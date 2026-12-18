@@ -11,6 +11,7 @@
 //! No typed value is built in this file: the JSON vectors are the source.
 
 use super::subscription_vectors::{observe_reject, roundtrip, Expected, ObserveFn, RoundtripFn};
+use super::vector_parse::{expected_from_name, parse_vector};
 use crate::admin::types::function_ops::{
     AlterFunctionOp, CheckFunctionOp, CheckFunctionSpec, CreateFunctionOp, DropFunctionOp,
     RenameFunctionOp,
@@ -29,11 +30,11 @@ use crate::admin::{
 use crate::admin::{CreateDbOp, DropDbOp, GetBufferConfigOp};
 use crate::auth::SecretString;
 use crate::batch::{
-    BatchOp, ForEachOp, InternerDelta, IsolationLevel, QueryEntry, ResultEncoding, TransactionInfo,
-    VisibilityPendingReason, VisibilityState, VisibilityWait,
+    BatchOp, BatchRequest, BatchResponse, ForEachOp, InternerDelta, IsolationLevel, QueryEntry,
+    ResultEncoding, TransactionInfo, VisibilityPendingReason, VisibilityState, VisibilityWait,
 };
 use crate::call::CallOp;
-use crate::read::filter::{Filter, FilterExprOp, FilterValue, ValueCompareOp};
+use crate::read::filter::{Filter, FilterExprOp, FilterValue, FnCall, ValueCompareOp};
 use crate::read::{
     AggFunc, At, CorruptRecordRef, DdlOpKind, DdlOpState, GroupBy, OrderBy, OrderByItem,
     OrderDirection, Pagination, QueryRecord, SelectItem,
@@ -43,13 +44,14 @@ use crate::subscribe::{DeliverMode, SubscribeOp};
 use crate::wire::{
     ApiTokenChannels, ApiTokenMode, ApiTokenView, ChangePasswordSecrets, CreatedApiToken, CursorId,
     DbRequest, DbResponse, ReplRequest, StatusReplication, StatusRole, StatusStampOutcome,
-    StatusWal,
+    StatusWal, WireFault,
 };
 use crate::write::{
-    DeleteOp, InsertOp, InsertedRecord, SetOp, UpdateOp, UpdateReturnMode, UpdateSelect,
+    DeleteOp, DeleteSelect, InsertOp, InsertSelect, InsertedRecord, UpdateReturnMode, UpdateSelect,
 };
 // Round SW6a: the subscription families ride the sibling dispatch tables.
 use super::subscription_vectors;
+use super::write_vectors;
 // Round C4j: the QueryValue data terminal and the status request payload.
 use crate::admin::types::schema_migration::protocol::SchemaMigrationStatusRequest;
 use shamir_types::types::value::QueryValue;
@@ -66,9 +68,16 @@ const VECTORS_JSON: &str = include_str!("numeric_vectors.json");
 /// exercised by at least one vector.
 const TABLE: &[(&str, RoundtripFn)] = &[
     ("Filter", roundtrip::<Filter>),
+    // Row 4 `FilterValue` grammar values (field-id-wire.md §A row 4): tags
+    // 1-15, incl. FieldRef `{7:{0:P}}`, QueryRef `{8:{...}}`, Param
+    // `{12:{0:B}}`; accepts decode through the hand-written FilterValue
+    // decoder and re-encode to the canonical bytes.
     ("FilterValue", roundtrip::<FilterValue>),
+    ("WireFault", roundtrip::<WireFault>),
     ("ResourceRef", roundtrip::<ResourceRef>),
     ("BatchOp", roundtrip::<BatchOp>),
+    ("BatchRequest", roundtrip::<BatchRequest>),
+    ("BatchResponse", roundtrip::<BatchResponse>),
     ("QueryEntry", roundtrip::<QueryEntry>),
     ("ReplRequest", roundtrip::<ReplRequest>),
     (
@@ -132,7 +141,6 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     ("ForeignKeyDto", roundtrip::<ForeignKeyDto>),
     ("IsolationLevel", roundtrip::<IsolationLevel>),
     ("OrderDirection", roundtrip::<OrderDirection>),
-    ("RemoveSchemaRuleOp", roundtrip::<RemoveSchemaRuleOp>),
     ("RenameFunctionOp", roundtrip::<RenameFunctionOp>),
     ("RenameTableOp", roundtrip::<RenameTableOp>),
     ("RenameValidatorOp", roundtrip::<RenameValidatorOp>),
@@ -220,9 +228,7 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     ("DeliverMode", roundtrip::<DeliverMode>),
     ("ForEachOp", roundtrip::<ForEachOp>),
     ("InsertedRecord", roundtrip::<InsertedRecord>),
-    ("SetOp", roundtrip::<SetOp>),
     ("SubscribeOp", roundtrip::<SubscribeOp>),
-    ("UpdateOp", roundtrip::<UpdateOp>),
     // Round C4c-1: the newtype-variant / plain-struct standalone types whose
     // exact numeric bytes a converted oracle pins. Fully qualified paths keep
     // this block the only edit in this file.
@@ -343,6 +349,12 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     //   UPDATE_UNCHANGED lines 74-81).
     ("UpdateSelect", roundtrip::<UpdateSelect>),
     ("UpdateReturnMode", roundtrip::<UpdateReturnMode>),
+    // Design row 5: the Insert/Delete RETURNING selectors share the
+    // `fields`-only shape (member id 0); the positive bytes are the
+    // hand-derived `{0: [Source([17]), RecordIdentity]}` frame from
+    // `update_op_tests.rs::update_select_serialize_refuses_invalid_returning_fields_and_keeps_valid`.
+    ("DeleteSelect", roundtrip::<DeleteSelect>),
+    ("InsertSelect", roundtrip::<InsertSelect>),
     // - `SchemaMigrationStatusRequest` (the STATUS_NUMERIC payload, bytes
     //   2.., `schema_migration_admin_op_tests.rs` lines 158-163, asserted
     //   184-190).
@@ -372,13 +384,19 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     // and ReadQuery FULL_NUMERIC respectively.
     ("Temporal", roundtrip::<crate::read::Temporal>),
     // - `ConstraintsDto` (`constraints_dto_wire_tests.rs` lines 92-347: the
-    //   default, each member alone, all members; no `deny_unknown_fields`).
+    //   default, each member alone, all members; closed via
+    //   `deny_unknown_fields`).
     ("ConstraintsDto", roundtrip::<ConstraintsDto>),
+    // Standalone row-10 `FnCall` vector (§A row 10: nonempty args carry tags
+    // 13/14/15; pinned byte for byte by the converted oracle
+    // `fn_call_tests.rs::fn_call_nonempty_row10_args_numeric_vector`).
+    ("FnCall", roundtrip::<FnCall>),
     // - `CreateIndexOp` (`create_index_op_tests.rs` lines 92-302: `unique`
     //   and `sorted` are ALWAYS written, the minimal op is fixmap6, and the
     //   FTS tokenizer validator accepts plain names, bare `ngram`, a positive
     //   ngram width and a stemmed language).
     ("CreateIndexOp", roundtrip::<CreateIndexOp>),
+    ("RemoveSchemaRuleOp", roundtrip::<RemoveSchemaRuleOp>),
     // Round C4k (task #2030, prompt 277): the flat 21-field `FieldRuleDto`
     // mode-aware serde pair (`converted/ddl_side/field_rule_tests.rs`
     // `MINIMAL_NUMERIC` lines 117-121, `SIMPLE_NUMERIC` lines 94-100,
@@ -396,7 +414,7 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     // branch `wire-dict-4-oracle-c4k2b` (f1ec38025) pins ReadQuery, QueryResult,
     // all three DDL ops, Temporal's mixed forms, Select and QueryRecord.
     ("ReadQuery", roundtrip::<crate::read::ReadQuery>),
-    ("QueryResult", roundtrip::<crate::read::QueryResult>),
+    ("QueryResult", subscription_vectors::call_result_roundtrip),
     (
         "AddSchemaRuleOp",
         roundtrip::<crate::admin::AddSchemaRuleOp>,
@@ -438,11 +456,19 @@ const TABLE: &[(&str, RoundtripFn)] = &[
 /// same cases are asserted per root through the SAME classifier source as
 /// `typed_error_contract.rs`.
 const REJECT_TABLE: &[(&str, ObserveFn)] = &[
+    // QueryResult refusals are observed through the CALL-resolving sibling of
+    // the accept helper (see `subscription_vectors.rs`).
+    (
+        "QueryResult",
+        subscription_vectors::observe_call_result_reject,
+    ),
     (
         "ReplicatedEvent",
         observe_reject::<crate::wire::replicated::ReplicatedEvent>,
     ),
     ("FilterValue", observe_reject::<FilterValue>),
+    ("BatchRequest", observe_reject::<BatchRequest>),
+    ("WireFault", observe_reject::<WireFault>),
     // Task #242 continuation 2: the nested slice struct with required
     // `FkAction` members — a wrong member type (string where the unit enum
     // is expected) and an out-of-range unit-enum index are both `Decode`.
@@ -620,8 +646,13 @@ const REJECT_TABLE: &[(&str, ObserveFn)] = &[
         "SchemaMigrationStatusRequest",
         observe_reject::<SchemaMigrationStatusRequest>,
     ),
-    ("SetOp", observe_reject::<SetOp>),
-    ("UpdateOp", observe_reject::<UpdateOp>),
+    // Design row 5 (task-scoped completeness): the RETURNING selectors refuse
+    // the multi-segment Source path and the output-alias target `{0: slot}`
+    // as Decode — the exact oracle cases of
+    // `update_op_tests.rs::update_select_serialize_refuses_invalid_returning_fields_and_keeps_valid`.
+    ("UpdateSelect", observe_reject::<UpdateSelect>),
+    ("DeleteSelect", observe_reject::<DeleteSelect>),
+    ("InsertSelect", observe_reject::<InsertSelect>),
     // Round 373 (`InsertOp.on_conflict` wire closure): the typed refusals of
     // the conflict clause — the unknown `ConflictAction` action id (id 1
     // beyond the single declared `Select`, a plain-enum unknown unsigned
@@ -651,6 +682,15 @@ const REJECT_TABLE: &[(&str, ObserveFn)] = &[
     // `InvalidIdentifier`; the scalar-at-struct-site cases follow the same
     // handwritten typed-error contract).
     ("FieldRuleDto", observe_reject::<crate::admin::FieldRuleDto>),
+    // Standalone row-10 `FnCall` refusals: a duplicate known member (name)
+    // inside the Complex payload map is the serde `duplicate field` Decode.
+    ("FnCall", observe_reject::<FnCall>),
+    ("CompareDto", observe_reject::<CompareDto>),
+    // `ConstraintsDto` is closed via `deny_unknown_fields`; its reject
+    // vectors (duplicate known member, unknown member) decode in this
+    // harness.
+    ("ConstraintsDto", observe_reject::<ConstraintsDto>),
+    ("RemoveSchemaRuleOp", observe_reject::<RemoveSchemaRuleOp>),
     // Round C4k remainder: `QueryRecord` refuses the three non-finite
     // top-level f64 frames as Decode (`query_record.rs` visit_f64
     // 117-120; the JSON carries the exact NaN / +Inf / -Inf literals).
@@ -708,113 +748,16 @@ const REJECT_TABLE: &[(&str, ObserveFn)] = &[
 /// exercised" guarantees over the full set.
 fn accept_table() -> Vec<(&'static str, RoundtripFn)> {
     subscription_vectors::accept_table(TABLE)
+        .into_iter()
+        .chain(write_vectors::ACCEPT_TABLE.iter().copied())
+        .collect()
 }
 
 fn reject_table() -> Vec<(&'static str, ObserveFn)> {
     subscription_vectors::reject_table(REJECT_TABLE)
-}
-
-fn expected_from_name(name: &str) -> Option<Expected> {
-    match name {
-        "invalid-identifier" => Some(Expected::InvalidIdentifier),
-        "invalid-shape" => Some(Expected::InvalidShape),
-        "multiple-entries" => Some(Expected::MultipleEntries),
-        "decode" => Some(Expected::Decode),
-        _ => None,
-    }
-}
-
-struct Vector {
-    name: String,
-    family: String,
-    kind: String,
-    ty: String,
-    bytes: Vec<u8>,
-    error: Option<String>,
-    /// Wire name of the sampled root variant (root-family accept vectors;
-    /// REQUIRED for a `nil_form` vector, used to find its bare-id twin).
-    variant: Option<String>,
-    /// True for the `{id: nil}` map form of a unit variant: the bytes DECODE
-    /// to the unit variant, but the canonical re-encode is the bare id, so
-    /// byte equality cannot hold (the roots_side oracles pin exactly this).
-    nil_form: bool,
-}
-
-fn parse_vector(value: &serde_json::Value) -> Result<Vector, String> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "entry is not a JSON object".to_string())?;
-    let field = |key: &str| -> Result<String, String> {
-        obj.get(key)
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .ok_or_else(|| format!("missing or non-string field `{key}`"))
-    };
-    let name = field("name")?;
-    let family = field("family")?;
-    let kind = field("kind")?;
-    let ty = field("type")?;
-    let hex = field("hex")?;
-    if kind != "accept" && kind != "reject" {
-        return Err(format!("`kind` must be `accept` or `reject`, got `{kind}`"));
-    }
-    if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(format!(
-            "`hex` must be lowercase hex without spaces, got `{hex}`"
-        ));
-    }
-    if hex.len() % 2 != 0 {
-        return Err(format!("`hex` has an odd number of digits: `{hex}`"));
-    }
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("bad hex in `{name}`: {e}"))?;
-    let error = match obj.get("error") {
-        None => None,
-        Some(v) => Some(
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("`{name}`: `error` must be a string"))?,
-        ),
-    };
-    if kind == "reject" && error.is_none() {
-        return Err(format!("`{name}`: reject vectors require an `error` field"));
-    }
-    if kind == "accept" && error.is_some() {
-        return Err(format!("`{name}`: accept vectors must not carry `error`"));
-    }
-    if family.is_empty() {
-        return Err(format!("`{name}`: `family` must be non-empty"));
-    }
-    let variant = match obj.get("variant") {
-        None => None,
-        Some(v) => Some(
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("`{name}`: `variant` must be a string"))?,
-        ),
-    };
-    let nil_form = match obj.get("nilForm") {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| format!("`{name}`: `nilForm` must be a boolean"))?,
-    };
-    if nil_form && variant.is_none() {
-        return Err(format!("`{name}`: `nilForm` vectors require a `variant`"));
-    }
-    Ok(Vector {
-        name,
-        family,
-        kind,
-        ty,
-        bytes,
-        error,
-        variant,
-        nil_form,
-    })
+        .into_iter()
+        .chain(write_vectors::REJECT_TABLE.iter().copied())
+        .collect()
 }
 
 #[test]

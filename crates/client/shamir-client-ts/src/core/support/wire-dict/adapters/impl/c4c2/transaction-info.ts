@@ -68,6 +68,7 @@ import { MAX_SKIP_DEPTH, type StrictReader } from '../../../primitives/reader.js
 import { type WireWriter } from '../../../primitives/writer.js';
 import { sliceCodec } from '../../slice-codec.js';
 import type { WireDictAdapter } from '../../adapter.js';
+import { readWireFault, writeWireFault, type GrantWireFault } from '../c4k/subscription/grant.js';
 
 /** The member count the generated `SLICE_ADAPTERS` row pins (`members: 9`). */
 const MEMBER_COUNT = 9;
@@ -85,9 +86,9 @@ const VISIBILITY_ID = 8;
 export interface TransactionInfoValue {
   tx_id: number | bigint;
   status: string;
-  reason?: string | null;
-  abort_code?: string | null;
-  error?: string | null;
+  reason?: GrantWireFault | null;
+  abort_code?: number | bigint | null;
+  error?: GrantWireFault | null;
   snapshot_version?: number | bigint | null;
   commit_version?: number | bigint | null;
   materialized?: boolean;
@@ -107,12 +108,31 @@ function readOptionalU64(reader: StrictReader): bigint | null {
   return reader.readU64();
 }
 
-function readOptionalString(reader: StrictReader): string | null {
+/** `Option<WireFault>`: nil is None, else the flat numeric WireFault map. */
+function readOptionalWireFault(reader: StrictReader): GrantWireFault | null {
   if (reader.peekByte() === 0xc0) {
     reader.readNil();
     return null;
   }
-  return reader.readStr();
+  return readWireFault(reader, 0);
+}
+
+/** The numeric `TransactionStatus` ids (transaction_info.rs lines 15-44). */
+const STATUS_NAMES: readonly string[] = ['committed', 'aborted', 'indeterminate'];
+
+function readStatus(reader: StrictReader): string {
+  const id = reader.readU64();
+  const name = STATUS_NAMES[Number(id)];
+  if (name === undefined) {
+    throw new WireStrictError('decode', `TransactionInfo: unknown transaction status ${id}`);
+  }
+  return name;
+}
+
+function writeStatus(writer: WireWriter, status: string): void {
+  const id = STATUS_NAMES.indexOf(status);
+  if (id < 0) throw new TypeError('TransactionInfo status requires "committed" | "aborted" | "indeterminate"');
+  writer.writeUnsigned(BigInt(id));
 }
 
 /**
@@ -197,7 +217,7 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
     }
     const value: TransactionInfoValue = {
       tx_id: 0n,
-      status: '',
+      status: 'committed',
       reason: null,
       abort_code: null,
       error: null,
@@ -231,16 +251,16 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
           value.tx_id = reader.readU64();
           break;
         case 1:
-          value.status = reader.readStr();
+          value.status = readStatus(reader);
           break;
         case 2:
-          value.reason = readOptionalString(reader);
+          value.reason = readOptionalWireFault(reader);
           break;
         case 3:
-          value.abort_code = readOptionalString(reader);
+          value.abort_code = readOptionalU64(reader);
           break;
         case 4:
-          value.error = readOptionalString(reader);
+          value.error = readOptionalWireFault(reader);
           break;
         case 5:
           value.snapshot_version = readOptionalU64(reader);
@@ -306,9 +326,7 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
     if (status === undefined) {
       throw new TypeError('TransactionInfo named-form value requires "status"');
     }
-    if (typeof status !== 'string') {
-      throw new TypeError('TransactionInfo status requires a string');
-    }
+
     // The plain `Serialize` derive: ids 2-6 and 8 skip a `None`, id 7 is
     // ALWAYS written (defaulting to true when absent), and the map header
     // counts exactly the entries emitted (oracle lines 20-27, 80-82).
@@ -332,21 +350,20 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
     writer.writeUnsigned(0);
     writer.writeUnsigned(checkU64(txId, 'tx_id'));
     writer.writeUnsigned(1);
-    writer.writeStr(status);
+    writeStatus(writer, status as string);
     if (!isNone(reason)) {
-      if (typeof reason !== 'string') throw new TypeError('TransactionInfo reason requires a string');
+      if (typeof reason !== 'object' || reason === null) throw new TypeError('TransactionInfo reason requires a WireFault object');
       writer.writeUnsigned(2);
-      writer.writeStr(reason);
+      writeWireFault(writer, reason as GrantWireFault, 0);
     }
     if (!isNone(abortCode)) {
-      if (typeof abortCode !== 'string') throw new TypeError('TransactionInfo abort_code requires a string');
       writer.writeUnsigned(3);
-      writer.writeStr(abortCode);
+      writer.writeUnsigned(checkU64(abortCode, 'abort_code'));
     }
     if (!isNone(error)) {
-      if (typeof error !== 'string') throw new TypeError('TransactionInfo error requires a string');
+      if (typeof error !== 'object' || error === null) throw new TypeError('TransactionInfo error requires a WireFault object');
       writer.writeUnsigned(4);
-      writer.writeStr(error);
+      writeWireFault(writer, error as GrantWireFault, 0);
     }
     if (!isNone(snapshotVersion)) {
       writer.writeUnsigned(5);

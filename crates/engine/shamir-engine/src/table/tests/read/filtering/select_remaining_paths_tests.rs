@@ -4,44 +4,107 @@ use std::sync::Arc;
 
 use shamir_funclib::scalar_resolver::ScalarResolver;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::{filter, select, val, Query};
+use shamir_query_builder::val::{self, NavStepInput};
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
+use shamir_query_builder::{filter, select, Query};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{FieldId, NavStep, OpSlot, OutputSlot, QueryRecord};
+use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::access::Actor;
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
+use std::rc::Rc;
 
 use crate::query::batch::{execute_batch_unchecked, BatchResolver, TableResolver};
+use crate::query::read::exec::apply_select_value;
 use crate::query::read::QueryResult;
 use crate::query::TableRef;
 use crate::table::TableManager;
+
+async fn rows_scope(table: &TableManager, fields: &[&str]) -> Rc<LocalFieldDictionary> {
+    let interner = table.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = fields
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(
+                    interner
+                        .get_ind(name)
+                        .unwrap_or_else(|| panic!("field {name:?} not interned for test query"))
+                        .id(),
+                )
+                .expect("nonzero field id"),
+            )
+        })
+        .collect();
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
 
 /// The legacy wrapper has no batch bindings, even for nested SELECT arguments.
 /// Previously these queries succeeded with Null (or hid bindings in unused branches).
 #[test]
 fn legacy_select_rejects_nested_external_bindings() {
-    let interner = shamir_types::core::interner::Interner::default();
-    let records = vec![(
-        shamir_types::types::record_id::RecordId::new(),
-        InnerValue::Null,
-    )];
-    for binding in [val::qref("q1", "[0].m"), val::param("row")] {
+    let interner = Interner::default();
+    interner.touch_ind("v").unwrap();
+    interner.touch_ind("m").unwrap();
+    let scope = {
+        let pairs: Vec<(&str, FieldId)> = ["v", "m"]
+            .iter()
+            .map(|name| {
+                (
+                    *name,
+                    FieldId::new(interner.get_ind(name).unwrap().id()).unwrap(),
+                )
+            })
+            .collect();
+        Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+    };
+    let records = vec![(RecordId::new(), InnerValue::Null)];
+    for binding in [
+        val::qref_steps(
+            1,
+            vec![
+                NavStep::Index(0),
+                NavStep::Field(FieldId::new(interner.get_ind("m").unwrap().id()).unwrap()),
+            ],
+        ),
+        val::param(0),
+    ] {
         let arguments = [
             val::add(val::lit(1), binding.clone()),
             val::lit(vec![binding.clone()]),
             val::func("math/max", [binding.clone()]),
-            val::cond(filter::eq("v", 1), binding.clone(), val::lit(0)),
-            val::cond(filter::eq("v", 1), val::lit(0), binding.clone()),
-            val::cond(filter::eq("v", binding), val::lit(1), val::lit(0)),
+            val::cond(
+                filter::eq(&*scope, "v", 1).unwrap(),
+                binding.clone(),
+                val::lit(0),
+            ),
+            val::cond(
+                filter::eq(&*scope, "v", 1).unwrap(),
+                val::lit(0),
+                binding.clone(),
+            ),
+            val::cond(
+                filter::eq(&*scope, "v", binding).unwrap(),
+                val::lit(1),
+                val::lit(0),
+            ),
         ];
         for argument in arguments {
             let query = Query::from("rows")
-                .select([select::func("total", "math/max", [argument])])
-                .build();
+                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                .select([select::func("math/max", [argument], 0)])
+                .build()
+                .expect("fixture query lowers through scope");
             for input in [records.as_slice(), &[]] {
-                let error = crate::query::read::exec::apply_select_value(
+                let error = apply_select_value(
                     input,
                     &query.select,
                     &interner,
@@ -59,25 +122,37 @@ fn legacy_select_rejects_nested_external_bindings() {
 
 #[test]
 fn legacy_select_preserves_fields_and_null_fallbacks() {
-    let interner = shamir_types::core::interner::Interner::default();
+    let interner = Interner::default();
     let mut map = new_map();
     map.insert(
         interner.touch_ind("v").unwrap().into_key(),
         InnerValue::Int(3),
     );
-    let records = vec![(
-        shamir_types::types::record_id::RecordId::new(),
-        InnerValue::Map(map),
-    )];
+    let mut scope_pairs: Vec<(&str, FieldId)> = Vec::new();
+    for name in ["v", "absent"] {
+        interner.touch_ind(name).unwrap();
+        scope_pairs.push((
+            name,
+            FieldId::new(interner.get_ind(name).unwrap().id()).unwrap(),
+        ));
+    }
+    let scope = Rc::new(LocalFieldDictionary::from_pairs(scope_pairs).unwrap());
+    let records = vec![(RecordId::new(), InnerValue::Map(map))];
     let query = Query::from("rows")
+        .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
         .select([
-            select::field("v"),
-            select::func("total", "math/max", [val::add(val::col("v"), val::lit(7))]),
-            select::func("missing", "math/max", [val::col("absent")]),
-            select::func("unknown", "missing/scalar", [val::col("v")]),
+            select::field(&*scope, "v").unwrap(),
+            select::func(
+                "math/max",
+                [val::add(val::col(&*scope, "v").unwrap(), val::lit(7))],
+                1,
+            ),
+            select::func("math/min", [val::col(&*scope, "absent").unwrap()], 2),
+            select::func("missing/scalar", [val::col(&*scope, "v").unwrap()], 3),
         ])
-        .build();
-    let result = crate::query::read::exec::apply_select_value(
+        .build()
+        .expect("fixture query lowers through scope");
+    let result = apply_select_value(
         &records,
         &query.select,
         &interner,
@@ -89,9 +164,9 @@ fn legacy_select_preserves_fields_and_null_fallbacks() {
         panic!("expected projected map");
     };
     assert_eq!(row["v"].as_i64(), Some(3));
-    assert_eq!(row["total"].as_i64(), Some(10));
-    assert_eq!(row["missing"], QueryValue::Null);
-    assert_eq!(row["unknown"], QueryValue::Null);
+    assert_eq!(row["math/max"].as_i64(), Some(10));
+    assert_eq!(row["math/min"], QueryValue::Null);
+    assert_eq!(row["missing/scalar"], QueryValue::Null);
 }
 
 struct Resolver {
@@ -148,17 +223,20 @@ async fn record(table: &TableManager, v: i64) -> InnerValue {
     InnerValue::Map(map)
 }
 
-fn projection(query: Query, params: bool) -> Query {
+fn projection(query: Query, params: bool, scope: &dyn FieldResolver) -> Query {
     let mut items = vec![
-        select::field("v"),
+        select::field(scope, "v").unwrap(),
         select::func(
-            "total",
             "math/max",
-            [val::add(val::col("v"), val::qref("q1", "[0].m"))],
+            [val::add(
+                val::col(scope, "v").unwrap(),
+                val::qref(1, scope, [NavStepInput::Index(0), NavStepInput::Output(0)]).unwrap(),
+            )],
+            1,
         ),
     ];
     if params {
-        items.push(select::func("tag", "math/max", [val::param("row")]));
+        items.push(select::func("math/min", [val::param(0)], 2));
     }
     query.select(items)
 }
@@ -171,6 +249,28 @@ fn assert_path(result: &QueryResult, path: &str, returned: u64) {
     assert!(result.corrupt_records.is_empty());
 }
 
+fn projection_slot(row: &QueryRecord, slot: OutputSlot) -> i64 {
+    match row {
+        QueryRecord::Projection(values, _) => match values.get(&slot) {
+            Some(DVal::Int(value)) => *value,
+            other => panic!("expected strict Int at {slot:?}, got {other:?}"),
+        },
+        // Projection must never be read via as_value(): it resolves to Null.
+        other => panic!("slot-keyed Projection expected, got {other:?}"),
+    }
+}
+
+fn assert_versions(result: &QueryResult, versions: &[u64]) {
+    if versions.is_empty() {
+        return;
+    }
+    assert_eq!(
+        result.versions.as_deref(),
+        Some(versions),
+        "aligned versions vector"
+    );
+}
+
 /// Counterfactual: without context binding, total is Null rather than v + 7,
 /// and ForEach tags are Null. Reusing the first parameter binding yields [1, 1].
 async fn check_batch_and_foreach(
@@ -180,69 +280,76 @@ async fn check_batch_and_foreach(
     expected_values: &[i64],
     versions: &[u64],
 ) {
+    let scope = rows_scope(&resolver.table, &["v", "m", "score"]).await;
     let mut batch = Batch::new();
-    // Consumer first: only the SELECT dependency may stage it after q1.
-    batch.query("q2", projection(query.clone(), false));
-    batch.query("q1", Query::from("rows").select([select::field("m")]));
+    batch
+        .try_query("q2", projection(query.clone(), false, &*scope))
+        .unwrap();
+    batch
+        .try_query(
+            "q1",
+            Query::from("rows")
+                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                .select([select::field(&*scope, "m").unwrap()]),
+        )
+        .unwrap();
     let response =
         execute_batch_unchecked(&batch.build(), resolver, None, None, Actor::System, "test")
             .await
             .unwrap();
-    assert_eq!(response.results["q1"].records.len(), 1);
-    assert_eq!(
-        response.results["q1"].records[0].get_value_i64("m"),
-        Some(7)
-    );
-    let result = &response.results["q2"];
+    assert_eq!(response.results[&OpSlot(1)].records.len(), 1);
+    let m = match &response.results[&OpSlot(1)].records[0] {
+        QueryRecord::Projection(values, _) => values.get(&OutputSlot(0)),
+        other => panic!("single-column SELECT must yield a slot-keyed Projection, got {other:?}"),
+    }
+    .and_then(|value| match value {
+        DVal::Int(value) => Some(*value),
+        _ => None,
+    })
+    .expect("m projection at OutputSlot(0)");
+    assert_eq!(m, 7);
+    let result = &response.results[&OpSlot(0)];
     assert_path(result, path, u64::try_from(expected_values.len()).unwrap());
     assert_eq!(result.records.len(), expected_values.len());
     for (index, expected) in expected_values.iter().enumerate() {
         let row = &result.records[index];
-        assert_eq!(row.get_value_i64("v"), Some(*expected));
-        assert_eq!(row.get_value_i64("total"), Some(*expected + 7));
-        if !versions.is_empty() {
-            assert_eq!(row.get_value_u64("_version"), Some(versions[index]));
-        }
+        assert_eq!(projection_slot(row, OutputSlot(0)), *expected);
+        assert_eq!(projection_slot(row, OutputSlot(1)), *expected + 7);
     }
+    assert_versions(result, versions);
 
     let mut body = Batch::new();
-    body.query("q2", projection(query, true));
-    body.query("q1", Query::from("rows").select([select::field("m")]));
+    body.try_query("q2", projection(query, true, &*scope))
+        .unwrap();
+    body.try_query(
+        "q1",
+        Query::from("rows")
+            .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+            .select([select::field(&*scope, "m").unwrap()]),
+    )
+    .unwrap();
     let mut outer = Batch::new();
-    outer.for_each("loop", vec![val::lit(1), val::lit(2)], "row", body.build());
+    outer.for_each("loop", vec![val::lit(1), val::lit(2)], 0, body.build());
     let response =
         execute_batch_unchecked(&outer.build(), resolver, None, None, Actor::System, "test")
             .await
             .unwrap();
-    let QueryValue::List(iterations) = response.results["loop"].value.as_ref().unwrap() else {
+    let Some(QueryResultValue::Loop(iterations)) = response.results[&OpSlot(0)].value.as_ref()
+    else {
         panic!("expected iteration list");
     };
     assert_eq!(iterations.len(), 2);
     for (index, tag) in [1, 2].into_iter().enumerate() {
-        let QueryValue::Map(results) = &iterations[index] else {
-            panic!("expected result map");
-        };
-        let QueryValue::Map(result) = &results["q2"] else {
-            panic!("expected query result");
-        };
-        let QueryValue::List(rows) = &result["records"] else {
-            panic!("expected records");
-        };
-        assert_eq!(rows.len(), expected_values.len());
+        let iteration = &iterations[index];
+        let result = iteration.get(&OpSlot(0)).expect("body q2 result at slot 0");
+        assert_eq!(result.records.len(), expected_values.len());
         for (row_index, expected) in expected_values.iter().enumerate() {
-            let QueryValue::Map(row) = &rows[row_index] else {
-                panic!("expected projected row");
-            };
-            assert_eq!(row["v"], QueryValue::Int(*expected));
-            assert_eq!(row["total"], QueryValue::Int(*expected + 7));
-            assert_eq!(row["tag"], QueryValue::Int(tag));
-            if !versions.is_empty() {
-                assert_eq!(
-                    row["_version"],
-                    QueryValue::Int(i64::try_from(versions[row_index]).unwrap()),
-                );
-            }
+            let row = &result.records[row_index];
+            assert_eq!(projection_slot(row, OutputSlot(0)), *expected);
+            assert_eq!(projection_slot(row, OutputSlot(1)), *expected + 7);
+            assert_eq!(projection_slot(row, OutputSlot(2)), tag);
         }
+        assert_versions(result, versions);
     }
 }
 
@@ -256,7 +363,9 @@ async fn equality_index_select_context_general_and_limit() {
         .await
         .unwrap();
     for limited in [false, true] {
-        let mut query = Query::from("rows").where_eq("v", 3);
+        let mut query = Query::from("rows")
+            .with_scope(rows_scope(&resolver.table, &["v"]).await)
+            .where_eq("v", 3);
         if limited {
             query = query.limit(1);
         }
@@ -279,7 +388,9 @@ async fn sorted_index_select_context_range_limit_order_and_seek() {
         .unwrap();
     let index = resolver.table.sorted_indexes().iter_indexes()[0].name_interned;
     for limited in [false, true] {
-        let mut query = Query::from("rows").where_between("score", 0, 20);
+        let mut query = Query::from("rows")
+            .with_scope(rows_scope(&resolver.table, &["score"]).await)
+            .where_between("score", 0, 20);
         if limited {
             query = query.limit(1);
         }
@@ -287,7 +398,10 @@ async fn sorted_index_select_context_range_limit_order_and_seek() {
     }
     check_batch_and_foreach(
         &resolver,
-        Query::from("rows").order_by_asc("score").limit(1),
+        Query::from("rows")
+            .with_scope(rows_scope(&resolver.table, &["score"]).await)
+            .order_by_asc("score")
+            .limit(1),
         &format!("sorted_idx_{index}_first_k"),
         &[3],
         &[],
@@ -296,8 +410,9 @@ async fn sorted_index_select_context_range_limit_order_and_seek() {
     check_batch_and_foreach(
         &resolver,
         Query::from("rows")
+            .with_scope(rows_scope(&resolver.table, &["score"]).await)
             .order_by_asc("score")
-            .after(vec![QueryValue::Int(0)], Some(1)),
+            .after(vec![DVal::Int(0)], Some(1)),
         &format!("sorted_idx_{index}_keyset"),
         &[3],
         &[],
@@ -322,7 +437,9 @@ async fn asof_select_context_general_limit_and_topk() {
     .await
     .unwrap();
     for mode in 0..3 {
-        let mut query = Query::from("rows").as_of_version(old);
+        let mut query = Query::from("rows")
+            .with_scope(rows_scope(&resolver.table, &["v"]).await)
+            .as_of_version(old);
         if mode == 1 {
             query = query.limit(1);
         } else if mode == 2 {
@@ -352,9 +469,10 @@ async fn asof_keyset_select_context() {
     check_batch_and_foreach(
         &resolver,
         Query::from("rows")
+            .with_scope(rows_scope(&resolver.table, &["score"]).await)
             .as_of_version(version)
             .order_by_asc("score")
-            .after(vec![QueryValue::Int(0)], Some(1)),
+            .after(vec![DVal::Int(0)], Some(1)),
         &format!("sorted_idx_{index}_asof_keyset"),
         &[3],
         &[],
@@ -381,7 +499,7 @@ async fn history_select_context_projects_each_version() {
         .unwrap();
     check_batch_and_foreach(
         &resolver,
-        Query::from("rows").history(),
+        Query::from("rows").history().with_version(),
         "temporal_history",
         &[3, 5],
         &[old, new],

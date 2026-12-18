@@ -24,6 +24,7 @@ use std::fmt;
 use super::data::StrictU64;
 use super::error::SubscriptionWireError;
 use crate::wire::codec::{wire_decode, wire_encode};
+use crate::wire::preflight::numeric_caps::push_data_is_raw_bin;
 
 /// Outer push kind (bare unsigned, declaration order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +295,11 @@ impl<'de> Visitor<'de> for PushVisitor {
 pub fn decode_push(bytes: &[u8]) -> Result<SubscriptionPush, SubscriptionWireError> {
     if bytes.is_empty() {
         return Err(SubscriptionWireError::InvalidShape("empty push root"));
+    }
+    if !push_data_is_raw_bin(bytes) {
+        return Err(SubscriptionWireError::InvalidShape(
+            "push data must be a raw bin",
+        ));
     }
     wire_decode(bytes).map_err(SubscriptionWireError::from)
 }

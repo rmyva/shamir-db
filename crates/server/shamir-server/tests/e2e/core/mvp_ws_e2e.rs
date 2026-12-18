@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -292,7 +292,7 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     // planner runs independent ops in a single parallel stage and the
     // insert can race ahead of the create — same constraint as mvp_e2e.
     let mut mk_batch = shamir_query_builder::batch::Batch::new();
-    mk_batch.id("ws-mk");
+    mk_batch.id(1);
     mk_batch.create_table("tb", shamir_query_builder::ddl::create_table("ws_items"));
     let req_a = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -323,12 +323,12 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     // table involved — but to be deterministic we issue them in two
     // separate batches as well). -----
     let mut ins_batch = shamir_query_builder::batch::Batch::new();
-    ins_batch.id("ws-ins");
+    ins_batch.id(2);
     ins_batch
         .try_upsert(
             "ins",
             shamir_query_builder::write::upsert("ws_items")
-                .key(mpack!({"id": "a"}))
+                .key(shamir_query_builder::doc! { "id" => "a" })
                 .value(shamir_query_builder::doc! { "id" => "a", "n" => 7 }),
         )
         .unwrap();
@@ -358,8 +358,13 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     }
 
     let mut rd_batch = shamir_query_builder::batch::Batch::new();
-    rd_batch.id("ws-rd");
-    rd_batch.query("rd", shamir_query_builder::Query::from("ws_items"));
+    rd_batch.id(3);
+    rd_batch.query(
+        "rd",
+        shamir_query_builder::Query::from("ws_items")
+            .build()
+            .expect("query build"),
+    );
     let rd = rd_batch.build();
     let req_c = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -384,7 +389,7 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
         shamir_query_types::wire::codec::wire_decode(&resp.res).expect("decode rd");
     match db_resp {
         DbResponse::Batch { response } => {
-            let rd = response.results.get("rd").expect("rd alias");
+            let rd = response.results.get(&OpSlot(0)).expect("rd alias");
             assert_eq!(rd.records.len(), 1, "exactly one record");
             assert_eq!(rd.records[0].get_value_str("id"), Some("a"));
             assert_eq!(rd.records[0].get_value_i64("n"), Some(7));

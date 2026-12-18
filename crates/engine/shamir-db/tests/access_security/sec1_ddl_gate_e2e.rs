@@ -27,7 +27,7 @@ pub(super) async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
     shamir.create_db("testdb").await.expect("create_db");
     let mut b = Batch::new();
-    b.id("s");
+    b.id(1);
     b.op(
         "repo",
         ddl::create_repo("main")
@@ -60,7 +60,7 @@ pub(super) async fn setup() -> ShamirDb {
 /// Restrict `testdb/main/items` table: chown to OWNER, chmod to 0o700.
 pub(super) async fn restrict_table(shamir: &ShamirDb) {
     let mut b = Batch::new();
-    b.id("acl");
+    b.id(2);
     b.op(
         "chown",
         ddl::chown(ddl::res::table("testdb", "main", "items"), OWNER)
@@ -87,7 +87,7 @@ pub(super) async fn restrict_table(shamir: &ShamirDb) {
 /// Restrict `testdb/main` store: chown to OWNER, chmod to 0o700.
 pub(super) async fn restrict_repo(shamir: &ShamirDb) {
     let mut b = Batch::new();
-    b.id("acl");
+    b.id(3);
     b.op(
         "chown",
         ddl::chown(ddl::res::store("testdb", "main"), OWNER)
@@ -114,7 +114,7 @@ pub(super) async fn restrict_repo(shamir: &ShamirDb) {
 /// Restrict `testdb` database: chown to OWNER, chmod to 0o700.
 async fn restrict_db(shamir: &ShamirDb) {
     let mut b = Batch::new();
-    b.id("acl");
+    b.id(4);
     b.op(
         "chown",
         ddl::chown(ddl::res::database("testdb"), OWNER)
@@ -143,7 +143,7 @@ async fn restrict_db(shamir: &ShamirDb) {
 macro_rules! assert_access_denied {
     ($shamir:expr, $actor:expr, $op_key:expr, $op:expr) => {{
         let mut b = Batch::new();
-        b.id("t");
+        b.id(1);
         b.op($op_key, $op);
         let err = $shamir
             .execute_as(
@@ -167,7 +167,7 @@ macro_rules! assert_access_denied {
 macro_rules! assert_permitted {
     ($shamir:expr, $actor:expr, $op_key:expr, $op:expr) => {{
         let mut b = Batch::new();
-        b.id("t");
+        b.id(1);
         b.op($op_key, $op);
         let result = $shamir
             .execute_as(
@@ -226,24 +226,57 @@ async fn create_index_gated_by_table_write() {
     let shamir = setup().await;
     restrict_table(&shamir).await;
 
-    assert_access_denied!(
-        shamir,
-        Actor::User(OTHER),
-        "op",
+    let build_op = |scope: &crate::scope_util::RepoScope| {
         ddl::create_index("idx_x", "items")
             .repo("main")
             .fields(vec![vec!["name".to_string()]])
-    );
+            .build(scope.resolver.as_ref())
+            .expect("build CreateIndex")
+    };
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
+
+    // Denied for the non-owner.
+    {
+        let mut b = Batch::new();
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
+        b.op("op", build_op(&scope));
+        let err = shamir
+            .execute_as(
+                Actor::User(OTHER),
+                "testdb",
+                &b.to_request_via_msgpack().expect("batch request encoding"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some("access_denied"),
+            "expected access_denied, got: {:?} ({})",
+            err.code(),
+            err
+        );
+    }
 
     // Owner succeeds.
-    assert_permitted!(
-        shamir,
-        Actor::User(OWNER),
-        "op",
-        ddl::create_index("idx_x", "items")
-            .repo("main")
-            .fields(vec![vec!["name".to_string()]])
-    );
+    {
+        let mut b = Batch::new();
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
+        b.op("op", build_op(&scope));
+        let result = shamir
+            .execute_as(
+                Actor::User(OWNER),
+                "testdb",
+                &b.to_request_via_msgpack().expect("batch request encoding"),
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "expected success for owner, got: {:?}",
+            result
+        );
+    }
 }
 
 // ============================================================================
@@ -253,16 +286,21 @@ async fn create_index_gated_by_table_write() {
 #[tokio::test]
 async fn drop_index_gated_by_table_write() {
     let shamir = setup().await;
+    let scope_util_scope =
+        crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
 
     // Create index as System first.
     let mut b = Batch::new();
-    b.id("pre");
+    b.id(5);
     b.op(
         "idx",
         ddl::create_index("idx_x", "items")
             .repo("main")
-            .fields(vec![vec!["name".to_string()]]),
+            .fields(vec![vec!["name".to_string()]])
+            .build(scope_util_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
+    b.scopes([scope_util_scope.scope.clone()]);
     shamir
         .execute(
             "testdb",
@@ -321,16 +359,20 @@ async fn drop_index_if_exists_denies_unauthorized_on_missing_index() {
 #[tokio::test]
 async fn drop_index_if_exists_denies_unauthorized_on_existing_index() {
     let shamir = setup().await;
-
+    let scope_util_scope =
+        crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
     // Create index as System first.
     let mut b = Batch::new();
-    b.id("pre");
+    b.id(5);
     b.op(
         "idx",
         ddl::create_index("idx_x", "items")
             .repo("main")
-            .fields(vec![vec!["name".to_string()]]),
+            .fields(vec![vec!["name".to_string()]])
+            .build(scope_util_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
+    b.scopes([scope_util_scope.scope.clone()]);
     shamir
         .execute(
             "testdb",
@@ -378,16 +420,20 @@ async fn rename_index_if_exists_denies_unauthorized_on_missing_index() {
 #[tokio::test]
 async fn rename_index_if_exists_denies_unauthorized_on_existing_index() {
     let shamir = setup().await;
-
+    let scope_util_scope =
+        crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
     // Create index as System first.
     let mut b = Batch::new();
-    b.id("pre");
+    b.id(5);
     b.op(
         "idx",
         ddl::create_index("idx_x", "items")
             .repo("main")
-            .fields(vec![vec!["name".to_string()]]),
+            .fields(vec![vec!["name".to_string()]])
+            .build(scope_util_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
+    b.scopes([scope_util_scope.scope.clone()]);
     shamir
         .execute(
             "testdb",
@@ -432,7 +478,7 @@ async fn drop_repo_gated_by_store_delete() {
     // Owner passes the ACL gate (still_referenced is a business error, not access_denied).
     {
         let mut b = Batch::new();
-        b.id("t");
+        b.id(10);
         b.op(
             "op",
             ddl::drop_repo("main")
@@ -467,7 +513,7 @@ async fn drop_db_gated_by_database_delete() {
 
     // Restrict database "dropme".
     let mut b = Batch::new();
-    b.id("acl");
+    b.id(11);
     b.op(
         "chown",
         ddl::chown(ddl::res::database("dropme"), OWNER)
@@ -493,7 +539,7 @@ async fn drop_db_gated_by_database_delete() {
     // Non-owner is denied.
     {
         let mut b2 = Batch::new();
-        b2.id("t");
+        b2.id(12);
         b2.op(
             "op",
             ddl::drop_db("dropme")
@@ -521,7 +567,7 @@ async fn drop_db_gated_by_database_delete() {
     // Owner succeeds.
     {
         let mut b3 = Batch::new();
-        b3.id("t2");
+        b3.id(2);
         b3.op(
             "op",
             ddl::drop_db("dropme")
@@ -550,7 +596,7 @@ async fn list_tables_gated_by_store_list() {
     restrict_repo(&shamir).await;
 
     let mut b = Batch::new();
-    b.id("t");
+    b.id(1);
     b.op("op", ddl::list_tables().repo("main"));
     let err = shamir
         .execute_as(
@@ -579,7 +625,7 @@ async fn list_indexes_gated_by_table_list() {
     restrict_table(&shamir).await;
 
     let mut b = Batch::new();
-    b.id("t");
+    b.id(1);
     b.op("op", ddl::list_indexes("items").repo("main"));
     let err = shamir
         .execute_as(
@@ -608,7 +654,7 @@ async fn list_repos_gated_by_database_list() {
     restrict_db(&shamir).await;
 
     let mut b = Batch::new();
-    b.id("t");
+    b.id(1);
     b.op("op", ddl::list_repos());
     let err = shamir
         .execute_as(

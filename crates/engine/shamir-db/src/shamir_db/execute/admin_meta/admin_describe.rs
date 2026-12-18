@@ -84,7 +84,7 @@ impl ShamirAdminExecutor {
             .get(SCHEMA_VERSION_FIELD)
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let schema_qv = serialise_rules_flat(&schema_dto);
+        let schema_qv = serialise_rules_flat(&schema_dto, interner);
 
         // ── 2. Indexes ───────────────────────────────────────────────
         let db_inst = self

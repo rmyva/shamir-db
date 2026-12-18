@@ -10,51 +10,69 @@
  * integers at id 4 is the `decode` class) and the shared typed-error
  * contract (lines 135-139).
  *
- * Wire rule (both directions):
+ * Wire rule (both directions), per the NUMERIC wire (`filter_value.rs` wire
+ * module + `filter_value_decoder.rs` wire visitor, oracle
+ * `read/filter/tests/filter_value_tests.rs`):
  * - the enum site is the EXTERNAL grammar (`readExternalEnum` of
  *   `primitives/reader.ts`, non-plain): the unit variant `Null` is the bare
- *   id `00` and also `{0: nil}` (decoder line 414-419); a BARE id `1..=12`
- *   of a payload variant is `invalid-shape` (`WireVisitor::unit`, decoder
- *   lines 351-359) and a bare id `> 12` is `invalid-identifier`;
- * - ids 1-12 carry the one-entry map `{id: payload}`; a second entry is
- *   `multiple-entries` (decoder lines 453-455);
- * - id 4 `Binary` is the serde_bytes BIN form (`BinaryBytes`, decoder lines
- *   319-346): any bin marker is accepted, an array of integers is `decode`
- *   (oracle line 131);
- * - ids 7-12 wrap their member in the permissive `Single<T>` indexed map
- *   (decoder lines 223-262): member id 0 is the value, UNKNOWN ids are
- *   ignored (their values still fully parsed), a REPEATED id 0 is the
- *   `decode` class (`duplicate_field`) and a MISSING id 0 too
- *   (`missing_field`); a positional array at that site is `positional-struct`
- *   (`visit_seq`, decoder lines 252-254);
- * - id 8 `QueryRef` payload is the two-member map `QueryRefFields`
- *   (decoder lines 264-317): id 0 the `alias` string (required), id 1 the
- *   `Option<String>` path (nil → `None`, absent → `None`);
+ *   id `00` and also `{0: nil}`; a BARE id `1..=16` of a payload variant is
+ *   `invalid-shape` and a bare id `> 16` is `invalid-identifier`; a map key
+ *   id `0` is `invalid-shape`; a second map entry is `multiple-entries`;
+ * - id 4 `Binary` is the serde_bytes BIN form: any bin marker is accepted,
+ *   an array of integers is `decode`;
+ * - ids 7-16 wrap their member in the STRICT `Single<T>` indexed map
+ *   (decoder lines 236-262): member id 0 ONLY — an unknown member id is
+ *   `invalid-identifier`, a repeated id 0 is `decode` and a missing id 0
+ *   too;
+ * - id 7 `FieldRef` payload is `{0: FieldTarget}`: a NONEMPTY array of
+ *   NONZERO u64 field ids (Source), `{0: slot}` (projected output) or
+ *   `{1: nil}` (record identity) (`read/core/field_path.rs`);
+ * - id 8 `QueryRef` payload is the bare `RefStep` struct map
+ *   `{0: op u64, 1: [NavStep...]}` — steps are required (may be empty),
+ *   every reference index is UNSIGNED (`{1: U}`), a signed index or the
+ *   other NavStep forms are refused (`read/core/query_ref.rs`);
+ * - id 12 `Param` payload is `{0: BindingSlot}` (u64), id 13 `LiteralKey`
+ *   `{0: FieldId}` (NONZERO u64), id 16 `Reactive` `{0: U in 0..=3}`
+ *   (0 table / 1 op / 2 key / 3 commit_version; anything else is
+ *   `invalid-identifier`);
+ * - id 14 `Navigation` payload is `{0: [Row10NavStep...]}`: each step is a
+ *   ONE-ENTRY map `{0: F}` or `{1: i64}` (negative counts from the end;
+ *   unsigned above i64::MAX is `invalid-identifier`); the empty list is
+ *   the identity navigation;
+ * - id 15 `LiteralDocument` payload is `{0: DVal}`: plain scalars, arrays
+ *   and maps keyed by the canonical `K(F)` field-key BIN; executable or
+ *   reflective EXT nodes are refused (`validate_literal_document`);
  * - id 2 `Int` is i64 (an unsigned payload beyond i64::MAX is `decode`) and
- *   decodes with the generic number-or-bigint semantics
- *   (`root/common.ts` `normalizeInt`: safe integers narrow to `number`,
- *   larger magnitudes stay `bigint`; the writer accepts both),
  *   id 3 `Float` the float64 marker;
  * - the recursion companions `FnCall` (id 9 member), `FilterExpr` (id 10
  *   member) and `Cond` (id 11 member, `Box` transparent) are implemented
  *   here with their own exact rules (see `readFnCall`/`readFilterExpr`/
- *   `readCond`); every recursive descent consumes ONE slice-depth level
- *   (`budget - 1`), the generated-graph bound policy of the plan's
- *   category H.
+ *   `readCond`); every recursive descent consumes ONE slice-depth level.
  *
- * Named-form TS value (discriminated object, the same shape the slice
- * codec's externally tagged enums use):
+ * Named-form TS value (discriminated object):
  * `{ variant: 'Null' }`, `{ variant: 'Bool', value }`,
  * `{ variant: 'Int', value }`, `{ variant: 'Float', value }`,
  * `{ variant: 'Binary', value: Uint8Array }`,
  * `{ variant: 'String', value }`, `{ variant: 'Array', value: FV[] }`,
- * `{ variant: 'FieldRef', path: string[] }`,
- * `{ variant: 'QueryRef', alias, path: string | null }`,
+ * `{ variant: 'FieldRef', path: FieldTarget }` where `FieldTarget` is a
+ * NONEMPTY array of NONZERO unsigned field ids (Source), `{ output: U }`
+ * (projected output column) or `{ identity: true }` (record identity),
+ * `{ variant: 'QueryRef', op: U, steps: NavStep[] }`,
  * `{ variant: 'FnCall', call: FnCallNamed }`,
  * `{ variant: 'Expr', expr: { op, args } }`,
  * `{ variant: 'Cond', cond: { if, then, else } }`,
- * `{ variant: 'Param', name }` — where `FnCallNamed` is the bare function
- * name string (`Simple`) or `{ variant: 'Complex', name, args }`.
+ * `{ variant: 'Param', slot: U }`,
+ * `{ variant: 'LiteralKey', key: F }` (nonzero u64),
+ * `{ variant: 'Navigation', steps: NavStep[] }` (row-10 subset),
+ * `{ variant: 'LiteralDocument', value: DVal }`,
+ * `{ variant: 'Reactive', field: 0 | 1 | 2 | 3 }` — where a `NavStep` named
+ * form is `{ field: F }`, `{ index: U }`, `{ indexFromEnd: i64 }`,
+ * `'all'`, `'count'`, `{ projectedColumn: U }`, `'identity'` or
+ * `{ nestedResult: O }`, and the `DVal` named form is the plain scalar tree
+ * (null / bool / number / bigint / string / Uint8Array / arrays) with
+ * object maps as `{ entries: [{ key: F, value: DVal }...] }` in insertion
+ * order. `FnCallNamed` is the bare function name string (`Simple`) or
+ * `{ variant: 'Complex', name, args }`.
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
@@ -62,6 +80,7 @@ import { MAX_SKIP_DEPTH, type StrictReader, readExternalEnum, type ExternalEnumV
 import { type WireWriter } from '../../../primitives/writer.js';
 import { normalizeInt } from '../../../root/common.js';
 import { sliceCodec } from '../../slice-codec.js';
+import { readDVal, writeDVal } from './dval.js';
 import type { WireDictAdapter } from '../../adapter.js';
 
 /** The i64 bounds of the `Int` payload (an out-of-range unsigned is `decode`). */
@@ -161,8 +180,9 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
       seen = true;
       value = readMember();
     } else {
-      // Unknown member id: the value is still fully parsed (`IgnoredAny`).
-      reader.skipValue(MAX_SKIP_DEPTH, what);
+      // Strict `Single<T>`: an unknown member id is `invalid-identifier`
+      // (decoder line 250), NOT a skipped extension.
+      identifierError(`FilterValue payload has no member id ${key}`);
     }
   }
   if (!seen) {
@@ -171,32 +191,142 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
   return value;
 }
 
-/**
- * One `Vec<String>` FieldPath payload: an array of strings, else `decode`.
- * NOTE (round C4e correction): unlike the `Filter` members (whose numeric
- * derive payload applies `de_field_path`), the `FieldRef` member is the
- * hand-written `Single<FieldPath>` dispatch (`filter_value_decoder.rs`
- * lines 431-432: `map.next_value::<Single<FieldPath>>()`), where
- * `FieldPath = Vec<String>` is the PLAIN derive — a single string is
- * `Decode` here, exactly like this reader's array-header-only rule.
- */
-function readFieldPath(reader: StrictReader, what: string): string[] {
-  const count = reader.readArrayHeader();
-  const items: string[] = [];
-  for (let i = 0; i < count; i += 1) {
-    items.push(reader.readStr());
-  }
-  return items;
+/** Decode one NONZERO unsigned field id (`FieldId`, field_path.rs 43-80). */
+function readFieldId(reader: StrictReader, what: string): bigint {
+  const id = reader.readU64();
+  if (id === 0n) decodeError(`${what}: field id 0 is not a published field`);
+  return id;
 }
 
-/** `Option<String>`: nil decodes `null`, a string decodes itself, else `decode`. */
-function readOptionString(reader: StrictReader): string | null {
+/**
+ * The `FieldTarget` payload of `FieldRef` (field_path.rs TargetVisitor):
+ * a NONEMPTY array of NONZERO u64 field ids (Source), a one-entry map
+ * `{0: slot}` (projected output) or `{1: nil}` (record identity); every
+ * other shape is the `decode` class.
+ */
+function readFieldTarget(reader: StrictReader, what: string): unknown {
   const marker = reader.peekByte();
-  if (marker === 0xc0) {
-    reader.readNil();
-    return null;
+  if (marker !== undefined && (marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf)) {
+    const count = reader.readStructHeader();
+    if (count !== 1) decodeError(`${what}: field target map must have exactly one entry`);
+    const key = reader.readU64();
+    if (key === 0n) return { output: reader.readU64() };
+    if (key === 1n) {
+      if (reader.peekByte() !== 0xc0) decodeError(`${what}: record identity payload must be nil`);
+      reader.readNil();
+      return { identity: true };
+    }
+    decodeError(`${what}: unknown field target identifier ${key}`);
   }
-  return reader.readStr();
+  const count = reader.readArrayHeader();
+  const segments: bigint[] = [];
+  for (let i = 0; i < count; i += 1) {
+    segments.push(readFieldId(reader, what));
+  }
+  if (segments.length === 0) decodeError(`${what}: field path must not be empty`);
+  return segments;
+}
+
+/** One strict row-10 navigation step: the ONE-ENTRY map `{0: F}` / `{1: i64}`. */
+function readRow10NavStep(reader: StrictReader, what: string): unknown {
+  const marker = reader.peekByte();
+  if (marker === undefined || !(marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf)) {
+    reader.skipValue(MAX_SKIP_DEPTH, what);
+    decodeError(`${what}: navigation step must be a one-entry numeric map`);
+  }
+  const count = reader.readMapHeader();
+  if (count === 0) decodeError(`${what}: navigation step map must have exactly one entry`);
+  const tag = reader.readU64();
+  let step: unknown;
+  if (tag === 0n) {
+    step = { field: readFieldId(reader, what) };
+  } else if (tag === 1n) {
+    // RowIndex: the signed i64 marker; a positive value above i64::MAX is
+    // `invalid-identifier` (navigation_step.rs Row10NavStepDe).
+    const value = reader.readI64();
+    if (value > I64_MAX) identifierError(`${what}: navigation index exceeds the signed range`);
+    step = value < 0n ? { indexFromEnd: value } : { index: value };
+  } else {
+    identifierError(`${what}: navigation step tag ${tag} is not 0 or 1`);
+  }
+  if (count > 1) {
+    reader.skipValue(MAX_SKIP_DEPTH, what);
+    throw new WireStrictError('multiple-entries', `${what}: navigation step map must have exactly one entry`);
+  }
+  return step;
+}
+
+/**
+ * The strict `NavStep` of a QUERY REFERENCE (`query_ref.rs` StrictRefSteps
+ * via NavStepVisitor): a bare id `2`/`3`/`5` (all/count/identity), a
+ * one-entry map `{0: F}` / `{1: U}` / `{4: slot}` / `{6: op}`; a SIGNED
+ * `{1: i64}` marker is refused in the reference context.
+ */
+function readRefNavStep(reader: StrictReader, what: string): unknown {
+  const marker = reader.peekByte();
+  if (marker !== undefined && marker >= 0 && marker <= 0x7f || marker === 0xcc || marker === 0xcd || marker === 0xce || marker === 0xcf) {
+    const bare = reader.readU64();
+    if (bare === 2n) return 'all';
+    if (bare === 3n) return 'count';
+    if (bare === 5n) return 'identity';
+    identifierError(`${what}: navigation id ${bare} owns no step variant`);
+  }
+  if (marker === undefined || !(marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf)) {
+    reader.skipValue(MAX_SKIP_DEPTH, what);
+    decodeError(`${what}: navigation step must be a bare id or a one-entry tagged map`);
+  }
+  const count = reader.readMapHeader();
+  if (count === 0) decodeError(`${what}: navigation step map must have exactly one entry`);
+  const tag = reader.readU64();
+  let step: unknown;
+  if (tag === 0n) {
+    step = { field: readFieldId(reader, what) };
+  } else if (tag === 1n) {
+    step = { index: reader.readU64() };
+  } else if (tag === 4n) {
+    step = { projectedColumn: reader.readU64() };
+  } else if (tag === 6n) {
+    step = { nestedResult: reader.readU64() };
+  } else {
+    identifierError(`${what}: navigation tag ${tag} owns no step variant`);
+  }
+  if (count > 1) {
+    reader.skipValue(MAX_SKIP_DEPTH, what);
+    throw new WireStrictError('multiple-entries', `${what}: navigation step map must have exactly one entry`);
+  }
+  return step;
+}
+
+/** The `RefStep` payload of `QueryRef`: `{0: op u64, 1: [NavStep...]}`. */
+function readRefStep(reader: StrictReader, what: string): unknown {
+  const count = reader.readMapHeader();
+  let op: bigint | undefined;
+  let steps: unknown[] | undefined;
+  for (let i = 0; i < count; i += 1) {
+    const key = reader.readIdentifier(what);
+    if (typeof key === 'bigint' || key < 0) {
+      identifierError(`${what} keys must be unsigned member ids`);
+    }
+    if (key === 0) {
+      if (op !== undefined) decodeError(`${what}: duplicate query-reference field 0`);
+      op = reader.readU64();
+    } else if (key === 1) {
+      if (steps !== undefined) decodeError(`${what}: duplicate query-reference field 1`);
+      const length = reader.readArrayHeader();
+      steps = [];
+      for (let e = 0; e < length; e += 1) steps.push(readRefNavStep(reader, what));
+    } else {
+      decodeError(`${what}: unknown query-reference field ${key}`);
+    }
+  }
+  if (op === undefined) decodeError(`${what}: missing query-reference field 0 (op)`);
+  if (steps === undefined) decodeError(`${what}: missing query-reference field 1 (steps)`);
+  return { op, steps };
+}
+
+/** True for a fixmap/map16/32 marker byte (local narrow re-check). */
+function isMapMarkerByte(marker: number | undefined): boolean {
+  return marker !== undefined && (marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf);
 }
 
 /** The `FnCall` grammar (fn_call_tests.rs lines 24-27, 40-66): id-dispatched. */
@@ -367,42 +497,13 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
     {
       id: 7,
       unit: false,
-      readPayload: (r) => ({ path: readSingleMap(r, 'FilterValue.FieldRef', () => readFieldPath(r, 'FilterValue.FieldRef')) }),
+      readPayload: (r) => ({ path: readSingleMap(r, 'FilterValue.FieldRef', () => readFieldTarget(r, 'FilterValue.FieldRef')) }),
     },
     {
       id: 8,
       unit: false,
-      readPayload: (r) => {
-        // `QueryRefFields` (decoder lines 264-317): alias id 0 required,
-        // path id 1 `Option<String>`, unknown ids ignored.
-        const marker = r.peekByte();
-        if (marker !== undefined && isArrayMarker(marker)) {
-          r.readArrayHeader();
-          shapeError('QueryRef payload must be an indexed map, not a positional array');
-        }
-        const count = readMapHeaderOrDecode(r, 'FilterValue.QueryRef');
-        let alias: string | undefined;
-        let path: string | null | undefined;
-        for (let i = 0; i < count; i += 1) {
-          const key = r.readIdentifier('FilterValue.QueryRef');
-          if (typeof key === 'bigint' || key < 0) {
-            identifierError('QueryRef payload keys must be unsigned member ids');
-          }
-          if (key === 0) {
-            if (alias !== undefined) decodeError('QueryRef payload repeats member id 0');
-            alias = r.readStr();
-          } else if (key === 1) {
-            if (path !== undefined) decodeError('QueryRef payload repeats member id 1');
-            path = readOptionString(r);
-          } else {
-            r.skipValue(MAX_SKIP_DEPTH, 'FilterValue.QueryRef');
-          }
-        }
-        if (alias === undefined) {
-          decodeError('QueryRef payload is missing member id 0 (alias)');
-        }
-        return { alias, path: path ?? null };
-      },
+      // The id-8 payload is the BARE RefStep map {0: op, 1: steps}.
+      readPayload: (r) => readRefStep(r, 'FilterValue.QueryRef'),
     },
     {
       id: 9,
@@ -422,7 +523,41 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
     {
       id: 12,
       unit: false,
-      readPayload: (r) => ({ name: readSingleMap(r, 'FilterValue.Param', () => r.readStr()) }),
+      readPayload: (r) => ({ slot: readSingleMap(r, 'FilterValue.Param', () => r.readU64()) }),
+    },
+    {
+      id: 13,
+      unit: false,
+      readPayload: (r) => ({ key: readSingleMap(r, 'FilterValue.LiteralKey', () => readFieldId(r, 'FilterValue.LiteralKey')) }),
+    },
+    {
+      id: 14,
+      unit: false,
+      readPayload: (r) => {
+        const steps = readSingleMap(r, 'FilterValue.Navigation', () => {
+          const length = r.readArrayHeader();
+          const items: unknown[] = [];
+          for (let i = 0; i < length; i += 1) items.push(readRow10NavStep(r, 'FilterValue.Navigation'));
+          return items;
+        }) as unknown[];
+        return { steps };
+      },
+    },
+    {
+      id: 15,
+      unit: false,
+      readPayload: (r) => ({ value: readSingleMap(r, 'FilterValue.LiteralDocument', () => readDVal(r, 'FilterValue.LiteralDocument')) }),
+    },
+    {
+      id: 16,
+      unit: false,
+      readPayload: (r) => {
+        const field = readSingleMap(r, 'FilterValue.Reactive', () => r.readU64()) as bigint;
+        if (field > 3n) {
+          identifierError(`FilterValue.Reactive: event field index ${field} is outside 0..=3`);
+        }
+        return { field: Number(field) };
+      },
     },
   ];
 }
@@ -544,6 +679,139 @@ export function writeCond(writer: WireWriter, value: unknown, budget: number): v
   codec.write(writer, 'FilterValue', elseValue, budget - 1);
 }
 
+/** Canonical check of one unsigned u64 slot value (number or bigint). */
+function checkUnsigned64(value: unknown, what: string): bigint {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(`${what} requires a non-negative safe integer`);
+    return BigInt(value);
+  }
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > 0xffff_ffff_ffff_ffffn) throw new TypeError(`${what} exceeds the unsigned 64-bit range`);
+    return value;
+  }
+  throw new TypeError(`${what} requires a number or bigint`);
+}
+
+/** Write one strict row-10 navigation step (the `{0: F}` / `{1: i64}` map). */
+function writeRow10NavStep(writer: WireWriter, step: unknown): void {
+  if (typeof step === 'object' && step !== null && !Array.isArray(step)) {
+    const record = step as Record<string, unknown>;
+    if (record['field'] !== undefined) {
+      const field = checkUnsigned64(record['field'], 'Navigation step field');
+      if (field === 0n) throw new TypeError('Navigation step field id must be nonzero');
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(0);
+      writer.writeUnsigned(field);
+      return;
+    }
+    if (record['index'] !== undefined) {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeSigned(checkUnsigned64(record['index'], 'Navigation step index'));
+      return;
+    }
+    if (record['indexFromEnd'] !== undefined) {
+      if (typeof record['indexFromEnd'] !== 'number' && typeof record['indexFromEnd'] !== 'bigint') {
+        throw new TypeError('Navigation step indexFromEnd requires a number or bigint');
+      }
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeSigned(typeof record['indexFromEnd'] === 'number' ? BigInt(record['indexFromEnd']) : record['indexFromEnd'] as bigint);
+      return;
+    }
+  }
+  throw new TypeError('Navigation step requires { field } | { index } | { indexFromEnd }');
+}
+
+/** Write one reference-context `NavStep` (strict reference subset). */
+function writeRefNavStep(writer: WireWriter, step: unknown): void {
+  if (step === 'all' || step === 'count' || step === 'identity') {
+    writer.writeUnsigned(step === 'all' ? 2 : step === 'count' ? 3 : 5);
+    return;
+  }
+  if (typeof step === 'object' && step !== null && !Array.isArray(step)) {
+    const record = step as Record<string, unknown>;
+    if (record['field'] !== undefined) {
+      const field = checkUnsigned64(record['field'], 'Reference step field');
+      if (field === 0n) throw new TypeError('Reference step field id must be nonzero');
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(0);
+      writer.writeUnsigned(field);
+      return;
+    }
+    if (record['index'] !== undefined) {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeUnsigned(checkUnsigned64(record['index'], 'Reference step index'));
+      return;
+    }
+    if (record['projectedColumn'] !== undefined) {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(4);
+      writer.writeUnsigned(checkUnsigned64(record['projectedColumn'], 'Reference step projectedColumn'));
+      return;
+    }
+    if (record['nestedResult'] !== undefined) {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(6);
+      writer.writeUnsigned(checkUnsigned64(record['nestedResult'], 'Reference step nestedResult'));
+      return;
+    }
+    if (record['indexFromEnd'] !== undefined) {
+      throw new TypeError('a query-reference navigation index must be unsigned');
+    }
+  }
+  throw new TypeError('Reference step requires { field } | { index } | { projectedColumn } | { nestedResult } | "all" | "count" | "identity"');
+}
+
+/** Write the `FieldTarget` named form. */
+function writeFieldTarget(writer: WireWriter, target: unknown): void {
+  if (Array.isArray(target)) {
+    if (target.length === 0) throw new TypeError('FieldRef path must not be empty');
+    writer.writeArrayHeader(target.length);
+    for (const segment of target) {
+      const id = checkUnsigned64(segment, 'FieldRef path segment');
+      if (id === 0n) throw new TypeError('FieldRef path segments must be nonzero field ids');
+      writer.writeUnsigned(id);
+    }
+    return;
+  }
+  if (typeof target === 'object' && target !== null) {
+    const record = target as Record<string, unknown>;
+    if (record['output'] !== undefined) {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(0);
+      writer.writeUnsigned(checkUnsigned64(record['output'], 'FieldRef output slot'));
+      return;
+    }
+    if (record['identity'] === true) {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeNil();
+      return;
+    }
+  }
+  throw new TypeError('FieldRef path requires a field-id array, { output } or { identity: true }');
+}
+
+/** Write the `RefStep` named form `{ op, steps }`. */
+function writeRefStep(writer: WireWriter, op: unknown, steps: unknown): void {
+  if (!Array.isArray(steps)) throw new TypeError('FilterValue QueryRef requires the array member "steps"');
+  writer.writeMapHeader(2);
+  writer.writeUnsigned(0);
+  writer.writeUnsigned(checkUnsigned64(op, 'FilterValue QueryRef op'));
+  writer.writeUnsigned(1);
+  writer.writeArrayHeader(steps.length);
+  for (const step of steps) writeRefNavStep(writer, step);
+}
+
+/** Write the row-10 navigation steps (field/index/indexFromEnd ONLY). */
+function writeRow10Steps(writer: WireWriter, steps: unknown): void {
+  if (!Array.isArray(steps)) throw new TypeError('FilterValue Navigation requires the array member "steps"');
+  writer.writeArrayHeader(steps.length);
+  for (const step of steps) writeRow10NavStep(writer, step);
+}
+
 export const FILTER_VALUE_ADAPTER: WireDictAdapter = {
   typeName: 'FilterValue',
 
@@ -559,8 +827,15 @@ export const FILTER_VALUE_ADAPTER: WireDictAdapter = {
     const variantNames = [
       'Bool', 'Int', 'Float', 'Binary', 'String', 'Array',
       'FieldRef', 'QueryRef', 'FnCall', 'Expr', 'Cond', 'Param',
+      'LiteralKey', 'Navigation', 'LiteralDocument', 'Reactive',
     ];
-    const variant = variantNames[decoded.id - 1];
+    const variant = variantNames[decoded.id - 1]!;
+    if (variant === 'QueryRef') {
+      // The RefStep members ride the named form directly (the payload map
+      // IS the RefStep struct, decoder line 264-266).
+      const refStep = payload['ref'] as { op: bigint; steps: unknown[] };
+      return { variant, op: refStep.op, steps: refStep.steps };
+    }
     return { variant, ...payload };
   },
 
@@ -623,38 +898,17 @@ export const FILTER_VALUE_ADAPTER: WireDictAdapter = {
       }
       case 'FieldRef': {
         const path = requireMember(record, 'path');
-        if (!Array.isArray(path) || path.some((item) => typeof item !== 'string')) {
-          throw new TypeError('FilterValue FieldRef requires a string-array "path"');
-        }
         writePayloadFrame(writer, 7, () => {
           writer.writeMapHeader(1);
           writer.writeUnsigned(0);
-          writer.writeArrayHeader(path.length);
-          for (const item of path) {
-            writer.writeStr(item);
-          }
+          writeFieldTarget(writer, path);
         });
         return;
       }
       case 'QueryRef': {
-        const alias = requireMember(record, 'alias');
-        if (typeof alias !== 'string') throw new TypeError('FilterValue QueryRef requires a string "alias"');
-        const path = record['path'] ?? null;
-        writePayloadFrame(writer, 8, () => {
-          if (typeof path === 'string') {
-            writer.writeMapHeader(2);
-            writer.writeUnsigned(0);
-            writer.writeStr(alias);
-            writer.writeUnsigned(1);
-            writer.writeStr(path);
-          } else if (path === null || path === undefined) {
-            writer.writeMapHeader(1);
-            writer.writeUnsigned(0);
-            writer.writeStr(alias);
-          } else {
-            throw new TypeError('FilterValue QueryRef "path" must be a string or null');
-          }
-        });
+        const op = requireMember(record, 'op');
+        const steps = requireMember(record, 'steps');
+        writePayloadFrame(writer, 8, () => writeRefStep(writer, op, steps));
         return;
       }
       case 'FnCall':
@@ -690,12 +944,52 @@ export const FILTER_VALUE_ADAPTER: WireDictAdapter = {
         });
         return;
       case 'Param': {
-        const name = requireMember(record, 'name');
-        if (typeof name !== 'string') throw new TypeError('FilterValue Param requires a string "name"');
+        const slot = requireMember(record, 'slot');
         writePayloadFrame(writer, 12, () => {
           writer.writeMapHeader(1);
           writer.writeUnsigned(0);
-          writer.writeStr(name);
+          writer.writeUnsigned(checkUnsigned64(slot, 'FilterValue Param slot'));
+        });
+        return;
+      }
+      case 'LiteralKey': {
+        const key = requireMember(record, 'key');
+        writePayloadFrame(writer, 13, () => {
+          writer.writeMapHeader(1);
+          writer.writeUnsigned(0);
+          const id = checkUnsigned64(key, 'FilterValue LiteralKey key');
+          if (id === 0n) throw new TypeError('FilterValue LiteralKey key must be a nonzero field id');
+          writer.writeUnsigned(id);
+        });
+        return;
+      }
+      case 'Navigation': {
+        const steps = requireMember(record, 'steps');
+        writePayloadFrame(writer, 14, () => {
+          writer.writeMapHeader(1);
+          writer.writeUnsigned(0);
+          writeRow10Steps(writer, steps);
+        });
+        return;
+      }
+      case 'LiteralDocument': {
+        const value = requireMember(record, 'value');
+        writePayloadFrame(writer, 15, () => {
+          writer.writeMapHeader(1);
+          writer.writeUnsigned(0);
+          writeDVal(writer, value, 'FilterValue.LiteralDocument');
+        });
+        return;
+      }
+      case 'Reactive': {
+        const field = requireMember(record, 'field');
+        if (typeof field !== 'number' || !Number.isInteger(field) || field < 0 || field > 3) {
+          throw new TypeError('FilterValue Reactive requires the event field index 0..=3');
+        }
+        writePayloadFrame(writer, 16, () => {
+          writer.writeMapHeader(1);
+          writer.writeUnsigned(0);
+          writer.writeUnsigned(BigInt(field));
         });
         return;
       }

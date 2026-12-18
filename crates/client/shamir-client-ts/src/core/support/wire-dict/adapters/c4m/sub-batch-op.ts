@@ -44,7 +44,11 @@ function readBindMap(reader: StrictReader, budget: number): Record<string, unkno
   const count = reader.readMapHeader();
   const out: Record<string, unknown> = {};
   for (let i = 0; i < count; i += 1) {
-    out[reader.readStr()] = sliceCodec().read(reader, 'FilterValue', budget);
+    // `TMap<BindingSlot, FilterValue>`: unsigned keys; the TS named side
+    // carries each binding slot as its decimal string.
+    const slot = String(reader.readU64());
+    if (slot in out) throw decodeError(`duplicate binding slot ${slot}`);
+    out[slot] = sliceCodec().read(reader, 'FilterValue', budget);
   }
   return out;
 }
@@ -103,7 +107,10 @@ export const SUB_BATCH_OP_ADAPTER: WireDictAdapter = {
       const bindRecord = bind as Record<string, unknown>;
       writer.writeMapHeader(Object.keys(bindRecord).length);
       for (const key of Object.keys(bindRecord)) {
-        writer.writeStr(key);
+        if (!/^\d+$/.test(key)) {
+          throw new TypeError(`SubBatchOp bind keys must be decimal binding slots, got "${key}"`);
+        }
+        writer.writeUnsigned(BigInt(key));
         sliceCodec().write(writer, 'FilterValue', bindRecord[key], budget);
       }
     }

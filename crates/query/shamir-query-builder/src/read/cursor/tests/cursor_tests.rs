@@ -1,22 +1,69 @@
+use std::rc::Rc;
+
+use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbRequest, CURRENT_QUERY_LANG_VERSION};
 
 use crate::cursor::{cancel_cursor, create_cursor, create_cursor_with_version, fetch_next};
+use crate::dict::{DictError, FieldResolver};
 use crate::query::Query;
+
+// ── dictionary scope ────────────────────────────────────────────────
+
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a) — no network I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
+
+/// Fresh query builder bound to the test dictionary scope (FK1: `.with_scope`
+/// is the explicit lowering step).
+fn q(table: &str) -> Query {
+    Query::from(table).with_scope(scope())
+}
+
+/// Mandatory §B.6 scope fence for cursor requests (v5: names exactly the
+/// target repo, never the db).
+fn scopes() -> Vec<ScopeTable> {
+    vec![ScopeTable {
+        repo: "main".to_owned(),
+        incarnation: vec![0x01; 16],
+    }]
+}
 
 #[test]
 fn create_cursor_builds_expected_request() {
-    let req = create_cursor("app", Query::from("users"), 50);
+    let req = create_cursor("app", q("users").build().unwrap(), 50, "main", [0x01; 16]);
     match req {
         DbRequest::CreateCursor {
             query_version,
             db,
             query,
             page_size,
+            scopes: ref got_scopes,
         } => {
             assert_eq!(query_version, CURRENT_QUERY_LANG_VERSION);
             assert_eq!(db, "app");
             assert_eq!(page_size, 50);
-            assert_eq!(query.from, Query::from("users").build().from);
+            assert_eq!(query.from, q("users").build().unwrap().from);
+            assert_eq!(got_scopes, &scopes());
         }
         other => panic!("expected DbRequest::CreateCursor, got {other:?}"),
     }
@@ -24,24 +71,43 @@ fn create_cursor_builds_expected_request() {
 
 #[test]
 fn create_cursor_matches_hand_constructed_request() {
-    let built = create_cursor("app", Query::from("users"), 50);
+    let built = create_cursor("app", q("users").build().unwrap(), 50, "main", [0x01; 16]);
     let expected = DbRequest::CreateCursor {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".to_string(),
-        query: Query::from("users").build(),
+        query: q("users").build().unwrap(),
         page_size: 50,
+        scopes: scopes(),
     };
 
-    let built_bytes = rmp_serde::to_vec_named(&built).unwrap();
-    let expected_bytes = rmp_serde::to_vec_named(&expected).unwrap();
+    // FK1: FieldId travels only under the numeric wire codec.
+    let built_bytes = shamir_query_types::wire::codec::wire_encode(&built).unwrap();
+    let expected_bytes = shamir_query_types::wire::codec::wire_encode(&expected).unwrap();
     assert_eq!(built_bytes, expected_bytes);
+    let decoded: DbRequest = shamir_query_types::wire::codec::wire_decode(&built_bytes).unwrap();
+    let re_bytes = shamir_query_types::wire::codec::wire_encode(&decoded).unwrap();
+    assert_eq!(re_bytes, built_bytes);
 }
 
 #[test]
 fn create_cursor_with_version_pins_explicit_version() {
-    let req = create_cursor_with_version(1, "app", Query::from("users"), 10);
+    let req = create_cursor_with_version(
+        1,
+        "app",
+        q("users").build().unwrap(),
+        10,
+        "main",
+        [0x01; 16],
+    );
     match req {
-        DbRequest::CreateCursor { query_version, .. } => assert_eq!(query_version, 1),
+        DbRequest::CreateCursor {
+            query_version,
+            scopes: ref got_scopes,
+            ..
+        } => {
+            assert_eq!(query_version, 1);
+            assert_eq!(got_scopes, &scopes());
+        }
         other => panic!("expected DbRequest::CreateCursor, got {other:?}"),
     }
 }

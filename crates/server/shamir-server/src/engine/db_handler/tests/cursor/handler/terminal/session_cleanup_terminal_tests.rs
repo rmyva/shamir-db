@@ -19,9 +19,13 @@ async fn session_cleanup_wins_the_terminal_removal_and_the_fetch_answers_not_fou
         &handler,
         &session,
         create_cursor_req(
-            shamir_query_builder::query::Query::with_repo("main", "items").build(),
+            &handler,
+            shamir_query_builder::query::Query::with_repo("main", "items")
+                .build()
+                .expect("query builder"),
             1,
-        ),
+        )
+        .await,
     )
     .await
     {
@@ -52,7 +56,12 @@ async fn session_cleanup_wins_the_terminal_removal_and_the_fetch_answers_not_fou
         },
     );
     match fetch_result {
-        DbResponse::Error { code, .. } => assert_eq!(code, "cursor_not_found"),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::InvalidRequest
+            )
+        }
         other => panic!("session-removed cursor must not return terminal data: {other:?}"),
     }
     assert!(matches!(
@@ -62,6 +71,6 @@ async fn session_cleanup_wins_the_terminal_removal_and_the_fetch_answers_not_fou
         )
         .await
         .expect("follow-up fetch completes within bound"),
-        DbResponse::Error { code, .. } if code == "cursor_not_found"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest
     ));
 }

@@ -40,11 +40,14 @@ pub(super) enum DataCommand {
         rows: u64,
     },
     /// Exact-key point read; KEY is Base58 (validated in the state worker,
-    /// after the §3.3 token gate and before any connect).
+    /// after the §3.3 token gate and before any connect). SCOPE is the
+    /// caller-supplied 32-hex-digit dictionary-incarnation fence (§B.6).
     Get {
         database: String,
         repo: String,
         table: String,
         key: String,
+        /// The repo's live dictionary incarnation, 32 hex digits.
+        scope: String,
     },
 }

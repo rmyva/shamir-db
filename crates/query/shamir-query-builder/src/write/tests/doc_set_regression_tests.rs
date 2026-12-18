@@ -10,12 +10,38 @@
 //!   round-trip produced (for converter-supported values, both produce the
 //!   same `QueryValue`).
 
+use shamir_query_types::filter::filter_value::ReactiveEventField;
+use shamir_query_types::filter::{Cond, Filter, FilterValue, FnCall, MAX_FILTER_DEPTH};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
+use shamir_query_types::write::DVal;
+
+use crate::dict::{DictError, FieldResolver};
 use crate::val::col;
-use crate::write::doc;
-use shamir_query_types::filter::{
-    filter_value_to_query_value, Cond, Filter, FilterValue, FnCall, MAX_FILTER_DEPTH,
-};
-use shamir_types::types::value::QueryValue;
+use crate::write::{doc, filter_value_to_dval, BuilderError};
+
+// ── dictionary scope ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn sc() -> &'static dyn FieldResolver {
+    &TestDict
+}
 
 /// How far past the limit to build pathological inputs. The guard must
 /// reject with early cutoff — any depth > `MAX_FILTER_DEPTH` (64) is
@@ -126,11 +152,11 @@ fn rv_query_builder_20d9732a_doc_set_literal_value_returns_ok_result() {
         .unwrap()
         .set("age", 30_i64)
         .unwrap();
-    let built = d.build();
+    let built = d.build(sc()).unwrap();
     match built {
-        QueryValue::Map(m) => {
-            assert_eq!(m.get("name"), Some(&QueryValue::Str("Alice".to_string())));
-            assert_eq!(m.get("age"), Some(&QueryValue::Int(30)));
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("name")), Some(&DVal::String("Alice".into())));
+            assert_eq!(m.get(&fid("age")), Some(&DVal::Int(30)));
         }
         other => panic!("expected map, got {other:?}"),
     }
@@ -163,12 +189,13 @@ fn rv_query_builder_7b79d840_doc_set_literal_matches_converter_output() {
         ]),
     ];
     for fv in cases {
-        let expected =
-            filter_value_to_query_value(&fv).expect("converter must handle literal test cases");
-        let built = doc().set("f", fv.clone()).unwrap().build();
+        // Equivalence oracle: the direct `FilterValue` → `DVal` converter
+        // must be exactly what `Doc::set` stored.
+        let expected = filter_value_to_dval(fv.clone());
+        let built = doc().set("f", fv.clone()).unwrap().build(sc()).unwrap();
         match built {
-            QueryValue::Map(m) => {
-                assert_eq!(m.get("f"), Some(&expected), "mismatch for {fv:?}");
+            DVal::Map(m) => {
+                assert_eq!(m.get(&fid("f")), Some(&expected), "mismatch for {fv:?}");
             }
             other => panic!("expected map, got {other:?}"),
         }
@@ -184,15 +211,15 @@ fn rv_query_builder_7b79d840_doc_set_literal_matches_converter_output() {
 /// pass); the fast path is guarded by code review / CI benches.
 #[test]
 fn rv_query_builder_7b79d840_doc_set_expression_marker_matches_round_trip() {
-    let fv = col("email");
-    assert_eq!(filter_value_to_query_value(&fv), None);
+    let fv = col(sc(), "email").expect("field resolved");
+    assert!(matches!(fv, FilterValue::FieldRef { .. }));
 
-    let bytes = rmp_serde::to_vec_named(&fv).unwrap();
-    let expected: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
+    let expected = filter_value_to_dval(fv.clone());
+    assert!(matches!(expected, DVal::Executable(_)));
 
-    let built = doc().set("email_norm", fv).unwrap().build();
+    let built = doc().set("email_norm", fv).unwrap().build(sc()).unwrap();
     match built {
-        QueryValue::Map(m) => assert_eq!(m.get("email_norm"), Some(&expected)),
+        DVal::Map(m) => assert_eq!(m.get(&fid("email_norm")), Some(&expected)),
         other => panic!("expected map, got {other:?}"),
     }
 }
@@ -212,7 +239,7 @@ fn rv_query_builder_7b79d840_doc_set_expression_marker_matches_round_trip() {
 fn rv_query_builder_20d9732a_cond_condition_counts_toward_total_depth() {
     // A legal-on-its-own `Filter::And` chain, ~5 levels deep.
     let mut condition = Filter::Eq {
-        field: vec!["active".to_string()],
+        field: FieldTarget::Source(IdPath::new(vec![fid("active")]).expect("nonempty path")),
         value: FilterValue::Bool(true),
     };
     for _ in 0..5 {
@@ -239,5 +266,84 @@ fn rv_query_builder_20d9732a_cond_condition_counts_toward_total_depth() {
             e.to_string().contains("MAX_FILTER_DEPTH"),
             "unexpected error: {e}"
         ),
+    }
+}
+
+/// A top-level reactive value is a refusal, not a stored literal
+/// (field-ID wire row 4: Reactive is a guard/event builtin, never a
+/// stored document value).
+///
+/// Failing-on-old mechanism: the old `Doc::set` matched `Reactive` only
+/// at the top level of the value — the nested tests below fail against
+/// the old top-level-only check, and this one pins the refusal kind.
+#[test]
+fn doc_set_reactive_top_level_is_refused() {
+    let fv = FilterValue::Reactive {
+        field: ReactiveEventField::Key,
+    };
+    match doc().set("f", fv) {
+        Ok(_) => panic!("a reactive value must be refused"),
+        Err(BuilderError::FieldValueCodec(_)) => {}
+        Err(e) => panic!("unexpected error kind: {e}"),
+    }
+}
+
+/// A reactive value nested inside an array must also be refused — the
+/// refusal is recursive over the whole value tree.
+#[test]
+fn doc_set_reactive_nested_in_array_is_refused() {
+    let fv = FilterValue::Array(vec![
+        FilterValue::Int(1),
+        FilterValue::Reactive {
+            field: ReactiveEventField::Op,
+        },
+    ]);
+    match doc().set("f", fv) {
+        Ok(_) => panic!("a reactively nested value must be refused"),
+        Err(BuilderError::FieldValueCodec(_)) => {}
+        Err(e) => panic!("unexpected error kind: {e}"),
+    }
+}
+
+/// A reactive value hidden behind a `$cond` branch or a `$fn` argument
+/// must also be refused: the recursive walk covers the embedded
+/// condition tree and expression arguments.
+#[test]
+fn doc_set_reactive_nested_in_cond_and_fncall_is_refused() {
+    let cond = FilterValue::Cond {
+        cond: Box::new(Cond::new(
+            Filter::Eq {
+                field: FieldTarget::Source(
+                    IdPath::new(vec![fid("active")]).expect("nonempty path"),
+                ),
+                value: FilterValue::Bool(true),
+            },
+            FilterValue::Reactive {
+                field: ReactiveEventField::Table,
+            },
+            FilterValue::String("f".to_string()),
+        )),
+    };
+    match doc().set("f", cond) {
+        Ok(_) => panic!("a reactive `then` branch must be refused"),
+        Err(BuilderError::FieldValueCodec(_)) => {}
+        Err(e) => panic!("unexpected error kind: {e}"),
+    }
+
+    let fncall = FilterValue::FnCall {
+        call: FnCall::complex(
+            "COALESCE",
+            vec![
+                FilterValue::Int(1),
+                FilterValue::Reactive {
+                    field: ReactiveEventField::CommitVersion,
+                },
+            ],
+        ),
+    };
+    match doc().set("g", fncall) {
+        Ok(_) => panic!("a reactive `$fn` argument must be refused"),
+        Err(BuilderError::FieldValueCodec(_)) => {}
+        Err(e) => panic!("unexpected error kind: {e}"),
     }
 }

@@ -19,7 +19,11 @@ import {
   schemaMigration,
 } from '../model/index.js';
 import { ApplicationMigrationSet } from '../index.js';
-import { canonicalBody, checksum } from '../canonical/body.js';
+import { canonicalBodyWith, checksumWith } from '../canonical/body.js';
+import {
+  MigrationDictionaries,
+  PinnedFieldDictionary,
+} from '../canonical/dictionary.js';
 import { compareUtf8 } from '../canonical/encoder.js';
 import { decode, encode } from '../../../../protocol/framing.js';
 import type {
@@ -74,6 +78,27 @@ function arg<T>(args: Record<string, unknown>, key: string): T {
     throw new Error(`fixture op missing required arg "${key}"`);
   }
   return v as T;
+}
+
+/** Hash-based deterministic field id — mirrors the Rust test's `ddl_fid`. */
+function ddlFid(name: string): bigint {
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  const bytes = new TextEncoder().encode(name);
+  for (const byte of bytes) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x0000_0100_0000_01b3n) & 0xffff_ffff_ffff_ffffn;
+  }
+  return hash;
+}
+
+/** Pinned per-repo reverse dictionary: the spellings the DDL ops use resolve
+ * back to their pinned ids, so the checksum equals the Rust value over the
+ * same pin (FK1 §11). */
+function pinnedDictionaries(): MigrationDictionaries {
+  return new MigrationDictionaries().pin(
+    'main',
+    PinnedFieldDictionary.fromPairs([[ddlFid('a'), 'a']]),
+  );
 }
 
 function opt<T>(args: Record<string, unknown>, key: string): T | undefined {
@@ -235,7 +260,8 @@ function buildBodies(testCase: FixtureCase): SchemaMigrationBody[] {
 describe('migrationCanonicalVectorsMatchRust', () => {
   it('every fixture case instantiates an ordered ApplicationMigrationSet whose entries match the fixture', () => {
     for (const testCase of fixture.cases) {
-      const set = new ApplicationMigrationSet(buildBodies(testCase));
+      const dictionaries = pinnedDictionaries();
+      const set = new ApplicationMigrationSet(buildBodies(testCase), dictionaries);
       expect(set.length).toBe(testCase.migrations.length);
       const entries = set.entries;
       for (let i = 0; i < testCase.migrations.length; i++) {
@@ -244,7 +270,7 @@ describe('migrationCanonicalVectorsMatchRust', () => {
         expect(entry.ordinal).toBe(BigInt(mig.ordinal));
         expect(entry.body.metadata.id).toBe(mig.id);
         expect(Buffer.from(entry.checksum).toString('hex')).toBe(mig.expected_checksum_hex);
-        expect(Buffer.from(canonicalBody(entry.body)).toString('hex')).toBe(
+        expect(Buffer.from(canonicalBodyWith(entry.body, dictionaries)).toString('hex')).toBe(
           mig.expected_canonical_bytes_hex,
         );
       }
@@ -255,7 +281,7 @@ describe('migrationCanonicalVectorsMatchRust', () => {
     const orderingCases = fixture.cases.filter((c) => c.migrations.length >= 2);
     expect(orderingCases.length).toBeGreaterThan(0);
     for (const testCase of orderingCases) {
-      const set = new ApplicationMigrationSet(buildBodies(testCase));
+      const set = new ApplicationMigrationSet(buildBodies(testCase), pinnedDictionaries());
       const entries = set.entries;
       expect(entries.map((e) => e.body.metadata.id)).toEqual(
         testCase.migrations.map((m) => m.id),
@@ -313,6 +339,7 @@ for (const testCase of fixture.cases) {
   describe(`canonical vectors: ${testCase.name}`, () => {
     for (const mig of testCase.migrations) {
       it(`migration ${mig.id} reproduces the canonical bytes and checksum`, () => {
+        const dictionaries = pinnedDictionaries();
         const body = schemaMigration(
           mig.id,
           BigInt(mig.ordinal),
@@ -320,13 +347,84 @@ for (const testCase of fixture.cases) {
           mig.operations.map(buildOp),
           mig.function_dependencies,
         );
-        expect(Buffer.from(canonicalBody(body)).toString('hex')).toBe(
+        expect(Buffer.from(canonicalBodyWith(body, dictionaries)).toString('hex')).toBe(
           mig.expected_canonical_bytes_hex,
         );
-        expect(Buffer.from(checksum(body)).toString('hex')).toBe(
+        expect(Buffer.from(checksumWith(body, dictionaries)).toString('hex')).toBe(
           mig.expected_checksum_hex,
         );
       });
     }
   });
 }
+
+describe('canonicalFieldPathsFailClosed', () => {
+  const bodyWithPaths = schemaMigration(
+    'id',
+    1n,
+    'n',
+    [
+      migrationDdl.createIndex('ix', 't', [['a']]),
+      migrationDdl.addSchemaRule(
+        't',
+        migrationDdl.withBounds(field('a').typeTag('f64').build(), {}),
+        { repo: 'main' },
+      ),
+    ],
+  );
+
+  it('the no-dictionary entry points refuse closed with the unpinned-repo message', () => {
+    const dictionaries = new MigrationDictionaries();
+    expect(() => canonicalBodyWith(bodyWithPaths, dictionaries)).toThrow(
+      /canonical DDL field paths require a pinned repository dictionary for repo "main"/,
+    );
+    expect(() => checksumWith(bodyWithPaths, dictionaries)).toThrow(
+      /canonical DDL field paths require a pinned repository dictionary for repo "main"/,
+    );
+    expect(() => new ApplicationMigrationSet([bodyWithPaths])).toThrow(
+      /canonical DDL field paths require a pinned repository dictionary/,
+    );
+  });
+
+  it('a path spelling missing from the pinned dictionary refuses closed', () => {
+    const dictionaries = pinnedDictionaries();
+    const unpinned = schemaMigration('id', 1n, 'n', [
+      migrationDdl.createIndex('ix', 't', [['b']]),
+    ]);
+    expect(() => canonicalBodyWith(unpinned, dictionaries)).toThrow(
+      /field spelling "b" is not pinned in the repository dictionary/,
+    );
+  });
+
+  it('canonical refusals mirror the Rust narrow admission', () => {
+    const dictionaries = pinnedDictionaries();
+    const rules = (extra: Record<string, unknown>) =>
+      schemaMigration('id', 1n, 'n', [
+        migrationDdl.setTableSchema('t', [
+          { path: ['a'], type: 'int', ...extra } as unknown as Parameters<
+            typeof migrationDdl.setTableSchema
+          >[1][number],
+        ]),
+      ]);
+    expect(() => canonicalBodyWith(rules({ one_of: [1] }), dictionaries)).toThrow(
+      /one_of is not admitted in the canonical encoding/,
+    );
+    // Rust model admission (validate_schema_rules) refuses scalar/compare
+    // BEFORE canonical encoding, with its own messages (admission.rs:16,21).
+    expect(() => canonicalBodyWith(rules({ scalar: 'x' }), dictionaries)).toThrow(
+      /registered scalar constraints are not admitted/,
+    );
+    expect(() => canonicalBodyWith(rules({ compare: { other: ['a'], op: '<' } }), dictionaries)).toThrow(
+      /cross-field schema comparisons are dynamic and not admitted/,
+    );
+    expect(() =>
+      canonicalBodyWith(rules({ foreign_key: { ref_table: 'p', ref_field: 'a' } }), dictionaries),
+    ).toThrow(/foreign_key and unique constraints are not admitted/);
+    expect(() => canonicalBodyWith(rules({ unique: true }), dictionaries)).toThrow(
+      /foreign_key and unique constraints are not admitted/,
+    );
+    expect(() =>
+      canonicalBodyWith(rules({ default: { $fn: 'x' } as unknown as string }), dictionaries),
+    ).toThrow(/schema defaults must be literal values; dynamic expressions are not admitted/);
+  });
+});

@@ -27,7 +27,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::SeedSubscriptionLiveStatus;
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use std::future::Future;
@@ -69,7 +69,7 @@ where
     Fut: Future<Output = Result<(DbResponse, BodyCodec), ClientError>>,
 {
     let mut batch = Batch::new();
-    batch.op(alias, ddl::replication_status());
+    let slot = OpSlot(batch.op(alias, ddl::replication_status()).slot());
     let (response, codec) = send(DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: db.to_string(),
@@ -77,7 +77,7 @@ where
     })
     .await?;
     match response {
-        DbResponse::Batch { response } => decode_replication_status(&response, codec, alias),
+        DbResponse::Batch { response } => decode_replication_status(&response, codec, slot, alias),
         other => Err(ClientError::Protocol(format!(
             "expected Batch, got {other:?}"
         ))),
@@ -92,26 +92,27 @@ where
 pub(crate) fn decode_replication_status(
     response: &BatchResponse,
     codec: BodyCodec,
+    slot: OpSlot,
     alias: &str,
 ) -> Result<SeedSubscriptionLiveStatus, ClientError> {
-    let result = response.results.get(alias).ok_or_else(|| {
-        ClientError::Protocol(format!("{alias} result missing from batch response"))
+    let result = response.results.get(&slot).ok_or_else(|| {
+        ClientError::Protocol(format!(
+            "op slot {} ({alias}) result missing from batch response",
+            slot.0
+        ))
     })?;
     let [record] = result.records.as_slice() else {
         return Err(ClientError::Protocol(format!(
             "{alias} result carries exactly one payload record"
         )));
     };
-    match record {
-        QueryRecord::TypedReply(TypedReplyDto::SeedRepositoryStatusLive(envelope)) => {
+    if let QueryRecord::TypedReply(reply) = record {
+        if let TypedReplyDto::SeedRepositoryStatusLive(envelope) = &**reply {
             return Ok(envelope.clone());
         }
-        QueryRecord::TypedReply(_) => {
-            return Err(ClientError::Protocol(
-                "replication_status numeric payload is not the expected typed reply record".into(),
-            ));
-        }
-        _ => {}
+        return Err(ClientError::Protocol(
+            "replication_status numeric payload is not the expected typed reply record".into(),
+        ));
     }
     if codec == BodyCodec::Numeric {
         return Err(ClientError::Protocol(

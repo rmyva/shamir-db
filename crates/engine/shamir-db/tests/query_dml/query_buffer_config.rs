@@ -9,6 +9,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::{BufConfig, BufPatch};
+use shamir_query_types::read::OpSlot;
 
 async fn setup_shamir() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
@@ -44,7 +45,7 @@ async fn get_buffer_config_returns_null_when_unset() {
         .await
         .unwrap();
 
-    let row = resp.results["cfg"].records[0].as_value().into_owned();
+    let row = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(row["table"], "users");
     assert_eq!(row["repo"], "main");
     assert!(row["config"].is_null());
@@ -73,7 +74,9 @@ async fn set_then_get_buffer_config_via_ddl() {
         .unwrap();
 
     // Set echoes back the persisted config.
-    let set_row = set_resp.results["set"].records[0].as_value().into_owned();
+    let set_row = set_resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .into_owned();
     assert_eq!(set_row["set_buffer_config"], "users");
     assert_eq!(set_row["config"]["max_bytes"].as_i64(), Some(1_048_576));
     assert_eq!(set_row["config"]["ttl_ms"].as_i64(), Some(7000));
@@ -89,7 +92,7 @@ async fn set_then_get_buffer_config_via_ddl() {
         .await
         .unwrap();
 
-    let got_row = resp.results["after"].records[0].as_value().into_owned();
+    let got_row = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let cfg = &got_row["config"];
     assert!(!cfg.is_null());
     assert_eq!(cfg["max_bytes"].as_i64(), Some(1_048_576));
@@ -142,7 +145,7 @@ async fn alter_buffer_config_partial_update_via_ddl() {
         )
         .await
         .unwrap();
-    let alter_row = alter_resp.results["alter"].records[0]
+    let alter_row = alter_resp.results[&OpSlot(0)].records[0]
         .as_value()
         .into_owned();
     assert_eq!(
@@ -164,7 +167,7 @@ async fn alter_buffer_config_partial_update_via_ddl() {
         )
         .await
         .unwrap();
-    let got_row = resp.results["after"].records[0].as_value().into_owned();
+    let got_row = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let got = &got_row["config"];
     assert_eq!(got["flush_interval_ms"].as_i64(), Some(1000));
     assert!(got["ttl_ms"].is_null());
@@ -212,7 +215,7 @@ async fn alter_with_omitted_ttl_keeps_existing_ttl() {
         .await
         .unwrap();
 
-    let alter_row = resp.results["alter"].records[0].as_value().into_owned();
+    let alter_row = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let cfg = &alter_row["config"];
     assert_eq!(cfg["max_entries"].as_i64(), Some(9999));
     // ttl_ms was NOT in the patch -- must equal the seeded value.
@@ -244,7 +247,7 @@ async fn alter_starts_from_default_when_no_prior_config() {
         .await
         .unwrap();
 
-    let alter_row2 = resp.results["alter"].records[0].as_value().into_owned();
+    let alter_row2 = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let cfg = &alter_row2["config"];
     assert_eq!(cfg["max_entries"].as_i64(), Some(42));
     // Other fields are the engine defaults (defined in MemBufferConfig::default).
@@ -284,7 +287,7 @@ async fn set_buffer_config_persists_into_info_store() {
         .await
         .unwrap();
 
-    let get_row = resp.results["get"].records[0].as_value().into_owned();
+    let get_row = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let cfg = &get_row["config"];
     assert_eq!(cfg["max_bytes"].as_i64(), Some(1_048_576));
     assert_eq!(cfg["ttl_ms"].as_i64(), Some(7000));
@@ -310,7 +313,7 @@ async fn get_unknown_table_errors_cleanly() {
     // silently succeed against a phantom table.
     if let Ok(r) = resp {
         assert!(
-            !r.results.contains_key("get") || r.results["get"].records.is_empty(),
+            !r.results.contains_key(&OpSlot(0)) || r.results[&OpSlot(0)].records.is_empty(),
             "phantom table must not produce a success record"
         );
     }

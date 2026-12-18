@@ -70,6 +70,8 @@ use shamir_client::schema_migration::{
 };
 use shamir_client::{BodyCodec, Client, ClientError, ConnectOptions};
 
+use shamir_query_types::read::OpSlot;
+
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
 };
@@ -205,14 +207,14 @@ async fn run_scenario() {
     // Fixture: db + a PERSISTENT Fjall repo (explicit durable engine), so
     // the migration DDL has a real persisted home.
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute("default", mk.build()))
         .await
         .expect("create db deadline")
         .expect("create db");
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo("mr", ddl::create_repo("main").engine(RepoEngine::Fjall));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await
@@ -381,15 +383,21 @@ async fn run_scenario() {
     // query builder (a query against a missing table errors), not only
     // through the migration journal.
     let mut read_tables = Batch::new();
-    read_tables.id("read-migrated-tables");
-    read_tables.query("sel-items", Query::from("items"));
-    read_tables.query("sel-audit", Query::from("audit"));
+    read_tables.id(1);
+    read_tables.query(
+        "sel-items",
+        Query::from("items").build().expect("query build"),
+    );
+    read_tables.query(
+        "sel-audit",
+        Query::from("audit").build().expect("query build"),
+    );
     let tables = tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, read_tables.build()))
         .await
         .expect("table read deadline")
         .expect("both migrated tables must be queryable");
     assert!(
-        tables.results.contains_key("sel-items") && tables.results.contains_key("sel-audit"),
+        tables.results.contains_key(&OpSlot(0)) && tables.results.contains_key(&OpSlot(1)),
         "both created tables answer a typed builder query"
     );
 
@@ -565,7 +573,7 @@ async fn run_online_export_not_configured_scenario() {
     // Fully valid database + persistent repo (fixture reuse): the refusals
     // below must come from the online-export gate, not from a missing db.
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(
         EXPORT_REQUEST_TIMEOUT,
@@ -575,7 +583,7 @@ async fn run_online_export_not_configured_scenario() {
     .expect("create db deadline")
     .expect("create db");
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo("mr", ddl::create_repo("main").engine(RepoEngine::Fjall));
     tokio::time::timeout(EXPORT_REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await

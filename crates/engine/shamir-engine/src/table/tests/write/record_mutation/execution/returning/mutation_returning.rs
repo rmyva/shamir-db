@@ -1,4 +1,7 @@
+use std::rc::Rc;
+
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::*;
+use crate::table::tests::write::support::dict_scope;
 use shamir_query_builder::filter;
 use shamir_query_builder::write::{self, doc, UpdateReturnMode};
 use shamir_types::types::common::new_map;
@@ -13,8 +16,9 @@ async fn test_execute_delete_returning_returns_deleted_rows() {
     let refs = new_map();
 
     // Delete active users (Alice, Bob) with RETURNING all fields.
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("status", "active"))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .returning()
         .build()
         .unwrap();
@@ -46,9 +50,11 @@ async fn test_execute_delete_returning_fields_projects() {
     let refs = new_map();
 
     // Delete inactive user (Carol) with RETURNING only the "name" field.
+    let scope = dict_scope(&table, &["status", "name"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("status", "inactive"))
-        .returning_fields(["name"])
+        .where_(filter::eq(scope.as_ref(), "status", "inactive").unwrap())
+        .returning_fields(scope.as_ref(), ["name"])
+        .unwrap()
         .build()
         .unwrap();
 
@@ -74,8 +80,9 @@ async fn test_execute_delete_without_returning_has_empty_records() {
 
     // Vanilla delete (no .returning) must keep records empty — backward
     // compatibility with every existing caller.
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("status", "active"))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .build()
         .unwrap();
 
@@ -92,6 +99,7 @@ async fn test_execute_delete_without_returning_has_empty_records() {
 async fn test_execute_insert_returning_fields_projects() {
     let (table, repo) = setup_empty_table().await;
 
+    let scope = dict_scope(&table, &["name", "age", "city"]).await;
     let op = write::insert("users")
         .row(
             doc()
@@ -102,8 +110,10 @@ async fn test_execute_insert_returning_fields_projects() {
                 .set("city", "NYC")
                 .unwrap(),
         )
-        .returning_fields(["name", "city"])
-        .build();
+        .returning_fields(scope.as_ref(), ["name", "city"])
+        .unwrap()
+        .build(scope.as_ref())
+        .unwrap();
 
     let result = insert_via_tx(&repo, &table, &op, true).await.unwrap();
     assert_eq!(result.affected, 1);
@@ -137,7 +147,8 @@ async fn test_execute_insert_without_projection_keeps_all_fields() {
                 .set("age", 30_i64)
                 .unwrap(),
         )
-        .build();
+        .build(dict_scope(&table, &["name", "age"]).await.as_ref())
+        .unwrap();
 
     let result = insert_via_tx(&repo, &table, &op, true).await.unwrap();
     assert_eq!(result.records.len(), 1);
@@ -162,10 +173,17 @@ async fn test_execute_update_returning_fields_projects() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status", "name"]).await;
     let op = write::update("users")
-        .where_(filter::eq("status", "active"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .set(doc().set("status", "premium").unwrap())
-        .returning_fields(UpdateReturnMode::Changed, ["name", "status"])
+        .returning_fields(
+            UpdateReturnMode::Changed,
+            scope.as_ref(),
+            ["name", "status"],
+        )
+        .unwrap()
         .build()
         .unwrap();
 

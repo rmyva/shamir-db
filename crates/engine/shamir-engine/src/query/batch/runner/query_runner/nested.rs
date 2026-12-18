@@ -1,4 +1,4 @@
-use shamir_query_types::batch::ResultEncoding;
+use shamir_query_types::read::OpSlot;
 
 use shamir_types::access::Actor;
 use shamir_types::types::common::TMap;
@@ -47,7 +47,7 @@ use crate::query::read::QueryResult;
 /// give the async state machine a statically known size.
 type NestedTxBodyFuture<'a> = std::pin::Pin<
     Box<
-        dyn std::future::Future<Output = Result<TMap<String, QueryResult>, BatchError>> + Send + 'a,
+        dyn std::future::Future<Output = Result<TMap<OpSlot, QueryResult>, BatchError>> + Send + 'a,
     >,
 >;
 
@@ -62,8 +62,7 @@ pub(super) fn run_nested_body_in_outer_tx<'a>(
     db_name: &'a str,
     tx: &'a mut shamir_tx::TxContext,
     depth: usize,
-    params: &'a TMap<String, QueryValue>,
-    result_encoding: ResultEncoding,
+    params: &'a TMap<u64, QueryValue>,
     scope: &'a ExecScope,
 ) -> NestedTxBodyFuture<'a> {
     Box::pin(async move {
@@ -82,7 +81,6 @@ pub(super) fn run_nested_body_in_outer_tx<'a>(
             tx,
             depth,
             params,
-            result_encoding,
             scope,
         )
         .await
@@ -90,19 +88,18 @@ pub(super) fn run_nested_body_in_outer_tx<'a>(
 }
 
 /// Map a [`WriteValueError`] (from `resolve_write_value`) to the
-/// [`BatchError`] shape every Insert/Update/Set dispatch arm already returns
-/// for its `$param`-only substitution failures — `unbound_param` keeps its
-/// pre-existing code, `malformed_marker` is new (a `$query`/`$fn`/`$cond`/
-/// `$expr` marker that failed to resolve).
+/// [`BatchError`] shape every Insert/Update/Set dispatch arm already returns:
+/// `malformed_marker` (a `$query`/`$fn`/`$cond`/`$expr` marker that failed to
+/// resolve) or `unbound_param` (an unbound `$param` slot).
 pub(super) fn write_value_error_to_batch_error(alias: &str, err: WriteValueError) -> BatchError {
     match err {
-        WriteValueError::UnboundParam(name) => BatchError::query_coded(
-            alias,
-            "unbound_param",
-            format!("$param '{}' is not bound in this sub-batch", name),
-        ),
         WriteValueError::MalformedMarker(message) => {
             BatchError::query_coded(alias, "malformed_marker", message)
         }
+        WriteValueError::UnboundParam(slot) => BatchError::query_coded(
+            alias,
+            "unbound_param",
+            format!("$param slot {slot} is not bound in the current scope"),
+        ),
     }
 }

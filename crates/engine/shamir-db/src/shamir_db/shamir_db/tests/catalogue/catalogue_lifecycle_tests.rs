@@ -8,10 +8,13 @@ use shamir_engine::function::{CreateFunctionOptions, FnBatch, FnCtx, Params};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 #[tokio::test]
 async fn malformed_later_metadata_prevents_recovery_registration() {
@@ -621,9 +624,15 @@ async fn rv_db_b26124d9_rename_preserves_schema_catalogue_fields() {
 
         // Real schema DDL through the query builder — this stamps
         // schema / schema_validator_id / schema_version in the table catalogue.
-        let rules: Vec<_> = vec![ddl::field(["email"]).string().required().build()];
+        let scope = field_scope(&db, "before", "old", &["email"]).await;
+        let rules: Vec<_> = vec![ddl::field(["email"])
+            .string()
+            .required()
+            .build(scope.resolver.as_ref())
+            .unwrap()];
         let mut b = Batch::new();
         b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.set_table_schema(
             "ss",
             ddl::set_table_schema("items").repo("old").rules(rules),
@@ -768,7 +777,7 @@ async fn rv_db_55b0a5d9_admin_if_exists_second_drop_reports_false() {
         )
         .await
         .unwrap();
-    let dropped = resp.results["drop"].records[0].as_value().into_owned();
+    let dropped = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(dropped.get("existed").and_then(|v| v.as_bool()), Some(true));
 
     let mut second = Batch::new();
@@ -790,7 +799,7 @@ async fn rv_db_55b0a5d9_admin_if_exists_second_drop_reports_false() {
         )
         .await
         .unwrap();
-    let dropped = resp.results["drop"].records[0].as_value().into_owned();
+    let dropped = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(
         dropped.get("existed").and_then(|v| v.as_bool()),
         Some(false)

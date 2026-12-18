@@ -162,10 +162,11 @@ impl SessionClient {
         repo: &str,
         table: &str,
         key: shamir_types::types::record_id::RecordId,
+        incarnation: [u8; 16],
     ) -> Result<shamir_query_types::read::QueryRecord, ShellError> {
         match self {
             Self::Scram(client) => client
-                .get_record(db, repo, table, key)
+                .get_record(db, repo, table, key, incarnation)
                 .await
                 .map_err(request_error),
             Self::TokenWs(_) | Self::TokenRest(_) => Err(ShellError::TokenRequestDenied),

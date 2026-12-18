@@ -5,6 +5,7 @@
 pub mod fts;
 pub mod numeric_cmp;
 pub mod pattern_guard;
+pub mod ref_nav;
 pub mod resolve;
 
 #[cfg(test)]

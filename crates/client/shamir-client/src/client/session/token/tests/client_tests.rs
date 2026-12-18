@@ -10,7 +10,6 @@ use shamir_query_types::batch::BatchResponse;
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::{DbRequest, DbResponse};
-use shamir_types::types::value::QueryValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -235,19 +234,20 @@ async fn unauthorized_maps_to_http_error() {
 #[tokio::test]
 async fn forbidden_maps_to_db_error() {
     let body = wire_encode(&DbResponse::Error {
-        code: "token_read_only".into(),
-        message: "read only".into(),
+        fault: Box::new(shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::AccessDenied,
+        )),
     })
     .expect("encode error");
     let client = connect(spawn_fake("403 Forbidden", body).await).await;
     let err = client.request(&DbRequest::Ping).await.expect_err("403");
-    assert!(matches!(err, ClientError::Db { ref code, .. } if code == "token_read_only"));
+    assert!(matches!(err, ClientError::Db { ref code, .. } if code == "access_denied"));
 }
 
 #[tokio::test]
 async fn execute_returns_batch_response() {
     let expected = BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results: TMap::default(),
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),
@@ -261,7 +261,7 @@ async fn execute_returns_batch_response() {
     .expect("encode batch");
     let client = connect(spawn_fake("200 OK", body).await).await;
     let mut batch = Batch::new();
-    batch.query("u", Query::from("users"));
+    batch.query("u", Query::from("users").unwrap_build());
     let response = client.execute("db", batch.build()).await.expect("execute");
     assert_eq!(response, expected);
     client.close().await;

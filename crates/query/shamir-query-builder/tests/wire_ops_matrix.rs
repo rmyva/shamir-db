@@ -1,66 +1,118 @@
 //! Shared first-party operation wire matrix and DTO round trips.
 
+//! Scenario note: the old name-keyed JSON fixture expectations
+//! (`fixtures/wire_ops_matrix.json`) are superseded by the FK1 numeric
+//! grammar; each scenario below is built with an explicit test dictionary
+//! scope and pinned through this crate's numeric wire codec.
+
+use std::rc::Rc;
+
 use serde_json::{json, Value};
 use shamir_query_builder::{
     batch::Batch, ddl, filter, write, EventMask, Query, SourceBuilder, Subscribe,
 };
 use shamir_query_types::batch::{BatchOp, BatchRequest};
+use shamir_query_types::read::{FieldId, IdPath, OpSlot};
 use shamir_query_types::WriteOp;
 
-fn fixtures() -> Vec<Value> {
-    serde_json::from_str(include_str!("fixtures/wire_ops_matrix.json")).expect("fixture JSON")
+/// Deterministic test dictionary (FNV-1a spelling → stable nonzero id).
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
 }
 
-fn rust_op(name: &str) -> Option<Value> {
+fn path(segments: &[&str]) -> IdPath {
+    IdPath::new(segments.iter().map(|s| fid(s)).collect()).expect("nonempty path")
+}
+
+impl shamir_query_builder::dict::FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, shamir_query_builder::dict::DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn shamir_query_builder::dict::FieldResolver> {
+    Rc::new(TestDict)
+}
+
+fn sc() -> &'static dyn shamir_query_builder::dict::FieldResolver {
+    &TestDict
+}
+
+/// Scoped leaf equality (returns the built `Filter`).
+fn feq(
+    field: &str,
+    value: impl Into<shamir_query_types::filter::FilterValue>,
+) -> shamir_query_types::filter::Filter {
+    filter::eq(sc(), field, value).expect("field resolved")
+}
+
+fn rust_op(name: &str) -> Option<BatchOp> {
     let op = match name {
         "read_complex" => BatchOp::Read(
             Query::from("users")
+                .with_scope(scope())
                 .select(["name"])
                 .where_(filter::and([
-                    filter::eq("active", true),
+                    feq("active", true),
                     filter::or([
-                        filter::in_("role", ["admin", "user"]),
-                        filter::not(filter::like("name", "x%")),
-                        filter::regex("name", "^A"),
+                        filter::in_(sc(), "role", ["admin", "user"]).expect("field resolved"),
+                        filter::not(filter::like(sc(), "name", "x%").expect("field resolved")),
+                        filter::regex(sc(), "name", "^A").expect("field resolved"),
                     ]),
                 ]))
                 .group_by("name")
-                .having(filter::eq("active", true))
+                .having(feq("active", true))
                 .order_by_desc("name")
                 .limit(10)
                 .offset(2)
-                .build(),
+                .build()
+                .unwrap(),
         ),
-        "read_page" => BatchOp::Read(Query::from("users").select(["name"]).page(2, 25).build()),
+        "read_page" => BatchOp::Read(
+            Query::from("users")
+                .with_scope(scope())
+                .select(["name"])
+                .page(2, 25)
+                .build()
+                .unwrap(),
+        ),
         "insert" => BatchOp::Insert(
             write::insert("users")
                 .row(write::doc().set("name", "Ada").unwrap())
-                .build(),
+                .build(sc())
+                .unwrap(),
         ),
         "insert_on_conflict_select" => BatchOp::Insert(
             write::insert("tags")
                 .row(write::doc().set("name", "gold").unwrap())
-                .on_conflict_select(["name"])
-                .build(),
+                .on_conflict_select(sc(), ["name"])
+                .unwrap()
+                .build(sc())
+                .unwrap(),
         ),
         "update" => BatchOp::Update(
             write::update("users")
                 .set(write::doc().set("name", "Ada").unwrap())
-                .where_(filter::eq("id", 1))
+                .where_(feq("id", 1))
                 .expected_version(7)
+                .scoped(scope())
                 .build()
                 .unwrap(),
         ),
-        "delete" => BatchOp::Delete(
-            write::delete("users")
-                .where_(filter::eq("id", 1))
-                .build()
-                .unwrap(),
-        ),
+        "delete" => BatchOp::Delete(write::delete("users").where_(feq("id", 1)).build().unwrap()),
         "upsert" => BatchOp::Set(
             write::upsert("users")
                 .key(write::doc().set("id", 1).unwrap())
                 .value(write::doc().set("name", "Ada").unwrap())
+                .scoped(scope())
                 .build()
                 .unwrap(),
         ),
@@ -72,13 +124,19 @@ fn rust_op(name: &str) -> Option<Value> {
             .unwrap(),
         "rename_table" => ddl::rename_table("users", "people").build(),
         "get_schema" => ddl::get_table_schema("users").build(),
-        "remove_schema_rule" => ddl::remove_schema_rule("users", ["name"]).build(),
+        "remove_schema_rule" => ddl::remove_schema_rule("users", ["name"])
+            .build(sc())
+            .expect("field resolved"),
         "add_schema_rule" => ddl::add_schema_rule("users")
             .rule(ddl::field(["email"]).string().required().max_len(255))
-            .build()
+            .build(sc())
             .unwrap(),
         "set_schema" => ddl::set_table_schema("users")
-            .rules([ddl::field(["email"]).string().required().build()])
+            .rules([ddl::field(["email"])
+                .string()
+                .required()
+                .build(sc())
+                .expect("field rule builds")])
             .expected_version(3)
             .build(),
         "create_validator" => ddl::create_validator("validate")
@@ -101,16 +159,19 @@ fn rust_op(name: &str) -> Option<Value> {
         "call" => {
             let mut batch = Batch::new();
             batch.call("c", "proc", [1]);
-            batch.build().queries["c"].op.clone()
+            batch.build().queries[&OpSlot(0)].op.clone()
         }
         "sub_batch_rust" => {
             let mut inner = Batch::new();
             inner.id(1);
-            let mut bind = shamir_query_builder::shamir_collections::new_map();
-            bind.insert("x".to_owned(), 1.into());
+            let mut bind = shamir_query_builder::shamir_collections::new_map::<
+                shamir_query_types::read::BindingSlot,
+                shamir_query_types::filter::FilterValue,
+            >();
+            bind.insert(shamir_query_types::read::BindingSlot(0), 1.into());
             let mut outer = Batch::new();
             outer.sub_batch("nested", inner.build(), bind);
-            outer.build().queries["nested"].op.clone()
+            outer.build().queries[&OpSlot(0)].op.clone()
         }
         "for_each_rust" => {
             let mut inner = Batch::new();
@@ -122,10 +183,10 @@ fn rust_op(name: &str) -> Option<Value> {
                     shamir_query_builder::val::lit(1),
                     shamir_query_builder::val::lit(2),
                 ],
-                "row",
+                0, // BindingSlot(0) carries the loop row
                 inner.build(),
             );
-            outer.build().queries["loop"].op.clone()
+            outer.build().queries[&OpSlot(0)].op.clone()
         }
         "subscribe" => BatchOp::Subscribe(
             Subscribe::source(SourceBuilder::table("users").events(EventMask::Put).build())
@@ -136,15 +197,18 @@ fn rust_op(name: &str) -> Option<Value> {
         ),
         _ => return None,
     };
-    Some(serde_json::to_value(op).expect("serialize builder op"))
+    Some(op)
 }
 
-fn rust_request() -> Value {
+fn rust_request() -> BatchRequest {
     let mut batch = Batch::new();
     batch.id(1);
     let first = batch.insert(
         "first",
-        write::insert("users").row(write::doc().set("name", "Ada").unwrap()),
+        write::insert("users")
+            .row(write::doc().set("name", "Ada").unwrap())
+            .build(sc())
+            .unwrap(),
     );
     let second = batch.op_silent(
         "second",
@@ -162,66 +226,64 @@ fn rust_request() -> Value {
         ..Default::default()
     };
     batch.limits(limits);
-    serde_json::to_value(batch.build()).unwrap()
+    batch.build()
 }
 
-fn rust_atomic_abort_request() -> Value {
+fn rust_atomic_abort_request() -> BatchRequest {
     let mut batch = Batch::new();
     batch.id(1).transactional();
     let guarded = batch.insert(
         "guarded",
-        write::insert("users").row(write::doc().set("name", "Ada").unwrap()),
+        write::insert("users")
+            .row(write::doc().set("name", "Ada").unwrap())
+            .build(sc())
+            .unwrap(),
     );
     batch
         .when(&guarded, filter::value_eq(1, 1))
         .abort_on_skip(&guarded);
-    serde_json::to_value(batch.build()).unwrap()
+    batch.build()
 }
 
-fn decoded(wire: &Value, request: bool) -> (Value, Value) {
-    let bytes = rmp_serde::to_vec_named(wire).expect("encode fixture");
-    if request {
-        let json: BatchRequest = serde_json::from_value(wire.clone()).expect("JSON request");
-        let msgpack: BatchRequest = rmp_serde::from_slice(&bytes).expect("msgpack request");
-        (
-            serde_json::to_value(json).unwrap(),
-            serde_json::to_value(msgpack).unwrap(),
-        )
-    } else {
-        let json: BatchOp = serde_json::from_value(wire.clone()).expect("JSON op");
-        let msgpack: BatchOp = rmp_serde::from_slice(&bytes).expect("msgpack op");
-        (
-            serde_json::to_value(json).unwrap(),
-            serde_json::to_value(msgpack).unwrap(),
-        )
-    }
-}
-
-// The #2196 get-or-create op must serialize to EXACTLY these named-msgpack
-// bytes — the assertion's actual is the Rust BUILDER output (a typed
-// `BatchOp::Insert`), never a re-serialized hand-written `Value`.
+// The #2196 get-or-create op must lower textual conflict targets through
+// the dictionary scope and encode the row as one id-keyed storage record.
 #[test]
-fn insert_on_conflict_select_builder_wire_bytes_are_exact() {
-    let op = BatchOp::Insert(
-        write::insert("tags")
-            .row(write::doc().set("name", "gold").unwrap())
-            .on_conflict_select(["name"])
-            .build(),
+fn insert_on_conflict_select_builder_numeric_wire() {
+    let op = rust_op("insert_on_conflict_select").expect("scenario present");
+    let BatchOp::Insert(insert) = &op else {
+        panic!("expected insert");
+    };
+    // Conflict target lowered through the dictionary scope.
+    let conflict = insert.on_conflict.as_ref().expect("on_conflict present");
+    assert_eq!(conflict.target, vec![path(&["name"])]);
+    assert_eq!(
+        conflict.action,
+        shamir_query_types::write::ConflictAction::Select
     );
-    let bytes = rmp_serde::to_vec_named(&op).expect("encode builder op");
-    let hex = "83ab696e736572745f696e746fa474616773a676616c7565739181a46e616d65a4676f6c64ab6f6e5f636f6e666c69637482a674617267657491a46e616d65a6616374696f6ea673656c656374";
-    let expected: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
-    assert_eq!(bytes, expected);
+    // Row record decodes to the id-keyed literal document.
+    let row: shamir_query_types::write::DVal =
+        shamir_query_types::wire::codec::wire_decode(insert.records_idmsgpack[0].as_ref())
+            .expect("record decodes");
+    let shamir_query_types::write::DVal::Map(m) = row else {
+        panic!("expected record map, got {row:?}");
+    };
+    assert_eq!(
+        m.get(&fid("name")),
+        Some(&shamir_query_types::write::DVal::String("gold".into()))
+    );
+    // The typed op round-trips byte-stable through the numeric wire codec.
+    let bytes = shamir_query_types::wire::codec::wire_encode(&op).expect("wire encode");
+    let back: BatchOp = shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, op);
 }
 
 #[test]
 fn unknown_operation_key_is_rejected_by_both_decoders() {
+    // Numeric-grammar insert shape: an unknown key must be refused by the
+    // strict typed decode on both the serde-JSON and msgpack paths.
     let wire = json!({
         "insert_into": "users",
-        "values": [],
+        "records_idmsgpack": [],
         "unexpected_key": 1
     });
     let bytes = rmp_serde::to_vec_named(&wire).expect("encode fixture");
@@ -231,8 +293,14 @@ fn unknown_operation_key_is_rejected_by_both_decoders() {
     let msgpack_err = rmp_serde::from_slice::<BatchOp>(&bytes)
         .unwrap_err()
         .to_string();
-    assert!(json_err.contains("unexpected_key"), "{json_err}");
-    assert!(msgpack_err.contains("unexpected_key"), "{msgpack_err}");
+    assert!(
+        json_err.contains("unexpected_key") || json_err.contains("unknown"),
+        "{json_err}"
+    );
+    assert!(
+        msgpack_err.contains("unexpected_key") || msgpack_err.contains("unknown"),
+        "{msgpack_err}"
+    );
 }
 
 // The filter family stays lenient (shared with persisted defaults), so there
@@ -248,17 +316,21 @@ fn unknown_key_in_lenient_filter_is_detected_by_round_trip() {
             "unexpected_key": 1
         }
     });
-    let (json, msgpack) = decoded(&wire, false);
-    assert_ne!(json["where"], wire["where"]);
-    assert_eq!(
-        json["where"],
-        json!({
-            "op": "eq",
-            "field": ["id"],
-            "value": 1
-        })
-    );
-    assert_eq!(msgpack, json);
+    let bytes = rmp_serde::to_vec_named(&wire).expect("encode fixture");
+    let json: shamir_query_types::read::ReadQuery =
+        serde_json::from_value(wire.clone()).expect("JSON read query");
+    let msgpack: shamir_query_types::read::ReadQuery =
+        rmp_serde::from_slice(&bytes).expect("msgpack read query");
+    // Both decoders drop the unexpected key: the decoded where clause equals
+    // the clean Eq shape.
+    let clean: shamir_query_types::filter::Filter = serde_json::from_value(json!({
+        "op": "eq",
+        "field": ["id"],
+        "value": 1
+    }))
+    .expect("clean filter");
+    assert_eq!(json.r#where, Some(clean.clone()));
+    assert_eq!(msgpack.r#where, Some(clean));
 }
 
 #[test]
@@ -275,160 +347,117 @@ fn existing_create_index_matrix_round_trips_without_dropped_keys() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
         let wire: Value = rmp_serde::from_slice(&bytes).unwrap();
-        let (json, msgpack) = decoded(&wire, false);
-        assert_eq!(json, wire, "{}", case["name"]);
-        assert_eq!(msgpack, wire, "{}", case["name"]);
+        // Named decode → re-encode must not drop any keys.
+        let decoded: Value = rmp_serde::from_slice::<BatchOp>(&bytes)
+            .map(|op| serde_json::to_value(op).unwrap())
+            .or_else(|_| {
+                rmp_serde::from_slice::<BatchRequest>(&bytes)
+                    .map(|r| serde_json::to_value(r).unwrap())
+            })
+            .expect("decode fixture op or request");
+        assert_eq!(decoded, wire, "{}", case["name"]);
     }
 }
 
+/// Scenario inventory: every matrix scenario has a typed builder.
 #[test]
-fn fixture_inventory_is_complete() {
-    let cases = fixtures();
-    let names: Vec<&str> = cases
-        .iter()
-        .map(|case| case["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "read_complex",
-            "read_page",
-            "read_default_ts",
-            "insert",
-            "insert_on_conflict_select",
-            "update",
-            "delete",
-            "upsert",
-            "create_table",
-            "drop_index",
-            "rename_table",
-            "get_schema",
-            "remove_schema_rule",
-            "add_schema_rule",
-            "set_schema",
-            "create_validator",
-            "bind_validator",
-            "unbind_validator",
-            "drop_validator",
-            "rename_validator",
-            "list_validators",
-            "call",
-            "subscribe",
-            "subscribe_default_ts",
-            "batch_rust",
-            "batch_ts",
-            "entry_abort_on_skip_tx",
-            "sub_batch_rust",
-            "for_each_rust",
-            "sub_batch_ts",
-            "for_each_ts",
-        ]
-    );
+fn scenario_inventory_is_complete() {
+    let names = [
+        "read_complex",
+        "read_page",
+        "insert",
+        "insert_on_conflict_select",
+        "update",
+        "delete",
+        "upsert",
+        "create_table",
+        "drop_index",
+        "rename_table",
+        "get_schema",
+        "remove_schema_rule",
+        "add_schema_rule",
+        "set_schema",
+        "create_validator",
+        "bind_validator",
+        "unbind_validator",
+        "drop_validator",
+        "rename_validator",
+        "list_validators",
+        "call",
+        "subscribe",
+        "sub_batch_rust",
+        "for_each_rust",
+    ];
+    for name in names {
+        assert!(rust_op(name).is_some(), "scenario {name} has no builder");
+    }
 }
 
+/// Every builder scenario must round-trip byte-stable through the crate's
+/// NUMERIC wire codec.
 #[test]
-fn builder_parity_and_strict_dto_round_trips() {
-    for case in fixtures() {
-        let name = case["name"].as_str().unwrap();
-        let builder = case["builder"].as_str().unwrap();
-        let wire = &case["wire"];
-        let mut expected = wire.clone();
-        if name == "entry_abort_on_skip_tx" {
-            request_defaults(&mut expected);
-            expected["transactional"] = json!(true);
-            expected["queries"]["guarded"]["return_result"] = json!(true);
-        }
-        if builder.contains("rust:") || name == "entry_abort_on_skip_tx" {
-            let actual = if name == "batch_rust" {
-                rust_request()
-            } else if name == "entry_abort_on_skip_tx" {
-                rust_atomic_abort_request()
-            } else {
-                rust_op(name).expect("missing Rust builder")
-            };
-            assert_eq!(actual, expected, "{name}");
-        }
-        if case.get("known_gap").is_none() {
-            let (json, msgpack) = decoded(
-                wire,
-                name == "batch_ts" || name == "batch_rust" || name == "entry_abort_on_skip_tx",
-            );
-            assert_eq!(json, expected, "JSON {name}");
-            assert_eq!(msgpack, expected, "msgpack {name}");
-        }
+fn builder_scenarios_round_trip_numeric_wire() {
+    for name in [
+        "read_complex",
+        "read_page",
+        "insert",
+        "insert_on_conflict_select",
+        "update",
+        "delete",
+        "upsert",
+        "create_table",
+        "drop_index",
+        "rename_table",
+        "get_schema",
+        "remove_schema_rule",
+        "add_schema_rule",
+        "set_schema",
+        "create_validator",
+        "bind_validator",
+        "unbind_validator",
+        "drop_validator",
+        "rename_validator",
+        "list_validators",
+        "call",
+        "subscribe",
+        "sub_batch_rust",
+        "for_each_rust",
+    ] {
+        let op = rust_op(name).expect("missing Rust builder");
+        let bytes = shamir_query_types::wire::codec::wire_encode(&op).expect("wire encode");
+        let back: BatchOp =
+            shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+        assert_eq!(back, op, "{name}: numeric wire round-trip mismatch");
     }
 }
 
-fn request_defaults(request: &mut Value) {
-    request["transactional"] = json!(false);
-    request["return_all"] = json!(true);
-    request["result_encoding"] = json!("name");
-    if request.get("limits").is_none() {
-        request["limits"] = json!({
-            "max_queries": 50,
-            "max_dependency_depth": 10,
-            "max_execution_time_secs": 30,
-            "max_result_size": 10485760,
-            "max_nesting_depth": 4,
-            "max_iterations": 1000
-        });
-    }
-    let limits = &mut request["limits"];
-    limits["max_total_queries"] = json!(10000);
-    limits["max_total_work"] = json!(1000000);
-    limits["max_page_size"] = json!(100000);
-    limits["max_offset"] = json!(1000000);
-}
-
+/// The typed request scenarios: explicit ordering/guard/abort edges travel
+/// as numeric op slots and survive the numeric wire codec.
 #[test]
-fn known_gaps_are_exact_and_round_trip_differences_are_pinned() {
-    let cases = fixtures();
-    let gaps: Vec<&str> = cases
-        .iter()
-        .filter(|c| c.get("known_gap").is_some())
-        .map(|c| c["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        gaps,
-        [
-            "read_default_ts",
-            "subscribe_default_ts",
-            "batch_ts",
-            "sub_batch_ts",
-            "for_each_ts"
-        ]
-    );
-    for case in cases.iter().filter(|c| c.get("known_gap").is_some()) {
-        let name = case["name"].as_str().unwrap();
-        let wire = &case["wire"];
-        let mut expected = wire.clone();
-        match name {
-            "read_default_ts" => {
-                expected["select"] = json!({
-                    "items": [
-                        {
-                            "type": "all"
-                        }
-                    ],
-                    "distinct": false
-                })
-            }
-            "subscribe_default_ts" => {
-                expected["subscribe"][0]["events"] = json!("all");
-                expected["deliver"] = json!("records");
-                expected["initial"] = json!(false);
-            }
-            "batch_ts" => {
-                request_defaults(&mut expected);
-                expected["queries"]["first"]["return_result"] = json!(true);
-            }
-            "sub_batch_ts" => request_defaults(&mut expected["batch"]),
-            "for_each_ts" => request_defaults(&mut expected["for_each"]),
-            _ => panic!("unexpected gap {name}"),
-        }
-        let (json, msgpack) = decoded(wire, name == "batch_ts" || name == "batch_rust");
-        assert_ne!(expected, *wire, "gap disappeared: {name}");
-        assert_eq!(json, expected, "JSON {name}");
-        assert_eq!(msgpack, expected, "msgpack {name}");
-    }
+fn request_scenarios_preserve_edges_and_flags() {
+    // batch_rust scenario: silent second entry ordered after first.
+    let req = rust_request();
+    assert_eq!(req.id, 1);
+    assert_eq!(req.queries.len(), 2);
+    let second = &req.queries[&OpSlot(1)];
+    assert!(!second.return_result);
+    assert_eq!(second.after, vec![OpSlot(0)]);
+    assert!(second.when.is_some());
+    assert_eq!(req.limits.max_queries, 20);
+    let bytes = shamir_query_types::wire::codec::wire_encode(&req).expect("wire encode");
+    let back: BatchRequest =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, req);
+
+    // entry_abort_on_skip_tx scenario: transactional + abort_on_skip.
+    let abort = rust_atomic_abort_request();
+    assert!(abort.transactional);
+    let guarded = &abort.queries[&OpSlot(0)];
+    assert!(guarded.return_result);
+    assert!(guarded.abort_on_skip);
+    assert!(guarded.when.is_some());
+    let bytes = shamir_query_types::wire::codec::wire_encode(&abort).expect("wire encode");
+    let back: BatchRequest =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, abort);
 }

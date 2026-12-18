@@ -21,7 +21,9 @@ use bench_scale_tool::Harness;
 use shamir_engine::query::filter::FilterContext;
 use shamir_engine::query::read::exec::apply_group_by;
 use shamir_engine::query::read::{Select, SelectItem};
-use shamir_query_types::read::{AggFunc, AggregateField, GroupBy};
+use shamir_query_types::read::{
+    AggFunc, AggregateField, FieldId, GroupBy, IdPath, OpSlot, OutputSlot, QueryResult,
+};
 use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::common::{new_map_wc, TMap};
 use shamir_types::types::record_id::RecordId;
@@ -66,26 +68,40 @@ fn main() {
     let records: Vec<(RecordId, InnerValue)> = (0..1000)
         .map(|i| (RecordId::new(), make_record(interner, i)))
         .collect();
-    let empty_refs: &'static TMap<String, _> = Box::leak(Box::new(new_map_wc(0)));
+    let empty_refs: &'static TMap<OpSlot, QueryResult> = Box::leak(Box::new(new_map_wc(0)));
     let ctx: &'static FilterContext<'static> =
         Box::leak(Box::new(FilterContext::new(interner, empty_refs)));
 
+    let fid = |name: &str| {
+        FieldId::new(interner.touch_ind(name).unwrap().into_key().id())
+            .expect("interner ids are nonzero")
+    };
+    let id_path = |name: &str| IdPath::new(vec![fid(name)]).expect("paths are nonempty");
+
+    // Group-key output slots deliberately live OUTSIDE the select items'
+    // alias-slot range (0..=4): `validate_group_output_slots` rejects a group
+    // slot that collides with a declared select-item alias unless it is a
+    // plain field projection over the exact same source `IdPath`, and these
+    // selects alias `CountAll`/aggregates to slots 0..=4.
     let group_by_age = GroupBy {
-        fields: vec![vec!["age".to_string()]],
+        fields: vec![id_path("age")],
         having: None,
+        output_slots: vec![OutputSlot(10)],
     };
     let group_by_city = GroupBy {
-        fields: vec![vec!["city".to_string()]],
+        fields: vec![id_path("city")],
         having: None,
+        output_slots: vec![OutputSlot(10)],
     };
     let group_by_two = GroupBy {
-        fields: vec![vec!["city".to_string()], vec!["age".to_string()]],
+        fields: vec![id_path("city"), id_path("age")],
         having: None,
+        output_slots: vec![OutputSlot(10), OutputSlot(11)],
     };
 
     let select = Select {
         items: vec![SelectItem::CountAll {
-            alias: Some("count".to_string()),
+            alias: OutputSlot(0),
         }],
         distinct: false,
     };
@@ -94,34 +110,34 @@ fn main() {
     let select_multi = Select {
         items: vec![
             SelectItem::CountAll {
-                alias: Some("count".to_string()),
+                alias: OutputSlot(0),
             },
             SelectItem::Aggregate {
                 func: AggFunc::Sum,
-                field: AggregateField::Field(vec!["age".to_string()]),
+                field: AggregateField::Field(id_path("age")),
                 input: None,
-                alias: Some("sum_age".to_string()),
+                alias: OutputSlot(1),
                 distinct: false,
             },
             SelectItem::Aggregate {
                 func: AggFunc::Avg,
-                field: AggregateField::Field(vec!["age".to_string()]),
+                field: AggregateField::Field(id_path("age")),
                 input: None,
-                alias: Some("avg_age".to_string()),
+                alias: OutputSlot(2),
                 distinct: false,
             },
             SelectItem::Aggregate {
                 func: AggFunc::Min,
-                field: AggregateField::Field(vec!["age".to_string()]),
+                field: AggregateField::Field(id_path("age")),
                 input: None,
-                alias: Some("min_age".to_string()),
+                alias: OutputSlot(3),
                 distinct: false,
             },
             SelectItem::Aggregate {
                 func: AggFunc::Max,
-                field: AggregateField::Field(vec!["age".to_string()]),
+                field: AggregateField::Field(id_path("age")),
                 input: None,
-                alias: Some("max_age".to_string()),
+                alias: OutputSlot(4),
                 distinct: false,
             },
         ],

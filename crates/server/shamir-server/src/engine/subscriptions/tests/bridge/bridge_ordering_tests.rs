@@ -409,21 +409,21 @@ struct RecordsEvent {
     commit_version: u64,
 }
 
-fn decode_records(bytes: &[u8], codec: BodyCodec) -> RecordsEvent {
-    let mut row: RecordsEvent = match codec {
-        BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
-        BodyCodec::Numeric => match decode_subscription_data(bytes).unwrap() {
-            SubscriptionData::Records(record) => RecordsEvent {
-                table: record.table,
-                op: op_str(record.op),
-                key: record.key,
-                value: record.value,
-                commit_version: record.commit_version,
-            },
-            other => {
-                panic!("numeric records payload must be the tagged Records variant: {other:?}")
-            }
+fn decode_records(bytes: &[u8], _codec: BodyCodec) -> RecordsEvent {
+    // The named body codec is removed on the field-id wire: payloads are the
+    // tagged numeric `SubscriptionData` root only.
+    let mut row = match decode_subscription_data(bytes).unwrap() {
+        SubscriptionData::Records(record) => RecordsEvent {
+            table: record.table,
+            op: op_str(record.op),
+            key: super::bridge_snapshot_cut_tests::dval_to_qv(&record.key),
+            value: record
+                .value
+                .as_ref()
+                .map(super::bridge_snapshot_cut_tests::dval_to_qv),
+            commit_version: record.commit_version,
         },
+        other => panic!("records payload must be the tagged Records variant: {other:?}"),
     };
     row.key = decode_storage_key(bytes, &row.key);
     row
@@ -447,19 +447,18 @@ struct KeysEvent {
     commit_version: u64,
 }
 
-fn decode_keys(frame: &SubscriptionPush, codec: BodyCodec) -> KeysEvent {
+fn decode_keys(frame: &SubscriptionPush, _codec: BodyCodec) -> KeysEvent {
     let bytes = frame.data.as_deref().unwrap();
-    let mut row: KeysEvent = match codec {
-        BodyCodec::Named => rmp_serde::from_slice(bytes).unwrap(),
-        BodyCodec::Numeric => match decode_subscription_data(bytes).unwrap() {
-            SubscriptionData::Keys(record) => KeysEvent {
-                table: record.table,
-                op: op_str(record.op),
-                key: record.key,
-                commit_version: record.commit_version,
-            },
-            other => panic!("numeric keys payload must be the tagged Keys variant: {other:?}"),
+    // The named body codec is removed on the field-id wire: payloads are the
+    // tagged numeric `SubscriptionData` root only.
+    let mut row = match decode_subscription_data(bytes).unwrap() {
+        SubscriptionData::Keys(record) => KeysEvent {
+            table: record.table,
+            op: op_str(record.op),
+            key: super::bridge_snapshot_cut_tests::dval_to_qv(&record.key),
+            commit_version: record.commit_version,
         },
+        other => panic!("keys payload must be the tagged Keys variant: {other:?}"),
     };
     row.key = decode_storage_key(bytes, &row.key);
     row
@@ -493,8 +492,16 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     let config =
         RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users"));
     db.add_repo("test_db", config).await.unwrap();
+    let (resolver, scope) =
+        super::bridge_snapshot_cut_tests::sub_scope(db.as_ref(), "test_db", &["_id"]).await;
     let mut seed = Batch::new();
-    seed.insert("seed", insert("users").row(doc! { "_id" => "seed" }));
+    seed.scopes([scope]);
+    seed.try_insert(
+        "seed",
+        insert("users").row(doc! { "_id" => "seed" }),
+        resolver.as_ref(),
+    )
+    .expect("insert builder");
     db.execute_as(Actor::System, "test_db", &seed.build())
         .await
         .unwrap();
@@ -523,7 +530,7 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
         true,
         BatchLimits::default(),
         registry.clone(),
-        BridgeProfile::with_inner(BodyCodec::Named),
+        BridgeProfile::with_inner(BodyCodec::Numeric),
     ));
     let numeric_snapshot_sink = Arc::new(SnapshotSink {
         entered: Notify::new(),
@@ -572,15 +579,29 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     }
     // The bridge future is not polled during this write, even if paused time
     // advances past its retry deadline. The snapshot has already been read.
+    let (write_resolver, write_scope) =
+        super::bridge_snapshot_cut_tests::sub_scope(db.as_ref(), "test_db", &["_id"]).await;
     let mut write = Batch::new();
-    write.insert("later", insert("users").row(doc! { "_id" => "later" }));
+    write.scopes([write_scope]);
+    write
+        .try_insert(
+            "later",
+            insert("users").row(doc! { "_id" => "later" }),
+            write_resolver.as_ref(),
+        )
+        .expect("insert builder");
     let write_response = db
         .execute_as(Actor::System, "test_db", &write.build())
         .await
         .unwrap();
     // The journal payload key is the hex of the record's 16-byte RecordId,
     // captured from the write response the test itself performed.
-    let later_hex = match write_response.results["later"].records.first() {
+    let later_hex = match write_response.results[&shamir_query_types::read::OpSlot(0)]
+        .records
+        .first()
+    {
+        // Numeric DML rows arrive as tag-22 map rows carrying the id.
+        Some(QueryRecord::Full(_, Some(id))) => hex_encode(id.as_bytes()),
         Some(QueryRecord::Inserted(record)) => {
             let id = record.id.as_ref().expect("inserted row carries its id");
             hex_encode(id.as_bytes())
@@ -622,8 +643,8 @@ async fn snapshot_handoff_uses_pre_query_cut_and_preserves_ready_order() {
     assert_eq!(numeric_live_keys.key, QueryValue::Str(later_hex.clone()));
     assert!(numeric_live_keys.commit_version > cut);
 
-    let named_record = decode_records(snapshot.data.as_deref().unwrap(), BodyCodec::Named);
-    let named_live_record = decode_records(live.data.as_deref().unwrap(), BodyCodec::Named);
+    let named_record = decode_records(snapshot.data.as_deref().unwrap(), BodyCodec::Numeric);
+    let named_live_record = decode_records(live.data.as_deref().unwrap(), BodyCodec::Numeric);
     assert_eq!(named_record.table, "users");
     assert_eq!(named_record.op, "put");
     assert_eq!(named_record.commit_version, 0);
@@ -803,6 +824,9 @@ async fn many_real_bridges_reuse_filters_and_resume_inclusively() {
     let config =
         RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users"));
     db.add_repo("test_db", config).await.unwrap();
+    let (resolver, scope) =
+        super::bridge_snapshot_cut_tests::sub_scope(db.as_ref(), "test_db", &["_id", "group"])
+            .await;
     let registry = Arc::new(SubscriptionRegistry::with_cap(32));
     let mut handles = Vec::new();
     let mut receivers = Vec::new();
@@ -816,7 +840,9 @@ async fn many_real_bridges_reuse_filters_and_resume_inclusively() {
             frames,
         });
         let source = if id % 2 == 0 {
-            SourceBuilder::table("users").filter(eq("group", 7)).build()
+            SourceBuilder::table("users")
+                .filter(eq(resolver.as_ref(), "group", 7).expect("filter"))
+                .build()
         } else {
             SourceBuilder::table("users").build()
         };
@@ -832,7 +858,7 @@ async fn many_real_bridges_reuse_filters_and_resume_inclusively() {
             true,
             BatchLimits::default(),
             registry.clone(),
-            BridgeProfile::with_inner(BodyCodec::Named),
+            BridgeProfile::with_inner(BodyCodec::Numeric),
         )));
         assert_eq!(observed.recv().await.unwrap().kind, PushKind::Ready);
         receivers.push(observed);
@@ -840,13 +866,17 @@ async fn many_real_bridges_reuse_filters_and_resume_inclusively() {
     let mut versions = Vec::new();
     for (key, group) in [("a", 7), ("b", 8), ("c", 7)] {
         let mut write = Batch::new();
-        write.insert(
-            "row",
-            insert("users").row(doc! {
-                "_id" => key,
-                "group" => group
-            }),
-        );
+        write.scopes([scope.clone()]);
+        write
+            .try_insert(
+                "row",
+                insert("users").row(doc! {
+                    "_id" => key,
+                    "group" => group
+                }),
+                resolver.as_ref(),
+            )
+            .expect("insert builder");
         db.execute_as(Actor::System, "test_db", &write.build())
             .await
             .unwrap();
@@ -896,7 +926,7 @@ async fn many_real_bridges_reuse_filters_and_resume_inclusively() {
             false,
             BatchLimits::default(),
             registry.clone(),
-            BridgeProfile::with_inner(BodyCodec::Named),
+            BridgeProfile::with_inner(BodyCodec::Numeric),
         )));
         for version in expected {
             let frame = observed.recv().await.unwrap();

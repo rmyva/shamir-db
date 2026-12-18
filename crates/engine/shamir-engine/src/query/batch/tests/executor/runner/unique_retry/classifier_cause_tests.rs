@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 use bytes::Bytes;
 use shamir_index::model::identity::markers::UNIQUE_V2;
+use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_types::batch::BatchError;
@@ -40,13 +41,16 @@ use crate::query::batch::runner::query_runner::{
     stage_unique_retry_cause,
 };
 
-use super::fixtures::{make_repo, synth_query_err};
+use super::fixtures::{make_repo, synth_query_err, table_scope};
 
 /// Build a minimal `SetOp` whose SET key document carries EXACTLY the single
 /// top-level field `field` — the exact key shape `set_target_index_ids`
-/// classifies.
-fn keyed_set_op(table: &str, field: &str) -> SetOp {
+/// classifies. The key/value docs lower through the REAL interner-backed
+/// `scope` (the default empty scope would refuse every textual field at
+/// `build` time); each caller creates it from the fixture repo before use.
+fn keyed_set_op(table: &str, field: &str, scope: &Rc<dyn FieldResolver>) -> SetOp {
     write::upsert(table)
+        .scoped(Rc::clone(scope))
         .key(doc().set(field, "k").unwrap())
         .value(doc().set(field, "k").unwrap().set("score", 0).unwrap())
         .build()
@@ -147,14 +151,21 @@ async fn stage_classifier_foreign_index_duplicate_attempts_exactly_once() {
 
     // The op's own target index id, derived by the PRODUCTION classifier
     // from the real `by_key` definition (key doc = exactly ["name"]).
-    let target_index_ids = set_target_index_ids(&table, interner, &keyed_set_op("users", "name"));
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    let target_index_ids =
+        set_target_index_ids(&table, interner, &keyed_set_op("users", "name", &scope));
     assert!(
         !target_index_ids.is_empty(),
         "the by_key unique index must resolve as the op's target index id"
     );
     // The FOREIGN index's id, derived the same production way (key doc =
     // exactly ["email"] → by_email only).
-    let foreign_index_ids = set_target_index_ids(&table, interner, &keyed_set_op("users", "email"));
+    let foreign_scope = table_scope(&repo, "users", &["email", "score"]).await;
+    let foreign_index_ids = set_target_index_ids(
+        &table,
+        interner,
+        &keyed_set_op("users", "email", &foreign_scope),
+    );
     assert!(
         !foreign_index_ids.is_empty(),
         "the by_email unique index must resolve as the foreign index id"
@@ -203,7 +214,9 @@ async fn stage_classifier_target_index_duplicate_with_different_value_retries_th
     let table = repo.get_table("users").await.unwrap();
     let interner: &Interner = table.interner().get().await.unwrap();
 
-    let target_index_ids = set_target_index_ids(&table, interner, &keyed_set_op("users", "name"));
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    let target_index_ids =
+        set_target_index_ids(&table, interner, &keyed_set_op("users", "name", &scope));
     assert!(
         !target_index_ids.is_empty(),
         "the by_key unique index must resolve as the op's target index id"
@@ -254,14 +267,21 @@ async fn classifier_foreign_index_violation_attempts_exactly_once() {
 
     // The op's own target index id, derived by the PRODUCTION classifier
     // from the real `by_key` definition (key doc = exactly ["name"]).
-    let target_index_ids = set_target_index_ids(&table, interner, &keyed_set_op("users", "name"));
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    let target_index_ids =
+        set_target_index_ids(&table, interner, &keyed_set_op("users", "name", &scope));
     assert!(
         !target_index_ids.is_empty(),
         "the by_key unique index must resolve as the op's target index id"
     );
     // The FOREIGN index's id, derived the same production way (key doc =
     // exactly ["email"] → by_email only).
-    let foreign_index_ids = set_target_index_ids(&table, interner, &keyed_set_op("users", "email"));
+    let foreign_scope = table_scope(&repo, "users", &["email", "score"]).await;
+    let foreign_index_ids = set_target_index_ids(
+        &table,
+        interner,
+        &keyed_set_op("users", "email", &foreign_scope),
+    );
     assert!(
         !foreign_index_ids.is_empty(),
         "the by_email unique index must resolve as the foreign index id"
@@ -310,7 +330,9 @@ async fn classifier_target_index_collision_with_different_value_retries_three_at
     let table = repo.get_table("users").await.unwrap();
     let interner: &Interner = table.interner().get().await.unwrap();
 
-    let target_index_ids = set_target_index_ids(&table, interner, &keyed_set_op("users", "name"));
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    let target_index_ids =
+        set_target_index_ids(&table, interner, &keyed_set_op("users", "name", &scope));
     assert!(
         !target_index_ids.is_empty(),
         "the by_key unique index must resolve as the op's target index id"

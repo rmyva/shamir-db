@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use shamir_query_types::admin::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -44,11 +45,15 @@ async fn field_id(tbl: &crate::table::TableManager, name: &str) -> u64 {
     }
 }
 
-fn vector_index_op() -> CreateIndexOp {
+fn embedding_path(emb_id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(emb_id).unwrap()]).unwrap()
+}
+
+fn vector_index_op(embedding: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![embedding],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -121,9 +126,10 @@ async fn tx_delete_removes_vector_from_live_graph() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
+    tbl.create_index_v2(&vector_index_op(embedding_path(emb_id)))
+        .await
+        .unwrap();
     let name_id = field_id(&tbl, "vec_idx").await;
     let backend = tbl
         .index2_registry()
@@ -198,9 +204,10 @@ async fn aborted_tx_delete_leaves_vector_in_graph() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
+    tbl.create_index_v2(&vector_index_op(embedding_path(emb_id)))
+        .await
+        .unwrap();
     let name_id = field_id(&tbl, "vec_idx").await;
     let backend = tbl
         .index2_registry()
@@ -265,9 +272,10 @@ async fn tx_replace_stages_delete_and_insert_together() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
+    tbl.create_index_v2(&vector_index_op(embedding_path(emb_id)))
+        .await
+        .unwrap();
 
     // Pre-commit the original vector via tx0 so the delete has something
     // to tombstone.
@@ -357,9 +365,10 @@ async fn non_tx_delete_still_excludes_from_search() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
+    tbl.create_index_v2(&vector_index_op(embedding_path(emb_id)))
+        .await
+        .unwrap();
     let name_id = field_id(&tbl, "vec_idx").await;
     let backend = tbl
         .index2_registry()
@@ -441,9 +450,10 @@ async fn tx_update_removing_embedding_tombstones_old_vector() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
+    tbl.create_index_v2(&vector_index_op(embedding_path(emb_id)))
+        .await
+        .unwrap();
     let name_id = field_id(&tbl, "vec_idx").await;
     let backend = tbl
         .index2_registry()
@@ -526,9 +536,10 @@ async fn sequential_tx_vector_promotes_both_searchable() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op()).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
+    tbl.create_index_v2(&vector_index_op(embedding_path(emb_id)))
+        .await
+        .unwrap();
     let name_id = field_id(&tbl, "vec_idx").await;
     let backend = tbl
         .index2_registry()

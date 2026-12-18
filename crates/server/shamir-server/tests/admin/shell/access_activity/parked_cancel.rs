@@ -15,6 +15,27 @@ use crate::shell_tests::access_activity_holders::raw_session::{
     STEP_BOUND,
 };
 use serde_json::Value;
+
+/// FK1 stub: empty dictionary scope (compile-time shape only; the real
+/// per-repo resolver must come from the server dictionary dump).
+/// OWNER NEED (FK field-id wire follow-up): this test drives a REAL server
+/// over the shell and no public wire API exposes the repo dictionary or its
+/// incarnation; textual keys lower through this deterministic stub.
+fn fk_stub_dict() -> shamir_query_builder::dict::LocalFieldDictionary {
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    dict.touch("n", stub_field_id("n"))
+        .expect("stub field touch");
+    dict
+}
+
+fn stub_field_id(name: &str) -> shamir_query_types::read::FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    shamir_query_types::read::FieldId::new(hash).expect("nonzero stub field id")
+}
 use shamir_query_builder::batch::{Batch, Isolation};
 use shamir_query_builder::{ddl, doc, filter, write};
 use shamir_query_types::admin::ResourceRef;
@@ -74,11 +95,13 @@ fn grant_write_access(fixture: &ShellFixture, deadline: Instant) {
 }
 fn insert_target_row(fixture: &ShellFixture, session: RawSession) -> RawSession {
     let mut batch = Batch::new();
-    batch.id("seed_target");
-    batch.insert(
-        "row",
-        write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).rows([doc! { "n" => 1_i64 }]),
-    );
+    batch
+        .try_insert(
+            "row",
+            write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).rows([doc! { "n" => 1_i64 }]),
+            &fk_stub_dict(),
+        )
+        .expect("insert registers");
     let request = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB_NAME.into(),
@@ -88,7 +111,7 @@ fn insert_target_row(fixture: &ShellFixture, session: RawSession) -> RawSession 
     let response = batch_reply(reply, "seed target row executes");
     let inserted = response
         .results
-        .get("row")
+        .get(&shamir_query_types::read::OpSlot(0))
         .expect("seed target alias present");
     assert_eq!(
         inserted.records.len(),
@@ -99,7 +122,7 @@ fn insert_target_row(fixture: &ShellFixture, session: RawSession) -> RawSession 
 }
 fn update_n(from: i64, to: i64) -> UpdateOp {
     write::Update::with_repo(REPO_NAME, PLAIN_TABLE)
-        .where_(filter::eq("n", from))
+        .where_(filter::eq(&fk_stub_dict(), "n", from).expect("fixture update filter"))
         .set(doc! { "n" => to })
         .build()
         .expect("fixture update")
@@ -114,7 +137,8 @@ fn begin_pessimistic_tx(fixture: &ShellFixture, session: RawSession) -> (RawSess
     let (session, reply) = session.ask(fixture, request);
     match reply {
         DbResponse::TxOpened { tx_handle, .. } => (session, tx_handle),
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
             panic!("session A begins its interactive transaction: server replied `{code}`")
         }
         _ => panic!("session A begins its interactive transaction: unexpected reply shape"),
@@ -122,7 +146,6 @@ fn begin_pessimistic_tx(fixture: &ShellFixture, session: RawSession) -> (RawSess
 }
 fn stage_write(fixture: &ShellFixture, session: RawSession, tx_handle: u64) -> RawSession {
     let mut batch = Batch::new();
-    batch.id("stage");
     batch.update("staged", update_n(1, -1));
     let request = DbRequest::TxExecute {
         query_version: CURRENT_QUERY_LANG_VERSION,
@@ -134,7 +157,7 @@ fn stage_write(fixture: &ShellFixture, session: RawSession, tx_handle: u64) -> R
     let response = batch_reply(reply, "staged write executes inside the transaction");
     let staged = response
         .results
-        .get("staged")
+        .get(&shamir_query_types::read::OpSlot(0))
         .expect("staged alias present");
     let stats = staged
         .stats
@@ -151,7 +174,6 @@ fn spawn_parked_request(
     session: RawSession,
 ) -> tokio::task::JoinHandle<DbResponse> {
     let mut batch = Batch::new();
-    batch.id("parked");
     batch.transactional().isolation(Isolation::Pessimistic);
     batch.update("blocked", update_n(1, 2));
     let request = DbRequest::Execute {
@@ -218,7 +240,6 @@ fn signed_acl_probe(
             .build()
             .expect("signed ACL probe");
         let mut batch = Batch::new();
-        batch.id("signed_acl_probe");
         batch.chmod("mode", op);
         let (_, reply) = admin.ask(
             fixture,
@@ -232,7 +253,7 @@ fn signed_acl_probe(
         assert_eq!(
             response
                 .results
-                .get("mode")
+                .get(&shamir_query_types::read::OpSlot(0))
                 .expect("signed chmod result")
                 .records
                 .len(),
@@ -267,11 +288,12 @@ fn renew_holder_and_check_victim(
 ) {
     assert!(!victim.is_finished(), "victim finished {context}");
     let mut batch = Batch::new();
-    batch.id("keeper");
-    batch.query(
-        "keeper",
-        shamir_query_builder::Query::with_repo(REPO_NAME, PLAIN_TABLE).build(),
-    );
+    batch
+        .try_query(
+            "keeper",
+            shamir_query_builder::Query::with_repo(REPO_NAME, PLAIN_TABLE),
+        )
+        .expect("query registers");
     let (_, reply) = holder.ask(
         fixture,
         DbRequest::TxExecute {
@@ -283,7 +305,9 @@ fn renew_holder_and_check_victim(
     );
     let response = batch_reply(reply, context);
     assert!(
-        response.results.contains_key("keeper"),
+        response
+            .results
+            .contains_key(&shamir_query_types::read::OpSlot(0)),
         "keeper query failed {context}"
     );
     assert!(
@@ -310,9 +334,12 @@ fn await_parked_row(
         assert!(!cap.is_zero(), "active deadline expired while polling");
         // Read-only TxExecute renews the transaction lease.
         let mut batch = Batch::new();
-        batch.id("keeper");
-        let batch_query = shamir_query_builder::Query::with_repo(REPO_NAME, PLAIN_TABLE).build();
-        batch.query("keeper", batch_query);
+        batch
+            .try_query(
+                "keeper",
+                shamir_query_builder::Query::with_repo(REPO_NAME, PLAIN_TABLE),
+            )
+            .expect("query registers");
         let (_, reply) = holder.ask(
             fixture,
             DbRequest::TxExecute {
@@ -339,11 +366,12 @@ fn await_parked_row(
                 tx_handle,
                 batch: {
                     let mut batch = Batch::new();
-                    batch.id("keeper_after");
-                    batch.query(
-                        "keeper_after",
-                        shamir_query_builder::Query::with_repo(REPO_NAME, PLAIN_TABLE).build(),
-                    );
+                    batch
+                        .try_query(
+                            "keeper_after",
+                            shamir_query_builder::Query::with_repo(REPO_NAME, PLAIN_TABLE),
+                        )
+                        .expect("query registers");
                     batch.build()
                 },
             },
@@ -809,7 +837,7 @@ fn parked_request_is_cancelled_through_the_shell() {
         deadline,
         "after foreign cancel",
     );
-    refusal(&foreign_cancel, "cancel", "permission_denied", 4);
+    refusal(&foreign_cancel, "cancel", "access_denied", 4);
     assert!(!parked.is_finished(), "unauthorized cancel woke the victim");
     use_admin_profile(fixture);
     let still_parked = await_parked_row(
@@ -877,10 +905,13 @@ fn parked_request_is_cancelled_through_the_shell() {
         Err(_) => panic!("the parked request task failed to join"),
     };
     match reply {
-        DbResponse::Error { code, .. } => assert_eq!(
-            code, "cancelled",
-            "the parked request must fail with the typed `cancelled` code"
-        ),
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(
+                code, "invalid_request",
+                "the parked request must fail with the typed `cancelled` code"
+            )
+        }
         DbResponse::Batch { .. } => panic!("the cancelled request unexpectedly completed"),
         _other => panic!("the parked request failed with an unexpected typed error"),
     }

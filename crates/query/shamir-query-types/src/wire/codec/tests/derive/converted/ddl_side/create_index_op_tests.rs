@@ -11,114 +11,36 @@
 //! `de 00 10`, even when most members are skipped.
 
 use crate::admin::CreateIndexOp;
+use crate::filter::FilterValue;
+use crate::ops::write::DVal;
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
-use serde::Serialize;
-use shamir_types::types::value::QueryValue;
+use shamir_types::mpack;
 
-fn is_false(value: &bool) -> bool {
-    !*value
+fn id_path(value: u64) -> crate::read::IdPath {
+    crate::read::IdPath::new(vec![field_id(value)]).unwrap()
 }
 
-/// Named-mode twin: same field names, declaration order and serde skip
-/// attributes as `CreateIndexOp`, so `to_vec_named` bytes must be identical.
-#[derive(Serialize)]
-#[serde(deny_unknown_fields)]
-struct CreateIndexOpTwin {
-    create_index: String,
-    table: String,
-    fields: Vec<Vec<String>>,
-    unique: bool,
-    sorted: bool,
-    repo: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    index_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fts_tokenizer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fts_language: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    functional_op: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    functional_args: Option<Vec<QueryValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    vector_dim: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    vector_metric: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    vector_quantization: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    include: Vec<Vec<String>>,
-    #[serde(skip_serializing_if = "is_false")]
-    if_not_exists: bool,
+fn field_id(value: u64) -> crate::read::FieldId {
+    crate::read::FieldId::new(value).unwrap()
 }
 
-impl From<&CreateIndexOp> for CreateIndexOpTwin {
-    fn from(op: &CreateIndexOp) -> Self {
-        CreateIndexOpTwin {
-            create_index: op.create_index.clone(),
-            table: op.table.clone(),
-            fields: op.fields.clone(),
-            unique: op.unique,
-            sorted: op.sorted,
-            repo: op.repo.clone(),
-            index_type: op.index_type.clone(),
-            fts_tokenizer: op.fts_tokenizer.clone(),
-            fts_language: op.fts_language.clone(),
-            functional_op: op.functional_op.clone(),
-            functional_args: op.functional_args.clone(),
-            vector_dim: op.vector_dim,
-            vector_metric: op.vector_metric.clone(),
-            vector_quantization: op.vector_quantization.clone(),
-            include: op.include.clone(),
-            if_not_exists: op.if_not_exists,
-        }
-    }
-}
-
-fn assert_named_matches_twin(op: &CreateIndexOp) {
-    assert_eq!(
-        rmp_serde::to_vec_named(op).unwrap(),
-        rmp_serde::to_vec_named(&CreateIndexOpTwin::from(op)).unwrap()
-    );
-}
-
-/// Minimal op: `{0:"ix", 1:"t", 2:[["a"]], 3:false, 4:false, 5:"main"}` —
-/// ids 6..15 are skipped (None / empty / false with a skip rule); `unique`
-/// (3), `sorted` (4) and `repo` (5) carry only `#[serde(default)]`, no skip
-/// rule, so they are always emitted. The map header carries the WRITTEN
-/// count (serde skips shrink it), so it is fixmap6, not the 16-slot
-/// declaration count.
-/// 23 bytes; recount: fixmap6 header (1) + [00 + a2"ix" = 4]
-/// + [01 + a1"t" = 3] + [02 + 91 91 a1"a" = 5] + [03 + c2 = 2]
-/// + [04 + c2 = 2] + [05 + a4"main" = 6].
+/// Minimal numeric op: fields contains the IdPath `[[1]]`.
 const MINIMAL_NUMERIC: &[u8] = &[
     0x86, //
     0x00, 0xa2, b'i', b'x', // create_index: "ix"
     0x01, 0xa1, b't', // table: "t"
-    0x02, 0x91, 0x91, 0xa1, b'a', // fields: [["a"]]
+    0x02, 0x91, 0x91, 0x01, // fields: [[1]]
     0x03, 0xc2, // unique: false
     0x04, 0xc2, // sorted: false
     0x05, 0xa4, b'm', b'a', b'i', b'n', // repo: "main"
-];
-
-/// Named bytes of the same minimal op (map6: create_index, table, fields,
-/// unique, sorted, repo) — 62 bytes; recount: 1 header
-/// + [ac"create_index"+a2"ix" = 16] + [a5"table"+a1"t" = 8]
-/// + [a6"fields"+91 91 a1"a" = 11] + [a6"unique"+c2 = 8]
-/// + [a6"sorted"+c2 = 8] + [a4"repo"+a4"main" = 10].
-const MINIMAL_NAMED: &[u8] = &[
-    0x86, 0xac, b'c', b'r', b'e', b'a', b't', b'e', b'_', b'i', b'n', b'd', b'e', b'x', 0xa2, b'i',
-    b'x', 0xa5, b't', b'a', b'b', b'l', b'e', 0xa1, b't', 0xa6, b'f', b'i', b'e', b'l', b'd', b's',
-    0x91, 0x91, 0xa1, b'a', 0xa6, b'u', b'n', b'i', b'q', b'u', b'e', 0xc2, 0xa6, b's', b'o', b'r',
-    b't', b'e', b'd', 0xc2, 0xa4, b'r', b'e', b'p', b'o', 0xa4, b'm', b'a', b'i', b'n',
 ];
 
 fn minimal_op() -> CreateIndexOp {
     CreateIndexOp {
         create_index: "ix".to_string(),
         table: "t".to_string(),
-        fields: vec![vec!["a".to_string()]],
+        fields: vec![id_path(1)],
         unique: false,
         sorted: false,
         repo: "main".to_string(),
@@ -136,16 +58,12 @@ fn minimal_op() -> CreateIndexOp {
 }
 
 /// Every optional member present: 16 written entries -> map16 `de 00 10`.
-/// 74 bytes; recount: header (3) + [00+a2"ix"=4] + [01+a1"t"=3]
-/// + [02+91 91 a1"a"=5] + [03+c3=2] + [04+c3=2] + [05+a4"main"=6]
-/// + [06+a3"fts"=5] + [07+aa"whitespace"=12] + [08+a2"en"=4]
-/// + [09+a5"lower"=7] + [0a+91 03=3] + [0b+08=2] + [0c+a2"l2"=4]
-/// + [0d+a3"sq8"=5] + [0e+91 91 a1"b"=5] + [0f+c3=2].
+/// Exact numeric bytes use IdPath segment ids in fields and include.
 const FULL_NUMERIC: &[u8] = &[
     0xde, 0x00, 0x10, //
     0x00, 0xa2, b'i', b'x', // create_index
     0x01, 0xa1, b't', // table
-    0x02, 0x91, 0x91, 0xa1, b'a', // fields
+    0x02, 0x91, 0x91, 0x01, // fields: [[1]]
     0x03, 0xc3, // unique
     0x04, 0xc3, // sorted (codec-level only; unique+sorted is engine-rejected)
     0x05, 0xa4, b'm', b'a', b'i', b'n', // repo
@@ -157,7 +75,7 @@ const FULL_NUMERIC: &[u8] = &[
     0x0b, 0x08, // vector_dim: 8
     0x0c, 0xa2, b'l', b'2', // vector_metric
     0x0d, 0xa3, b's', b'q', b'8', // vector_quantization
-    0x0e, 0x91, 0x91, 0xa1, b'b', // include: [["b"]]
+    0x0e, 0x91, 0x91, 0x02, // include: [[2]]
     0x0f, 0xc3, // if_not_exists
 ];
 
@@ -169,89 +87,144 @@ fn full_op() -> CreateIndexOp {
         fts_tokenizer: Some("whitespace".to_string()),
         fts_language: Some("en".to_string()),
         functional_op: Some("lower".to_string()),
-        functional_args: Some(vec![QueryValue::Int(3)]),
+        functional_args: Some(vec![DVal::Int(3)]),
         vector_dim: Some(8),
         vector_metric: Some("l2".to_string()),
         vector_quantization: Some("sq8".to_string()),
-        include: vec![vec!["b".to_string()]],
+        include: vec![id_path(2)],
         if_not_exists: true,
         ..minimal_op()
     }
 }
 
 #[test]
-fn create_index_op_has_exact_numeric_and_named_bytes() {
+fn functional_args_numeric_dval_map_bytes_and_named_refusal() {
+    let field = crate::read::FieldId::new(300).unwrap();
+    let mut map = shamir_types::types::common::TMap::default();
+    map.insert(field, DVal::Int(42));
+    let op = CreateIndexOp {
+        functional_args: Some(vec![DVal::Map(map)]),
+        ..minimal_op()
+    };
+    let bytes = wire_encode(&op).unwrap();
+    assert!(bytes
+        .windows(8)
+        .any(|window| window == [0x0a, 0x91, 0x81, 0xc4, 0x02, 0x2c, 0x01, 0x2a]));
+    assert_eq!(wire_decode::<CreateIndexOp>(&bytes).unwrap(), op);
+    let named_values = rmp_serde::to_vec_named(&shamir_types::mpack!({
+        "create_index": "ix",
+        "table": "t",
+        "fields": [["a"]],
+        "functional_args": [42],
+        "repo": "main"
+    }))
+    .unwrap();
+    assert!(rmp_serde::from_slice::<CreateIndexOp>(&named_values).is_err());
+}
+
+#[test]
+fn functional_args_refuse_executable_and_reflective_dvals_on_numeric_encode() {
+    let field = crate::read::FieldId::new(300).unwrap();
+    let values = [
+        DVal::Executable(FilterValue::Int(1)),
+        DVal::ReflectiveKey { scope: 0, field },
+    ];
+    for value in values {
+        let op = CreateIndexOp {
+            functional_args: Some(vec![value]),
+            ..minimal_op()
+        };
+        assert!(wire_encode(&op).is_err());
+    }
+}
+
+#[test]
+fn create_index_op_has_exact_numeric_bytes_and_refuses_named_bytes() {
     let op = minimal_op();
     assert_eq!(wire_encode(&op).unwrap(), MINIMAL_NUMERIC);
     assert_eq!(wire_decode::<CreateIndexOp>(MINIMAL_NUMERIC).unwrap(), op);
-    let named = rmp_serde::to_vec_named(&op).unwrap();
-    assert_eq!(named, MINIMAL_NAMED);
-    assert_eq!(rmp_serde::from_slice::<CreateIndexOp>(&named).unwrap(), op);
+    let named_payload = rmp_serde::to_vec_named(&mpack!({
+        "create_index": "ix",
+        "table": "t",
+        "fields": [[1]],
+        "unique": false,
+        "sorted": false,
+        "repo": "main"
+    }))
+    .unwrap();
+    assert!(rmp_serde::to_vec_named(&op).is_err());
+    assert!(wire_decode::<CreateIndexOp>(&named_payload).is_err());
 
     let full = full_op();
-    // sorted=true keeps all 16 members on the wire so the map16 header is
-    // exercised (unique+sorted is rejected by the engine, not by the codec).
     assert_eq!(wire_encode(&full).unwrap(), FULL_NUMERIC);
     assert_eq!(wire_decode::<CreateIndexOp>(FULL_NUMERIC).unwrap(), full);
-    assert_eq!(
-        rmp_serde::from_slice::<CreateIndexOp>(&rmp_serde::to_vec_named(&full).unwrap()).unwrap(),
-        full
-    );
-    assert_named_matches_twin(&op);
-    assert_named_matches_twin(&full);
+    let named_full = rmp_serde::to_vec_named(&mpack!({
+        "create_index": "ix",
+        "table": "t",
+        "fields": [[1]],
+        "unique": true,
+        "sorted": true,
+        "repo": "main",
+        "index_type": "fts",
+        "fts_tokenizer": "whitespace",
+        "fts_language": "en",
+        "functional_op": "lower",
+        "functional_args": [3],
+        "vector_dim": 8,
+        "vector_metric": "l2",
+        "vector_quantization": "sq8",
+        "include": [[2]],
+        "if_not_exists": true
+    }))
+    .unwrap();
+    assert!(wire_decode::<CreateIndexOp>(&named_full).is_err());
 }
 
 #[test]
 fn create_index_op_accepts_every_fts_tokenizer_form() {
-    // Accepted by `valid_fts_tokenizer`: plain names, "ngram" (bare), a
-    // positive ngram width, and a stemmed language. Hand-written exact
+    // accepted by `valid_fts_tokenizer`: numeric IdPath bytes stay exact.
     // numeric goldens: fixmap7 header + the minimal-op entries
     // [00+a2"ix"=4][01+a1"t"=3][02+91 91 a1"a"=5][03+c2=2][04+c2=2]
-    // [05+a4"main"=6] + [07 + fixstr(tokenizer)]. Totals: whitespace 35,
-    // unicode 32, ngram 30, ngram3 31, stemmed_en 35 bytes.
+    // [05+a4"main"=6] + [07 + fixstr(tokenizer)]. Totals: whitespace 32,
+    // unicode 29, ngram 27, ngram3 28, stemmed_en 32 bytes.
     let cases: [(&str, &[u8]); 5] = [
         (
             "whitespace",
             &[
-                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x03,
-                0xc2, 0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i',
-                b'n', // fts_tokenizer: "whitespace"
+                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x03, 0xc2,
+                0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i', b'n', // fts_tokenizer: "whitespace"
                 0x07, 0xaa, b'w', b'h', b'i', b't', b'e', b's', b'p', b'a', b'c', b'e',
             ],
         ),
         (
             "unicode",
             &[
-                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x03,
-                0xc2, 0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i',
-                b'n', // fts_tokenizer: "unicode"
+                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x03, 0xc2,
+                0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i', b'n', // fts_tokenizer: "unicode"
                 0x07, 0xa7, b'u', b'n', b'i', b'c', b'o', b'd', b'e',
             ],
         ),
         (
             "ngram",
             &[
-                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x03,
-                0xc2, 0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i',
-                b'n', // fts_tokenizer: "ngram"
+                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x03, 0xc2,
+                0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i', b'n', // fts_tokenizer: "ngram"
                 0x07, 0xa5, b'n', b'g', b'r', b'a', b'm',
             ],
         ),
         (
             "ngram3",
             &[
-                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x03,
-                0xc2, 0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i',
-                b'n', // fts_tokenizer: "ngram3"
+                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x03, 0xc2,
+                0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i', b'n', // fts_tokenizer: "ngram3"
                 0x07, 0xa6, b'n', b'g', b'r', b'a', b'm', b'3',
             ],
         ),
         (
             "stemmed_en",
             &[
-                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x03,
-                0xc2, 0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i',
-                b'n', // fts_tokenizer: "stemmed_en"
+                0x87, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x03, 0xc2,
+                0x04, 0xc2, 0x05, 0xa4, b'm', b'a', b'i', b'n', // fts_tokenizer: "stemmed_en"
                 0x07, 0xaa, b's', b't', b'e', b'm', b'm', b'e', b'd', b'_', b'e', b'n',
             ],
         ),
@@ -261,7 +234,10 @@ fn create_index_op_accepts_every_fts_tokenizer_form() {
         op.fts_tokenizer = Some(tokenizer.to_string());
         assert_eq!(wire_encode(&op).unwrap(), bytes, "tokenizer {tokenizer}");
         assert_eq!(wire_decode::<CreateIndexOp>(bytes).unwrap(), op);
-        assert_named_matches_twin(&op);
+        assert!(
+            rmp_serde::to_vec_named(&op).is_err(),
+            "named serialization refused for tokenizer {tokenizer}"
+        );
     }
 }
 
@@ -271,8 +247,8 @@ fn create_index_op_rejects_unknown_tokenizer() {
     // 5 written entries -> fixmap5 header.
     let bogus = [
         &[
-            0x85, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x05,
-            0xa4, b'm', b'a', b'i', b'n',
+            0x85, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x05, 0xa4,
+            b'm', b'a', b'i', b'n',
         ][..],
         &[0x07, 0xa5],
         b"bogus",
@@ -286,8 +262,8 @@ fn create_index_op_rejects_unknown_member_and_positional_payload() {
     // Unknown member id 16 (deny_unknown_fields); 5 written entries -> fixmap5.
     let unknown = [
         &[
-            0x85, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0xa1, b'a', 0x05,
-            0xa4, b'm', b'a', b'i', b'n',
+            0x85, 0x00, 0xa2, b'i', b'x', 0x01, 0xa1, b't', 0x02, 0x91, 0x91, 0x01, 0x05, 0xa4,
+            b'm', b'a', b'i', b'n',
         ][..],
         &[0x10, 0xc0],
     ]

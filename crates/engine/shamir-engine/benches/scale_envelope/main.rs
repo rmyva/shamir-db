@@ -410,7 +410,7 @@ mod writer;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-use self::build::{build_family, build_for, build_index_empty, BuildOutcome};
+use self::build::{build_family, build_index_empty, BuildOutcome};
 use self::fixture::{
     flush_repo, gc_overlay_phase, load_fixture, load_fixture_timed, overlay_len_note,
     reopen_scaling, scan_all_rows, scan_snapshot_rows,
@@ -527,7 +527,7 @@ pub async fn run() {
                         repo,
                         "create_index",
                         f,
-                        Some(build_for(f)),
+                        Some(f),
                         Arc::clone(&id_seq),
                         pace.clone(),
                     )

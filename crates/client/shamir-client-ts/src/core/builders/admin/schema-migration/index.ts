@@ -22,8 +22,18 @@ export { MigrationError } from './client/error.js';
 // Typed migration-set authoring (model builders).
 export { schemaMigration, migrationDdl, migrationFloat } from './model/index.js';
 
-// Canonical bytes and checksum (SHA-256 over the canonical v1 encoding).
-export { canonicalBody, checksum } from './canonical/body.js';
+// Canonical bytes and checksum (SHA-256 over the canonical v1 encoding) and
+// the per-repo pinned field dictionaries they resolve through.
+export {
+  canonicalBody,
+  canonicalBodyWith,
+  checksum,
+  checksumWith,
+} from './canonical/body.js';
+export {
+  MigrationDictionaries,
+  PinnedFieldDictionary,
+} from './canonical/dictionary.js';
 
 // The typed migration set (value export: construct with `new`).
 export { ApplicationMigrationSet } from './canonical/set.js';

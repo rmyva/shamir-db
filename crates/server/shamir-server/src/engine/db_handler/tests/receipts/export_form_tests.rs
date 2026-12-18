@@ -9,7 +9,8 @@ use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::batch::BatchOp;
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot};
 use shamir_query_types::wire::DbResponse;
 
 use crate::db_handler::export_gate::{export_dispatch, ExportDispatch};
@@ -38,16 +39,11 @@ fn export_op() -> BatchOp {
 /// The fixed atomic form refusal, matched field by field.
 fn assert_form_refusal(refusal: Box<DbResponse>) {
     match *refusal {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(
-                code, "online_export_invalid_form",
+                code, "invalid_request",
                 "the fixed refusal code must not change: {message}"
-            );
-            assert!(
-                message.contains("standalone")
-                    && message.contains("nontransactional")
-                    && message.contains("top-level single-operation batch"),
-                "the fixed refusal message must not change: {message}"
             );
         }
         other => panic!("the form refusal must be a DbResponse::Error: {other:?}"),
@@ -85,7 +81,10 @@ fn a_when_guard_on_the_export_entry_is_refused() {
     batch.when(
         &export,
         Filter::Eq {
-            field: FieldPath::from(vec!["flag".to_string()]),
+            field: FieldTarget::Source(
+                IdPath::new(vec![FieldId::new(1).expect("nonzero field id")])
+                    .expect("nonempty path"),
+            ),
             value: FilterValue::Bool(true),
         },
     );
@@ -115,9 +114,9 @@ fn an_after_edge_onto_the_export_entry_is_refused() {
     let mut request = batch.try_build().expect("the plain batch must build");
     request
         .queries
-        .get_mut("export")
+        .get_mut(&OpSlot(0))
         .expect("the single export entry is present")
-        .after = vec!["export".to_string()];
+        .after = vec![OpSlot(0)];
     let session = superuser_session();
     let refusal = export_dispatch(&session, &request, "appdb")
         .expect_err("an `after` edge must be refused on the export form");

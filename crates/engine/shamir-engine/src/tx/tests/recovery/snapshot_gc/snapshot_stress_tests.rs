@@ -1,8 +1,12 @@
 use std::future::{poll_fn, Future};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{select, Query};
+use shamir_query_types::read::FieldId;
 use shamir_tx::{IsolationLevel, TxContext};
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
@@ -37,18 +41,29 @@ async fn observe(
     tx: &TxContext,
 ) -> (InnerValue, Vec<i64>, i64) {
     let table = repo.get_table("w0").await.unwrap();
-    let scan = Query::from("w0").select(["score"]).build();
+    let interner = table.interner().get().await.unwrap();
+    let score_id = match interner.touch_ind("score").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    };
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("score", FieldId::new(score_id).unwrap())
+        .unwrap();
+    let scan = Query::from("w0")
+        .with_scope(Rc::new(dict))
+        .select(["score"])
+        .build()
+        .unwrap();
     let count = Query::from("w0")
-        .select([select::count_all("answer")])
-        .build();
+        .select([select::count_all(0)])
+        .build()
+        .unwrap();
     let point = point_table.read_one_tx(id, Some(tx)).await.unwrap();
     let rows = scores(&table, &scan, tx).await;
-    let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let context = FilterContext::new(interner, &refs);
     let count = table.read_tx(&count, &context, Some(tx)).await.unwrap();
     assert_eq!(count.records.len(), 1);
-    let count = count.records[0].get_value_i64("answer").unwrap();
+    let count = count.records[0].get_value_i64("count").unwrap();
     assert_eq!(usize::try_from(count).unwrap(), rows.len());
     (point, rows, count)
 }

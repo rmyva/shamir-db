@@ -131,17 +131,15 @@ describe('Node token HTTP adapter', () => {
       expect(wire).toMatchObject({ op: 'execute', db: 'app' });
       expect(wire).not.toHaveProperty('interner_epochs');
       expect(wire).not.toHaveProperty('result_encoding');
-      const wireBatch = wire.batch as { queries: Record<string, Record<string, unknown>>; interner_epochs: Record<string, unknown> };
+      const wireBatch = wire.batch as { queries: Record<string, Record<string, unknown>> };
       expect(Object.keys(wireBatch.queries)).toContain('read');
       // Rust `BatchRequest.interner_epochs` (batch_request.rs declaration
-      // index 11) carries `default + skip_serializing_if = TMap::is_empty`:
-      // the empty epoch map is OMITTED from the raw numeric wire map but the
-      // decoded value materializes the adapter default `{}`.
+      // index 11) is a RETIRED tombstone: never emitted, refused on decode.
       const rawBatch = rawExecuteBatchMap(fixture.seen[1].body);
       expect(rawBatch.entries.some((entry) => entry.key === 11)).toBe(false);
-      expect(wireBatch.interner_epochs).toEqual({});
+      expect(wireBatch).not.toHaveProperty('interner_epochs');
       expect(wireBatch).not.toHaveProperty('records_idmsgpack');
-      expect(wireBatch).not.toHaveProperty('result_encoding', 'id');
+      expect(wireBatch).not.toHaveProperty('result_encoding');
       for (const operation of Object.values(wireBatch.queries)) {
         expect(operation).not.toHaveProperty('records_idmsgpack');
         expect(operation).not.toHaveProperty('interner_epochs');

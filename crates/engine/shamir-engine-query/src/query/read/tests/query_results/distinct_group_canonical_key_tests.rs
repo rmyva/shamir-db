@@ -9,10 +9,36 @@ use num_bigint::BigInt;
 use rust_decimal::Decimal;
 
 use super::select_order_page::helpers::{intern, to_bytes_records};
+
+/// Numeric GROUP BY over the single field `v` (source path [v_id]).
+fn group_by_v(v_id: u64) -> GroupBy {
+    GroupBy {
+        fields: vec![IdPath::new(vec![FieldId::new(v_id).unwrap()]).unwrap()],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    }
+}
+
+/// Numeric select: `v` (slot 0, derived label = its spelling) + COUNT(*)
+/// (slot 1, default label `count`).
+fn select_v_count(v_id: u64) -> Select {
+    Select {
+        items: vec![
+            SelectItem::Field {
+                path: FieldTarget::Source(IdPath::new(vec![FieldId::new(v_id).unwrap()]).unwrap()),
+                alias: OutputSlot(0),
+            },
+            SelectItem::CountAll {
+                alias: OutputSlot(1),
+            },
+        ],
+        distinct: false,
+    }
+}
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::read::aggregation::accumulator::{group_key_item_complex, GroupKeyItem};
 use crate::query::read::*;
-use shamir_query_builder::select;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OutputSlot, SelectItem};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::new_map;
 use shamir_types::types::numeric_key::NumericKey;
@@ -83,17 +109,14 @@ fn rv_funclib_5fa455f7_group_by_mixed_numeric_corpus() {
 
     let refs = new_map();
     let ctx = FilterContext::new(&interner, &refs);
-    let group_by = GroupBy::new(["v"]);
-    let select = Select {
-        items: vec![select::field("v"), select::count_all("cnt")],
-        distinct: false,
-    };
+    let group_by = group_by_v(v_id);
+    let select = select_v_count(v_id);
     let records: Vec<(RecordId, Bytes)> = to_bytes_records(&rows);
     let result = apply_group_by(&records, &group_by, &select, &interner, &ctx).unwrap();
     assert_eq!(result.len(), 6, "six canonical classes over stored bytes");
     let total: i64 = result
         .iter()
-        .map(|r| match &r["cnt"] {
+        .map(|r| match &r["count"] {
             QueryValue::Int(n) => *n,
             _ => 0,
         })
@@ -105,7 +128,7 @@ fn rv_funclib_5fa455f7_group_by_mixed_numeric_corpus() {
         result
             .iter()
             .filter(|r| pred(&r["v"]))
-            .map(|r| match &r["cnt"] {
+            .map(|r| match &r["count"] {
                 QueryValue::Int(n) => *n,
                 other => panic!("cnt must be Int, got {other:?}"),
             })
@@ -187,15 +210,12 @@ fn rv_funclib_5fa455f7_group_by_stored_big_groups_as_string_until_d2() {
     ];
     let refs = new_map();
     let ctx = FilterContext::new(&interner, &refs);
-    let group_by = GroupBy::new(["v"]);
-    let select = Select {
-        items: vec![select::field("v"), select::count_all("cnt")],
-        distinct: false,
-    };
+    let group_by = group_by_v(v_id);
+    let select = select_v_count(v_id);
     let records: Vec<(RecordId, Bytes)> = to_bytes_records(&rows);
     let result = apply_group_by(&records, &group_by, &select, &interner, &ctx).unwrap();
     assert_eq!(result.len(), 1, "stored Big(1) groups with Str(\"1\")");
-    assert_eq!(result[0]["cnt"], 2_i64);
+    assert_eq!(result[0]["count"], 2_i64);
     assert!(matches!(&result[0]["v"], QueryValue::Str(s) if s == "1"));
 }
 

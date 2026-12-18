@@ -443,11 +443,11 @@ pub(in crate::shamir_db) fn maintenance_fence_refusal(
     // Preorder: the most recent depth-0 alias is the enclosing top-level
     // entry of any deeper leaf; master classified that container as a write
     // and named it, so keep naming it (one borrowed &str per walk).
-    let mut top_alias: Option<&str> = None;
+    let mut top_alias: Option<u64> = None;
     for visit in BatchTreeVisitor::new(&request.queries) {
         let op = &visit.entry.op;
         if visit.depth == 0 {
-            top_alias = Some(visit.alias);
+            top_alias = Some(visit.op.0);
         }
         // Visit leaves only. A leaf whose EXPLICIT target equals the serving
         // database is classified as serving and refused here with the old
@@ -469,7 +469,7 @@ pub(in crate::shamir_db) fn maintenance_fence_refusal(
         if op.is_write() || matches!(op, BatchOp::Call(_)) {
             // Name the enclosing TOP-LEVEL alias (the leaf's own alias when
             // it is top-level), matching the pre-fence classification.
-            let alias = top_alias.unwrap_or(visit.alias);
+            let alias = top_alias.unwrap_or(visit.op.0).to_string();
             return Some(BatchError::QueryError {
                 alias: alias.to_string(),
                 message: format!(

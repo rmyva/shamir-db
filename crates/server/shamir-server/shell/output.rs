@@ -9,6 +9,7 @@ use std::io::{self, IsTerminal, Write};
 use serde::Serialize;
 use serde_json::{json, Value as Json};
 
+use shamir_query_types::write::DVal;
 use shamir_types::types::value::QueryValue;
 
 /// Projection recursion bound; exceeding it is a typed error, not a stack
@@ -669,6 +670,58 @@ fn display_cell(text: &str, max_chars: usize) -> String {
 /// sanitized strings throughout. Depth-bounded.
 pub(super) fn value(item: &QueryValue) -> Result<Json, ShellError> {
     project(item, 0)
+}
+
+/// Projects a numeric `DVal` row body onto the same v1 payload conventions
+/// as [`value`]. The shell carries no repo dictionary, so a `DVal::Map`
+/// keyed by [`FieldId`] is spelled by its numeric id — never an invented
+/// field name. Executable and reflective forms carry no display value and
+/// are refused, not rendered.
+pub(super) fn dval_value(item: &DVal) -> Result<Json, ShellError> {
+    dval_project(item, 0)
+}
+
+fn dval_project(item: &DVal, depth: usize) -> Result<Json, ShellError> {
+    if depth > MAX_PROJECTION_DEPTH {
+        return Err(ShellError::ProjectionLimit);
+    }
+    match item {
+        DVal::Null => Ok(Json::Null),
+        DVal::Bool(flag) => Ok(Json::Bool(*flag)),
+        DVal::Int(number) => Ok(Json::String(number.to_string())),
+        DVal::Uint(number) => Ok(Json::String(number.to_string())),
+        DVal::Float(number) => {
+            if number.is_nan() {
+                Ok(tagged_nonfinite("nan"))
+            } else if number.is_infinite() {
+                Ok(tagged_nonfinite(if *number > 0.0 { "inf" } else { "-inf" }))
+            } else {
+                Ok(Json::Number(
+                    serde_json::Number::from_f64(*number).ok_or(ShellError::ProjectionLimit)?,
+                ))
+            }
+        }
+        DVal::Binary(bytes) => Ok(Json::String(hex::encode(bytes))),
+        DVal::String(text) => Ok(Json::String(sanitize(text))),
+        DVal::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for element in items {
+                out.push(dval_project(element, depth + 1)?);
+            }
+            Ok(Json::Array(out))
+        }
+        DVal::Map(fields) => {
+            let mut out = serde_json::Map::new();
+            for (key, element) in fields {
+                out.insert(
+                    escape_reserved_key(&key.get().to_string()),
+                    dval_project(element, depth + 1)?,
+                );
+            }
+            Ok(Json::Object(out))
+        }
+        DVal::Executable(_) | DVal::ReflectiveKey { .. } => Err(ShellError::Server),
+    }
 }
 
 fn project(item: &QueryValue, depth: usize) -> Result<Json, ShellError> {

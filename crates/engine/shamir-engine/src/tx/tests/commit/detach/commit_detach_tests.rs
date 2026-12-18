@@ -6,7 +6,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use shamir_query_builder::write::doc;
 #[cfg(feature = "fjall")]
 use shamir_storage::error::DbError;
 use shamir_storage::types::RecordKey;
@@ -14,7 +13,8 @@ use shamir_storage::types::RecordKey;
 use shamir_tx::{CancelHandle, WaitState};
 use shamir_tx::{CommitVisibility, IsolationLevel, SnapshotGuard, TxContext};
 use shamir_types::codecs::interned::codec::query_value_to_inner;
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::common::new_map;
+use shamir_types::types::value::{InnerValue, QueryValue};
 use tokio::sync::{broadcast::error::TryRecvError, Notify};
 
 use crate::repo::{BoxRepoFactory, RepoInstance};
@@ -68,7 +68,9 @@ async fn fixture(name: &str) -> (RepoInstance, Arc<PostWalPrePublishHook>) {
 
 async fn record(tbl: &TableManager, email: &str) -> InnerValue {
     let interner = tbl.interner().get().await.unwrap();
-    query_value_to_inner(&doc().set("email", email).unwrap().build(), interner).unwrap()
+    let mut m = new_map();
+    m.insert("email".to_string(), QueryValue::Str(email.to_string()));
+    query_value_to_inner(&QueryValue::Map(m), interner).unwrap()
 }
 
 async fn staged(repo: &RepoInstance, value: &str) -> (TxContext, SnapshotGuard) {

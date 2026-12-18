@@ -17,7 +17,7 @@ describe('visibility wire adoption', () => {
         visibility_wait: { variant: 'bounded', timeout_ms: 0 } });
       f.respondNumeric({ kind: 'tx_committed', transaction: {
         tx_id: 7, status: 'committed', commit_version: version, snapshot_version: 1,
-        materialized: false, error: 'wal_durability', visibility: { variant: 'pending', visible_through: version - 2n, blocking_version: version - 1n, reason: 'timeout' },
+        materialized: false, error: { code: 14 }, visibility: { variant: 'pending', visible_through: version - 2n, blocking_version: version - 1n, reason: 'timeout' },
       } });
       const receipt = await result;
       expect(receipt).toMatchObject({ status: 'committed', state: 'pending', value: 'value',
@@ -68,7 +68,8 @@ describe('visibility wire adoption', () => {
     } finally { await f.client.close(); }
   });
 
-  it.each(['tx_conflict', 'wal_requires_reopen'])('preserves abort classification %s', async (reason) => {
+  // Numeric WireFault codes: tx_conflict = 15, wal_requires_reopen = 17.
+  it.each([[15, 'tx_conflict'], [17, 'wal_requires_reopen']] as const)('preserves abort classification %s', async (faultCode, reason) => {
     const f = await fixture();
     try {
       const result = f.client.db('db').tx(async () => 1);
@@ -76,7 +77,7 @@ describe('visibility wire adoption', () => {
       await f.nextRequest();
       f.respondNumeric({ kind: 'tx_opened', tx_handle: 7, snapshot_version: 1, isolation: 'snapshot' });
       await f.nextRequest();
-      f.respondNumeric({ kind: 'tx_committed', transaction: { tx_id: 7, status: 'aborted', reason, materialized: false } });
+      f.respondNumeric({ kind: 'tx_committed', transaction: { tx_id: 7, status: 'aborted', reason: { code: faultCode }, materialized: false } });
       await rejected;
       expect(f.requests.map((r) => r.op)).toEqual(['tx_begin', 'tx_commit']);
     } finally { await f.client.close(); }
@@ -95,7 +96,7 @@ describe('visibility wire adoption', () => {
       await f.nextRequest();
       f.respondNumeric({ kind: 'tx_opened', tx_handle: 7, snapshot_version: 1, isolation: 'snapshot' });
       await f.nextRequest();
-      f.respondNumeric({ kind: 'tx_committed', transaction: { tx_id: 7, status: 'indeterminate', commit_version: 9, snapshot_version: 1, error: 'wal_outcome_unknown', materialized: false } });
+      f.respondNumeric({ kind: 'tx_committed', transaction: { tx_id: 7, status: 'indeterminate', commit_version: 9, snapshot_version: 1, error: { code: 18 }, materialized: false } });
       await rejected;
       expect(f.requests.map((r) => r.op)).toEqual(['tx_begin', 'tx_commit']);
     } finally { await f.client.close(); }

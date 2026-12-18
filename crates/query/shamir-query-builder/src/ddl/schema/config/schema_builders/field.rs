@@ -1,10 +1,19 @@
 //! Builders for declarative schema DDL operations and the `field()` fluent API.
+//!
+//! FK1 (row 11): rule `path`, `.16 compare`'s other-field path and `.17
+//! foreign_key`'s parent field lower to `IdPath`s through a dictionary
+//! scope at `build` time. The FK model is same-repo and flat: the parent
+//! field must be exactly one segment; cross-repo FK is never enabled
+//! silently. Types, formats, validators, table names are not fields and
+//! keep the existing grammar.
 
 use shamir_query_types::admin::{
     CompareDto, ConstraintsDto, FieldRuleDto, FkAction, ForeignKeyDto, NumDto,
 };
 use shamir_query_types::filter::FilterValue;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::write::DVal;
+
+use crate::dict::{self, DictError, FieldResolver};
 
 // ── field() fluent API ─────────────────────────────────────────────────
 
@@ -24,6 +33,9 @@ where
         path: path.into_iter().map(Into::into).collect(),
         ty: String::new(),
         constraints: ConstraintsDto::default(),
+        compare_other: None,
+        compare_op: None,
+        fk: None,
     }
 }
 
@@ -32,6 +44,13 @@ pub struct FieldBuilder {
     path: Vec<String>,
     ty: String,
     constraints: ConstraintsDto,
+    /// Textual compare path (lowered at build).
+    compare_other: Option<Vec<String>>,
+    /// Comparison operator for `compare` (paired with `compare_other`).
+    compare_op: Option<String>,
+    /// Textual FK reference (table, parent field, actions) — lowered at
+    /// `build(scope)`; no placeholder ID is ever stored in the builder.
+    fk: Option<(String, String, FkAction, FkAction)>,
 }
 
 impl FieldBuilder {
@@ -182,13 +201,12 @@ impl FieldBuilder {
 
     /// Enum constraint: the field value must be one of these.
     ///
-    /// Accepts an iterator of already-typed [`QueryValue`]s (mirroring the
-    /// `functional_args` builder). Use the `mpack!` macro to build scalars
-    /// ergonomically: `.one_of(vec![mpack!("active"), mpack!("archived")])`.
-    /// Mirrors the TS builder's `oneOf(values)`.
+    /// Accepts an iterator of admitted literal [`DVal`]s (values, not
+    /// executable maps; row 10). Use the `mpack!` macro to build scalars
+    /// ergonomically. Mirrors the TS builder's `oneOf(values)`.
     pub fn one_of<I>(mut self, values: I) -> Self
     where
-        I: IntoIterator<Item = QueryValue>,
+        I: IntoIterator<Item = DVal>,
     {
         self.constraints.one_of = Some(values.into_iter().collect());
         self
@@ -200,13 +218,9 @@ impl FieldBuilder {
     /// - **Literal** `FilterValue` scalars (Null/Bool/Int/Float/String/Binary)
     ///   route through the fast `apply_defaults` path (②.4c behaviour is
     ///   unchanged).
-    /// - **Expression** `FilterValue` forms (`$fn` / `$ref` / etc.) route
-    ///   through `apply_transforms` → `eval_write_value` → `builtin_scalars()`
-    ///   at admission-time.  User scalars are NOT available here (same boundary
-    ///   as inline `$fn` in `resolve_computed_record`).
+    /// - **Expression** `FilterValue` forms route through `apply_transforms`
+    ///   at admission-time. User scalars are NOT available here.
     ///
-    /// Accepts `impl Into<FilterValue>` — pass `FilterValue::Int(5)` or any
-    /// expression returned by the filter builder (`filter::fn_call(...)` etc.).
     /// Mirrors the TS builder's `.default(value)`.
     //
     // Inherent method named `default` — `FieldBuilder` does not implement
@@ -236,43 +250,32 @@ impl FieldBuilder {
     /// Phase B — cross-field comparison against another path.
     ///
     /// `op` is the comparison operator as a string (`"<"`, `"<="`, `"=="`,
-    /// `"!="`, `">="`, `">"`).
+    /// `"!="`, `">="`, `">"`). The textual `other` path is lowered through
+    /// the dictionary scope at `build` time.
     pub fn compare<I, S>(mut self, other: I, op: impl Into<String>) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.constraints.compare = Some(CompareDto {
-            other: other.into_iter().map(Into::into).collect(),
-            op: op.into(),
-        });
+        self.compare_other = Some(other.into_iter().map(Into::into).collect());
+        self.compare_op = Some(op.into());
         self
     }
 
     /// Phase C3 — unique constraint.
-    ///
-    /// The field value must not duplicate any existing row in the same
-    /// table.  An index on the column is required at DDL time (fail-closed).
     pub fn unique(mut self) -> Self {
         self.constraints.unique = Some(true);
         self
     }
 
     /// ③.2d — server-stamping: stamp the server wall-clock nanoseconds onto
-    /// this field on **every** write (INSERT and UPDATE). The server clock is
-    /// always authoritative — any caller-supplied value is overwritten.
-    ///
-    /// Typical usage: `updated_at` field.
+    /// this field on **every** write (INSERT and UPDATE).
     pub fn auto_now(mut self) -> Self {
         self.constraints.auto_now = true;
         self
     }
 
-    /// ③.2d — server-stamping: stamp the server wall-clock nanoseconds onto
-    /// this field on **INSERT** only, and only when the field is absent.
-    /// An explicitly-supplied value (including explicit `Null`) is preserved.
-    ///
-    /// Typical usage: `created_at` field.
+    /// ③.2d — server-stamping on INSERT only, when absent.
     pub fn auto_now_add(mut self) -> Self {
         self.constraints.auto_now_add = true;
         self
@@ -280,78 +283,42 @@ impl FieldBuilder {
 
     /// Phase C2 — forward-only foreign-key reference.
     ///
-    /// The field value must exist in `ref_table.ref_field`.  An index on
-    /// `(ref_table, ref_field)` is required at DDL time (fail-closed).
-    ///
-    /// `on_delete` defaults to `Restrict` (safe-by-default) and `on_update`
-    /// to `NoAction` (additive — existing FK callers keep current behavior).
-    /// Use [`foreign_key_on_update`](Self::foreign_key_on_update) or
-    /// [`foreign_key_with_actions`](Self::foreign_key_with_actions) to specify
-    /// a non-default update action.
+    /// The field value must exist in `ref_table.ref_field`. The parent field
+    /// is one segment (current FK model: same-repo, flat parent field —
+    /// never a child field, never cross-repo); it is lowered through the
+    /// dictionary scope at `build` time.
     pub fn foreign_key(
         mut self,
         ref_table: impl Into<String>,
         ref_field: impl Into<String>,
     ) -> Self {
-        self.constraints.foreign_key = Some(ForeignKeyDto {
-            ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
-            on_delete: FkAction::Restrict,
-            on_update: FkAction::NoAction,
-        });
+        self.set_fk(ref_table, ref_field, FkAction::Restrict, FkAction::NoAction);
         self
     }
 
     /// Phase D — foreign-key reference with an explicit `ON DELETE` action.
-    ///
-    /// Like [`foreign_key`](Self::foreign_key) but lets the caller choose the
-    /// referential action applied when a referenced parent row is deleted
-    /// (`Restrict` / `Cascade` / `SetNull` / `NoAction`). Mirrors the TS
-    /// builder's `foreignKey(table, field, { onDelete })`.
-    ///
-    /// `on_update` defaults to `NoAction` (additive — use
-    /// [`foreign_key_with_actions`](Self::foreign_key_with_actions) to set both).
     pub fn foreign_key_on_delete(
         mut self,
         ref_table: impl Into<String>,
         ref_field: impl Into<String>,
         on_delete: FkAction,
     ) -> Self {
-        self.constraints.foreign_key = Some(ForeignKeyDto {
-            ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
-            on_delete,
-            on_update: FkAction::NoAction,
-        });
+        self.set_fk(ref_table, ref_field, on_delete, FkAction::NoAction);
         self
     }
 
-    /// Phase ②.2a — foreign-key reference with an explicit `ON UPDATE` action
-    /// (surface only; enforcement lands in ②.2b).
-    ///
-    /// Mirror of [`foreign_key_on_delete`](Self::foreign_key_on_delete) for the
-    /// update path. `on_delete` defaults to `Restrict` (safe-by-default). Use
-    /// [`foreign_key_with_actions`](Self::foreign_key_with_actions) to set both.
+    /// Phase ②.2a — foreign-key reference with an explicit `ON UPDATE` action.
     pub fn foreign_key_on_update(
         mut self,
         ref_table: impl Into<String>,
         ref_field: impl Into<String>,
         on_update: FkAction,
     ) -> Self {
-        self.constraints.foreign_key = Some(ForeignKeyDto {
-            ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
-            on_delete: FkAction::Restrict,
-            on_update,
-        });
+        self.set_fk(ref_table, ref_field, FkAction::Restrict, on_update);
         self
     }
 
-    /// Phase ②.2a — foreign-key reference with both actions set explicitly
-    /// (surface only; enforcement lands in ②.2b).
-    ///
-    /// Combined constructor for FKs that need both `on_delete` and `on_update`
-    /// referential actions.
+    /// Phase ②.2a — foreign-key reference with both actions set explicitly.
     pub fn foreign_key_with_actions(
         mut self,
         ref_table: impl Into<String>,
@@ -359,30 +326,48 @@ impl FieldBuilder {
         on_delete: FkAction,
         on_update: FkAction,
     ) -> Self {
-        self.constraints.foreign_key = Some(ForeignKeyDto {
-            ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
-            on_delete,
-            on_update,
-        });
+        self.set_fk(ref_table, ref_field, on_delete, on_update);
         self
     }
 
-    /// Finalize into a [`FieldRuleDto`].
-    pub fn build(self) -> FieldRuleDto {
-        FieldRuleDto {
-            path: self.path,
+    fn set_fk(
+        &mut self,
+        ref_table: impl Into<String>,
+        ref_field: impl Into<String>,
+        on_delete: FkAction,
+        on_update: FkAction,
+    ) {
+        self.fk = Some((ref_table.into(), ref_field.into(), on_delete, on_update));
+    }
+
+    /// Finalize into a [`FieldRuleDto`], lowering the rule path, the compare
+    /// path and the FK parent field through `scope`.
+    ///
+    /// Refuses with [`DictError`] on an unresolved spelling — refresh
+    /// (BatchOps 60/61) and retry; builders never allocate implicitly.
+    pub fn build(self, scope: &dyn FieldResolver) -> Result<FieldRuleDto, DictError> {
+        let mut constraints = self.constraints;
+        if let (Some(other), Some(op)) = (&self.compare_other, self.compare_op) {
+            constraints.compare = Some(CompareDto {
+                other: dict::id_path(scope, other.clone())?,
+                op,
+            });
+        }
+        if let Some((ref_table, ref_field, on_delete, on_update)) = &self.fk {
+            constraints.foreign_key = Some(ForeignKeyDto {
+                ref_table: ref_table.clone(),
+                ref_field: dict::single_segment(scope, ref_field.clone())?,
+                on_delete: *on_delete,
+                on_update: *on_update,
+            });
+        }
+        Ok(FieldRuleDto {
+            path: dict::id_path(scope, self.path)?,
             r#type: self.ty,
-            constraints: self.constraints,
+            constraints,
             // F-17 (#810) — client-side builder never sets this; the server
             // overwrites it unconditionally at bind time.
             keyset_safe: false,
-        }
-    }
-}
-
-impl From<FieldBuilder> for FieldRuleDto {
-    fn from(b: FieldBuilder) -> Self {
-        b.build()
+        })
     }
 }

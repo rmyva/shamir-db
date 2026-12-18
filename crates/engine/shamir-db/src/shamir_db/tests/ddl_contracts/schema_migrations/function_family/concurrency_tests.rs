@@ -1,5 +1,6 @@
 //! Server-wide function-family admission while a registration holds the gate.
 
+use shamir_query_types::read::OpSlot;
 use std::collections::BTreeSet;
 
 use shamir_query_builder::{apply_application_schema_migration, batch::Batch};
@@ -31,7 +32,7 @@ async fn apply_on_other_db(
         db.execute_as(OWNER, OTHER_DB, &request),
     )
     .await?;
-    Ok(reply_value(&response.results["apply"].records[0]))
+    Ok(reply_value(&response.results[&OpSlot(0)].records[0]))
 }
 
 fn outcome(result: &Result<QueryValue, BatchError>) -> &str {

@@ -10,9 +10,8 @@ use crate::admin::{
 };
 use crate::auth::{CreateUserOp, DropUserOp, GrantRoleOp, RevokeRoleOp};
 use shamir_collections::TMap;
-use shamir_types::types::value::QueryValue;
 
-use crate::batch::{BatchLimits, BatchOp, BatchRequest, QueryEntry, ResultEncoding};
+use crate::batch::{BatchLimits, BatchOp, BatchRequest, QueryEntry};
 use crate::hmac::{
     canonical_batch_op, canonical_db_request, compute_tag_hex, derive_session_hmac_key,
     verify_tag_hex,
@@ -420,9 +419,10 @@ fn admin_hmac_v2_fixture_matches_all_op_tags_and_tags_f1dc8e9a() {
 }
 
 // ---------------------------------------------------------------------------
-// Signed-input equivalence: the old named and the numeric DB request encodings
-// of the same signed admin op must decode to the same operation and therefore
-// canonicalize to the same signed bytes the reference vectors already pin.
+// Signed-input refusal: the named serde surface is removed, so a named-form
+// encode of the signed admin op is refused statically; the numeric DB request
+// encoding decodes to exactly that op and canonicalizes to the same signed
+// bytes the reference vectors already pin.
 // ---------------------------------------------------------------------------
 
 /// The reused fixed nonsecret nested/admin vector: drop_table, v2 tag 0x0003
@@ -461,7 +461,7 @@ fn drop_table_op(v: &Vector, cascade_override: Option<bool>) -> (String, BatchOp
 fn single_op_request(db: &str, op: BatchOp) -> DbRequest {
     let mut queries = TMap::default();
     queries.insert(
-        "a".to_owned(),
+        crate::read::OpSlot(0),
         QueryEntry {
             op,
             return_result: true,
@@ -474,7 +474,7 @@ fn single_op_request(db: &str, op: BatchOp) -> DbRequest {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: db.to_owned(),
         batch: BatchRequest {
-            id: QueryValue::Null,
+            id: 0,
             name: None,
             transactional: false,
             isolation: None,
@@ -486,7 +486,7 @@ fn single_op_request(db: &str, op: BatchOp) -> DbRequest {
             return_only: None,
             limits: BatchLimits::default(),
             interner_epochs: TMap::default(),
-            result_encoding: ResultEncoding::default(),
+            scopes: Vec::new(),
         },
     }
 }
@@ -507,8 +507,11 @@ fn decoded_drop_table(decoded: DecodedRequest, expected: BodyCodec) -> (String, 
     }
 }
 
+/// The named serde surface is removed: encoding the request through a named
+/// path must be refused statically, while the numeric encoding decodes to
+/// exactly the signed op and canonicalizes to the pinned reference bytes.
 #[test]
-fn named_and_numeric_execute_decode_to_the_same_signed_canonical() {
+fn named_surface_refused_numeric_execute_decodes_to_the_signed_canonical() {
     let fixture = vector_fixture();
     let session: [u8; 32] = hex_bytes(&fixture.session_id_hex)
         .try_into()
@@ -518,32 +521,25 @@ fn named_and_numeric_execute_decode_to_the_same_signed_canonical() {
     let (db, op) = drop_table_op(&v, None);
     let request = single_op_request(&db, op);
 
-    let named = rmp_serde::to_vec_named(&request).expect("named encode");
+    let named_error = rmp_serde::to_vec_named(&request)
+        .expect_err("named-form encode of a BatchOp must be refused");
+    assert!(
+        named_error.to_string().contains("numeric wire codec"),
+        "unexpected named-encode refusal: {named_error}"
+    );
+
     let numeric = wire_encode(&request).expect("numeric encode");
-    assert_ne!(named, numeric, "the two encodings must actually differ");
-
-    let named_decoded = decode_db_request(&named).expect("named DB decode");
     let numeric_decoded = decode_db_request(&numeric).expect("numeric DB decode");
-    let (named_db, named_op) = decoded_drop_table(named_decoded, BodyCodec::Named);
-    let (numeric_db, numeric_op) = decoded_drop_table(numeric_decoded, BodyCodec::Numeric);
-    assert_eq!(named_db, numeric_db, "same db decoded from both codecs");
-    assert_eq!(named_op, numeric_op, "same op decoded from both codecs");
+    let (db, op) = decoded_drop_table(numeric_decoded, BodyCodec::Numeric);
 
-    let canonical_named = canonical_batch_op(&named_db, &named_op)
-        .map_err(|error| format!("canonical encoding failed: {error:?}"))
-        .expect("named canonical encoding");
-    let canonical_numeric = canonical_batch_op(&numeric_db, &numeric_op)
+    let canonical = canonical_batch_op(&db, &op)
         .map_err(|error| format!("canonical encoding failed: {error:?}"))
         .expect("numeric canonical encoding");
-    assert_eq!(canonical_named, canonical_numeric, "same canonical bytes");
-    assert_eq!(canonical_named, hex_bytes(&v.canonical_hex), "canonical");
+    assert_eq!(canonical, hex_bytes(&v.canonical_hex), "canonical");
 
-    let signed_tag = compute_tag_hex(&key, &canonical_named);
+    let signed_tag = compute_tag_hex(&key, &canonical);
     assert_eq!(signed_tag, v.tag_hex, "HMAC");
-    assert!(
-        verify_tag_hex(&key, &canonical_named, &v.tag_hex),
-        "verifier"
-    );
+    assert!(verify_tag_hex(&key, &canonical, &v.tag_hex), "verifier");
     assert!(!is_wire_mode(), "wire mode must be restored after decode");
 }
 

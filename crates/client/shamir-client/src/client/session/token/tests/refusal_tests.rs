@@ -148,7 +148,7 @@ async fn token_session_does_not_refuse_ping_or_execute() {
     let _ = ping.await;
 
     let mut batch = Batch::new();
-    batch.query("read", Query::from("items"));
+    batch.query("read", Query::from("items").unwrap_build());
     let batch = batch.build();
     let executor = Arc::clone(&client);
     let execute = tokio::spawn(async move { executor.execute("db", batch).await });

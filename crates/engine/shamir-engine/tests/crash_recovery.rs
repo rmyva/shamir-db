@@ -51,6 +51,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use shamir_query_types::admin::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::InternerKey;
 use shamir_types::mpack;
@@ -132,11 +133,13 @@ const TRUNC_SEG_CAP: &str = "4096";
 // the parent).
 // ---------------------------------------------------------------------------
 
-fn fts_index_op() -> CreateIndexOp {
+fn fts_index_op(body_id: u64) -> CreateIndexOp {
+    let body = FieldId::new(body_id).expect("nonzero field id");
+    let path = IdPath::new(vec![body]).expect("nonempty field path");
     CreateIndexOp {
         create_index: "body_fts".into(),
         table: TABLE.into(),
-        fields: vec![vec!["body".into()]],
+        fields: vec![path],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -280,9 +283,8 @@ async fn run_child_scenario(path: PathBuf) {
     let repo = open_repo(&path).await;
     let tbl = repo.get_table(TABLE).await.unwrap();
     eprintln!("crash-child: create_index");
-    tbl.create_index_v2(&fts_index_op()).await.unwrap();
-
     let body_id = field_id(&repo, &tbl, "body").await;
+    tbl.create_index_v2(&fts_index_op(body_id)).await.unwrap();
 
     let (mut tx, guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     eprintln!("crash-child: insert");

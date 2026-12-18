@@ -22,9 +22,10 @@ const hex = (s: string): Uint8Array =>
 const GRANT_MARKER_HEX = '81098200c30101';
 // grant_tests.rs GRANT_ACTIVE_HEX — §2 row "active (n=1, sub=7)"
 const GRANT_ACTIVE_HEX = '81098300c301010207';
-// grant_tests.rs GRANT_CAP_PREFIX_HEX + CAP_ERROR — §2 row "refused cap=1"
-const GRANT_CAP_PREFIX_HEX = '81098300c3010103d92d';
-const CAP_ERROR = 'subscription limit reached (1 per connection)';
+// grant_tests.rs GRANT_CAP_FAULT_HEX — §2 row "refused cap=1": the typed
+// fault is the NUMERIC WireFault {0: code 10 = Internal}, never prose.
+const GRANT_CAP_FAULT_HEX = '81098300c301010381000a';
+const CAP_FAULT = { code: 10 };
 // grant_tests.rs UNSUBSCRIBE_GRANT_HEX — §2 row "unsubscribe 7"
 const UNSUBSCRIBE_GRANT_HEX = '810a8200c30107';
 // grant_tests.rs UNSUBSCRIBE_MAX_HEX — u64::MAX as an unsigned `cf`
@@ -54,14 +55,12 @@ describe('subscription grant union (tags 9/10)', () => {
   });
 
   it('grant_cap_refusal_decodes (grant_tests.rs)', () => {
-    const bytes = hex(GRANT_CAP_PREFIX_HEX);
-    const full = new Uint8Array([...bytes, ...new TextEncoder().encode(CAP_ERROR)]);
-    const value = decodeGrant(full);
+    const value = decodeGrant(hex(GRANT_CAP_FAULT_HEX));
     if (value.tag !== 9) throw new Error('expected tag 9');
     expect(value.grant.sourcesCount).toBe(1n);
     expect(value.grant.sub).toBeUndefined();
-    expect(value.grant.error).toBe(CAP_ERROR);
-    expect(encodeGrant(value)).toEqual(full);
+    expect(value.grant.error).toEqual(CAP_FAULT);
+    expect(encodeGrant(value)).toEqual(hex(GRANT_CAP_FAULT_HEX));
   });
 
   it('unsubscribe_grants_decode_with_unsigned_ids (grant_tests.rs)', () => {
@@ -144,9 +143,9 @@ describe('named legacy grant projection (namedGrantFromValue)', () => {
       namedGrantFromValue({
         subscription_grant: true,
         sources_count: 1,
-        error: CAP_ERROR,
+        error: CAP_FAULT,
       })?.error,
-    ).toBe(CAP_ERROR);
+    ).toEqual(CAP_FAULT);
   });
 
   it('refuses lookalikes: row data, extra keys, wrong marker, imprecise ids', () => {

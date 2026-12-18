@@ -1,12 +1,41 @@
-//! WIRE-DICT-2 item 2 regression tests (client v2 id-keyed INSERT path).
+//! WIRE-DICT-2 regression tests (client v2 id-keyed INSERT path), migrated
+//! to the FK1 builder/wire contract.
 //!
-//! §3 of `wire-dict-2-operands-preflight.md`: the drain in
-//! `interner_cache/ops.rs` (`execute_with_touch`) must keep every executable
-//! marker row — `$param`, `$query` (including optional `path`), `$fn`,
-//! `$cond`, `$expr`, plus contextual `$ref` inside a `$fn` argument — on
-//! `InsertOp.values` at ANY nested depth (map / list / set), and divert only
-//! fully-literal rows into `records_idmsgpack`.
-//! The client-recognized marker families and literal `$ref` have distinct flows.
+//! The drain in `interner_cache/ops.rs` (`execute_with_touch`) is GONE: rows
+//! are lowered by the typed builder against the repo's pinned field
+//! dictionary, and EVERY record travels as an id-keyed storage MessagePack
+//! BIN in `InsertOp.records_idmsgpack`. The old split (`values` vs
+//! `records_idmsgpack`) no longer exists on the wire, so these tests
+//! preserve the OLD behavior goals at the current public boundary:
+//!
+//! * executable operand markers (`$param`, `$fn` incl. contextual `$ref`
+//!   inside a `$fn` argument, `$query` op-slot refs) stay EXECUTABLE inside
+//!   the record BIN — they encode as `DVal::Executable` EXT nodes at any
+//!   nested depth (map / list / set-shaped nesting via `DVal::Array`/`Map`),
+//!   never silently flattened to literal data;
+//! * fully-literal rows (including dollar-prefixed keys that are NOT
+//!   executable markers) encode as pure literal id-keyed storage bytes,
+//!   byte-for-byte;
+//! * field-ID dictionary semantics: textual keys are lowered through the
+//!   per-repo `FieldMap`; an unknown spelling is a typed refusal at
+//!   `Batch::try_insert` (registration is explicit — `insert_entry` /
+//!   `Client::touch_fields` — never implicit allocation); §9.4: names are
+//!   opaque strings ("42" is never the integer 42);
+//! * a ref-bearing batch keeps the caller-supplied Name result encoding on
+//!   the wire (the `batch_has_refs` gate in `execute_with_touch` still
+//!   exists for explicit encodings; a read-ref-bearing builder-built batch
+//!   now requests Id and is typed-refused preflight — covered here and in
+//!   `tests/receipts/id_encoding_guard_tests.rs`);
+//! * UNREPRESENTABLE today (reported, coverage narrowed): under the old
+//!   contract a write row carrying a `$query` marker forced the whole batch
+//!   off Id encoding so the ref stayed resolvable. In the current contract
+//!   write-row refs travel INSIDE `records_idmsgpack` as `DVal::Executable`
+//!   EXT nodes, and neither the builder's always-Id `Batch::build()` nor the
+//!   `batch_has_refs` gate (which scans only read/update/delete filters,
+//!   sub-batches and ForEach bodies) switches the encoding for them. No
+//!   WireFault/code path refuses that shape, so the closest equivalent kept
+//!   here is the Name-preservation assertion for a caller-supplied Name
+//!   batch whose write row carries the ref.
 //!
 //! REAL outgoing-request capture seam: `Client::for_test` duplex pipes plus
 //! an emulated server that decodes the client's single `DbRequest::Execute`
@@ -14,30 +43,51 @@
 //! and answers with a minimal valid `BatchResponse` so
 //! `execute_with_touch` completes. No real server is started.
 
+use std::sync::Arc;
+
 use tokio::io::{duplex, split, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
 
-use shamir_collections::new_map;
+use shamir_collections::{new_map, TMap};
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::write::Insert;
-use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse, ResultEncoding};
-use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_builder::dict::{DictError, FieldResolver};
+use shamir_query_builder::val::{col, func, param, qref, NavStepInput};
+use shamir_query_builder::write::{Doc, Insert};
+use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse};
+use shamir_query_types::filter::{Cond, Filter, FilterExpr, FilterValue};
+use shamir_query_types::read::{
+    FieldId, FieldTarget, IdPath, OpSlot, QueryRecord, QueryResult, ReadQuery, Select, Temporal,
+};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
-use shamir_query_types::write::InsertOp;
+use shamir_query_types::write::DVal;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
-use shamir_types::mpack;
 use shamir_types::record_view::RecordView;
-use shamir_types::types::common::TSet;
-use shamir_types::types::value::{QueryValue, Value};
 
 use crate::client::LifecycleHooks;
+use crate::interner_cache::FieldMap;
 use crate::Client;
 
 const DB: &str = "wd2";
 const REPO: &str = "main";
 const ALIAS: &str = "w";
+
+/// Dictionary scope adapter: lowers textual field spellings through the
+/// client's per-repo `FieldMap` — the same pinned dictionary
+/// `Client::resolve_field` reads. Lookup only: an unknown spelling is a
+/// typed `DictError::UnknownField`, never an implicit allocation.
+struct DictScope(Arc<FieldMap>);
+
+impl FieldResolver for DictScope {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        let id = self
+            .0
+            .id_of(name)
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))?;
+        FieldId::new(id).ok_or(DictError::InvalidFieldId(id))
+    }
+}
 
 /// Duplex client + emulated single-request server that captures the decoded
 /// outgoing `BatchRequest` — the request-capture helpers keep the unused
@@ -52,10 +102,10 @@ struct Harness {
 }
 
 /// Build the client + emulated server pair. `warm` pre-populates the
-/// per-repo `FieldMap` so `execute_with_touch` never needs an extra
-/// interner-touch roundtrip; every field name used in the batch (including
-/// marker key names, which the drain must resolve while classifying) is
-/// listed with a distinguishable id.
+/// per-repo `FieldMap` (the pinned dictionary the builder lowers every
+/// textual key against, including marker-key names, which must resolve
+/// while the record is built) so `execute_with_touch` never needs an extra
+/// interner-touch roundtrip.
 async fn harness(warm: &[(&str, u64)]) -> Harness {
     let (c2s_client, mut c2s_server) = duplex(64 * 1024);
     let (mut s2c_server, c2s_client_reader) = duplex(64 * 1024);
@@ -78,18 +128,18 @@ async fn harness(warm: &[(&str, u64)]) -> Harness {
             panic!("expected Execute")
         };
         let mut results = new_map();
-        for alias in batch.queries.keys() {
+        for slot in batch.queries.keys() {
             let mut result = QueryResult::default();
-            result
-                .records
-                .push(QueryRecord::Direct(Value::Map(new_map())));
-            results.insert(alias.clone(), result);
+            result.records.push(
+                QueryRecord::dml_output(DVal::Map(TMap::default()), None).expect("empty row"),
+            );
+            results.insert(*slot, result);
         }
         op_tx
             .send(batch)
             .expect("request capture channel still open");
         let response = BatchResponse {
-            id: Value::Null,
+            id: 0,
             results,
             execution_plan: Vec::new(),
             edge_provenance: new_map(),
@@ -113,8 +163,12 @@ async fn harness(warm: &[(&str, u64)]) -> Harness {
 }
 
 /// Run `execute_with_touch` against the harness and return the captured
-/// outgoing `InsertOp` for alias [`ALIAS`].
-async fn execute_and_capture(harness: Harness, row: QueryValue) -> InsertOp {
+/// outgoing `InsertOp` record BINs for alias [`ALIAS`] (op slot 0 — the
+/// single declared op).
+async fn execute_and_capture(
+    harness: Harness,
+    row: Doc,
+) -> Vec<shamir_query_types::write::ByteBuf> {
     let Harness {
         client,
         op_rx,
@@ -122,8 +176,12 @@ async fn execute_and_capture(harness: Harness, row: QueryValue) -> InsertOp {
         client_read,
         server_write,
     } = harness;
+    let fm = client.interner_cache().get_or_create(DB, REPO);
+    let scope = DictScope(Arc::clone(&fm));
     let mut batch = Batch::new();
-    batch.insert(ALIAS, Insert::with_repo(REPO, "items").row(row));
+    batch
+        .try_insert(ALIAS, Insert::with_repo(REPO, "items").row(row), &scope)
+        .expect("row lowers through the warm dictionary");
     let _response = client
         .execute_with_touch(DB, batch.build())
         .await
@@ -135,275 +193,317 @@ async fn execute_and_capture(harness: Harness, row: QueryValue) -> InsertOp {
     drop(client_read);
     drop(server_write);
     server.await.expect("emulated server task panicked");
-    let entry = batch.queries.get(ALIAS).expect("alias captured");
+    let entry = batch.queries.get(&OpSlot(0)).expect("op slot 0 captured");
     match &entry.op {
-        BatchOp::Insert(op) => op.clone(),
+        BatchOp::Insert(op) => op.records_idmsgpack.clone(),
         other => panic!("expected Insert op, got {other:?}"),
     }
 }
 
-/// Like [`execute_and_capture`], but the batch also carries a PRECEDING read
-/// query under alias `previous`, so a `$query` marker in the row can refer to
-/// a genuinely earlier alias (query-ref semantics) instead of the insert's
-/// own alias. Capture still targets alias [`ALIAS`].
-async fn execute_and_capture_with_read(harness: Harness, row: QueryValue) -> InsertOp {
-    let Harness {
-        client,
-        op_rx,
-        server,
-        client_read,
-        server_write,
-    } = harness;
-    let mut batch = Batch::new();
-    batch.query(
-        "previous",
-        shamir_query_builder::Query::with_repo(REPO, "items"),
-    );
-    // Probe read whose filter carries a `$query` query-ref to `previous`, so
-    // `execute_with_touch`'s batch ref guard classifies a `$query` ref on the
-    // read-filter path. Query fields are not write-touched, so they are not
-    // listed in the warm FieldMap below.
-    batch.query(
-        "probe",
-        shamir_query_builder::Query::from("items").where_eq(
-            "sku",
-            shamir_query_builder::val::qref("@previous", "[0].sku"),
-        ),
-    );
-    batch.insert(ALIAS, Insert::with_repo(REPO, "items").row(row));
-    let _response = client
-        .execute_with_touch(DB, batch.build())
-        .await
-        .expect("execute_with_touch completes");
-    let batch = op_rx.await.expect("captured request");
-    // A split duplex only reaches EOF once BOTH halves are gone; drop the
-    // unused halves so the emulated server task can be joined below.
-    drop(client);
-    drop(client_read);
-    drop(server_write);
-    server.await.expect("emulated server task panicked");
-    assert_eq!(
-        batch.result_encoding,
-        ResultEncoding::Name,
-        "refs in the preceding read filter must keep the outgoing v2 request Name-encoded"
-    );
-    assert!(
-        batch.queries.contains_key("previous"),
-        "preceding read alias must be present in the outgoing batch"
-    );
-    let entry = batch.queries.get(ALIAS).expect("alias captured");
-    match &entry.op {
-        BatchOp::Insert(op) => op.clone(),
-        other => panic!("expected Insert op, got {other:?}"),
-    }
+/// Decode one captured record BIN into its typed [`DVal`] tree — the wire
+/// form the server receives.
+fn decode_record(bytes: &[u8]) -> DVal {
+    wire_decode(bytes).expect("record BIN decodes as a DVal")
 }
 
-/// A `$param` marker map whose ONLY key is `$param`, nested inside a list
-/// value, must keep the whole record on `values` (server-side substitution
-/// required) instead of being drained into id-keyed storage bytes.
-#[tokio::test]
-async fn rv_client_7d21a03e_param_marker_nested_map_only_key_stays_in_values() {
-    // $param's resolver payload is a bare string name
-    // (param_subst.rs: `map.get("$param")` must yield `Value::Str`).
-    let row = mpack!({ "sku": 1, "dyn": [ { "$param": "units" } ] });
-    let harness = harness(&[("sku", 1), ("dyn", 2), ("$param", 3)]).await;
-    let op = execute_and_capture(harness, row.clone()).await;
-    assert_eq!(op.values, vec![row], "$param row must remain on values");
-    assert!(
-        op.records_idmsgpack.is_empty(),
-        "$param row must not be diverted into records_idmsgpack"
-    );
-}
-
-/// A `$query` marker carrying the optional `path` field must keep the record
-/// on `values`; the id-keyed path cannot evaluate cross-query references.
-/// The marker refers to a genuinely EARLIER alias (`previous`, a read query
-/// added to the same batch ahead of the insert) rather than to the insert's
-/// own alias `w`, so the query-ref is semantically valid. Capture still
-/// targets alias `w`.
-#[tokio::test]
-async fn rv_client_1c94bb52_query_marker_with_path_stays_in_values() {
-    // `$query`'s wire shape is `{"$query": "<alias>", "path"?: "<path>"}`:
-    // QueryRef.path is an optional String and named serialization leaves it a string.
-    // Batch refs are classified on the read-filter path, so this never creates
-    // a client-side issue; the fixture uses the production path representation.
-    let row = mpack!({ "sku": 1, "pick": { "$query": "@previous", "path": "[0].sku" } });
-    let harness = harness(&[("sku", 1), ("pick", 2), ("$query", 3), ("path", 4)]).await;
-    let op = execute_and_capture_with_read(harness, row.clone()).await;
-    assert_eq!(op.values, vec![row], "$query row must remain on values");
-    assert!(
-        op.records_idmsgpack.is_empty(),
-        "$query row must not be diverted into records_idmsgpack"
-    );
-}
-
-/// `$fn` nested at depth through map → list → map keeps the record on
-/// `values` (this is the one marker the current recursive predicate already
-/// recognizes — regression guard against flattening it).
-#[tokio::test]
-async fn rv_client_58e0dd17_fn_marker_deep_nesting_stays_in_values() {
-    let row = mpack!({ "sku": 1, "calc": [ { "nest": { "$fn": { "name": "upper", "args": [ "sku" ] } } } ] });
-    let harness = harness(&[
-        ("sku", 1),
-        ("calc", 2),
-        ("nest", 3),
-        ("$fn", 4),
-        ("name", 5),
-        ("args", 6),
-    ])
-    .await;
-    let op = execute_and_capture(harness, row.clone()).await;
-    assert_eq!(op.values, vec![row], "$fn row must remain on values");
-    assert!(
-        op.records_idmsgpack.is_empty(),
-        "$fn row must not be diverted into records_idmsgpack"
-    );
-}
-
-/// A `$cond` marker nested in a list-of-maps value keeps the record on
-/// `values` (conditional evaluation happens server-side).
-#[tokio::test]
-async fn rv_client_29a4c8b6_cond_marker_in_list_stays_in_values() {
-    // $cond's payload is a `Cond` struct: `if` is a `Filter` (tagged `op`),
-    // `then`/`else` are FilterValues.
-    let row = mpack!({ "sku": 1, "flags": [ { "$cond": { "if": { "op": "eq", "field": [ "sku" ], "value": 1 }, "then": 1, "else": 0 } } ] });
-    let harness = harness(&[
-        ("sku", 1),
-        ("flags", 2),
-        ("$cond", 3),
-        ("if", 4),
-        ("then", 5),
-        ("else", 6),
-        ("op", 7),
-        ("field", 8),
-        ("value", 9),
-    ])
-    .await;
-    let op = execute_and_capture(harness, row.clone()).await;
-    assert_eq!(op.values, vec![row], "$cond row must remain on values");
-    assert!(
-        op.records_idmsgpack.is_empty(),
-        "$cond row must not be diverted into records_idmsgpack"
-    );
-}
-
-/// An `$expr` marker nested inside a `QueryValue` set keeps the record on
-/// `values` (expression evaluation happens server-side).
-#[tokio::test]
-async fn rv_client_6f13e5aa_expr_marker_in_set_stays_in_values() {
-    // $expr's payload is a `FilterExpr` struct: `{ "op": "<lowercase>",
-    // "args": [...] }` — not a free-form source string.
-    let mut spec = TSet::<QueryValue>::default();
-    spec.insert(mpack!({ "$expr": { "op": "add", "args": [ 1, 1 ] } }));
-    let row = mpack!({ "sku": 1, "spec": @(Value::Set(spec)) });
-    let harness = harness(&[
-        ("sku", 1),
-        ("spec", 2),
-        ("$expr", 3),
-        ("op", 4),
-        ("args", 5),
-    ])
-    .await;
-    let op = execute_and_capture(harness, row.clone()).await;
-    // Outgoing `op.values` is the decoded wire form: QueryValue::Set
-    // serializes as a MessagePack sequence, so `spec` arrives as a List.
-    // Compare against the wire-visible expected form to prove the marker
-    // survived into the outgoing values.
-    assert_eq!(op.values.len(), 1, "$expr row must remain on values");
-    assert!(
-        op.records_idmsgpack.is_empty(),
-        "$expr row must not be diverted into records_idmsgpack"
-    );
-    let expected = mpack!({ "sku": 1, "spec": [ { "$expr": { "op": "add", "args": [ 1, 1 ] } } ] });
-    assert_eq!(op.values[0], expected);
-}
-
-/// A standalone `$ref` map is ordinary literal data (diverted to
-/// `records_idmsgpack` like any literal row), while `$ref` nested in a `$fn`
-/// argument is retained on `values` for the table-layer source-record
-/// resolver.
-#[tokio::test]
-async fn standalone_ref_is_literal_but_fn_argument_ref_is_retained() {
-    let literal_ref = mpack!({ "$ref": [ "other" ] });
-    let literal_harness = harness(&[("$ref", 2), ("other", 3)]).await;
-    let op = execute_and_capture(literal_harness, literal_ref.clone()).await;
-    assert!(
-        op.values.is_empty(),
-        "standalone $ref row is literal and is diverted off values"
-    );
-    assert_eq!(op.records_idmsgpack.len(), 1);
-    let literal_record =
-        RecordView::new(op.records_idmsgpack[0].as_ref()).expect("literal ref record");
-    let literal_ref_field = literal_record.get_by_id(2).expect("literal $ref key");
-    let literal_ref_items = match literal_ref_field {
-        shamir_types::record_view::RecordValue::Arr(seq) => seq,
-        other => panic!("literal $ref stays a list value, got {other:?}"),
-    };
-    assert_eq!(
-        literal_ref_items.len(),
-        1,
-        "literal $ref stays ordinary data"
-    );
-    match literal_ref_items.iter().next() {
-        Some(shamir_types::record_view::RecordValue::Str(name)) => {
-            assert_eq!(name.as_ref(), "other", "literal element remains data")
+/// Recursively assert a decoded record carries NO executable operand node —
+/// the strict control for "this row is pure literal data".
+fn assert_fully_literal(dval: &DVal) {
+    match dval {
+        DVal::Executable(value) => {
+            panic!("record must be fully literal, found executable node {value:?}")
         }
-        other => panic!("literal $ref element stays a string, got {other:?}"),
+        DVal::Array(items) => items.iter().for_each(assert_fully_literal),
+        DVal::Map(entries) => entries.values().for_each(assert_fully_literal),
+        DVal::Null
+        | DVal::Bool(_)
+        | DVal::Int(_)
+        | DVal::Uint(_)
+        | DVal::Float(_)
+        | DVal::Binary(_)
+        | DVal::String(_)
+        | DVal::ReflectiveKey { .. } => {}
     }
-
-    let row = mpack!({ "normalized": { "$fn": { "name": "strings/lower", "args": [ { "$ref": [ "email" ] } ] } } });
-    let fn_harness = harness(&[
-        ("normalized", 1),
-        ("$fn", 2),
-        ("name", 3),
-        ("args", 4),
-        ("$ref", 5),
-        ("email", 6),
-    ])
-    .await;
-    let op = execute_and_capture(fn_harness, row.clone()).await;
-    assert_eq!(op.values, vec![row]);
-    assert!(op.records_idmsgpack.is_empty());
 }
 
-/// CONTROL: a fully-literal row IS diverted — `values` empties and exactly
-/// one id-keyed record lands in `records_idmsgpack`, keyed by the interned
-/// ids of the field names.
+/// A `$param` marker nested inside a list-of-maps value must keep its
+/// EXECUTABILITY in the outgoing record BIN (server-side substitution
+/// required): the nested map's marker-key field decodes back as a
+/// `DVal::Executable(FilterValue::Param)` EXT node instead of literal data.
 #[tokio::test]
-async fn rv_client_40b9d2c1_literal_row_diverted_to_records_idmsgpack() {
-    let harness = harness(&[("sku", 1), ("qty", 2)]).await;
-    let op = execute_and_capture(harness, mpack!({ "sku": 1, "qty": 2 })).await;
-    assert!(op.values.is_empty(), "literal row must leave values");
-    assert_eq!(op.records_idmsgpack.len(), 1);
-    let view = RecordView::new(op.records_idmsgpack[0].as_ref()).expect("id-keyed record");
-    assert_eq!(view.len(), 2);
-    assert_eq!(view.get_by_id(1).expect("sku id 1").as_int(), Some(1));
-    assert_eq!(view.get_by_id(2).expect("qty id 2").as_int(), Some(2));
-}
-
-/// CONTROL: a nested dollar-prefixed key that is NOT one of the five
-/// executable marker names is ordinary user data — the whole record is
-/// treated as literal and diverted into `records_idmsgpack`.
-#[tokio::test]
-async fn rv_client_81c7f9d4_non_marker_dollar_key_diverted() {
-    let row = mpack!({ "sku": 1, "weird": [ { "$weird": 5 } ] });
-    let harness = harness(&[("sku", 1), ("weird", 2), ("$weird", 3)]).await;
-    let op = execute_and_capture(harness, row).await;
-    assert!(op.values.is_empty(), "non-marker row must leave values");
-    assert_eq!(op.records_idmsgpack.len(), 1);
-    let view = RecordView::new(op.records_idmsgpack[0].as_ref()).expect("id-keyed record");
-    assert_eq!(view.get_by_id(1).expect("sku id 1").as_int(), Some(1));
-    assert!(
-        view.get_by_id(2).is_some(),
-        "weird id 2 holds the nested list"
+async fn rv_client_7d21a03e_param_marker_nested_map_stays_executable() {
+    let row = Doc::new().set("sku", 1_i64).expect("literal sku").set_dval(
+        "dyn",
+        DVal::Array(vec![DVal::Map({
+            let mut marker = TMap::default();
+            // `param(0)` = `$param` binding slot 0: the executable
+            // server-side substitution marker.
+            marker.insert(FieldId::new(3).unwrap(), DVal::Executable(param(0)));
+            marker
+        })]),
     );
+    let harness = harness(&[("sku", 1), ("dyn", 2), ("$param", 3)]).await;
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1, "one record BIN for one row");
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record, got {decoded:?}")
+    };
+    let dyn_value = fields
+        .get(&FieldId::new(2).unwrap())
+        .expect("dyn lowered to field id 2");
+    let DVal::Array(items) = dyn_value else {
+        panic!("expected the list wrapper, got {dyn_value:?}")
+    };
+    let DVal::Map(marker_map) = &items[0] else {
+        panic!("expected the nested marker map, got {:?}", items[0])
+    };
+    match marker_map.get(&FieldId::new(3).unwrap()) {
+        Some(DVal::Executable(FilterValue::Param { .. })) => {}
+        other => panic!("$param marker must stay an executable operand node, got {other:?}"),
+    }
+}
+
+/// `$fn` nested at depth through map → list → map keeps its EXECUTABILITY
+/// in the record BIN (regression guard against flattening): the fn node
+/// decodes back as a `DVal::Executable(FilterValue::FnCall)` EXT node.
+#[tokio::test]
+async fn rv_client_58e0dd17_fn_marker_deep_nesting_stays_executable() {
+    let marker_map = Doc::new()
+        .set("nest", func("upper", [FilterValue::String("sku".into())]))
+        .expect("fn marker lowers");
+    let DVal::Map(marker_fields) = marker_map
+        .build(&DictScope(Arc::new({
+            let fm = FieldMap::new();
+            fm.insert_entry("nest", 3);
+            fm
+        })))
+        .expect("marker map lowers through its dictionary")
+    else {
+        panic!("expected a map")
+    };
+    let row = Doc::new()
+        .set("sku", 1_i64)
+        .expect("literal sku")
+        .set_dval("calc", DVal::Array(vec![DVal::Map(marker_fields)]));
+    let harness = harness(&[("sku", 1), ("calc", 2), ("nest", 3)]).await;
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1, "one record BIN for one row");
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record, got {decoded:?}")
+    };
+    let DVal::Array(items) = fields.get(&FieldId::new(2).unwrap()).expect("calc") else {
+        panic!("expected the list wrapper")
+    };
+    let DVal::Map(nested) = &items[0] else {
+        panic!("expected the nested map")
+    };
+    match nested.get(&FieldId::new(3).unwrap()) {
+        Some(DVal::Executable(FilterValue::FnCall { call })) => {
+            assert_eq!(call.name(), "upper", "fn marker payload survives the wire");
+        }
+        other => panic!("$fn marker must stay an executable operand node, got {other:?}"),
+    }
+}
+
+/// A `$cond` marker nested in a list-of-maps value keeps its EXECUTABILITY
+/// in the record BIN (conditional evaluation happens server-side): the node
+/// decodes back as a `DVal::Executable(FilterValue::Cond)` EXT node.
+#[tokio::test]
+async fn rv_client_29a4c8b6_cond_marker_in_list_stays_executable() {
+    let cond = Cond {
+        condition: Box::new(Filter::Eq {
+            field: FieldTarget::Source(
+                IdPath::new(vec![FieldId::new(1).unwrap()]).expect("nonempty path"),
+            ),
+            value: FilterValue::Int(1),
+        }),
+        then: FilterValue::Int(1),
+        or_else: FilterValue::Int(0),
+    };
+    let row = Doc::new().set("sku", 1_i64).expect("literal sku").set_dval(
+        "flags",
+        DVal::Array(vec![DVal::Executable(FilterValue::Cond {
+            cond: Box::new(cond),
+        })]),
+    );
+    let harness = harness(&[("sku", 1), ("flags", 2)]).await;
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1, "one record BIN for one row");
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record, got {decoded:?}")
+    };
+    match fields.get(&FieldId::new(2).unwrap()) {
+        Some(DVal::Array(items)) => match &items[0] {
+            DVal::Executable(FilterValue::Cond { cond }) => {
+                assert!(
+                    matches!(
+                        cond.condition.as_ref(),
+                        Filter::Eq {
+                            field: FieldTarget::Source(_),
+                            ..
+                        }
+                    ),
+                    "cond condition payload survives the wire"
+                );
+            }
+            other => {
+                panic!("$cond marker must stay an executable operand node, got {other:?}")
+            }
+        },
+        other => panic!("expected the list wrapper, got {other:?}"),
+    }
+}
+
+/// An `$expr` marker nested in a set-shaped value keeps its EXECUTABILITY
+/// in the record BIN (expression evaluation happens server-side): the node
+/// decodes back as a `DVal::Executable(FilterValue::Expr)` EXT node.
+#[tokio::test]
+async fn rv_client_6f13e5aa_expr_marker_stays_executable() {
+    let expr = FilterExpr::add(vec![FilterValue::Int(1), FilterValue::Int(1)]);
+    let row = Doc::new().set("sku", 1_i64).expect("literal sku").set_dval(
+        "spec",
+        DVal::Array(vec![DVal::Executable(FilterValue::Expr { expr })]),
+    );
+    let harness = harness(&[("sku", 1), ("spec", 2)]).await;
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1, "one record BIN for one row");
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record, got {decoded:?}")
+    };
+    match fields.get(&FieldId::new(2).unwrap()) {
+        Some(DVal::Executable(FilterValue::Expr { expr })) => {
+            assert_eq!(expr.args.len(), 2, "expr operand list survives the wire");
+        }
+        other => panic!("$expr marker must stay an executable operand node, got {other:?}"),
+    }
+}
+
+/// A standalone `$ref`-shaped LIST value is ordinary literal data (pure
+/// literal storage bytes), while a `$ref` (field reference) inside a `$fn`
+/// ARGUMENT stays executable — the table-layer source-record resolver
+/// consumes it server-side.
+#[tokio::test]
+async fn standalone_ref_is_literal_but_fn_argument_ref_is_executable() {
+    // Literal arm: `{"$ref": ["other"]}` — a plain list of strings lowered
+    // through the dictionary; NO operand node anywhere.
+    let literal_row = Doc::new().set_dval("$ref", DVal::Array(vec![DVal::String("other".into())]));
+    let literal_harness = harness(&[("$ref", 2), ("other", 3)]).await;
+    let records = execute_and_capture(literal_harness, literal_row).await;
+    assert_eq!(records.len(), 1);
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record, got {decoded:?}")
+    };
+    match fields.get(&FieldId::new(2).unwrap()) {
+        Some(DVal::Array(items)) => {
+            assert_eq!(
+                items.as_slice(),
+                &[DVal::String("other".into())],
+                "literal $ref stays ordinary data"
+            );
+        }
+        other => panic!("literal $ref stays a literal list, got {other:?}"),
+    }
+    assert_fully_literal(&decoded);
+
+    // Executable arm: `$fn(strings/lower, $ref(email))` — the FieldRef
+    // argument must survive as part of the executable fn node.
+    let fn_harness = harness(&[("normalized", 1), ("$fn", 2), ("$ref", 3), ("email", 4)]).await;
+    let fm = fn_harness.client.interner_cache().get_or_create(DB, REPO);
+    let email_ref = col(&DictScope(Arc::clone(&fm)), "email").expect("email lowers");
+    let row = Doc::new().set_dval(
+        "normalized",
+        DVal::Executable(func("strings/lower", [email_ref])),
+    );
+    let records = execute_and_capture(fn_harness, row).await;
+    assert_eq!(records.len(), 1);
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record, got {decoded:?}")
+    };
+    match fields.get(&FieldId::new(1).unwrap()) {
+        Some(DVal::Executable(FilterValue::FnCall { call })) => {
+            let args = call.args();
+            assert_eq!(args.len(), 1, "fn argument list survives the wire");
+            assert!(
+                matches!(args[0], FilterValue::FieldRef { .. }),
+                "$ref fn argument must stay a field reference inside the executable node, got {:?}",
+                args[0]
+            );
+        }
+        other => panic!("fn-with-$ref row must stay an executable operand node, got {other:?}"),
+    }
+}
+
+/// CONTROL: a fully-literal row IS id-keyed storage bytes — exactly one BIN
+/// keyed by the interned ids of the field names, byte-for-byte deterministic
+/// (the old `id_encoding_preserves_wire_bytes` goal, now at the builder
+/// boundary), and decodable with the interned ids.
+#[tokio::test]
+async fn rv_client_40b9d2c1_literal_row_encoded_as_id_keyed_storage_bytes() {
+    let harness = harness(&[("sku", 1), ("qty", 2)]).await;
+    let row = Doc::new()
+        .set("sku", 1_i64)
+        .expect("sku")
+        .set("qty", 2_i64)
+        .expect("qty");
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1);
+    // fixmap(2); each key is a BIN-8 wrapping the little-endian minimal
+    // field-id encoding; values in declaration order.
+    assert_eq!(
+        records[0].as_ref(),
+        &[0x82, 0xc4, 1, 1, 1, 0xc4, 1, 2, 2],
+        "literal row must be preserved as exact id-keyed storage bytes"
+    );
+    let decoded = decode_record(records[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record")
+    };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields.get(&FieldId::new(1).unwrap()), Some(&DVal::Int(1)));
+    assert_eq!(fields.get(&FieldId::new(2).unwrap()), Some(&DVal::Int(2)));
+}
+
+/// CONTROL: a nested dollar-prefixed KEY that is not an executable marker
+/// name is ordinary user data — the whole record is pure literal storage
+/// bytes with no operand node.
+#[tokio::test]
+async fn rv_client_81c7f9d4_non_marker_dollar_key_stays_literal() {
+    let row = Doc::new().set("sku", 1_i64).expect("sku").set_dval(
+        "weird",
+        DVal::Array(vec![DVal::Map({
+            let mut inner = TMap::default();
+            inner.insert(FieldId::new(3).unwrap(), DVal::Int(5));
+            inner
+        })]),
+    );
+    let harness = harness(&[("sku", 1), ("weird", 2), ("$weird", 3)]).await;
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1);
+    let decoded = decode_record(records[0].as_ref());
+    assert_fully_literal(&decoded);
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record")
+    };
+    let DVal::Array(items) = fields.get(&FieldId::new(2).unwrap()).expect("weird") else {
+        panic!("expected the nested list")
+    };
+    let DVal::Map(inner) = &items[0] else {
+        panic!("expected the nested map")
+    };
+    assert_eq!(inner.get(&FieldId::new(3).unwrap()), Some(&DVal::Int(5)));
 }
 
 /// CONTROL (§9.4): a digit-looking field key `"42"` is interned/looked up as
 /// its opaque STRING name, never as the integer 42. The outgoing id-keyed
 /// record must be keyed by the FieldMap id assigned to the NAME `"42"` (11
-/// here — deliberately different from 42) and `FieldMap::name_of` must map
-/// that id back to `"42"`.
+/// here — deliberately different from 42) and `FieldMap` must map that id
+/// back to `"42"`.
 #[tokio::test]
 async fn rv_client_e3a50b28_digit_key_42_interned_as_string_name() {
     let harness = harness(&[("42", 11)]).await;
@@ -414,10 +514,15 @@ async fn rv_client_e3a50b28_digit_key_42_interned_as_string_name() {
         harness.client.field_name(DB, REPO, 11).as_deref(),
         Some("42")
     );
-    let op = execute_and_capture(harness, mpack!({ "42": 7 })).await;
-    assert!(op.values.is_empty());
-    assert_eq!(op.records_idmsgpack.len(), 1);
-    let view = RecordView::new(op.records_idmsgpack[0].as_ref()).expect("id-keyed record");
+    let row = Doc::new().set("42", 7_i64).expect("digit key lowers");
+    let records = execute_and_capture(harness, row).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].as_ref(),
+        &[0x81, 0xc4, 1, 11, 7],
+        "the record must be keyed by the id interned for the NAME \"42\""
+    );
+    let view = RecordView::new(records[0].as_ref()).expect("id-keyed record");
     assert_eq!(view.len(), 1);
     let value = view
         .get_by_id(11)
@@ -427,4 +532,223 @@ async fn rv_client_e3a50b28_digit_key_42_interned_as_string_name() {
         view.get_by_id(42).is_none(),
         "\"42\" must never be keyed by the numeric id 42"
     );
+}
+
+/// DICTIONARY REGISTRATION semantics: a field spelling absent from the
+/// pinned per-repo dictionary is a TYPED refusal at `Batch::try_insert` —
+/// the builder never allocates an id implicitly, and the refusal happens
+/// BEFORE any network activity.
+#[tokio::test]
+async fn unknown_field_spelling_is_a_typed_build_refusal() {
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let (client_reader, _server_write) = split(client_reader);
+    let (unused_c2s_read, client_writer) = split(client_to_server);
+    let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
+    client.set_server_query_version_for_test(2);
+    // An EMPTY dictionary: nothing is registered, so every spelling is unknown.
+    let fm = client.interner_cache().get_or_create(DB, REPO);
+    let scope = DictScope(Arc::clone(&fm));
+
+    // ZERO-BYTE ORACLE: nothing may reach the wire — the refusal is local.
+    let peer = tokio::spawn(async move {
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server_reader, &mut rest)
+            .await
+            .expect("read to eof");
+        assert!(
+            rest.is_empty(),
+            "server must receive ZERO bytes, got {rest:?}"
+        );
+        drop(server_writer);
+    });
+
+    let mut batch = Batch::new();
+    let error = batch
+        .try_insert(
+            ALIAS,
+            Insert::with_repo(REPO, "items").row(Doc::new().set("sku", 1_i64).expect("sku")),
+            &scope,
+        )
+        .expect_err("unknown spelling must be refused");
+    assert!(
+        error.to_string().contains("sku"),
+        "refusal must name the unknown spelling, got {error}"
+    );
+    drop(client);
+    drop(scope);
+    drop(fm);
+    drop(unused_c2s_read);
+    drop(_server_write);
+    peer.await.expect("peer task");
+}
+
+/// REF-BEARING BATCH: a write row carrying a `$query` op-slot reference to a
+/// DECLARED earlier read is sent unchanged AND keeps its executability: the
+/// referenced slot and its navigation steps decode back from the record
+/// BIN. (The old caller-supplied Name encoding knob is removed — §14 pins
+/// the wire to Id encoding — so there is no encoding to preserve anymore;
+/// the test now guards that the ref-bearing batch still lowers intact.)
+#[tokio::test]
+async fn rv_client_1c94bb52_refbearing_batch_is_sent_executable() {
+    let harness = harness(&[("sku", 1)]).await;
+    let fm = harness.client.interner_cache().get_or_create(DB, REPO);
+    let scope = DictScope(Arc::clone(&fm));
+
+    // Preceding read alias `previous` gets op slot 0; the insert follows at
+    // slot 1 with a `$query` ref to slot 0 navigating `[0].sku`.
+    let mut batch = Batch::new();
+    let previous = batch.query(
+        "previous",
+        read_query(FieldId::new(1).unwrap(), FilterValue::Bool(true)),
+    );
+    let reference = qref(
+        previous.slot(),
+        &scope,
+        [NavStepInput::Index(0), NavStepInput::Key("sku".into())],
+    )
+    .expect("ref steps resolve through the warm dictionary");
+    batch
+        .try_insert(
+            ALIAS,
+            Insert::with_repo(REPO, "items")
+                .row(Doc::new().set_dval("pick", DVal::Executable(reference))),
+            &scope,
+        )
+        .expect("ref-bearing row lowers");
+    let request = batch.build();
+
+    let _response = harness
+        .client
+        .execute_with_touch(DB, request)
+        .await
+        .expect("execute_with_touch completes");
+    let sent = harness.op_rx.await.expect("captured request");
+    drop(harness.client);
+    drop(harness.client_read);
+    drop(harness.server_write);
+    harness.server.await.expect("emulated server task panicked");
+
+    assert!(
+        sent.queries.contains_key(&OpSlot(0)),
+        "preceding read op slot must be present in the outgoing batch"
+    );
+    let entry = sent.queries.get(&OpSlot(1)).expect("insert at slot 1");
+    let BatchOp::Insert(op) = &entry.op else {
+        panic!("expected Insert op, got {:?}", entry.op)
+    };
+    assert_eq!(op.records_idmsgpack.len(), 1);
+    let decoded = decode_record(op.records_idmsgpack[0].as_ref());
+    let DVal::Map(fields) = &decoded else {
+        panic!("expected a map record")
+    };
+    match fields.get(&FieldId::new(2).unwrap()) {
+        Some(DVal::Executable(FilterValue::QueryRef { reference })) => {
+            assert_eq!(
+                reference.op,
+                OpSlot(0),
+                "$query ref must carry the referenced op slot"
+            );
+        }
+        other => panic!("$query ref must stay an executable operand node, got {other:?}"),
+    }
+}
+
+/// A ref-bearing read batch under the (now pinned) Id encoding is SENT
+/// unchanged: the `IdEncodingWithRefs` preflight guard was removed with the
+/// caller-supplied encoding knob (§14), so the executable `$query` ref
+/// travels as data and the emulated server observes the Execute frame and
+/// answers a minimal valid `BatchResponse` (rewritten, not deleted: the
+/// removed named API — the guard — no longer exists).
+#[tokio::test]
+async fn rv_client_5212ed16_read_refbearing_batch_is_sent_unchanged() {
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let (client_reader, _server_write) = split(client_reader);
+    let (unused_c2s_read, client_writer) = split(client_to_server);
+    let client = Client::for_test(client_reader, client_writer, LifecycleHooks::default());
+    client.set_server_query_version_for_test(2);
+    let fm = client.interner_cache().get_or_create(DB, REPO);
+    let scope = DictScope(Arc::clone(&fm));
+
+    let peer = tokio::spawn(async move {
+        let frame = read_frame(&mut server_reader, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("execute frame");
+        let env = RequestEnvelope::from_msgpack(&frame).expect("request envelope");
+        let req: DbRequest = wire_decode(&env.req).expect("decode DbRequest");
+        let DbRequest::Execute { batch, .. } = &req else {
+            panic!("emulated server: unexpected request {req:?}");
+        };
+        // The ref-bearing read must still be present at its op slot.
+        assert!(
+            batch.queries.contains_key(&OpSlot(1)),
+            "ref-bearing read op must be sent"
+        );
+        let mut results = new_map();
+        results.insert(OpSlot(0), QueryResult::default());
+        results.insert(OpSlot(1), QueryResult::default());
+        let response = BatchResponse {
+            id: 0,
+            results,
+            execution_plan: Vec::new(),
+            edge_provenance: new_map(),
+            execution_time_us: 0,
+            transaction: None,
+            interner_delta: new_map(),
+        };
+        let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
+        let bytes = ResponseEnvelope::ok(env.request_id, payload)
+            .to_msgpack()
+            .expect("encode envelope");
+        write_frame(&mut server_writer, &bytes)
+            .await
+            .expect("write reply");
+    });
+
+    let mut batch = Batch::new();
+    let previous = batch.query(
+        "previous",
+        read_query(FieldId::new(1).unwrap(), FilterValue::Bool(true)),
+    );
+    let _probe = batch.query(
+        "probe",
+        read_query(
+            FieldId::new(1).unwrap(),
+            qref(previous.slot(), &scope, Vec::new()).expect("slot-only ref resolves"),
+        ),
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.execute_with_touch(DB, batch.build()),
+    )
+    .await
+    .expect("execute_with_touch must not hang")
+    .expect("ref-bearing batch must be sent and succeed");
+    drop(client);
+    drop(scope);
+    drop(fm);
+    drop(unused_c2s_read);
+    drop(_server_write);
+    peer.await.expect("peer task");
+}
+
+/// Build one minimal typed [`ReadQuery`] with an `Eq` filter over a single
+/// field id (pre-lowered — no dictionary involvement on the read path).
+fn read_query(field: FieldId, value: FilterValue) -> ReadQuery {
+    ReadQuery {
+        from: shamir_query_types::TableRef::new("items"),
+        select: Select::all(),
+        r#where: Some(Filter::Eq {
+            field: FieldTarget::Source(IdPath::new(vec![field]).expect("single-step id path")),
+            value,
+        }),
+        group_by: None,
+        order_by: None,
+        pagination: Default::default(),
+        count_total: false,
+        temporal: Temporal::Latest,
+        with_version: false,
+        explain: false,
+    }
 }

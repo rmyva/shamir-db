@@ -4,6 +4,32 @@
 use serde::{Deserialize, Serialize};
 
 use crate::admin::types::db_ops::is_false;
+use crate::wire::codec::is_wire_mode;
+
+fn serialize_artifact_refusal<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if is_wire_mode() && value.is_some() {
+        return Err(serde::ser::Error::custom(
+            "function source and module artifacts are not admitted on the network",
+        ));
+    }
+    value.serialize(serializer)
+}
+
+fn deserialize_artifact_refusal<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if is_wire_mode() && value.is_some() {
+        return Err(serde::de::Error::custom(
+            "function source and module artifacts are not admitted on the network",
+        ));
+    }
+    Ok(value)
+}
 
 /// Create (or replace) a stored function from Rust source or pre-compiled WASM.
 ///
@@ -28,9 +54,19 @@ use crate::admin::types::db_ops::is_false;
 #[serde(deny_unknown_fields)]
 pub struct CreateFunctionOp {
     pub create_function: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_artifact_refusal",
+        deserialize_with = "deserialize_artifact_refusal"
+    )]
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_artifact_refusal",
+        deserialize_with = "deserialize_artifact_refusal"
+    )]
     pub wasm: Option<String>,
     #[serde(default)]
     pub replace: bool,
@@ -124,7 +160,6 @@ pub struct ExportFunctionOp {
     pub export_function: String,
 }
 
-/// Module to check without storing it: exactly one of `wasm`/`source`.
 ///
 /// ```text
 /// { "wasm": "<base64>" }
@@ -135,9 +170,19 @@ pub struct ExportFunctionOp {
 pub struct CheckFunctionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_artifact_refusal",
+        deserialize_with = "deserialize_artifact_refusal"
+    )]
     pub wasm: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_artifact_refusal",
+        deserialize_with = "deserialize_artifact_refusal"
+    )]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimize: Option<String>,

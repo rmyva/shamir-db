@@ -1,5 +1,6 @@
 //! Persistent owner fixtures shared by the function-family migration tests.
 
+use shamir_query_types::read::OpSlot;
 use std::{future::Future, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -173,7 +174,7 @@ pub(super) async fn run_op(db: &ShamirDb, op: BatchOp) -> Result<QueryValue, Bat
     let mut batch = Batch::new();
     batch.op("op", op);
     let response = run_batch(db, batch).await?;
-    Ok(reply_value(&response.results["op"].records[0]))
+    Ok(reply_value(&response.results[&OpSlot(0)].records[0]))
 }
 
 pub(super) async fn run_apply(

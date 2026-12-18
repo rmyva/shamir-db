@@ -14,7 +14,7 @@
 use serde_json::Value;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::batch::BatchOp;
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_types::types::value::QueryValue;
 
 use super::explain::Explained;
@@ -222,13 +222,13 @@ async fn run_op(
     project: fn(&QueryValue) -> Result<Value, ShellError>,
 ) -> Result<Value, ShellError> {
     let mut batch = Batch::new();
-    batch.insert(backup::RESULT_ALIAS, op);
+    let handle = batch.insert(backup::RESULT_ALIAS, op);
     // Client-side validation failure is a local usage problem.
     let request = batch.try_build().map_err(|_| ShellError::Usage)?;
     let mut response = client.execute(db, request).await.map_err(request_error)?;
     let result = response
         .results
-        .get_mut(backup::RESULT_ALIAS)
+        .get_mut(&OpSlot(handle.slot()))
         .ok_or(ShellError::Server)?;
     if result.skipped {
         return Err(ShellError::Server);

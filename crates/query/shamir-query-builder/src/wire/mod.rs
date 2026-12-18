@@ -1,22 +1,23 @@
-//! Serialize any builder-produced wire DTO to msgpack or a [`QueryValue`] tree.
+//! Serialize any builder-produced wire DTO to the numeric msgpack wire.
 //!
 //! `build()` already yields the internal struct for the embedded path;
-//! this module adds the network formats via the [`ToWire`] extension trait.
+//! this module adds the network format via the [`ToWire`] extension trait.
 //!
 //! The blanket impl means any `T: Serialize` automatically gains
-//! `.to_query_value()` and `.to_msgpack()`:
+//! `.to_msgpack()`:
 //!
 //! ```rust
 //! use shamir_query_builder::{Query, wire::ToWire};
 //!
-//! // Primary wire encoding — msgpack with named fields:
+//! // Primary wire encoding — numeric (FieldId-keyed) msgpack:
 //! let bytes = Query::from("users").build().to_msgpack().unwrap();
-//!
-//! // Programmatic inspection:
-//! let qv = Query::from("users").build().to_query_value().unwrap();
 //! ```
 //!
-//! [`QueryValue`]: shamir_types::types::value::QueryValue
+//! FK1: the former named `.to_query_value()` projection is removed from the
+//! documented surface — named serialization refuses for the numeric-only
+//! DTOs (ReadQuery, Select, InsertOp, BatchOp). It remains on the blanket
+//! trait until the public API removal is decided (see the field-id wire
+//! program report).
 
 mod error;
 mod to_wire;

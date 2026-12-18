@@ -18,13 +18,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use shamir_query_builder::write;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::{InMemoryRepo, InMemoryStore};
 use shamir_storage::types::Store;
 use shamir_tx::{IsolationLevel, StagingStore, TxContext, TxId};
 use shamir_types::access::Actor;
-use shamir_types::core::interner::InternerKey;
-use shamir_types::mpack;
-use shamir_types::types::common::TMap;
+use shamir_types::core::interner::{Interner, InternerKey};
+use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use shamir_wal::WalOpV2;
@@ -38,6 +40,19 @@ use crate::tx::commit_tx;
 fn make_repo() -> RepoInstance {
     let repo = Arc::new(InMemoryRepo::new());
     RepoInstance::new("test".into(), BoxRepo::InMemory(repo), Vec::new())
+}
+
+struct TblScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
 }
 
 /// Build staged `InnerValue::Map` bytes whose single key is `key_id`
@@ -282,15 +297,37 @@ async fn a8_stage_time_capture_matches_full_decode_for_nested_value() {
     // interner below without needing a full commit to merge the overlay.
     tx.set_implicit(true);
 
-    let op = write::insert("items")
-        .rows([mpack!({
-            "name": "alice",
-            "address": { "city": "nyc", "zip": "10001" },
-            "tags": [ { "label": "vip" }, { "label": "gold" } ],
-        })])
-        .build();
+    let interner_pre = tbl.interner().get().await.unwrap();
+    for name in ["name", "address", "city", "zip", "tags", "label"] {
+        let _ = interner_pre.touch_ind(name).unwrap();
+    }
+    let scope = TblScope {
+        interner: tbl.interner().get().await.unwrap(),
+    };
+    fn str_doc(scope: &TblScope<'_>, fields: &[(&str, &str)]) -> DVal {
+        let mut m: TMap<FieldId, DVal> = new_map();
+        for (name, value) in fields {
+            m.insert(scope.field(name).unwrap(), DVal::String((*value).into()));
+        }
+        DVal::Map(m)
+    }
+    let doc = write::doc()
+        .set("name", "alice")
+        .unwrap()
+        .set_dval(
+            "address",
+            str_doc(&scope, &[("city", "nyc"), ("zip", "10001")]),
+        )
+        .set_dval(
+            "tags",
+            DVal::Array(vec![
+                str_doc(&scope, &[("label", "vip")]),
+                str_doc(&scope, &[("label", "gold")]),
+            ]),
+        );
+    let op = write::insert("items").row(doc).build(&scope).unwrap();
 
-    tbl.execute_insert_tx(&op, &mut tx, false, None, &Actor::System)
+    tbl.execute_insert_tx(&op, &mut tx, false, None, &Actor::System, 0)
         .await
         .expect("insert must stage successfully");
 

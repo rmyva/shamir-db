@@ -82,7 +82,7 @@ async fn setup_with_secrets() -> ShamirDb {
     shamir.create_db("testdb").await.expect("create_db");
 
     let mut b = Batch::new();
-    b.id("setup");
+    b.id(0);
     b.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -108,16 +108,22 @@ async fn setup_with_secrets() -> ShamirDb {
         .await
         .unwrap();
 
-    // Seed rows as System (bypasses ACLs).
+    // Seed rows as System (bypasses ACLs). The textual doc keys are lowered
+    // through the repo's published dictionary and the batch carries its
+    // dictionary-incarnation scope.
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["id", "label"]).await;
     let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
+    seed.id(1);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
         "ins",
         insert("secrets").rows([
             doc! { "id" => 1, "label" => "alpha" },
             doc! { "id" => 2, "label" => "beta" },
         ]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     shamir
         .execute(
             "testdb",

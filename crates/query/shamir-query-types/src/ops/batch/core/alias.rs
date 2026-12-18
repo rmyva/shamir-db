@@ -19,15 +19,3 @@ pub fn extract_base_alias(s: &str) -> String {
         .map(|pos| s[..pos].to_string())
         .unwrap_or_else(|| s.to_string())
 }
-
-/// If `s` carries a path tail (`[`/`.` after the base alias), return
-/// `(base_alias, path_tail)`. Used to detect `after` entries that name a
-/// specific value path — a form only meaningful for `$query` (which resolves
-/// to that value) and never for `after` (which is alias-only ordering, no
-/// value resolution happens).
-pub(crate) fn split_path_tail(s: &str) -> Option<(String, String)> {
-    let stripped = s.strip_prefix('@').unwrap_or(s);
-    stripped
-        .find(['[', '.'])
-        .map(|pos| (stripped[..pos].to_string(), stripped[pos..].to_string()))
-}

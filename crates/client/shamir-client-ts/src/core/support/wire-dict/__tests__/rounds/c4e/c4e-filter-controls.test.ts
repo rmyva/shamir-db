@@ -80,7 +80,7 @@ describe('round C4e controls: registry, mirrors and exhaustiveness', () => {
     const component = vectors.filter(
       (candidate) => candidate.kind === 'accept' && (candidate.type === 'Filter' || candidate.type === 'FilterValue'),
     );
-    expect(component.length).toBe(26); // 13 Filter accepts (6 pre-existing + 7 new shapes) + 13 FilterValue ids (12 pre-existing + the new Null).
+    expect(component.length).toBe(40); // 13 Filter accepts + 27 FilterValue accepts (navigation/literal/fn-call shapes joined).
     const failures: string[] = [];
     const budget = sliceDepthBudget();
     for (const vector of component) {
@@ -241,7 +241,7 @@ describe('round C4e standalone Filter component goldens', () => {
         && (candidate.type === 'Filter' || candidate.type === 'FilterValue')
         && !C4E_ACCEPT_GOLDENS.some((row) => row.name === candidate.name),
     );
-    expect(existing.length).toBe(18);
+    expect(existing.length).toBe(32);
     const failures: string[] = [];
     for (const vector of existing) {
       try {

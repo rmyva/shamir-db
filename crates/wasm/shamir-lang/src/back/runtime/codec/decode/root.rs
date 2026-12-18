@@ -119,6 +119,14 @@ pub(super) fn mem32(offset: u32) -> MemArg {
     }
 }
 
+pub(super) fn mem64(offset: u32) -> MemArg {
+    MemArg {
+        offset: u64::from(offset),
+        align: 3,
+        memory_index: 0,
+    }
+}
+
 pub(super) fn byte_mem() -> MemArg {
     MemArg {
         offset: 0,
@@ -856,12 +864,20 @@ fn propagate(function: &mut Function, params: &DecodeEmit) {
     i!(LocalGet, L_FRAME);
     i!(LocalGet, L_REMAINING);
     i!(I32Store, mem32(F_COUNT));
-    // key cell must be a string cell
+    // key cell must be a string cell (guest record maps) or an integer
+    // cell (numeric wire maps: op slots, BatchResponse members)
     i!(LocalGet, L_DEST);
     i!(I32Load, mem32(0));
+    i!(LocalSet, L_TMP);
+    i!(LocalGet, L_TMP);
     i!(I32Const, TAG_STRING);
-    i!(I32Ne);
+    i!(I32Eq);
+    i!(LocalGet, L_TMP);
+    i!(I32Const, TAG_I64);
+    i!(I32Eq);
+    i!(I32Or);
     i!(If, BlockType::Empty);
+    i!(Else);
     fail!(FAIL_KEY);
     i!(End);
     // completed prior pairs = (2 * AUX - COUNT) >> 1 (COUNT is odd here)
@@ -891,6 +907,30 @@ fn propagate(function: &mut Function, params: &DecodeEmit) {
     i!(I32Mul);
     i!(I32Add);
     i!(LocalSet, L_KEYCELL);
+    // equal tags may collide; mixed string/integer keys cannot
+    i!(LocalGet, L_KEYCELL);
+    i!(I32Load, mem32(0));
+    i!(LocalSet, L_TMP);
+    i!(LocalGet, L_TMP);
+    i!(LocalGet, L_DEST);
+    i!(I32Load, mem32(0));
+    i!(I32Eq);
+    i!(If, BlockType::Empty);
+    i!(LocalGet, L_TMP);
+    i!(I32Const, TAG_I64);
+    i!(I32Eq);
+    i!(If, BlockType::Empty);
+    // integer keys: equal full payloads are duplicates
+    i!(LocalGet, L_KEYCELL);
+    i!(I64Load, mem64(8));
+    i!(LocalGet, L_DEST);
+    i!(I64Load, mem64(8));
+    i!(I64Eq);
+    i!(If, BlockType::Empty);
+    fail!(FAIL_DUP);
+    i!(End);
+    i!(Else);
+    // string keys: equal lengths, then byte compare
     i!(LocalGet, L_KEYCELL);
     i!(I32Load, mem32(4));
     i!(LocalSet, L_TMP);
@@ -912,6 +952,8 @@ fn propagate(function: &mut Function, params: &DecodeEmit) {
     i!(I32Eqz);
     i!(If, BlockType::Empty);
     fail!(FAIL_DUP);
+    i!(End);
+    i!(End);
     i!(End);
     i!(End);
     i!(LocalGet, L_SCAN);

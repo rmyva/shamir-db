@@ -70,7 +70,6 @@ fn create_database(fixture: &ShellFixture, name: &str) {
             .expect("second-db connect hang bound")
             .expect("second-db verified TLS connect");
         let mut batch = Batch::new();
-        batch.id("mkdb2");
         batch.create_db("mkdb2", ddl::create_db(name.as_str()));
         let response = timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -78,7 +77,7 @@ fn create_database(fixture: &ShellFixture, name: &str) {
             .expect("second-db create executes");
         let result = response
             .results
-            .get("mkdb2")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("create-db alias present");
         assert_eq!(
             result.records.len(),
@@ -125,7 +124,6 @@ fn create_catalogue_group(fixture: &ShellFixture, name: &str) -> u64 {
             .build()
             .expect("typed create-group builder");
         let mut batch = Batch::new();
-        batch.id("mk_access_group");
         batch.create_group("mkgroup", op);
         let response = timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -133,7 +131,7 @@ fn create_catalogue_group(fixture: &ShellFixture, name: &str) -> u64 {
             .expect("group create executes");
         let result = response
             .results
-            .get("mkgroup")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("create-group alias present");
         assert_eq!(
             result.records.len(),
@@ -178,7 +176,6 @@ fn add_catalogue_member(fixture: &ShellFixture, group_id: u64, user: u64) {
             .build()
             .expect("typed add-group-member builder");
         let mut batch = Batch::new();
-        batch.id("mk_access_group_member");
         batch.add_group_member("addmember", op);
         let response = timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -186,7 +183,7 @@ fn add_catalogue_member(fixture: &ShellFixture, group_id: u64, user: u64) {
             .expect("member add executes");
         let result = response
             .results
-            .get("addmember")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("add-group-member alias present");
         assert_eq!(
             result.records.len(),
@@ -290,7 +287,7 @@ fn ordinary_user_is_denied_every_rights_view() {
             !run.contains_canary(user_password.as_str()),
             "the restricted user's secret leaked"
         );
-        refusal(&run, command_part, "permission_denied", 4);
+        refusal(&run, command_part, "access_denied", 4);
     }
 
     use_admin_profile(fixture);

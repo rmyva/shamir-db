@@ -3,146 +3,27 @@
 //! Covers: bind resolution, param injection, tx-in-tx guard,
 //! unbound_param error, and sub-batch atomicity.
 
-use shamir_funclib::registry::{FnEntry, ScalarResult};
-use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
-use shamir_query_builder::batch::{Batch, Durability};
-use shamir_query_builder::write::{self, doc};
-use shamir_query_types::batch::{
-    BatchLimits, BatchOp, BatchRequest, QueryEntry, ResultEncoding, SubBatchOp,
-};
-use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_builder::dict::FieldResolver;
+use shamir_query_types::batch::{BatchOp, RequestDurability, TransactionStatus};
 use shamir_types::access::Actor;
-use shamir_types::mpack;
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
 
-use crate::db_instance::db_instance::DbInstance;
+use super::support::{
+    batch_req, entry, entry_after, entry_silent, f_eq, insert_row_op, nav_field, nav_index, param,
+    qref, read_where, result, setup, sub_batch_entry, sub_batch_map, RowVal, TxTestResolver,
+};
 use crate::query::batch::batch_execute::TEST_FAIL_SYNCED_FLUSH_DB;
+use crate::query::batch::execute_batch_unchecked as execute_batch;
 use crate::query::batch::execute_in_open_tx_unchecked as execute_in_open_tx;
 use crate::query::batch::open_interactive_tx;
-use crate::query::batch::{execute_batch_unchecked as execute_batch, BatchResolver, TableResolver};
 use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
-use crate::repo::{RepoConfig, RepoInstance};
-use crate::table::{TableConfig, TableManager};
+use crate::repo::RepoInstance;
+use crate::table::TableConfig;
 use futures::StreamExt;
-use shamir_storage::error::DbResult;
-// ============================================================================
-// Shared infrastructure
-// ============================================================================
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{BindingSlot, OpSlot};
+use shamir_query_types::wire::WireFaultCode;
 
-pub(super) struct TestResolver {
-    db: DbInstance,
-}
-#[async_trait::async_trait]
-impl TableResolver for TestResolver {
-    async fn resolve(&self, table_ref: &TableRef) -> DbResult<TableManager> {
-        self.db.get_table("default", &table_ref.table).await
-    }
-}
-
-#[async_trait::async_trait]
-impl BatchResolver for TestResolver {
-    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<crate::tx::RepoCore> {
-        // F4b-1: non-tx inserts route through an implicit Snapshot tx, so the
-        // executor now resolves the repo even on the non-transactional path.
-        self.db
-            .get_repo("default")
-            .map(|repo| repo.core.clone())
-            .ok_or_else(|| {
-                shamir_storage::error::DbError::NotFound("repo 'default' not found".into())
-            })
-    }
-}
-
-pub(super) async fn setup() -> TestResolver {
-    let repo_config = RepoConfig {
-        name: "default".to_string(),
-        factory: BoxRepoFactory::in_memory(),
-        tables: vec![TableConfig::new("users"), TableConfig::new("orders")],
-    };
-    let db = DbInstance::with_repos(vec![repo_config]).await.unwrap();
-    TestResolver { db }
-}
-
-pub(super) struct TxTestResolver {
-    pub(super) repo: RepoInstance,
-}
-#[async_trait::async_trait]
-impl TableResolver for TxTestResolver {
-    async fn resolve(&self, table_ref: &TableRef) -> DbResult<TableManager> {
-        self.repo.get_table(&table_ref.table).await
-    }
-}
-
-#[async_trait::async_trait]
-impl BatchResolver for TxTestResolver {
-    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<crate::tx::RepoCore> {
-        Ok(self.repo.core.clone())
-    }
-}
-// ============================================================================
-// Fix 2 — resolver variant with a user-registered scalar for bind tests.
-// ============================================================================
-
-/// Build a ScalarResolver with a user-registered scalar `my_double`.
-fn resolver_with_user_scalar() -> ScalarResolver {
-    let layer = UserScalarLayer::new();
-    layer.register(
-        "my_double",
-        FnEntry::pure(
-            |args: &[QueryValue]| -> ScalarResult {
-                match &args[0] {
-                    QueryValue::Int(n) => Ok(QueryValue::Int(n * 2)),
-                    _ => Err(shamir_funclib::registry::ScalarError::new("type_mismatch")),
-                }
-            },
-            1,
-            Some(1),
-        ),
-    );
-    ScalarResolver::new(std::sync::Arc::new(layer))
-}
-
-pub(super) struct TestResolverWithScalars {
-    db: DbInstance,
-    scalars: ScalarResolver,
-}
-#[async_trait::async_trait]
-impl TableResolver for TestResolverWithScalars {
-    async fn resolve(&self, table_ref: &TableRef) -> DbResult<TableManager> {
-        self.db.get_table("default", &table_ref.table).await
-    }
-
-    fn scalar_resolver(&self) -> ScalarResolver {
-        self.scalars.clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl BatchResolver for TestResolverWithScalars {
-    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<crate::tx::RepoCore> {
-        self.db
-            .get_repo("default")
-            .map(|repo| repo.core.clone())
-            .ok_or_else(|| {
-                shamir_storage::error::DbError::NotFound("repo 'default' not found".into())
-            })
-    }
-}
-
-pub(super) async fn setup_with_scalars() -> TestResolverWithScalars {
-    let repo_config = RepoConfig {
-        name: "default".to_string(),
-        factory: BoxRepoFactory::in_memory(),
-        tables: vec![TableConfig::new("users"), TableConfig::new("orders")],
-    };
-    let db = DbInstance::with_repos(vec![repo_config]).await.unwrap();
-    TestResolverWithScalars {
-        db,
-        scalars: resolver_with_user_scalar(),
-    }
-}
 // A committed transactional child whose post-commit synced flush fails keeps
 // its committed disposition and carries the flush error in the nested receipt.
 #[tokio::test]
@@ -152,22 +33,30 @@ async fn transactional_child_sync_warning_is_in_nested_receipt() {
         .await
         .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids_repo(&repo, "users", &["name"], &mut users_dict).await;
+    let name = users_dict.field("name").unwrap();
 
-    let mut child = Batch::new();
-    child.transactional().durability(Durability::Synced);
-    child.insert(
-        "written",
-        write::insert("users").row(doc().set("name", "sync_warning").unwrap()),
+    let mut child = batch_req(
+        10,
+        true,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[(name, RowVal::Str("sync_warning".to_string()))],
+            ))),
+        )],
     );
-    let mut outer = Batch::new();
-    outer.sub_batch_no_bind("child", child.build());
+    child.durability = Some(RequestDurability::Synced);
+    let outer = batch_req(11, false, vec![(0, sub_batch_entry(child))]);
 
     // Keyed by a database name no other test uses, so no other test can hit it.
     TEST_FAIL_SYNCED_FLUSH_DB
         .set("child_flush_fault_db".to_owned())
         .unwrap();
     let response = execute_batch(
-        &outer.build(),
+        &outer,
         &resolver,
         None,
         None,
@@ -176,262 +65,187 @@ async fn transactional_child_sync_warning_is_in_nested_receipt() {
     )
     .await
     .unwrap();
-    let child_result = &response.results["child"];
+    let child_result = result(&response, 0);
     assert!(child_result.receipt.is_none());
-    let inner = child_result.value.as_ref().unwrap();
+    let inner = sub_batch_map(child_result);
+    let written = inner
+        .get(&OpSlot(0))
+        .expect("sub-batch value must carry its insert's result");
+    let receipt = written
+        .receipt
+        .as_ref()
+        .expect("committed child must carry a nested receipt");
     assert_eq!(
-        inner["written"]["receipt"]["status"],
-        QueryValue::Str("committed".into())
+        receipt.status,
+        TransactionStatus::Committed,
+        "the flushed commit stays committed even when the synced flush fails"
     );
     assert!(
-        inner["written"]["receipt"]["commit_version"]
-            .as_i64()
-            .unwrap()
-            > 0
+        receipt.commit_version.unwrap_or(0) > 0,
+        "the committed nested receipt must carry its commit version"
     );
+    // Design-conformant durability oracle: the failed synced flush carries
+    // the registered `WalDurability` fault (same class as the receipts
+    // batch_tests oracle).
     assert_eq!(
-        inner["written"]["receipt"]["error"],
-        QueryValue::Str(
-            "Query '' failed: synced flush child_flush_fault_db: injected failure".into()
-        )
+        receipt.error.as_ref().unwrap().code,
+        WireFaultCode::WalDurability,
+        "the synced-flush failure must carry the registered durability fault"
     );
 }
 
 // ============================================================================
 // Test 1: sub_batch_runs_and_outer_reads_result
 //
-// Outer: a sub-batch inserts a row; an outer read sees it via $query @sub.
+// Outer: a sub-batch inserts a row; an outer read sees it via $query.
 // ============================================================================
 #[tokio::test]
 async fn sub_batch_runs_and_outer_reads_result() {
     let resolver = setup().await;
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids(&resolver.db, "users", &["name", "score"], &mut users_dict).await;
+    let name = users_dict.field("name").unwrap();
 
     // Inner batch: insert one user.
-    let mut inner_b = Batch::new();
-    inner_b.id(10);
-    inner_b.insert(
-        "ins",
-        write::insert("users").row(
-            doc()
-                .set("name", "p3_alice")
-                .unwrap()
-                .set("score", 99i64)
-                .unwrap(),
-        ),
-    );
-    let inner_req = inner_b.build();
-
-    // Outer batch:
-    //   sub  → BatchOp::Batch(inner_req)     — runs the inner batch
-    //   read → reads users after the sub
-    let sub_entry = QueryEntry {
-        op: BatchOp::Batch(SubBatchOp {
-            batch: inner_req,
-            bind: new_map(),
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
-
-    let mut read_queries = new_map();
-    read_queries.insert("sub".to_string(), sub_entry);
-
-    let read_q = shamir_query_builder::query::Query::from("users").where_eq("name", "p3_alice");
-    read_queries.insert(
-        "read".to_string(),
-        QueryEntry {
-            op: BatchOp::Read(crate::query::read::ReadQuery::from(read_q)),
-            return_result: true,
-            abort_on_skip: false,
-            after: vec!["sub".to_string()],
-            when: None,
-        },
+    let inner = batch_req(
+        10,
+        false,
+        vec![(
+            0,
+            entry(BatchOp::Insert(insert_row_op(
+                "users",
+                &[
+                    (name, RowVal::Str("p3_alice".to_string())),
+                    (users_dict.field("score").unwrap(), RowVal::Int(99)),
+                ],
+            ))),
+        )],
     );
 
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(1),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: read_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
+    // Outer batch: sub → runs the inner batch; read → reads users after it.
+    let outer = batch_req(
+        1,
+        false,
+        vec![
+            (0, sub_batch_entry(inner)),
+            (
+                1,
+                entry_after(
+                    BatchOp::Read(read_where(
+                        "users",
+                        f_eq(name, FilterValue::String("p3_alice".to_string())),
+                    )),
+                    &[0],
+                ),
+            ),
+        ],
+    );
 
-    let resp = execute_batch(&outer_req, &resolver, None, None, Actor::System, "test")
+    let resp = execute_batch(&outer, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     // The outer read must see the row inserted by the inner batch.
+    let read = result(&resp, 1);
     assert_eq!(
-        resp.results["read"].records.len(),
+        read.records.len(),
         1,
         "outer read should see the row inserted by the sub-batch; got {:?}",
-        resp.results["read"].records
+        read.records
     );
     assert_eq!(
-        resp.results["read"].records[0].get_value_str("name"),
-        Some("p3_alice")
+        super::support::id_row_str(&read.records[0], name).as_deref(),
+        Some("p3_alice"),
+        "outer read must see the inner batch's numeric name cell",
     );
 
     // The sub-batch result should be present and have a `value` (the inner
     // results map serialised).
     assert!(
-        resp.results["sub"].value.is_some(),
+        result(&resp, 0).value.is_some(),
         "sub-batch result must carry a value field"
     );
 }
 // ============================================================================
 // Test 2: sub_batch_bind_injects_param
 //
-// Outer: @user reads one user; sub-batch has bind: { uid: $query @user[0].score }
-// Inner op uses $param uid in its WHERE clause.
+// Outer: a read returns one user; the sub-batch binds the inner `$param 0`
+// to `$query user[0].score`. The inner op uses `$param 0` in its WHERE.
 // ============================================================================
 #[tokio::test]
 async fn sub_batch_bind_injects_param() {
     let resolver = setup().await;
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids(&resolver.db, "users", &["name", "score"], &mut users_dict).await;
+    let name = users_dict.field("name").unwrap();
+    let score = users_dict.field("score").unwrap();
 
     // Seed a user.
-    let mut seed = Batch::new();
-    seed.id(0);
-    seed.op_silent(
-        "seed",
-        write::insert("users").row(
-            doc()
-                .set("name", "param_alice")
-                .unwrap()
-                .set("score", 42i64)
-                .unwrap(),
-        ),
+    let seed = batch_req(
+        0,
+        false,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[
+                    (name, RowVal::Str("param_alice".to_string())),
+                    (score, RowVal::Int(42)),
+                ],
+            ))),
+        )],
     );
-    execute_batch(&seed.build(), &resolver, None, None, Actor::System, "test")
+    execute_batch(&seed, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
-    // Inner batch: read users where score == $param score_val.
-    let inner_where = Filter::Eq {
-        field: vec!["score".to_string()],
-        value: FilterValue::Param {
-            name: "score_val".to_string(),
-        },
-    };
-    let inner_read = shamir_query_types::read::ReadQuery {
-        from: crate::query::TableRef::new("users"),
-        r#where: Some(inner_where),
-        select: shamir_query_types::read::Select::all(),
-        order_by: None,
-        pagination: shamir_query_types::read::Pagination::default(),
-        group_by: None,
-        count_total: false,
-        temporal: shamir_query_types::read::Temporal::default(),
-        with_version: false,
-        explain: false,
-    };
-
-    let mut inner_queries = new_map();
-    inner_queries.insert(
-        "match".to_string(),
-        QueryEntry {
-            op: BatchOp::Read(inner_read),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    let inner_req = BatchRequest {
-        id: QueryValue::Int(20),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: inner_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
+    // Inner batch: read users where score == $param 0.
+    let inner_read = read_where("users", f_eq(score, param(0)));
+    let inner = batch_req(20, false, vec![(0, entry(BatchOp::Read(inner_read)))]);
 
     // Outer batch:
     //   user → read user with name param_alice (returns score=42)
-    //   sub  → BatchOp::Batch(inner_req) with bind: { score_val: $query @user[0].score }
-    let outer_read_q =
-        shamir_query_builder::query::Query::from("users").where_eq("name", "param_alice");
-    let outer_user_entry = QueryEntry {
-        op: BatchOp::Read(crate::query::read::ReadQuery::from(outer_read_q)),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
-
-    let mut bind = new_map();
+    //   sub  → inner batch with bind { 0: $query user[0].score }
+    let mut bind = shamir_collections::new_map();
     bind.insert(
-        "score_val".to_string(),
-        FilterValue::QueryRef {
-            alias: "@user".to_string(),
-            path: Some("[0].score".to_string()),
-        },
+        BindingSlot(0),
+        qref(0, vec![nav_index(0), nav_field(score)]),
     );
-    let sub_entry = QueryEntry {
-        op: BatchOp::Batch(SubBatchOp {
-            batch: inner_req,
-            bind,
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
+    let sub = shamir_query_types::batch::SubBatchOp { batch: inner, bind };
 
-    let mut outer_queries = new_map();
-    outer_queries.insert("user".to_string(), outer_user_entry);
-    outer_queries.insert("sub".to_string(), sub_entry);
+    let outer = batch_req(
+        2,
+        false,
+        vec![
+            (
+                0,
+                entry(BatchOp::Read(read_where(
+                    "users",
+                    f_eq(name, FilterValue::String("param_alice".to_string())),
+                ))),
+            ),
+            (1, entry(BatchOp::Batch(sub))),
+        ],
+    );
 
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(2),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
-
-    let resp = execute_batch(&outer_req, &resolver, None, None, Actor::System, "test")
+    let resp = execute_batch(&outer, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
-    // The sub result's value.match should contain the user with score 42.
-    let sub_val = resp.results["sub"].value.as_ref().unwrap();
-    let match_records = sub_val["match"]["records"]
-        .as_array()
-        .expect("match.records must be an array");
+    // The sub result's slot-0 child result must contain the user with score 42.
+    let inner = sub_batch_map(result(&resp, 1));
+    let match_result = inner
+        .get(&OpSlot(0))
+        .expect("sub-batch value must carry its read's result");
     assert_eq!(
-        match_records.len(),
+        match_result.records.len(),
         1,
         "inner $param-filtered read should return exactly 1 record; got {:?}",
-        match_records
+        match_result.records
     );
     assert_eq!(
-        match_records[0]["score"], 42i64,
+        super::support::id_row_i64(&match_result.records[0], score),
+        Some(42),
         "the returned record should have score=42"
     );
 }
@@ -447,95 +261,34 @@ async fn sub_batch_atomic() {
         .await
         .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids_repo(&repo, "users", &["name"], &mut users_dict).await;
+    let name = users_dict.field("name").unwrap();
 
-    // Inner batch: insert one row, then try to insert into a NON-EXISTENT table
-    // so the second op fails and the tx rolls back.
-    let mut inner_queries = new_map();
-    inner_queries.insert(
-        "good".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(shamir_query_types::write::InsertOp {
-                insert_into: crate::query::TableRef::new("users"),
-                values: vec![mpack!({ "name": "atomic_test" })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    inner_queries.insert(
-        "bad".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(shamir_query_types::write::InsertOp {
-                insert_into: crate::query::TableRef::new("nonexistent_table"),
-                values: vec![mpack!({ "name": "should_not_appear" })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: true,
-            abort_on_skip: false,
-            after: vec!["good".to_string()],
-            when: None,
-        },
+    // Inner batch: insert one row, then try to insert into a NON-EXISTENT
+    // table so the second op fails and the tx rolls back.
+    let mut bad_op = insert_row_op("users", &[(name, RowVal::Str("should_not_appear".into()))]);
+    bad_op.insert_into = TableRef::new("nonexistent_table");
+    let inner = batch_req(
+        30,
+        true, // atomic unit
+        vec![
+            (
+                0,
+                entry_silent(BatchOp::Insert(insert_row_op(
+                    "users",
+                    &[(name, RowVal::Str("atomic_test".to_string()))],
+                ))),
+            ),
+            (1, entry_after(BatchOp::Insert(bad_op), &[0])),
+        ],
     );
 
-    let inner_req = BatchRequest {
-        id: QueryValue::Int(30),
-        name: None,
-        transactional: true, // atomic unit
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: inner_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
+    let outer = batch_req(3, false, vec![(0, sub_batch_entry(inner))]);
 
-    let sub_entry = QueryEntry {
-        op: BatchOp::Batch(SubBatchOp {
-            batch: inner_req,
-            bind: new_map(),
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
-
-    let mut outer_queries = new_map();
-    outer_queries.insert("sub".to_string(), sub_entry);
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(3),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
-
-    // The outer batch succeeds (the sub-batch failure is surfaced as an error).
-    let result = execute_batch(&outer_req, &resolver, None, None, Actor::System, "test").await;
-
-    // The sub-batch should have failed (bad op → table not found before commit).
-    // The outer batch wraps this as a QueryError.
+    // The outer batch should have failed (bad op → table not found before
+    // commit), with the sub-batch failure wrapped as a QueryError.
+    let result = execute_batch(&outer, &resolver, None, None, Actor::System, "test").await;
     assert!(
         result.is_err(),
         "outer batch should propagate the sub-batch failure; got Ok"
@@ -581,53 +334,24 @@ async fn sub_batch_partial_writes_roll_back_on_later_top_level_failure() {
         .await
         .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids_repo(&repo, "users", &["name", "guard"], &mut users_dict).await;
+    let name = users_dict.field("name").unwrap();
+    let guard = users_dict.field("guard").unwrap();
 
     // Inner (sub-batch) body: a single, non-transactional insert that
     // SUCCEEDS.
-    let mut inner_queries = new_map();
-    inner_queries.insert(
-        "ins".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(shamir_query_types::write::InsertOp {
-                insert_into: crate::query::TableRef::new("users"),
-                values: vec![mpack!({ "name": "sub_batch_partial_test" })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
+    let inner = batch_req(
+        6611,
+        false, // the body itself is NOT transactional
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[(name, RowVal::Str("sub_batch_partial_test".to_string()))],
+            ))),
+        )],
     );
-    let inner_req = BatchRequest {
-        id: QueryValue::Int(6611),
-        name: None,
-        transactional: false, // the body itself is NOT transactional
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: inner_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
-
-    let sub_entry = QueryEntry {
-        op: BatchOp::Batch(SubBatchOp {
-            batch: inner_req,
-            bind: new_map(),
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
 
     // Top-level sibling op that fails, forced to run AFTER the sub-batch so
     // the sub-batch's write genuinely happens first.
@@ -640,70 +364,43 @@ async fn sub_batch_partial_writes_roll_back_on_later_top_level_failure() {
     // the ENTIRE outer batch up front and the sub-batch's insert would
     // never run at all — that would not exercise the recursion this test
     // targets. Instead, use a genuine RUNTIME, data-dependent failure: an
-    // Insert whose value contains `$fn: math/mod(1, 0)`, which resolves
+    // Insert whose `guard` value is `$fn: math/mod(1, 0)`, which resolves
     // successfully past `validate_tables` (the `users` table is real) but
     // fails during marker resolution at execution time with `div_by_zero`
-    // (see `crates/query/shamir-funclib/src/math.rs`'s `"mod"` entry and
-    // `crates/engine/shamir-engine/src/query/batch/param_subst.rs`'s
-    // `WriteValueError::MalformedMarker` conversion) — same technique as
-    // `for_each_tests.rs`'s `insert_order_body_with_div_guard`.
-    let mut fn_args = new_map();
-    fn_args.insert("name".to_string(), QueryValue::Str("math/mod".to_string()));
-    fn_args.insert(
-        "args".to_string(),
-        QueryValue::List(vec![QueryValue::Int(1), QueryValue::Int(0)]),
+    // — same technique as the for_each tests'
+    // `insert_order_body_with_div_guard`.
+    let bad_op = insert_row_op(
+        "users",
+        &[
+            (name, RowVal::Str("bad".to_string())),
+            (
+                guard,
+                RowVal::Fn("math/mod".to_string(), vec![RowVal::Int(1), RowVal::Int(0)]),
+            ),
+        ],
     );
-    let mut fn_marker = new_map();
-    fn_marker.insert("$fn".to_string(), QueryValue::Map(fn_args));
-    let mut bad_value = new_map();
-    bad_value.insert("guard".to_string(), QueryValue::Map(fn_marker));
-    let bad_entry = QueryEntry {
-        op: BatchOp::Insert(shamir_query_types::write::InsertOp {
-            insert_into: crate::query::TableRef::new("users"),
-            values: vec![QueryValue::Map(bad_value)],
-            records_idmsgpack: Vec::new(),
-            select: None,
 
-            on_conflict: None,
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: vec!["sub".to_string()],
-        when: None,
-    };
-
-    let mut outer_queries = new_map();
-    outer_queries.insert("sub".to_string(), sub_entry);
-    outer_queries.insert("bad".to_string(), bad_entry);
+    let outer = batch_req(
+        661,
+        false,
+        vec![
+            (0, sub_batch_entry(inner)),
+            (1, entry_after(BatchOp::Insert(bad_op), &[0])),
+        ],
+    );
 
     // Outer batch is NOT transactional itself here — we drive it via an
     // already-open tx using `execute_in_open_tx` (same pattern
     // `tx_in_tx_rejected` below uses), so the runner sees `tx: Some(...)`
     // for the sub-batch recursion, exactly like a genuinely transactional
     // outer batch would.
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(661),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
-
-    let (mut tx, guard) =
+    let (mut tx, guard_tx) =
         crate::query::batch::open_interactive_tx(&repo.core, shamir_tx::IsolationLevel::Snapshot)
             .await
             .unwrap();
 
-    let result = crate::query::batch::execute_in_open_tx_unchecked(
-        &outer_req,
+    let result = execute_in_open_tx(
+        &outer,
         &resolver,
         None,
         None,
@@ -728,7 +425,7 @@ async fn sub_batch_partial_writes_roll_back_on_later_top_level_failure() {
     // Roll back the interactive tx exactly like a real caller would on
     // error (dropping the guard/tx without committing).
     drop(tx);
-    drop(guard);
+    drop(guard_tx);
 
     // Decisive assertion (the one #661 broke): the table must be EMPTY —
     // the sub-batch's already-succeeded write must be genuinely rolled
@@ -755,10 +452,6 @@ async fn sub_batch_partial_writes_roll_back_on_later_top_level_failure() {
 //
 // A transactional sub-batch inside an already-open interactive tx →
 // nested_tx_not_supported.
-//
-// We use `execute_in_open_tx` to drive a batch that contains a
-// `BatchOp::Batch(transactional=true)` into an already-open TxContext.
-// The runner has `tx: Some(...)` so the guard fires.
 // ============================================================================
 #[tokio::test]
 async fn tx_in_tx_rejected() {
@@ -767,6 +460,9 @@ async fn tx_in_tx_rejected() {
         .await
         .unwrap();
     let resolver = TxTestResolver { repo: repo.clone() };
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids_repo(&repo, "users", &["name"], &mut users_dict).await;
+    let name = users_dict.field("name").unwrap();
 
     // Open an interactive tx (simulates the outer transactional context).
     let (mut tx, guard) = open_interactive_tx(&repo.core, shamir_tx::IsolationLevel::Snapshot)
@@ -774,74 +470,22 @@ async fn tx_in_tx_rejected() {
         .unwrap();
 
     // Inner batch: transactional.
-    let mut inner_queries = new_map();
-    inner_queries.insert(
-        "ins".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(shamir_query_types::write::InsertOp {
-                insert_into: crate::query::TableRef::new("users"),
-                values: vec![mpack!({ "name": "tx_in_tx" })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
+    let inner = batch_req(
+        40,
+        true, // inner tx — should be rejected
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[(name, RowVal::Str("tx_in_tx".to_string()))],
+            ))),
+        )],
     );
-    let inner_req = BatchRequest {
-        id: QueryValue::Int(40),
-        name: None,
-        transactional: true, // inner tx — should be rejected
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: inner_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
 
-    let sub_entry = QueryEntry {
-        op: BatchOp::Batch(SubBatchOp {
-            batch: inner_req,
-            bind: new_map(),
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
-
-    let mut outer_queries = new_map();
-    outer_queries.insert("sub".to_string(), sub_entry);
-    // Outer batch is NOT transactional itself — we drive it via the
-    // already-open tx using execute_in_open_tx, so the runner gets
-    // tx: Some(...) and hits the guard when it sees sub.batch.transactional.
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(4),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
+    let outer = batch_req(4, false, vec![(0, sub_batch_entry(inner))]);
 
     let result = execute_in_open_tx(
-        &outer_req,
+        &outer,
         &resolver,
         None,
         None,
@@ -867,118 +511,54 @@ async fn tx_in_tx_rejected() {
 // ============================================================================
 // Test 5: unbound_param_in_filter_is_silent_miss
 //
-// A $param used inside the inner filter with no binding → the param resolves
-// to None, the filter matches nothing (0 records). Not an error — silent miss.
+// A `$param` used inside the inner filter with no binding → the param
+// resolves to None, the filter matches nothing (0 records). Not an error.
 // ============================================================================
 #[tokio::test]
 async fn unbound_param_in_filter_is_silent_miss() {
     let resolver = setup().await;
+    let mut users_dict = super::support::empty_scope();
+    super::support::intern_ids(&resolver.db, "users", &["score"], &mut users_dict).await;
+    let score = users_dict.field("score").unwrap();
 
     // Seed a row to ensure the table is not empty (makes the test meaningful).
-    let mut seed = shamir_query_builder::batch::Batch::new();
-    seed.id(0);
-    seed.op_silent(
-        "s",
-        shamir_query_builder::write::insert("users").row(
-            shamir_query_builder::write::doc()
-                .set("score", 7i64)
-                .unwrap(),
-        ),
+    let seed = batch_req(
+        0,
+        false,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[(score, RowVal::Int(7))],
+            ))),
+        )],
     );
-    execute_batch(&seed.build(), &resolver, None, None, Actor::System, "test")
+    execute_batch(&seed, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
-    // Inner batch: read where score == $param missing_param (not in bind).
-    // $param resolves to None inside resolve_filter_value → comparison fails
-    // → 0 records returned. No error.
-    let inner_where = Filter::Eq {
-        field: vec!["score".to_string()],
-        value: FilterValue::Param {
-            name: "missing_param".to_string(),
-        },
-    };
-    let inner_read = shamir_query_types::read::ReadQuery {
-        from: crate::query::TableRef::new("users"),
-        r#where: Some(inner_where),
-        select: shamir_query_types::read::Select::all(),
-        order_by: None,
-        pagination: shamir_query_types::read::Pagination::default(),
-        group_by: None,
-        count_total: false,
-        temporal: shamir_query_types::read::Temporal::default(),
-        with_version: false,
-        explain: false,
-    };
+    // Inner batch: read where score == $param 0 (not in bind). The param
+    // resolves to None inside resolve_filter_value → comparison fails →
+    // 0 records returned. No error.
+    let inner_read = read_where("users", f_eq(score, param(0)));
+    let inner = batch_req(50, false, vec![(0, entry(BatchOp::Read(inner_read)))]);
 
-    let mut inner_queries = new_map();
-    inner_queries.insert(
-        "r".to_string(),
-        QueryEntry {
-            op: BatchOp::Read(inner_read),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    let inner_req = BatchRequest {
-        id: QueryValue::Int(50),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: inner_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
+    // Sub-batch with EMPTY bind — so the param is not supplied.
+    let outer = batch_req(5, false, vec![(0, sub_batch_entry(inner))]);
 
-    // Sub-batch with EMPTY bind — so missing_param is not supplied.
-    let sub_entry = QueryEntry {
-        op: BatchOp::Batch(SubBatchOp {
-            batch: inner_req,
-            bind: new_map(),
-        }),
-        return_result: true,
-        abort_on_skip: false,
-        after: Vec::new(),
-        when: None,
-    };
-
-    let mut outer_queries = new_map();
-    outer_queries.insert("sub".to_string(), sub_entry);
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(5),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
-
-    let resp = execute_batch(&outer_req, &resolver, None, None, Actor::System, "test")
+    let resp = execute_batch(&outer, &resolver, None, None, Actor::System, "test")
         .await
         .expect("unbound $param inside filter silently misses — not an error");
 
     // The inner read returns 0 records (the $param was unresolvable → no match).
-    let sub_val = resp.results["sub"].value.as_ref().unwrap();
-    let inner_records = sub_val["r"]["records"].as_array().unwrap();
+    let inner = sub_batch_map(result(&resp, 0));
+    let inner_records = inner
+        .get(&OpSlot(0))
+        .expect("sub-batch value must carry its read's result");
     assert_eq!(
-        inner_records.len(),
+        inner_records.records.len(),
         0,
         "unbound $param in filter must return 0 records (silent miss), got {:?}",
-        inner_records
+        inner_records.records
     );
 }

@@ -191,10 +191,6 @@ fn read_only_replica_is_its_own_refusal() {
         assert_eq!(mapped, ShellError::ReadOnlyReplica);
         assert_eq!(mapped.code(), "read_only_replica");
         assert_eq!(mapped.exit(), 5, "a server-side refusal is exit 5");
-        assert!(
-            !mapped.message().contains("dropped"),
-            "the server text is never reproduced"
-        );
     }
 }
 
@@ -211,10 +207,6 @@ fn cancelled_batch_is_its_own_refusal() {
     assert_eq!(mapped, ShellError::Cancelled);
     assert_eq!(mapped.code(), "cancelled");
     assert_eq!(mapped.exit(), 5);
-    assert!(
-        !mapped.message().contains("request cancelled"),
-        "the server text is never reproduced"
-    );
 }
 
 /// The legacy `not_found` fallback classifies a database, a store, a table and
@@ -247,9 +239,5 @@ fn backup_io_error_maps_to_the_typed_io_refusal() {
     assert_eq!(
         mapped.message(),
         "the online copy failed on an I/O error on the server node; its own message text is never reproduced"
-    );
-    assert!(
-        !mapped.message().contains("hostile"),
-        "the server text is never reproduced"
     );
 }

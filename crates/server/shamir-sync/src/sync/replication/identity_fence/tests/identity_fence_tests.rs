@@ -42,12 +42,14 @@ use shamir_query_builder::ddl::{
     repl_scope, replication_profile, replication_status, subscription,
 };
 use shamir_query_builder::doc;
+use shamir_query_builder::response::BatchResponseExt;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::identity_fence::checks::hex_lineage;
 use crate::replication::identity_fence::recorded::{self, FenceRecord};
@@ -134,20 +136,25 @@ pub(super) async fn write_rows(leader: &ShamirDb, base: usize, n: usize) {
     let before = journal_len(leader).await;
     for i in base..(base + n) {
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "main", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                insert("items").row(doc! {
+                    "id" => format!("k{i}"),
+                    "v" => i as i64,
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write");
-        assert!(!resp.results.contains_key("__error"), "{resp:?}");
+        assert!(!resp.results.is_empty(), "{resp:?}");
     }
     let read = repo(leader).read_changelog_bounded(0, 1000).await.unwrap();
     assert!(
@@ -689,9 +696,12 @@ async fn supervisor_marks_status_with_typed_reason_and_identities() {
     supervisor.wait_for_subscription("sub_fence").await;
 
     let mut batch = Batch::new();
-    batch.op("list", replication_status());
+    let list_handle = batch.op("list", replication_status());
     let response = follower.execute("app", &batch.build()).await.unwrap();
-    let rows = &response.results["list"].records;
+    let rows = &response
+        .result(&list_handle)
+        .expect("status result")
+        .records;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let envelope = rows[0].as_value();
     let QueryValue::List(entries) = &envelope["subscriptions"] else {

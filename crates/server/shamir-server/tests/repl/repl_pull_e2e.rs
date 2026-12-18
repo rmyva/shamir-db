@@ -29,8 +29,8 @@ use crate::common;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::wire::WireFaultCode;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -237,7 +237,7 @@ async fn cleanup(w: &mut (impl AsyncWriteExt + Unpin), r: &mut (impl AsyncReadEx
 /// Build a `create_db` request issued against `default`.
 fn create_db_req(db_name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("mkdb");
+    b.id(1);
     b.create_db("mk", shamir_query_builder::ddl::create_db(db_name));
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
@@ -249,7 +249,7 @@ fn create_db_req(db_name: &str) -> DbRequest {
 /// Build a `create_repo` + `create_table` request.
 fn create_repo_table_req(db_name: &str, repo: &str, table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("setup");
+    b.id(2);
     b.create_repo("mr", shamir_query_builder::ddl::create_repo(repo));
     b.create_table("tb", shamir_query_builder::ddl::create_table(table));
     DbRequest::Execute {
@@ -270,7 +270,7 @@ fn chmod_req(
     mode: u16,
 ) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("chmod");
+    b.id(3);
     let res = match (repo, table) {
         (Some(r), Some(t)) => shamir_query_builder::ddl::res::table(db, r, t),
         (Some(r), None) => shamir_query_builder::ddl::res::store(db, r),
@@ -399,14 +399,13 @@ async fn repl_deny_by_default_no_replicator_role() {
     match resp {
         DbResponse::Repl(ReplResponse::Error {
             leader_epoch,
-            code,
-            message,
+            fault_code,
         }) => {
             assert_eq!(leader_epoch, 1, "default leader_epoch is 1");
-            assert_eq!(code, "bad_role", "deny-by-default: {message}");
-            assert!(
-                message.contains("replicator"),
-                "message should name the missing role: {message}",
+            assert_eq!(
+                fault_code,
+                WireFaultCode::AccessDenied,
+                "deny-by-default: {fault_code:?}"
             );
         }
         other => panic!("expected Repl(Error(bad_role)), got: {other:?}"),
@@ -494,12 +493,13 @@ async fn repl_hello_and_pull_with_events() {
     for i in 0..3u64 {
         let sku = format!("X{i}");
         let mut wb = shamir_query_builder::batch::Batch::new();
-        wb.id("write");
+        wb.id(100 + i);
         wb.transactional();
         wb.try_upsert(
             "ins",
             shamir_query_builder::write::upsert(table)
-                .key(mpack!({"sku": @(QueryValue::from(sku.clone()))}))
+                .scoped(wire_stub_scope())
+                .key(shamir_query_builder::doc! { "sku" => sku.clone() })
                 .value(shamir_query_builder::doc! { "sku" => sku, "qty" => i as i64 }),
         )
         .unwrap();
@@ -739,12 +739,13 @@ async fn repl_long_poll_empty_tail_does_not_hang() {
     }
 
     let mut wb = shamir_query_builder::batch::Batch::new();
-    wb.id("seed");
+    wb.id(200);
     wb.transactional();
     wb.try_upsert(
         "ins",
         shamir_query_builder::write::upsert(table)
-            .key(mpack!({"sku": "S1"}))
+            .scoped(wire_stub_scope())
+            .key(shamir_query_builder::doc! { "sku" => "S1" })
             .value(shamir_query_builder::doc! { "sku" => "S1", "qty" => 1i64 }),
     )
     .unwrap();
@@ -866,4 +867,27 @@ async fn repl_long_poll_empty_tail_does_not_hang() {
     cleanup(&mut repl_w, &mut repl_r).await;
     cleanup(&mut admin_w, &mut admin_r).await;
     handle.shutdown().await;
+}
+
+/// Deterministic stub dictionary for wire-driven batches: the test client
+/// drives a real server over TLS+SCRAM and has no in-process handle to the
+/// repo interner, so textual keys are lowered against a local FNV stub. The
+/// server-side fence for these batches remains an open owner question.
+struct WireStubDict;
+
+impl shamir_query_builder::dict::FieldResolver for WireStubDict {
+    fn field(&self, name: &str) -> Result<FieldId, shamir_query_builder::dict::DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        FieldId::new(hash).ok_or(shamir_query_builder::dict::DictError::UnknownField(
+            name.to_string(),
+        ))
+    }
+}
+
+fn wire_stub_scope() -> std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver> {
+    std::rc::Rc::new(WireStubDict)
 }

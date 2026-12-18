@@ -10,7 +10,6 @@ use shamir_engine::tx::commit::{PostWalPrePublishHook, TEST_POST_WAL_PRE_PUBLISH
 #[cfg(feature = "fjall")]
 use shamir_engine::tx::ChangeOp;
 use shamir_engine::tx::IsolationLevel;
-use shamir_query_builder::write::doc;
 #[cfg(feature = "fjall")]
 use shamir_types::codecs::interned::inner_value_to_query_value;
 use shamir_types::codecs::interned::query_value_to_inner;
@@ -21,7 +20,17 @@ use tokio::sync::Notify;
 use crate::engine::repo::RepoInstance;
 use crate::engine::repo::{BoxRepoFactory, RepoConfig};
 use crate::engine::table::TableConfig;
+use crate::types::common::new_map;
+use crate::types::value::QueryValue;
 use crate::ShamirDb;
+
+/// A one-field (`"name"` → string) row as a plain `QueryValue` map — the
+/// codec-fixture shape the interner helpers below consume.
+fn name_row(name: &str) -> QueryValue {
+    let mut m = new_map();
+    m.insert("name".to_string(), QueryValue::Str(name.to_string()));
+    QueryValue::Map(m)
+}
 
 #[cfg(feature = "fjall")]
 use crate::storage::storage_fjall::FjallRepo;
@@ -117,8 +126,7 @@ fn flush_all_persists_detached_post_wal_tail() {
         let repo = db.get_repo(REPO).unwrap();
         let table = repo.get_table("items").await.unwrap();
         let interner = table.interner_for_test().get().await.unwrap();
-        let value =
-            query_value_to_inner(&doc().set("name", "durable").unwrap().build(), interner).unwrap();
+        let value = query_value_to_inner(&name_row("durable"), interner).unwrap();
         let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
         let rid = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
         hook.armed.store(true, Ordering::Release);
@@ -156,7 +164,7 @@ fn flush_all_persists_detached_post_wal_tail() {
         let interner = table.interner_for_test().get().await.unwrap();
         assert_eq!(
             inner_value_to_query_value(&reopened, interner).unwrap(),
-            doc().set("name", "durable").unwrap().build()
+            name_row("durable")
         );
     });
     drop(runtime);
@@ -184,9 +192,7 @@ fn quiescence_timeout_leaves_j_absent_and_hard_reopen_certifies() {
         let repo = db.get_repo(REPO).unwrap();
         let table = repo.get_table("items").await.unwrap();
         let interner = table.interner_for_test().get().await.unwrap();
-        let value =
-            query_value_to_inner(&doc().set("name", "late-tail").unwrap().build(), interner)
-                .unwrap();
+        let value = query_value_to_inner(&name_row("late-tail"), interner).unwrap();
         let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
         let rid = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
         hook.armed.store(true, Ordering::Release);
@@ -256,7 +262,7 @@ fn quiescence_timeout_leaves_j_absent_and_hard_reopen_certifies() {
         let interner = table.interner_for_test().get().await.unwrap();
         assert_eq!(
             inner_value_to_query_value(&reopened, interner).unwrap(),
-            doc().set("name", "late-tail").unwrap().build()
+            name_row("late-tail")
         );
     });
     drop(runtime);
@@ -276,8 +282,7 @@ async fn detached_tail_in_memory() {
     let repo = shamir.get_db("app").unwrap().get_repo(REPO).unwrap();
     let table = repo.get_table("items").await.unwrap();
     let interner = table.interner_for_test().get().await.unwrap();
-    let value =
-        query_value_to_inner(&doc().set("name", "survivor").unwrap().build(), interner).unwrap();
+    let value = query_value_to_inner(&name_row("survivor"), interner).unwrap();
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let rid = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
     repo.repo_wal().await.unwrap();
@@ -323,8 +328,7 @@ async fn flush_all_warns_and_continues_past_wedged_tail() {
     let repo = shamir.get_db("app").unwrap().get_repo(REPO).unwrap();
     let table = repo.get_table("items").await.unwrap();
     let interner = table.interner_for_test().get().await.unwrap();
-    let value =
-        query_value_to_inner(&doc().set("name", "wedged").unwrap().build(), interner).unwrap();
+    let value = query_value_to_inner(&name_row("wedged"), interner).unwrap();
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let rid = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
     hook.armed.store(true, Ordering::Release);

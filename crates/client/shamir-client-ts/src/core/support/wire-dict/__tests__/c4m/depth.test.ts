@@ -8,9 +8,9 @@
  * per-member recursion cost.
  *
  * The nesting frames are COMPOSED from the copied Rust goldens of
- * `converted/roots_side/request_tests.rs` (INNER_BATCH_NUMERIC 53 B wrapped
+ * `converted/roots_side/request_tests.rs` (INNER_BATCH_NUMERIC 51 B wrapped
  * by the golden one-entry `SubBatchOp` / `QueryEntry` / `BatchOp::Batch`
- * shapes, request_tests.rs 560-617) — each level is golden bytes, only the
+ * shapes, request_families/fixtures.rs) — each level is golden bytes, only the
  * recursion is programmatic. An over-depth input (one level past the
  * budget) is refused with the `decode` class in both directions.
  */
@@ -22,12 +22,13 @@ import { sliceDepthBudget, readSliceValue, writeSliceValue } from '../../root/ne
 import { StrictReader } from '../../primitives/reader.js';
 import { WireWriter } from '../../primitives/writer.js';
 
-/** request_tests.rs 572-577: the 53-byte empty-queries batch. */
+/** fixtures.rs INNER_BATCH_NUMERIC: the 51-byte empty-queries batch
+ * (ids {0, 2, 7, 8, 10}; the queries map hole sits at index 6). */
 const INNER_BATCH = [
-  0x86, 0x00, 0xc0, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, 0x8a, 0x00, 0x32, 0x01, 0x0a, 0x02,
+  0x85, 0x00, 0x00, 0x02, 0xc2, 0x07, 0x80, 0x08, 0xc2, 0x0a, 0x8a, 0x00, 0x32, 0x01, 0x0a, 0x02,
   0x1e, 0x03, 0xce, 0x00, 0xa0, 0x00, 0x00, 0x04, 0x04, 0x05, 0xcd, 0x03, 0xe8, 0x06, 0xcd, 0x27,
   0x10, 0x07, 0xce, 0x00, 0x0f, 0x42, 0x40, 0x08, 0xce, 0x00, 0x01, 0x86, 0xa0, 0x09, 0xce, 0x00,
-  0x0f, 0x42, 0x40, 0x0c, 0x00,
+  0x0f, 0x42, 0x40,
 ];
 
 function bytes(array: readonly number[]): Uint8Array {
@@ -59,13 +60,13 @@ function writeSlice(type: string, value: unknown): string {
  */
 function nestingLevel(inner: readonly number[]): number[] {
   const batchRequest = [
-    ...INNER_BATCH.slice(0, 6), // 86 00 c0 02 c2 07 — header + entries {0, 2} + key 7
+    ...INNER_BATCH.slice(0, 6), // 85 00 00 02 c2 07 — header + entries {0, 2} + key 7
     0x81, 0xa1, 0x71, // one alias "q"
     0x82, 0x00, 0x81, 0x42, // QueryEntry {0: BatchOp::Batch = `81 42`}
     0x81, 0x00, // SubBatchOp {0: batch} — the golden one-member struct map
     ...inner, // the nested BatchRequest subframe at the SubBatchOp.batch member
     0x01, 0xc3, // return_result
-    ...INNER_BATCH.slice(7), // 08 c2 0a + LIMITS + 0c 00
+    ...INNER_BATCH.slice(7), // 08 c2 0a + LIMITS
   ];
   return batchRequest;
 }

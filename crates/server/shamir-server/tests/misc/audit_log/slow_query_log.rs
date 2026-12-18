@@ -108,8 +108,9 @@ async fn warn_line_emitted_when_query_exceeds_threshold() {
 
     // 3. Run a batch — should trigger the warn line.
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("client-corr-99");
-    b.query("rd", shamir_query_builder::Query::from("items"));
+    b.id(99);
+    b.try_query("rd", shamir_query_builder::Query::from("items"))
+        .expect("query registers");
     let req = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "prod".into(),
@@ -173,8 +174,9 @@ async fn no_warn_when_threshold_is_zero() {
     let handler = ShamirDbHandler::new(Arc::new(shamir)).with_slow_query(SlowQueryConfig::DISABLED);
 
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("noop");
-    b.query("rd", shamir_query_builder::Query::from("items"));
+    b.id(100);
+    b.try_query("rd", shamir_query_builder::Query::from("items"))
+        .expect("query registers");
     let req = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "prod".into(),

@@ -2,6 +2,7 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
+use shamir_query_types::read::OpSlot;
 
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::{
@@ -16,6 +17,12 @@ use shamir_query_types::batch::QueryEntry;
 use shamir_storage::error::DbResult;
 use shamir_types::access::Actor;
 use shamir_types::types::common::TMap;
+
+/// A fresh query over `table` (table name only — no field paths, so no
+/// dictionary scope is needed).
+fn q(table: &str) -> Query {
+    Query::from(table)
+}
 
 struct TestResolver {
     db: DbInstance,
@@ -57,7 +64,7 @@ async fn setup_resolver() -> TestResolver {
 
 #[test]
 fn distinct_repos_empty_queries() {
-    let queries: TMap<String, QueryEntry> = TMap::default();
+    let queries: TMap<OpSlot, QueryEntry> = TMap::default();
     let repos = distinct_repos(&queries);
     assert!(repos.is_empty(), "empty queries map -> no repos");
 }
@@ -66,8 +73,8 @@ fn distinct_repos_empty_queries() {
 fn distinct_repos_single_repo() {
     let mut b = Batch::new();
     b.id(1);
-    b.query("q1", Query::from("users"));
-    b.query("q2", Query::from("orders"));
+    b.try_query("q1", q("users")).unwrap();
+    b.try_query("q2", q("orders")).unwrap();
     let req = b.build();
     let repos = distinct_repos(&req.queries);
     assert_eq!(repos.len(), 1);
@@ -78,8 +85,9 @@ fn distinct_repos_single_repo() {
 fn distinct_repos_multiple_repos() {
     let mut b = Batch::new();
     b.id(1);
-    b.query("q1", Query::from("users"));
-    b.query("q2", Query::with_repo("hot", "sessions"));
+    b.try_query("q1", q("users")).unwrap();
+    b.try_query("q2", Query::with_repo("hot", "sessions"))
+        .unwrap();
     let req = b.build();
     let repos = distinct_repos(&req.queries);
     assert_eq!(repos.len(), 2);
@@ -93,7 +101,7 @@ fn distinct_repos_skips_admin_ops() {
     // Using the DDL builder via Batch::op with list_tables.
     let mut b = Batch::new();
     b.id(1);
-    b.query("q1", Query::from("users"));
+    b.try_query("q1", q("users")).unwrap();
     b.list_tables("q2", shamir_query_builder::ddl::list_tables());
     let req = b.build();
     let repos = distinct_repos(&req.queries);
@@ -112,8 +120,9 @@ async fn cross_repo_transactional_batch_rejected() {
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.query("q1", Query::from("users"));
-    b.query("q2", Query::with_repo("hot", "sessions"));
+    b.try_query("q1", q("users")).unwrap();
+    b.try_query("q2", Query::with_repo("hot", "sessions"))
+        .unwrap();
     let req = b.build();
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
@@ -136,8 +145,8 @@ async fn single_repo_transactional_batch_passes_guard() {
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.query("q1", Query::from("users"));
-    b.query("q2", Query::from("orders"));
+    b.try_query("q1", q("users")).unwrap();
+    b.try_query("q2", q("orders")).unwrap();
     let req = b.build();
 
     let result = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
@@ -155,8 +164,9 @@ async fn non_transactional_cross_repo_batch_unaffected() {
     // original test's "transactional": false.
     let mut b = Batch::new();
     b.id(1);
-    b.query("q1", Query::from("users"));
-    b.query("q2", Query::with_repo("hot", "sessions"));
+    b.try_query("q1", q("users")).unwrap();
+    b.try_query("q2", Query::with_repo("hot", "sessions"))
+        .unwrap();
     let req = b.build();
 
     // Non-transactional: the guard should not fire.

@@ -54,11 +54,46 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::value::QueryValue;
 
 use crate::validator::{
     decode_validation_result, validation_to_query_value, Validation, ValidatorDecodeError,
 };
+
+// ------------------------ numeric-lane fixtures ------------------------------
+
+/// Repo scope slot stamped on every decoded field fault in this suite.
+pub const HOSTILE_REPO: u64 = 5;
+
+/// The suite's dictionary. Field-name segments in hostile trees resolve
+/// through this interner on demand (a registration-valid name resolves to
+/// its published id; an invalid or malformed name refuses with
+/// `UnresolvedField` — the decoder never echoes it).
+pub fn hostile_dict() -> &'static Interner {
+    static DICT: std::sync::LazyLock<Interner> = std::sync::LazyLock::new(Interner::new);
+    &DICT
+}
+
+/// Name -> id resolver handed to `decode_validation_result`.
+pub fn resolve_hostile(name: &str) -> Option<FieldId> {
+    let key = hostile_dict().touch_ind_unmetered(name).ok()?;
+    FieldId::new(key.into_key().id())
+}
+
+/// Id -> name speller handed to `validation_to_query_value`.
+pub fn spell_hostile(id: FieldId) -> Option<String> {
+    hostile_dict()
+        .get_str(&InternerKey::new(id.get()))
+        .map(|s| s.to_string())
+}
+
+/// Numeric path from name segments via the suite dictionary.
+pub fn hpath(segments: &[&str]) -> IdPath {
+    let ids: Option<Vec<FieldId>> = segments.iter().map(|s| resolve_hostile(s)).collect();
+    IdPath::new(ids.expect("all hostile fixture names resolve")).expect("nonempty")
+}
 
 /// Per-case watchdog timeout.
 pub const GUARD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -423,9 +458,16 @@ pub enum RejectClass {
     BadFieldType,
     /// `ValidatorDecodeError::BadStopType`.
     BadStopType,
+    /// `ValidatorDecodeError::UnresolvedField` — a "field" segment that the
+    /// suite dictionary refuses (invalid name shape).
+    UnresolvedField,
+    /// `ValidatorDecodeError::UnrepresentableFault` — the guest sent
+    /// `"ambiguous_output"`, a code unrepresentable without its required
+    /// metadata.
+    UnrepresentableFault,
 }
 
-/// Exhaustive variant match over `ValidatorDecodeError` (all six
+/// Exhaustive variant match over `ValidatorDecodeError` (all seven
 /// variants named; no wildcard).
 fn classify_validator_error(e: ValidatorDecodeError) -> RejectClass {
     match e {
@@ -435,6 +477,8 @@ fn classify_validator_error(e: ValidatorDecodeError) -> RejectClass {
         ValidatorDecodeError::NonStringCode => RejectClass::NonStringCode,
         ValidatorDecodeError::BadFieldType => RejectClass::BadFieldType,
         ValidatorDecodeError::BadStopType => RejectClass::BadStopType,
+        ValidatorDecodeError::UnresolvedField => RejectClass::UnresolvedField,
+        ValidatorDecodeError::UnrepresentableFault => RejectClass::UnrepresentableFault,
     }
 }
 
@@ -453,18 +497,19 @@ pub enum CheckOutcome {
 /// encode -> decode must reproduce the decoded `errors` and `stop`
 /// exactly.
 pub fn check_tree_stable(tree: &QueryValue) -> Result<(), String> {
-    let outcome =
-        decode_validation_result(tree).map_err(|e| format!("stable-check decode failed: {e}"))?;
+    let outcome = decode_validation_result(tree, HOSTILE_REPO, &resolve_hostile)
+        .map_err(|e| format!("stable-check decode failed: {e}"))?;
     let rebuilt = Validation {
         errors: outcome.errors.clone(),
         stop: outcome.stop,
     };
-    let bytes2 = validation_to_query_value(&rebuilt)
+    let bytes2 = validation_to_query_value(&rebuilt, HOSTILE_REPO, &spell_hostile)
+        .map_err(|e| format!("re-encode failed: {e}"))?
         .to_bytes()
         .map_err(|e| format!("re-encode failed: {e}"))?;
     let qv2 =
         QueryValue::from_bytes(&bytes2).map_err(|e| format!("re-decode bytes failed: {e}"))?;
-    match decode_validation_result(&qv2) {
+    match decode_validation_result(&qv2, HOSTILE_REPO, &resolve_hostile) {
         Ok(outcome2) if outcome2.errors == outcome.errors && outcome2.stop == outcome.stop => {
             Ok(())
         }
@@ -485,7 +530,7 @@ pub fn check_tree_stable(tree: &QueryValue) -> Result<(), String> {
 /// that is stable under decode -> producer encode -> decode. The MessagePack
 /// refusal class is split via `Error::source()` as documented on
 /// [`RejectClass`]; validator refusals are matched exhaustively over all
-/// six `ValidatorDecodeError` variants — no wildcard anywhere.
+/// seven `ValidatorDecodeError` variants — no wildcard anywhere.
 pub fn check_bytes(bytes: &[u8]) -> Result<CheckOutcome, String> {
     let qv = match QueryValue::from_bytes(bytes) {
         Ok(qv) => qv,
@@ -497,7 +542,7 @@ pub fn check_bytes(bytes: &[u8]) -> Result<CheckOutcome, String> {
             });
         }
     };
-    match decode_validation_result(&qv) {
+    match decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile) {
         Ok(_) => {}
         Err(e) => return Ok(CheckOutcome::Refused(classify_validator_error(e))),
     }

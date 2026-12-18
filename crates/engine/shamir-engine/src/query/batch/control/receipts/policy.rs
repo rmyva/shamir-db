@@ -100,7 +100,7 @@ pub(in crate::query::batch) async fn validate(
                     && matches!(nested.visibility_wait, Some(VisibilityWait::Bounded { .. }))
                 {
                     return Err(BatchError::query_coded(
-                        alias,
+                        alias.0.to_string(),
                         "validation",
                         "nested commit policy cannot override an open outer transaction",
                     ));
@@ -116,7 +116,7 @@ pub(in crate::query::batch) async fn validate(
                 )
             {
                 return Err(BatchError::query_coded(
-                    alias,
+                    alias.0.to_string(),
                     "validation",
                     "bounded visibility is unsupported by independently committed Call/admin writes",
                 ));

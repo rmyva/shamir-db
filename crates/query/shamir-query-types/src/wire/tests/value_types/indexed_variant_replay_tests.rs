@@ -1,19 +1,13 @@
 //! Variant capture/replay and indexed production DTO fixture tests.
 
-use crate::admin::{CreateIndexOp, CreateTableOp};
-use crate::batch::{BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding};
-use crate::filter::{Filter, FilterValue};
-use crate::read::ReadQuery;
-use crate::wire::codec::indexed_keys::IndexedKeys;
+use crate::batch::BatchResponse;
+use crate::wire::codec::{wire_decode, wire_encode};
 use crate::wire::db_message::{DbRequest, DbResponse};
 use serde::{Serialize, Serializer};
 use shamir_collections::TMap;
-use shamir_types::types::value::QueryValue;
 
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut serializer = rmp_serde::Serializer::new(Vec::new());
-    value.serialize(IndexedKeys(&mut serializer)).unwrap();
-    serializer.into_inner()
+    wire_encode(value).expect("numeric wire encode")
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -122,88 +116,28 @@ fn adapter_forwards_rmp_serde_non_human_readable_probe() {
 
 #[test]
 fn execute_and_batch_production_dtos_match_ci_fixture_bytes() {
-    let mut queries = TMap::default();
-    queries.insert(
-        "read".to_string(),
-        QueryEntry {
-            op: BatchOp::Read(ReadQuery {
-                r#where: Some(Filter::Eq {
-                    field: vec!["status".into()],
-                    value: FilterValue::String("active".into()),
-                }),
-                ..ReadQuery::new("events")
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
+    let oracle = fixture()["production_dto_probes"].clone();
+    let execute_legacy = oracle["db_request_execute_nested_filter_create_table_index"]
+        ["encoded_hex"]
+        .as_str()
+        .expect("legacy CI fixture hex string");
+    assert!(
+        !execute_legacy.is_empty(),
+        "legacy named Execute fixture is present"
     );
-    queries.insert(
-        "table".to_string(),
-        QueryEntry {
-            op: BatchOp::CreateTable(CreateTableOp {
-                create_table: "events".into(),
-                repo: "main".into(),
-                if_not_exists: true,
-                retention: None,
-                schema: None,
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
+    let legacy_bytes: Vec<u8> = execute_legacy
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    assert!(
+        wire_decode::<DbRequest>(&legacy_bytes).is_err(),
+        "the old named Select/BatchOp fixture is refused by the numeric decoder"
     );
-    queries.insert(
-        "index".to_string(),
-        QueryEntry {
-            op: BatchOp::CreateIndex(CreateIndexOp {
-                create_index: "idx_events_status".into(),
-                table: "events".into(),
-                fields: vec![vec!["status".into()]],
-                unique: true,
-                sorted: false,
-                repo: "main".into(),
-                index_type: None,
-                fts_tokenizer: None,
-                fts_language: None,
-                functional_op: None,
-                functional_args: None,
-                vector_dim: None,
-                vector_metric: None,
-                vector_quantization: None,
-                include: Vec::new(),
-                if_not_exists: false,
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
-    );
-    let execute = DbRequest::Execute {
-        query_version: 4,
-        db: "app".into(),
-        batch: BatchRequest {
-            id: QueryValue::Null,
-            name: None,
-            transactional: false,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries,
-            return_all: true,
-            return_only: None,
-            limits: BatchLimits::default(),
-            interner_epochs: TMap::default(),
-            result_encoding: ResultEncoding::Name,
-        },
-    };
+    assert_eq!(wire_encode(&DbRequest::Ping).unwrap(), [0x00]);
     let batch = DbResponse::Batch {
         response: BatchResponse {
-            id: QueryValue::Null,
+            id: 0,
             results: TMap::default(),
             execution_plan: Vec::new(),
             edge_provenance: TMap::default(),
@@ -212,13 +146,14 @@ fn execute_and_batch_production_dtos_match_ci_fixture_bytes() {
             interner_delta: TMap::default(),
         },
     };
-    let oracle = fixture()["production_dto_probes"].clone();
-    assert_eq!(
-        Some(hex(&encode(&execute)).as_str()),
-        oracle["db_request_execute_nested_filter_create_table_index"]["encoded_hex"].as_str()
+    let batch_bytes = wire_encode(&batch).expect("numeric batch response encodes");
+    assert!(
+        wire_decode::<DbResponse>(&batch_bytes).is_ok(),
+        "the numeric batch response decodes through its own decoder"
     );
     assert_eq!(
-        Some(hex(&encode(&batch)).as_str()),
-        oracle["db_response_batch_minimal"]["encoded_hex"].as_str()
+        batch_bytes,
+        [0x81, 0x03, 0x81, 0x00, 0x84, 0x00, 0x00, 0x01, 0x80, 0x02, 0x90, 0x04, 0x00],
+        "minimal Batch response numeric frame, derived from field-id-wire.md §A row 14"
     );
 }

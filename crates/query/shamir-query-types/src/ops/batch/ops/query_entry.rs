@@ -7,7 +7,7 @@ use shamir_collections::{TFxSet, TMap};
 use shamir_types::access::{Action, ResourcePath};
 
 use crate::filter::Filter;
-use crate::read::ReadQuery;
+use crate::read::{OpSlot, ReadQuery};
 use crate::wire::codec::is_wire_mode;
 use crate::write::{DeleteOp, InsertOp, SetOp, UpdateOp};
 
@@ -16,16 +16,13 @@ use crate::batch::tree_visitor::BatchTreeVisitor;
 
 /// Operation entry for batch requests.
 ///
-/// Used as the value in the `queries` map where the key is the alias.
+/// Used as the value in the `queries` map where the key is the operation slot.
 ///
 /// # Examples
 ///
 /// ```text
 /// // Query
 /// { "from": "users", "where": { "op": "eq", "field": "status", "value": "active" } }
-///
-/// // Insert
-/// { "insert_into": "users", "values": [{ "name": "Alice" }] }
 ///
 /// // Update
 /// { "update": "users", "where": { "op": "eq", "field": "id", "value": 1 }, "set": { "name": "Bob" } }
@@ -47,14 +44,15 @@ pub struct QueryEntry {
     /// - `false`: Exclude (useful for intermediate queries)
     pub return_result: bool,
 
-    /// Explicit ordering dependencies: aliases (in this batch) that MUST
-    /// execute before this entry. Complements the auto-extracted `$query`
+    /// Explicit ordering dependencies: operation slots (in this batch) that MUST
+    /// execute before this entry. Complements the auto-extracted typed query
     /// dependencies. Enables DDL→DML ordering (e.g. insert after create_table).
-    pub after: Vec<String>,
+    pub after: Vec<OpSlot>,
 
     /// Conditional-execution gate (Epic03/B, #645). When present, the op
     /// executes iff `filter` evaluates to `true` against an empty synthetic
-    /// record (only `$query`/`$fn`/`$param`/literals are meaningful — see
+    /// record (only typed query references/functions/parameters/literals are
+    /// meaningful — see
     /// `docs/dev-artifacts/design/oql-03-conditional-execution-adr.md`
     /// Decision 1). `None` (the default) is today's unconditional-execution
     /// behavior — omitted from the wire for full backward compatibility.
@@ -71,7 +69,7 @@ struct NamedEntryRef<'a> {
     #[serde(default = "default_return")]
     return_result: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    after: &'a Vec<String>,
+    after: &'a Vec<OpSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     when: Option<&'a Filter>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -85,7 +83,7 @@ struct NamedEntryOwned {
     #[serde(default = "default_return")]
     return_result: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    after: Vec<String>,
+    after: Vec<OpSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     when: Option<Filter>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -97,7 +95,7 @@ struct WireEntryRef<'a> {
     op: &'a BatchOp,
     return_result: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    after: &'a Vec<String>,
+    after: &'a Vec<OpSlot>,
     // Filter is converted on another line; keep this closed boundary at None in numeric oracles.
     #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<&'a Filter>,
@@ -111,12 +109,77 @@ struct WireEntryOwned {
     op: BatchOp,
     #[serde(default = "default_return")]
     return_result: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    after: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_strict_after"
+    )]
+    after: Vec<OpSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     when: Option<Filter>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     abort_on_skip: bool,
+}
+
+/// Strict wire decoding for `WireEntryOwned::after`: only an actual
+/// MessagePack array of unsigned integer markers (positive fixint or
+/// uint8/16/32/64) is accepted. Signed, float, text, bool and BIN elements
+/// are refused, and a BIN payload standing in for the array is refused
+/// outright instead of being visited as byte elements.
+fn deserialize_strict_after<'de, D>(deserializer: D) -> Result<Vec<OpSlot>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct AfterVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for AfterVisitor {
+        type Value = Vec<OpSlot>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of unsigned integer operation slots")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut slots = Vec::new();
+            while let Some(slot) = seq.next_element::<StrictSlot>()? {
+                slots.push(slot.0);
+            }
+            Ok(slots)
+        }
+    }
+
+    deserializer.deserialize_any(AfterVisitor)
+}
+
+/// One array element of `after`, decoded strictly from an unsigned integer
+/// marker into [`OpSlot`]. Signed integer markers (`d0`..`d3`), floats,
+/// text, bools and other shapes are refused.
+struct StrictSlot(OpSlot);
+
+impl<'de> Deserialize<'de> for StrictSlot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SlotVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SlotVisitor {
+            type Value = StrictSlot;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an unsigned integer operation slot")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictSlot(OpSlot(v)))
+            }
+        }
+
+        deserializer.deserialize_any(SlotVisitor)
+    }
 }
 
 impl Serialize for QueryEntry {
@@ -217,8 +280,8 @@ impl From<DeleteOp> for BatchOp {
 /// Metadata derived from one static preorder walk of a root request.
 #[derive(Debug, Clone)]
 pub struct RequestMetadata {
-    /// Write classification for each root alias, including static nested bodies.
-    pub writes: TMap<String, bool>,
+    /// Write classification for each root operation slot, including static nested bodies.
+    pub writes: TMap<OpSlot, bool>,
     /// Repositories referenced by data operations at any depth.
     pub repos: TFxSet<String>,
     /// Unique access requirements in first-encounter order.
@@ -227,7 +290,7 @@ pub struct RequestMetadata {
 
 impl RequestMetadata {
     /// Collect root metadata without evaluating runtime gates or loop lengths.
-    pub fn collect(queries: &TMap<String, QueryEntry>, db: &str) -> Self {
+    pub fn collect(queries: &TMap<OpSlot, QueryEntry>, db: &str) -> Self {
         let mut metadata = Self {
             writes: TMap::default(),
             repos: TFxSet::default(),
@@ -237,11 +300,11 @@ impl RequestMetadata {
         let mut root = None;
         for visit in BatchTreeVisitor::new(queries) {
             if visit.depth == 0 {
-                metadata.writes.insert(visit.alias.to_owned(), false);
-                root = Some(visit.alias);
+                metadata.writes.insert(*visit.op, false);
+                root = Some(*visit.op);
             }
             if visit.entry.op.is_write_leaf() {
-                if let Some(value) = root.and_then(|alias| metadata.writes.get_mut(alias)) {
+                if let Some(value) = root.and_then(|slot| metadata.writes.get_mut(&slot)) {
                     *value = true;
                 }
             }
@@ -278,7 +341,7 @@ impl RequestMetadata {
 ///
 /// Used by the executor to enforce the cross-repo guard for
 /// transactional batches (Stage 4.C).
-pub fn distinct_repos(queries: &TMap<String, QueryEntry>) -> TFxSet<String> {
+pub fn distinct_repos(queries: &TMap<OpSlot, QueryEntry>) -> TFxSet<String> {
     let mut repos = TFxSet::default();
     for visit in BatchTreeVisitor::new(queries) {
         if let Some(tr) = visit.entry.op.table_ref() {
@@ -301,7 +364,7 @@ pub fn distinct_repos(queries: &TMap<String, QueryEntry>) -> TFxSet<String> {
 /// top-level `Batch`/`ForEach`, since the inner op's own
 /// `required_access()` was never consulted).
 pub fn collect_required_access(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     db: &str,
 ) -> Vec<(Action, ResourcePath)> {
     BatchTreeVisitor::new(queries)

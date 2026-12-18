@@ -23,6 +23,7 @@ use shamir_query_types::wire::replicated::{
     ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
     ReplicatedRecordChange as WireRecordChange,
 };
+use shamir_query_types::wire::WireFaultCode;
 use tokio::sync::Mutex;
 
 #[cfg(test)]
@@ -129,10 +130,7 @@ impl ReplSource for InProcessReplSource {
                 {
                     return Ok(ReplResponse::Error {
                         leader_epoch: self.epoch(),
-                        code: "downstream_resync_required".into(),
-                        message: format!(
-                            "repository '{db}/{repo}' is quarantined (resync_required)"
-                        ),
+                        fault_code: WireFaultCode::Validation,
                     });
                 }
                 let identity = instance
@@ -187,8 +185,7 @@ impl ReplSource for InProcessReplSource {
         let Some(instance) = self.leader.get_db(db).and_then(|db| db.get_repo(repo)) else {
             return Ok(ReplResponse::Error {
                 leader_epoch: self.epoch(),
-                code: "unknown_repo".into(),
-                message: format!("repository '{db}/{repo}' not found"),
+                fault_code: WireFaultCode::AccessDenied,
             });
         };
         // Resolve once after confirming the repo exists; all later updates use
@@ -197,13 +194,10 @@ impl ReplSource for InProcessReplSource {
         // S5c-X PR8b: refuse to serve a quarantined repo — the same
         // serve-entry refusal the wire handler performs via
         // `has_resync_required_subscription_covering`.
-        if let Some(reason) = self.leader.read_quarantine_reason(db, repo) {
+        if self.leader.read_quarantine_reason(db, repo).is_some() {
             return Ok(ReplResponse::Error {
                 leader_epoch: self.epoch(),
-                code: "downstream_resync_required".into(),
-                message: format!(
-                    "repository '{db}/{repo}' is quarantined (resync_required): {reason}"
-                ),
+                fault_code: WireFaultCode::Validation,
             });
         }
         // Reuse the same journal-read path as the wire handler.
@@ -218,20 +212,17 @@ impl ReplSource for InProcessReplSource {
             Ok(None) => {
                 return Ok(ReplResponse::Error {
                     leader_epoch: self.epoch(),
-                    code: "unknown_repo".into(),
-                    message: format!("repository '{db}/{repo}' not found"),
+                    fault_code: WireFaultCode::AccessDenied,
                 });
             }
             Err(error) => {
                 return Ok(ReplResponse::Error {
                     leader_epoch: self.epoch(),
-                    code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
-                        "downstream_resync_required"
+                    fault_code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
+                        WireFaultCode::Validation
                     } else {
-                        "replication_read_error"
-                    }
-                    .into(),
-                    message: error.to_string(),
+                        WireFaultCode::Internal
+                    },
                 });
             }
         };
@@ -247,8 +238,7 @@ impl ReplSource for InProcessReplSource {
                     let Some(notify) = self.leader.changelog_tail_notify(db, repo) else {
                         return Ok(ReplResponse::Error {
                             leader_epoch: self.epoch(),
-                            code: "unknown_repo".into(),
-                            message: format!("repository '{db}/{repo}' not found"),
+                            fault_code: WireFaultCode::AccessDenied,
                         });
                     };
                     let mut wait_config = shamir_db::replication_wait::PullWaitConfig::new(
@@ -297,36 +287,28 @@ impl ReplSource for InProcessReplSource {
                             | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(None)) => {
                                 return Ok(ReplResponse::Error {
                                     leader_epoch: self.epoch(),
-                                    code: "unknown_repo".into(),
-                                    message: format!(
-                                        "repository '{db}/{repo}' disappeared during pull"
-                                    ),
+                                    fault_code: WireFaultCode::AccessDenied,
                                 });
                             }
                             Err(error) => {
                                 return Ok(ReplResponse::Error {
                                     leader_epoch: self.epoch(),
-                                    code: if matches!(
+                                    fault_code: if matches!(
                                         error,
                                         shamir_db::DbError::ResyncRequired { .. }
                                     ) {
-                                        "downstream_resync_required"
+                                        WireFaultCode::Validation
                                     } else {
-                                        "replication_read_error"
-                                    }
-                                    .into(),
-                                    message: error.to_string(),
+                                        WireFaultCode::Internal
+                                    },
                                 })
                             }
                         }
                     }
-                    if let Some(reason) = self.leader.read_quarantine_reason(db, repo) {
+                    if self.leader.read_quarantine_reason(db, repo).is_some() {
                         return Ok(ReplResponse::Error {
                             leader_epoch: self.epoch(),
-                            code: "downstream_resync_required".into(),
-                            message: format!(
-                                "repository '{db}/{repo}' is quarantined (resync_required): {reason}"
-                            ),
+                            fault_code: WireFaultCode::Validation,
                         });
                     }
                 }
@@ -380,23 +362,19 @@ impl ReplSource for InProcessReplSource {
         .await;
         let (current_version, identity, gap) = match metadata {
             Ok(metadata) => metadata,
-            Err(error) => {
+            Err(_) => {
                 return Ok(ReplResponse::Error {
                     leader_epoch: self.epoch(),
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 });
             }
         };
 
         let schema_digest = super::source::seed::fence::live_schema(&self.leader, db, repo).await?;
-        if let Some(reason) = self.leader.read_quarantine_reason(db, repo) {
+        if self.leader.read_quarantine_reason(db, repo).is_some() {
             return Ok(ReplResponse::Error {
                 leader_epoch: self.epoch(),
-                code: "downstream_resync_required".into(),
-                message: format!(
-                    "repository '{db}/{repo}' is quarantined (resync_required): {reason}"
-                ),
+                fault_code: WireFaultCode::Validation,
             });
         }
 

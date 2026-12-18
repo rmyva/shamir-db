@@ -167,7 +167,10 @@ async fn fast_skip_fires_on_empty_bindings() {
             None,
             &Actor::System,
             None,
-            crate::validator_bound::ValidatorFkCtx::default(),
+            crate::validator_bound::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     assert!(result.is_ok(), "empty bindings must fast-skip to Ok(())");
@@ -205,7 +208,10 @@ async fn fast_skip_disabled_after_add() {
             None,
             &Actor::System,
             None,
-            crate::validator_bound::ValidatorFkCtx::default(),
+            crate::validator_bound::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     assert!(result.is_ok(), "accept validator should produce Ok(())");

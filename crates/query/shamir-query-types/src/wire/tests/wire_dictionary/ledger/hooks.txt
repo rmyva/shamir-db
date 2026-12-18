@@ -65,8 +65,8 @@ Filter.variant.VectorSimilarity.field.field	deserialize_with
 FilterValue	manual_deserialize
 FilterValue	manual_serialize
 FilterValue.variant.Binary.field.0	serialize_with
-InsertOp.field.values	deserialize_with
-InsertOp.field.values	serialize_with
+InsertOp	manual_deserialize
+InsertOp	manual_serialize
 InsertedRecord	manual_deserialize
 InsertedRecord	manual_serialize
 ListActivityReq	manual_deserialize

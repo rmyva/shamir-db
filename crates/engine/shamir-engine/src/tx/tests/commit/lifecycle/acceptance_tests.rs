@@ -6,7 +6,10 @@ use shamir_types::types::value::InnerValue;
 
 use crate::repo::repo_instance::RepoInstance;
 use crate::repo::repo_types::BoxRepo;
+use crate::table::table_manager::table_token_for;
 use crate::table::TableConfig;
+use crate::tx::CommitError;
+use tokio::sync::Barrier;
 
 fn make_repo() -> RepoInstance {
     let repo = Arc::new(InMemoryRepo::new());
@@ -203,8 +206,6 @@ async fn ssi_conflict_detected_on_concurrent_tx_writes() {
     // Two SSI transactions read the same record; first commits;
     // second must get SsiConflict because version_cache was bumped.
     // This proves Stage 5.1 closed Known Production Limitation #1.
-    use crate::table::table_manager::table_token_for;
-    use crate::tx::CommitError;
 
     let repo = make_repo();
     repo.add_table_for_test(crate::table::TableConfig::new("t"));
@@ -297,8 +298,6 @@ async fn si_lost_update_last_writer_wins() {
 /// Scenario #7: Snapshot holds stable view while concurrent tx commits happen.
 #[tokio::test]
 async fn snapshot_stable_during_concurrent_tx_commits() {
-    use crate::table::table_manager::table_token_for;
-
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("t"));
     let tbl = repo.get_table("t").await.unwrap();
@@ -412,8 +411,6 @@ async fn si_counter_race_lost_updates() {
 /// The new record ("phantom") must NOT be visible at tx1's snapshot version.
 #[tokio::test]
 async fn snapshot_prevents_phantom_reads() {
-    use crate::table::table_manager::table_token_for;
-
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("t"));
     let tbl = repo.get_table("t").await.unwrap();
@@ -470,9 +467,6 @@ async fn snapshot_prevents_phantom_reads() {
 /// because both read the same pair of records that the other modified.
 #[tokio::test]
 async fn ssi_write_skew_one_aborts() {
-    use crate::table::table_manager::table_token_for;
-    use crate::tx::CommitError;
-
     let repo = make_repo();
     repo.add_table_for_test(crate::table::TableConfig::new("doctors"));
     let tbl = repo.get_table("doctors").await.unwrap();
@@ -603,8 +597,6 @@ async fn version_monotonic_across_restart() {
 /// Coordinated by a Barrier so all txs hit commit at the same time.
 #[tokio::test]
 async fn concurrent_ssi_storm_exactly_one_wins() {
-    use tokio::sync::Barrier;
-
     let repo = make_repo();
     repo.add_table_for_test(crate::table::TableConfig::new("t"));
     let tbl = repo.get_table("t").await.unwrap();
@@ -677,8 +669,6 @@ async fn concurrent_ssi_storm_exactly_one_wins() {
 // regression guard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repro24_concurrent_ssi_storm_multithread() {
-    use tokio::sync::Barrier;
-
     const ROUNDS: usize = 40;
     let mut violations: Vec<(usize, usize)> = Vec::new();
 
@@ -769,9 +759,6 @@ async fn repro24_concurrent_ssi_storm_multithread() {
 /// test invocation exercises many scheduling outcomes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crit4_write_skew_lockfree_disjoint_writesets() {
-    use crate::table::table_manager::table_token_for;
-    use tokio::sync::Barrier;
-
     const ROUNDS: usize = 15;
 
     let mut violations: Vec<usize> = Vec::new();

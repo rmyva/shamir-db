@@ -5,21 +5,28 @@ use std::time::Duration;
 
 use shamir_client::builder::batch::subscribe::Subscribe;
 use shamir_client::builder::batch::Batch;
+use shamir_client::builder::dict::FieldResolver;
+use shamir_client::builder::dict::LocalFieldDictionary;
 use shamir_client::builder::doc;
 use shamir_client::builder::write::insert;
 use shamir_client::builder::Query;
 use shamir_client::{BatchRequest, BodyCodec, Client};
 use shamir_connect::common::push_envelope::PushKind as ConnectPushKind;
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::subscription_wire::ExpectedGrant;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::subscription_wire::{ExpectedGrant, SubscriptionResultValue};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::db_message::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use shamir_query_types::wire::preflight::sniff_root;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::TableRef;
 use shamir_test_diag::FlakeGuard;
 use shamir_types::types::value::QueryValue;
 
-use crate::common::{boot, create_db_and_items, options, NAMED_PING, NUM_PING, NUM_PONG};
+use crate::common::{
+    boot, create_db_and_items, options, repo_field_dict, NAMED_PING, NUM_PING, NUM_PONG,
+};
 use crate::numeric::native_wire::RawNative;
 use crate::numeric::wire_matrix::grant_splice::decode_with_grants;
 
@@ -49,7 +56,7 @@ fn numeric_body(db: &str, batch: &BatchRequest) -> Vec<u8> {
 /// A batch with one subscribe op on the fixture's `items` table.
 fn subscribe_batch(alias: &str, initial: bool) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("sub-req");
+    batch.id(1);
     let mut sub = Subscribe::table(TableRef::with_repo("main", "items"));
     if initial {
         sub = sub.with_initial();
@@ -61,19 +68,22 @@ fn subscribe_batch(alias: &str, initial: bool) -> BatchRequest {
 /// A batch with one unsubscribe op for a captured id.
 fn unsubscribe_batch(alias: &str, sub_id: u64) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("unsub-req");
+    batch.id(2);
     batch.unsubscribe(alias, sub_id);
     batch.build()
 }
 
 /// A batch inserting one row whose `k` and `marker` carry `marker`.
-fn insert_batch(marker: &str) -> BatchRequest {
+/// The fluent insert's textual keys are lowered through the repo's local
+/// field dictionary (numeric field-ID wire §B).
+fn insert_batch(marker: &str, dict: &LocalFieldDictionary) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("mut-req");
-    batch.insert(
-        "ins",
-        insert("items").rows([doc! { "k" => marker, "marker" => marker }]),
-    );
+    batch.id(3);
+    let op = insert("items")
+        .rows([doc! { "k" => marker, "marker" => marker }])
+        .build(dict)
+        .expect("insert build");
+    batch.insert("ins", op);
     batch.build()
 }
 
@@ -104,25 +114,28 @@ async fn raw_numeric_subscribe_mutation_ready_and_unsubscribe_bytes_pinned() {
     guard.mark("boot done");
     let plain = matrix.plain;
 
-    tokio::time::timeout(AWAIT, async {
+    let dict = tokio::time::timeout(AWAIT, async {
         let client = Client::connect_plain(options(plain))
             .await
             .expect("named setup client");
         create_db_and_items(&client, "sub_native").await;
+        let dict = repo_field_dict(&client, "sub_native", "main", &["k", "marker"]).await;
         client
-            .execute("sub_native", insert_batch("snapshot-row"))
+            .execute("sub_native", insert_batch("snapshot-row", &dict))
             .await
             .expect("seed snapshot row");
         client.close().await;
+        dict
     })
     .await
     .expect("setup timeout");
     guard.mark("db and seed row ready");
 
     let sub_request = subscribe_batch("sub", true);
-    let live_row = insert_batch("live-row");
-    let post_row = insert_batch("post-unsub-row");
+    let live_row = insert_batch("live-row", &dict);
+    let post_row = insert_batch("post-unsub-row", &dict);
     let unsub = |sub_id: u64| unsubscribe_batch("uns", sub_id);
+    let marker_id = dict.field("marker").expect("marker interned");
 
     let run = tokio::task::spawn_blocking(move || {
         let mut raw = RawNative::connect_plain(plain).expect("raw plain connect");
@@ -136,11 +149,11 @@ async fn raw_numeric_subscribe_mutation_ready_and_unsubscribe_bytes_pinned() {
         ) else {
             panic!("numeric subscribe did not produce a batch")
         };
-        let sub = numeric_grant_sub(&response, "sub");
+        let sub = numeric_grant_sub(&response);
         // (ii) snapshot Event, then Ready — in this order, in either
         // position relative to the ack.
         let (payload, snapshot) = next_push(&mut raw, &mut stash, sub).expect("snapshot push");
-        assert_event_frame(&payload, &snapshot, 0, "snapshot-row", 0);
+        assert_event_frame(&payload, &snapshot, 0, marker_id, "snapshot-row", 0);
         let (frame, ready) = next_push(&mut raw, &mut stash, sub).expect("ready push");
         assert_control_frame(&frame, &ready, "ready");
         // (iii) a mutation from a SECOND raw connection produces one live
@@ -159,14 +172,14 @@ async fn raw_numeric_subscribe_mutation_ready_and_unsubscribe_bytes_pinned() {
         // Per-subscription counter: snapshot Event s=0, Ready s=1, so the
         // first live mutation Event carries s=2 (same as the token WS leg);
         // its commit version is 2: the seed row was the first commit (1).
-        assert_event_frame(&payload, &live, 2, "live-row", 2);
+        assert_event_frame(&payload, &live, 2, marker_id, "live-row", 2);
         raw.send_request(2, NAMED_PING).expect("send named request");
         let response_bytes = next_reply(&mut raw, &mut stash, 2).expect("named request response");
         let response = wire_decode::<DbResponse>(&response_bytes).expect("numeric refusal decodes");
         assert!(matches!(
             response,
-            DbResponse::Error { ref code, ref message }
-                if code == "invalid_request" && message == "numeric request required"
+            DbResponse::Error { ref fault }
+                if fault.code == WireFaultCode::InvalidRequest
         ));
         // (v) Unsubscribe: the ack echoes the captured id in the legacy
         // slice, exactly once. The registry's removal ABORTS the bridge
@@ -184,7 +197,10 @@ async fn raw_numeric_subscribe_mutation_ready_and_unsubscribe_bytes_pinned() {
         else {
             panic!("numeric unsubscribe did not produce a batch")
         };
-        let result = unsub_batch.results.get("uns").expect("unsubscribe alias");
+        let result = unsub_batch
+            .results
+            .get(&OpSlot(0))
+            .expect("unsubscribe result");
         assert!(
             result.value.is_some(),
             "unsubscribe grant is projected into the public value slot"
@@ -248,10 +264,24 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
     tokio::time::timeout(AWAIT, create_db_and_items(&client, "sub_public"))
         .await
         .expect("ddl timeout");
-    tokio::time::timeout(AWAIT, client.execute("sub_public", insert_batch("snap")))
-        .await
-        .expect("seed timeout")
-        .expect("seed row");
+    let dict = tokio::time::timeout(
+        AWAIT,
+        repo_field_dict(
+            &client,
+            "sub_public",
+            "main",
+            &["k", "marker", "subscription_grant", "sources_count", "sub"],
+        ),
+    )
+    .await
+    .expect("dict timeout");
+    tokio::time::timeout(
+        AWAIT,
+        client.execute("sub_public", insert_batch("snap", &dict)),
+    )
+    .await
+    .expect("seed timeout")
+    .expect("seed row");
     guard.mark("db and seed row ready");
 
     // (i) Subscribe through the numeric reader: the checked grant is
@@ -263,7 +293,7 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
     .await
     .expect("subscribe timeout")
     .expect("subscribe batch");
-    let sub = grant_sub_from_value(&resp, "sub");
+    let sub = grant_sub_from_value(&resp);
     guard.mark("granted sub id captured");
 
     // (ii) The handle sees the snapshot Event BEFORE Ready.
@@ -289,10 +319,13 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
         .await
         .expect("writer connect timeout")
         .expect("writer client");
-    tokio::time::timeout(AWAIT, writer.execute("sub_public", insert_batch("live")))
-        .await
-        .expect("mutation timeout")
-        .expect("mutation ack");
+    tokio::time::timeout(
+        AWAIT,
+        writer.execute("sub_public", insert_batch("live", &dict)),
+    )
+    .await
+    .expect("mutation timeout")
+    .expect("mutation ack");
     let event = tokio::time::timeout(AWAIT, handle.next())
         .await
         .expect("live push timeout")
@@ -315,7 +348,7 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
     .expect("unsubscribe batch");
     tokio::time::timeout(
         AWAIT,
-        writer.execute("sub_public", insert_batch("post-unsub")),
+        writer.execute("sub_public", insert_batch("post-unsub", &dict)),
     )
     .await
     .expect("post-unsub mutation timeout")
@@ -330,22 +363,23 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
     // `sub` whose rows carry grant-shaped FIELDS returns records and no
     // value slot — never interpreted as a grant.
     let mut batch = Batch::new();
-    batch.id("look");
-    batch.insert(
-        "ins",
-        insert("items").rows([doc! {
+    batch.id(4);
+    let look_op = insert("items")
+        .rows([doc! {
             "k" => "lookalike",
             "subscription_grant" => true,
             "sources_count" => 1,
             "sub" => 7,
-        }]),
-    );
-    batch.query("sub", Query::from("items"));
+        }])
+        .build(dict.as_ref())
+        .expect("insert build");
+    batch.insert("ins", look_op);
+    batch.query("sub", Query::from("items").build().expect("query build"));
     let resp = tokio::time::timeout(AWAIT, client.execute("sub_public", batch.build()))
         .await
         .expect("lookalike timeout")
         .expect("lookalike batch");
-    let look = resp.results.get("sub").expect("lookalike alias result");
+    let look = resp.results.get(&OpSlot(1)).expect("lookalike result");
     assert!(look.value.is_none(), "a records result has no value slot");
     assert!(
         look.records
@@ -365,21 +399,23 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
 }
 
 /// Read the public projection of a checked typed grant from a successful numeric reply.
-fn grant_sub_from_value(resp: &shamir_client::BatchResponse, alias: &str) -> u64 {
-    legacy_flat_grant(resp, alias)
+fn grant_sub_from_value(resp: &BatchResponse) -> u64 {
+    projected_grant_sub(resp)
 }
 
-fn numeric_grant_sub(response: &BatchResponse, alias: &str) -> u64 {
-    let result = response.results.get(alias).expect("subscribe result");
-    let Some(QueryValue::Map(map)) = &result.value else {
+fn projected_grant_sub(resp: &BatchResponse) -> u64 {
+    let result = resp.results.get(&OpSlot(0)).expect("subscribe result");
+    let Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant))) = &result.value
+    else {
         panic!("subscribe value projection missing: {:?}", result.value);
     };
-    assert_eq!(map.get("subscription_grant"), Some(&QueryValue::Bool(true)));
-    assert_eq!(map.get("sources_count"), Some(&QueryValue::Int(1)));
-    let QueryValue::Int(sub) = map.get("sub").expect("projected subscription id") else {
-        panic!("projected sub id is not an integer");
-    };
-    u64::try_from(*sub).expect("nonnegative subscription id")
+    assert!(grant.subscription_grant);
+    assert_eq!(grant.sources_count, 1);
+    grant.sub.expect("projected subscription id")
+}
+
+fn numeric_grant_sub(response: &BatchResponse) -> u64 {
+    projected_grant_sub(response)
 }
 
 fn numeric_grant_sub_from_body(body: &[u8], alias: &str) -> u64 {
@@ -390,7 +426,7 @@ fn numeric_grant_sub_from_body(body: &[u8], alias: &str) -> u64 {
     let DbResponse::Batch { response } = response else {
         panic!("expected numeric batch response")
     };
-    numeric_grant_sub(&response, alias)
+    numeric_grant_sub(&response)
 }
 
 /// Leg 2 (numeric subscription lifecycle): a valid Numeric Subscribe returns
@@ -408,8 +444,9 @@ async fn raw_numeric_subscribe_receives_typed_grant() {
             .await
             .expect("named setup client");
         create_db_and_items(&client, "off_native").await;
+        let dict = repo_field_dict(&client, "off_native", "main", &["k", "marker"]).await;
         client
-            .execute("off_native", insert_batch("snap"))
+            .execute("off_native", insert_batch("snap", &dict))
             .await
             .expect("seed snapshot row");
         client.close().await;
@@ -428,7 +465,6 @@ async fn raw_numeric_subscribe_receives_typed_grant() {
         assert_eq!(sniff_root(&response), Ok(BodyCodec::Numeric));
         let sub = numeric_grant_sub_from_body(&response, "sub");
         assert!(sub > 0);
-        raw.close();
     });
     tokio::time::timeout(AWAIT, run)
         .await
@@ -436,22 +472,6 @@ async fn raw_numeric_subscribe_receives_typed_grant() {
         .expect("raw numeric OFF leg panicked");
     guard.mark("raw subscription assertions done");
     shutdown(matrix, &guard).await;
-}
-
-fn legacy_flat_grant(response: &shamir_client::BatchResponse, alias: &str) -> u64 {
-    let result = response.results.get(alias).expect("subscribe alias");
-    let Some(QueryValue::Map(map)) = &result.value else {
-        panic!(
-            "subscribe alias carries no projected value: {:?}",
-            result.value
-        );
-    };
-    assert_eq!(map.get("subscription_grant"), Some(&QueryValue::Bool(true)));
-    assert_eq!(map.get("sources_count"), Some(&QueryValue::Int(1)));
-    let QueryValue::Int(sub) = map.get("sub").expect("projected sub id") else {
-        panic!("projected sub id is not an integer");
-    };
-    u64::try_from(*sub).expect("sub id nonnegative")
 }
 
 /// Numeric-only server response: typed grant success is validated by the strict slot reader, then projected by the public API.
@@ -469,7 +489,7 @@ async fn numeric_public_client_accepts_typed_grant_and_projects_it() {
         .execute("typed_grant", subscribe_batch("sub", false))
         .await
         .expect("typed numeric grant accepted");
-    assert!(grant_sub_from_value(&response, "sub") > 0);
+    assert!(grant_sub_from_value(&response) > 0);
     client.close().await;
     matrix.shutdown().await;
 }
@@ -519,9 +539,17 @@ async fn raw_mixed_named_and_numeric_profiles_stay_immutable() {
     .expect("setup timeout");
     guard.mark("db ready");
 
+    let mix_dict_client = tokio::time::timeout(AWAIT, Client::connect_plain(options(plain)))
+        .await
+        .expect("dict client connect timeout")
+        .expect("dict client");
+    let mix_dict = repo_field_dict(&mix_dict_client, "mix_native", "main", &["k", "marker"]).await;
+    mix_dict_client.close().await;
+
     let sub_request = subscribe_batch("sub", false);
-    let first_row = insert_batch("m1");
-    let second_row = insert_batch("m2");
+    let first_row = insert_batch("m1", &mix_dict);
+    let second_row = insert_batch("m2", &mix_dict);
+    let marker_id = mix_dict.field("marker").expect("marker interned");
     let run = tokio::task::spawn_blocking(move || {
         // ONE connection: numeric Ping, named Subscribe, numeric Ping
         // again, then live events — every ack keeps its own codec.
@@ -556,10 +584,10 @@ async fn raw_mixed_named_and_numeric_profiles_stay_immutable() {
             .expect("send first mutation");
         let _ = next_reply(&mut peer, &mut peer_stash, 2).expect("mutation ack");
         let (payload, event) = next_push(&mut raw, &mut stash, sub).expect("first live push");
-        assert_event_frame(&payload, &event, 0, "m1", 1);
+        assert_event_frame(&payload, &event, 0, marker_id, "m1", 1);
         let (payload, peer_event) =
             next_push(&mut peer, &mut peer_stash, peer_sub).expect("peer live push");
-        assert_event_frame(&payload, &peer_event, 0, "m1", 1);
+        assert_event_frame(&payload, &peer_event, 0, marker_id, "m1", 1);
 
         raw.send_request(4, NUM_PING)
             .expect("send numeric ping after events");
@@ -581,7 +609,7 @@ async fn raw_mixed_named_and_numeric_profiles_stay_immutable() {
             .expect("send second mutation");
         let _ = next_reply(&mut peer, &mut peer_stash, 3).expect("second mutation ack");
         let (payload, event) = next_push(&mut raw, &mut stash, sub).expect("second live push");
-        assert_event_frame(&payload, &event, 1, "m2", 2);
+        assert_event_frame(&payload, &event, 1, marker_id, "m2", 2);
         raw.close();
         peer.close();
     });

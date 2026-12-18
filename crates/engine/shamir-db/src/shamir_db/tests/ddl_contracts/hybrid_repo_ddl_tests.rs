@@ -18,6 +18,9 @@ use shamir_query_builder::write;
 use shamir_query_builder::Query;
 use shamir_query_types::admin::CreateRepoOp;
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::OpSlot;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 use crate::shamir_db::SystemStoreConfig;
 use crate::ShamirDb;
@@ -74,19 +77,23 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
             .await
             .unwrap();
         assert_eq!(
-            resp.results["cr"].records[0].get_value_str("created_repo"),
+            resp.results[&OpSlot(0)].records[0].get_value_str("created_repo"),
             Some("hyrepo")
         );
 
         // Index on "name" (table config -> __info__ mirror, durable).
+        let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
         let mut b = Batch::new();
         b.id(2);
         b.create_index(
             "idx",
             ddl::create_index("name_idx", "items")
                 .repo("hyrepo")
-                .field("name"),
+                .field("name")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         shamir
             .execute(
                 "appdb",
@@ -102,7 +109,11 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
             "sch",
             ddl::set_table_schema("items")
                 .repo("hyrepo")
-                .rules([ddl::field(["name"]).string().required().build()]),
+                .rules([ddl::field(["name"])
+                    .string()
+                    .required()
+                    .build(scope.resolver.as_ref())
+                    .unwrap()]),
         );
         shamir
             .execute(
@@ -115,12 +126,15 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
         // Insert a row (table DATA -> ephemeral in-memory, must NOT survive).
         let mut b = Batch::new();
         b.id(4);
-        b.insert(
+        b.scopes([scope.scope.clone()]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("hyrepo", "items").row(doc! {
                 "name" => "widget",
             }),
-        );
+            scope.resolver.as_ref(),
+        )
+        .expect("insert build");
         let resp = shamir
             .execute(
                 "appdb",
@@ -128,7 +142,7 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
             )
             .await
             .unwrap();
-        assert_eq!(resp.results["ins"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     }
 
     // === Session 2: reopen on the SAME meta path ===
@@ -155,7 +169,10 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
         )
         .await
         .unwrap();
-    let d = resp.results["desc"].records[0].as_value().as_ref().clone();
+    let d = resp.results[&OpSlot(4)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
 
     let indexes = d
         .get("indexes")
@@ -178,9 +195,15 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
     );
 
     // But the inserted row must be GONE — table data is ephemeral in-memory.
+    let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
     let mut b = Batch::new();
     b.id(6);
-    b.query("r", Query::with_repo("hyrepo", "items"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "r",
+        Query::with_repo("hyrepo", "items").with_scope(scope.resolver.clone()),
+    )
+    .expect("query build");
     let resp = shamir
         .execute(
             "appdb",
@@ -189,7 +212,7 @@ async fn hybrid_repo_config_survives_restart_but_data_is_ephemeral() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["r"].records.len(),
+        resp.results[&OpSlot(1)].records.len(),
         0,
         "hybrid repo table data must NOT survive restart (ephemeral by design)"
     );
@@ -322,13 +345,18 @@ async fn hybrid_repo_validator_genuinely_enforces_post_restart() {
             .await
             .unwrap();
 
+        let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
         let mut b = Batch::new();
         b.id(2);
         b.set_table_schema(
             "sch",
             ddl::set_table_schema("items")
                 .repo("hyrepo")
-                .rules([ddl::field(["name"]).string().required().build()]),
+                .rules([ddl::field(["name"])
+                    .string()
+                    .required()
+                    .build(scope.resolver.as_ref())
+                    .unwrap()]),
         );
         shamir
             .execute(
@@ -345,14 +373,32 @@ async fn hybrid_repo_validator_genuinely_enforces_post_restart() {
     // A write that VIOLATES the schema (missing the required "name" field)
     // must be rejected with a validation error, not merely have the rule
     // still listed in DescribeTable.
+    let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
     let mut b = Batch::new();
     b.id(3);
-    b.insert(
-        "bad",
-        write::Insert::with_repo("hyrepo", "items").row(doc! {
-            "other" => "value",
-        }),
+    b.scopes([scope.scope.clone()]);
+    // The unknown spelling is refused at BUILD time now: the numeric
+    // dictionary gate refuses any field the fixture dictionary does not
+    // publish, before the wire ever carries it.
+    let unknown_field = write::Insert::with_repo("hyrepo", "items").row(doc! {
+        "other" => "value",
+    });
+    let build_refusal = unknown_field
+        .build(scope.resolver.as_ref())
+        .expect_err("an unregistered field spelling must be refused at build time");
+    assert!(
+        build_refusal.to_string().contains("other"),
+        "build refusal must name the unknown spelling, got: {build_refusal}"
     );
+
+    // An empty row passes the dictionary gate but the validator refuses the
+    // missing required field post-restart.
+    b.try_insert(
+        "bad",
+        write::Insert::with_repo("hyrepo", "items").row(doc! {}),
+        scope.resolver.as_ref(),
+    )
+    .expect("insert build");
     let bad_result = shamir
         .execute(
             "appdb",
@@ -373,12 +419,15 @@ async fn hybrid_repo_validator_genuinely_enforces_post_restart() {
     // is actively running (not just inert metadata).
     let mut b = Batch::new();
     b.id(4);
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "good",
         write::Insert::with_repo("hyrepo", "items").row(doc! {
             "name" => "widget",
         }),
-    );
+        scope.resolver.as_ref(),
+    )
+    .expect("insert build");
     let resp = shamir
         .execute(
             "appdb",
@@ -387,7 +436,7 @@ async fn hybrid_repo_validator_genuinely_enforces_post_restart() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["good"].records.len(),
+        resp.results[&OpSlot(1)].records.len(),
         1,
         "insert satisfying the schema must succeed post-restart"
     );
@@ -428,14 +477,18 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
             .await
             .unwrap();
 
+        let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
         let mut b = Batch::new();
         b.id(2);
         b.create_index(
             "idx",
             ddl::create_index("name_idx", "items")
                 .repo("hyrepo")
-                .field("name"),
+                .field("name")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         shamir
             .execute(
                 "appdb",
@@ -446,12 +499,15 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
 
         let mut b = Batch::new();
         b.id(3);
-        b.insert(
+        b.scopes([scope.scope.clone()]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("hyrepo", "items").row(doc! {
                 "name" => "old-widget",
             }),
-        );
+            scope.resolver.as_ref(),
+        )
+        .expect("insert build");
         shamir
             .execute(
                 "appdb",
@@ -463,10 +519,14 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
         // Pre-restart baseline: the index finds the row.
         let mut b = Batch::new();
         b.id(4);
-        b.query(
+        b.scopes([scope.scope.clone()]);
+        b.try_query(
             "r",
-            Query::with_repo("hyrepo", "items").where_eq("name", "old-widget"),
-        );
+            Query::with_repo("hyrepo", "items")
+                .with_scope(scope.resolver.clone())
+                .where_eq("name", "old-widget"),
+        )
+        .expect("query build");
         let resp = shamir
             .execute(
                 "appdb",
@@ -475,7 +535,7 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
             .await
             .unwrap();
         assert_eq!(
-            resp.results["r"].records.len(),
+            resp.results[&OpSlot(1)].records.len(),
             1,
             "pre-restart baseline: index must find the row it was built on"
         );
@@ -485,14 +545,18 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
     let shamir = reinit_with_retry(sys_path).await;
 
     // Insert a DIFFERENT row with a NEW value on the same indexed field.
+    let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
     let mut b = Batch::new();
     b.id(5);
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "ins2",
         write::Insert::with_repo("hyrepo", "items").row(doc! {
             "name" => "new-widget",
         }),
-    );
+        scope.resolver.as_ref(),
+    )
+    .expect("insert build");
     let resp = shamir
         .execute(
             "appdb",
@@ -500,17 +564,21 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.results["ins2"].records.len(), 1);
+    assert_eq!(resp.results[&OpSlot(2)].records.len(), 1);
 
     // The query MUST find the new row via the surviving index. A silent
     // interner-id mismatch between the post-restart repo and the surviving
     // index definition would make this return 0 hits instead of erroring.
     let mut b = Batch::new();
     b.id(6);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "r_new",
-        Query::with_repo("hyrepo", "items").where_eq("name", "new-widget"),
-    );
+        Query::with_repo("hyrepo", "items")
+            .with_scope(scope.resolver.clone())
+            .where_eq("name", "new-widget"),
+    )
+    .expect("query build");
     let resp = shamir
         .execute(
             "appdb",
@@ -519,7 +587,7 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["r_new"].records.len(),
+        resp.results[&OpSlot(3)].records.len(),
         1,
         "surviving index must be usable for a brand-new post-restart write \
          (interner must resolve 'name' to the same id the index was built on)"
@@ -530,10 +598,14 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
     // table data is ephemeral by design).
     let mut b = Batch::new();
     b.id(7);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "r_old",
-        Query::with_repo("hyrepo", "items").where_eq("name", "old-widget"),
-    );
+        Query::with_repo("hyrepo", "items")
+            .with_scope(scope.resolver.clone())
+            .where_eq("name", "old-widget"),
+    )
+    .expect("query build");
     let resp = shamir
         .execute(
             "appdb",
@@ -542,7 +614,7 @@ async fn hybrid_repo_index_genuinely_usable_post_restart() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["r_old"].records.len(),
+        resp.results[&OpSlot(4)].records.len(),
         0,
         "querying the pre-restart value via the surviving index must find \
          nothing post-restart (no stale postings, data is ephemeral)"
@@ -582,14 +654,18 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
             .await
             .unwrap();
 
+        let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
         let mut b = Batch::new();
         b.id(2);
         b.create_index(
             "idx",
             ddl::create_index("name_idx", "items")
                 .repo("hyrepo")
-                .field("name"),
+                .field("name")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         shamir
             .execute(
                 "appdb",
@@ -600,12 +676,15 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
 
         let mut b = Batch::new();
         b.id(3);
-        b.insert(
+        b.scopes([scope.scope.clone()]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("hyrepo", "items").row(doc! {
                 "name" => "gen1",
             }),
-        );
+            scope.resolver.as_ref(),
+        )
+        .expect("insert build");
         shamir
             .execute(
                 "appdb",
@@ -619,15 +698,19 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
     // row, confirm both the new write and the surviving config are usable ===
     {
         let shamir = reinit_with_retry(sys_path.clone()).await;
+        let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
 
         let mut b = Batch::new();
         b.id(4);
-        b.insert(
+        b.scopes([scope.scope.clone()]);
+        b.try_insert(
             "ins2",
             write::Insert::with_repo("hyrepo", "items").row(doc! {
                 "name" => "gen2",
             }),
-        );
+            scope.resolver.as_ref(),
+        )
+        .expect("insert build");
         let resp = shamir
             .execute(
                 "appdb",
@@ -635,14 +718,18 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
             )
             .await
             .unwrap();
-        assert_eq!(resp.results["ins2"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(1)].records.len(), 1);
 
         let mut b = Batch::new();
         b.id(5);
-        b.query(
+        b.scopes([scope.scope.clone()]);
+        b.try_query(
             "r_gen2",
-            Query::with_repo("hyrepo", "items").where_eq("name", "gen2"),
-        );
+            Query::with_repo("hyrepo", "items")
+                .with_scope(scope.resolver.clone())
+                .where_eq("name", "gen2"),
+        )
+        .expect("query build");
         let resp = shamir
             .execute(
                 "appdb",
@@ -651,17 +738,21 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
             .await
             .unwrap();
         assert_eq!(
-            resp.results["r_gen2"].records.len(),
+            resp.results[&OpSlot(2)].records.len(),
             1,
             "index must be usable for a new write after the FIRST restart"
         );
 
         let mut b = Batch::new();
         b.id(6);
-        b.query(
+        b.scopes([scope.scope.clone()]);
+        b.try_query(
             "r_gen1",
-            Query::with_repo("hyrepo", "items").where_eq("name", "gen1"),
-        );
+            Query::with_repo("hyrepo", "items")
+                .with_scope(scope.resolver.clone())
+                .where_eq("name", "gen1"),
+        )
+        .expect("query build");
         let resp = shamir
             .execute(
                 "appdb",
@@ -670,7 +761,7 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
             .await
             .unwrap();
         assert_eq!(
-            resp.results["r_gen1"].records.len(),
+            resp.results[&OpSlot(3)].records.len(),
             0,
             "generation-1 row must be gone after the FIRST restart (ephemeral data)"
         );
@@ -691,7 +782,10 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
         )
         .await
         .unwrap();
-    let d = resp.results["desc"].records[0].as_value().as_ref().clone();
+    let d = resp.results[&OpSlot(6)].records[0]
+        .as_value()
+        .as_ref()
+        .clone();
     let indexes = d
         .get("indexes")
         .and_then(|v| v.as_array())
@@ -709,12 +803,16 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
     // confirming interner coherence holds on the SECOND reattach too.
     let mut b = Batch::new();
     b.id(8);
-    b.insert(
+    let scope = field_scope(&shamir, "appdb", "hyrepo", &["name"]).await;
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "ins3",
         write::Insert::with_repo("hyrepo", "items").row(doc! {
             "name" => "gen3",
         }),
-    );
+        scope.resolver.as_ref(),
+    )
+    .expect("insert build");
     let resp = shamir
         .execute(
             "appdb",
@@ -722,14 +820,18 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.results["ins3"].records.len(), 1);
+    assert_eq!(resp.results[&OpSlot(4)].records.len(), 1);
 
     let mut b = Batch::new();
     b.id(9);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "r_gen3",
-        Query::with_repo("hyrepo", "items").where_eq("name", "gen3"),
-    );
+        Query::with_repo("hyrepo", "items")
+            .with_scope(scope.resolver.clone())
+            .where_eq("name", "gen3"),
+    )
+    .expect("query build");
     let resp = shamir
         .execute(
             "appdb",
@@ -738,7 +840,7 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["r_gen3"].records.len(),
+        resp.results[&OpSlot(5)].records.len(),
         1,
         "index must remain usable for a new write after the SECOND restart"
     );
@@ -747,10 +849,14 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
     // resurrection/duplication across the second reattach either).
     let mut b = Batch::new();
     b.id(10);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "r_all_old",
-        Query::with_repo("hyrepo", "items").where_eq("name", "gen2"),
-    );
+        Query::with_repo("hyrepo", "items")
+            .with_scope(scope.resolver.clone())
+            .where_eq("name", "gen2"),
+    )
+    .expect("query build");
     let resp = shamir
         .execute(
             "appdb",
@@ -759,7 +865,7 @@ async fn hybrid_repo_index_stays_usable_across_two_restarts() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["r_all_old"].records.len(),
+        resp.results[&OpSlot(6)].records.len(),
         0,
         "generation-2 row must still be gone after the SECOND restart"
     );
@@ -870,7 +976,7 @@ async fn create_repo_without_path_still_succeeds() {
         .expect("CREATE REPO without .path(...) must still succeed");
 
     assert_eq!(
-        resp.results["cr"].records[0].get_value_str("created_repo"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("created_repo"),
         Some("goodrepo")
     );
     assert!(

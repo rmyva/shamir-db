@@ -246,6 +246,33 @@ pub enum FilterNode {
         pre_resolved: Option<QueryValue>,
         op: CompareOp,
     },
+    /// Output-slot comparison (HAVING). The slot value resolves from
+    /// `ctx.slot_values` at MATCH time (it varies per group row); there is no
+    /// field key, no record path, and no fake field id — the slot number is
+    /// carried as its own type. Missing slot / unresolvable operand follow
+    /// the same "absence" contract as `ValueCompare` above: only `Ne` is
+    /// true.
+    OutputCompare {
+        slot: shamir_query_types::read::OutputSlot,
+        value: FilterValue,
+        /// Pre-resolved at compile time when `value` is a literal.
+        pre_resolved: Option<QueryValue>,
+        op: CompareOp,
+    },
+    /// Null check on an output slot. An absent slot counts as neither null
+    /// nor non-null (fail-closed: both arms false for a missing slot).
+    OutputIsNull {
+        slot: shamir_query_types::read::OutputSlot,
+        negated: bool,
+    },
+    /// Membership test against an output slot. Values are resolved per row
+    /// via `resolve_filter_query` (they may be `$param`/`$query` refs). A
+    /// missing slot follows `In`'s field-absent contract (`negate`).
+    OutputIn {
+        slot: shamir_query_types::read::OutputSlot,
+        values: Vec<FilterValue>,
+        negate: bool,
+    },
 }
 
 impl FilterNode {
@@ -421,11 +448,17 @@ impl FilterNode {
                         .iter()
                         .map(|fv| {
                             if is_column_query_ref(fv) {
-                                if let FilterValue::QueryRef { alias, path } = fv {
-                                    let key = alias.strip_prefix('@').unwrap_or(alias.as_str());
-                                    let path_str = path.as_deref().unwrap_or("");
-                                    if let Some(qr) = ctx.resolved_refs.get(key) {
-                                        let column = resolve_query_ref_column(qr, Some(path_str));
+                                if let FilterValue::QueryRef { reference } = fv {
+                                    // Typed column reference: `NavStep::All`
+                                    // fans out over the referenced result's
+                                    // rows; the remaining steps apply per
+                                    // row. No alias string, no path parsing.
+                                    if let Some(qr) = ctx.resolved_refs.get(&reference.op) {
+                                        let column = resolve_query_ref_column(
+                                            qr,
+                                            &reference.steps,
+                                            ctx.producer_interner.unwrap_or(ctx.interner),
+                                        );
                                         return Some(Arc::new(column.into_iter().collect()));
                                     }
                                 }
@@ -786,6 +819,65 @@ impl FilterNode {
                         Some(Ordering::Less | Ordering::Equal)
                     ),
                 }
+            }
+
+            FilterNode::OutputCompare {
+                slot,
+                value,
+                pre_resolved,
+                op,
+            } => {
+                let owned_rhs;
+                let filter_val: Option<&QueryValue> = if let Some(pre) = pre_resolved {
+                    Some(pre)
+                } else {
+                    owned_rhs = resolve_filter_query(value, record, ctx);
+                    owned_rhs.as_ref()
+                };
+                let slot_val = ctx.slot_values.get(&slot.0);
+                match (slot_val, filter_val) {
+                    (Some(a), Some(b)) => match op {
+                        // Same exact-numeric contract as `ValueCompare`.
+                        CompareOp::Eq => numeric_eq_values(a, b),
+                        CompareOp::Ne => !numeric_eq_values(a, b),
+                        CompareOp::Gt => compare_values(a, b) == Some(Ordering::Greater),
+                        CompareOp::Gte => matches!(
+                            compare_values(a, b),
+                            Some(Ordering::Greater | Ordering::Equal)
+                        ),
+                        CompareOp::Lt => compare_values(a, b) == Some(Ordering::Less),
+                        CompareOp::Lte => {
+                            matches!(compare_values(a, b), Some(Ordering::Less | Ordering::Equal))
+                        }
+                    },
+                    // Absent slot / unresolvable operand: only `Ne` true.
+                    (None, _) | (_, None) => matches!(op, CompareOp::Ne),
+                }
+            }
+
+            FilterNode::OutputIsNull { slot, negated } => {
+                let Some(slot_val) = ctx.slot_values.get(&slot.0) else {
+                    // Fail closed: a missing slot is neither null nor non-null.
+                    return false;
+                };
+                let is_null = matches!(slot_val, QueryValue::Null);
+                is_null != *negated
+            }
+
+            FilterNode::OutputIn {
+                slot,
+                values,
+                negate,
+            } => {
+                let Some(slot_val) = ctx.slot_values.get(&slot.0) else {
+                    // Missing slot = field absent: `$in` false, `$nin` true.
+                    return *negate;
+                };
+                let found = values.iter().any(|fv| {
+                    resolve_filter_query(fv, record, ctx)
+                        .is_some_and(|resolved| numeric_eq_values(slot_val, &resolved))
+                });
+                found != *negate
             }
         }
     }

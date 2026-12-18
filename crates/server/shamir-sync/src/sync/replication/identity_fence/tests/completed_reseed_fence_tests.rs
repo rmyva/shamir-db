@@ -23,6 +23,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{
     repl_scope, replication_profile, replication_status, subscription,
 };
+use shamir_query_builder::response::BatchResponseExt;
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::batch::BatchError;
@@ -111,7 +112,7 @@ async fn epoch_mismatch_subscription_state(skip_quarantine: bool) -> (Option<Str
         subscription("sub_reseed", "tcp://leader:9000", "pub", "prof_reseed"),
     );
     let created = follower.execute("app", &batch.build()).await.unwrap();
-    assert!(!created.results.contains_key("__error"), "{created:?}");
+    assert!(!created.results.is_empty(), "{created:?}");
 
     let shared = source.clone();
     let factory: ReplSourceFactory = Arc::new(move |_| shared.clone());
@@ -140,9 +141,9 @@ async fn epoch_mismatch_subscription_state(skip_quarantine: bool) -> (Option<Str
 /// Read the subscription's `state` through the ReplicationStatus admin op.
 async fn subscription_state(follower: &ShamirDb, name: &str) -> Option<String> {
     let mut batch = Batch::new();
-    batch.op("status", replication_status());
+    let status_handle = batch.op("status", replication_status());
     let status = follower.execute("app", &batch.build()).await.ok()?;
-    let value = status.results["status"].records.first()?.as_value();
+    let value = status.result(&status_handle)?.records.first()?.as_value();
     let QueryValue::List(entries) = &value["subscriptions"] else {
         return None;
     };
@@ -347,7 +348,7 @@ async fn quarantined_follower() -> Arc<ShamirDb> {
         subscription("sub_reseed", "tcp://leader:9000", "pub", "prof_reseed"),
     );
     let created = follower.execute("app", &batch.build()).await.unwrap();
-    assert!(!created.results.contains_key("__error"), "{created:?}");
+    assert!(!created.results.is_empty(), "{created:?}");
 
     let shared = source.clone();
     let factory: ReplSourceFactory = Arc::new(move |_| shared.clone());
@@ -374,7 +375,8 @@ async fn quarantined_subscription_fences_reads_but_not_status() {
 
     // (a) ordinary SELECT of the destination repo is refused.
     let mut read = Batch::new();
-    read.query("r", Query::with_repo("main", "items"));
+    read.try_query("r", Query::with_repo("main", "items"))
+        .expect("read query builds");
     let err = follower.execute("app", &read.build()).await.unwrap_err();
     assert_eq!(err.code(), Some("resync_required"));
     assert!(matches!(err, BatchError::ResyncRequired { .. }));

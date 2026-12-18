@@ -23,6 +23,7 @@ use shamir_client::{BodyCodec, Client};
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::db_message::DbResponse;
 use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_test_diag::FlakeGuard;
 
 use crate::numeric::native_wire::RawNative;
@@ -118,9 +119,8 @@ fn assert_named_request_refusal(res: &[u8]) {
     assert_eq!(sniff_root(res), Ok(SniffCodec::Numeric));
     let decoded = wire_decode::<DbResponse>(res).expect("numeric refusal decodes strictly");
     match decoded {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "invalid_request");
-            assert_eq!(message, "numeric request required");
+        DbResponse::Error { fault } => {
+            assert_eq!(fault.code, WireFaultCode::InvalidRequest);
         }
         other => panic!("expected Error, got {other:?}"),
     }
@@ -135,12 +135,8 @@ fn assert_refusal_body(request: &[u8], res: &[u8]) {
         );
         let decoded = wire_decode::<DbResponse>(res).expect("numeric refusal decodes strictly");
         match decoded {
-            DbResponse::Error { code, message } => {
-                assert_eq!(code, "invalid_request");
-                assert!(
-                    message.starts_with("numeric body failed strict decode: "),
-                    "numeric refusal message carries the strict-decode diagnostic: {message}"
-                );
+            DbResponse::Error { fault } => {
+                assert_eq!(fault.code, WireFaultCode::InvalidRequest);
             }
             other => panic!("expected Error, got {other:?}"),
         }

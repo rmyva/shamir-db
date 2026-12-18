@@ -1,4 +1,7 @@
+use shamir_query_types::read::OpSlot;
 use std::time::Duration;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 use crate::engine::query::batch::BatchError;
 use crate::engine::repo::repo_types::BoxRepoFactory;
@@ -59,7 +62,7 @@ fn request(
     op: impl shamir_query_builder::batch::IntoBatchOp,
 ) -> shamir_query_types::batch::BatchRequest {
     let mut batch = Batch::new();
-    batch.id("oracle");
+    batch.id(0);
     batch.op("read", op);
     batch.build()
 }
@@ -139,14 +142,18 @@ async fn list_indexes_unreadable_existing_and_missing_are_distinguishable() {
 #[tokio::test]
 async fn list_indexes_owner_sees_seeded_index() {
     let db = setup().await;
+    let scope = field_scope(&db, DB, REPO, &["id"]).await;
     let mut seed = Batch::new();
-    seed.id("seed-index");
+    seed.id(0);
     seed.op(
         "create",
         ddl::create_index("oracle_idx", TABLE)
             .field("id")
-            .repo(REPO),
+            .repo(REPO)
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    seed.scopes([scope.scope.clone()]);
     let req = seed.to_request_via_msgpack().unwrap();
     tokio::time::timeout(Duration::from_secs(10), db.execute(DB, &req))
         .await
@@ -160,7 +167,7 @@ async fn list_indexes_owner_sees_seeded_index() {
     .await
     .unwrap()
     .unwrap();
-    let crate::query::read::QueryRecord::Direct(payload) = &response.results["read"].records[0]
+    let crate::query::read::QueryRecord::Direct(payload) = &response.results[&OpSlot(0)].records[0]
     else {
         panic!("expected direct payload")
     };
@@ -217,7 +224,7 @@ async fn get_buffer_config_owner_sees_seeded_config() {
         flush_batch_size: 23,
     };
     let mut seed = Batch::new();
-    seed.id("seed-config");
+    seed.id(0);
     seed.set_buffer_config("set", ddl::set_buffer_config(TABLE, cfg).repo(REPO));
     let req = seed.to_request_via_msgpack().unwrap();
     tokio::time::timeout(Duration::from_secs(10), db.execute(DB, &req))
@@ -232,7 +239,7 @@ async fn get_buffer_config_owner_sees_seeded_config() {
     .await
     .unwrap()
     .unwrap();
-    let crate::query::read::QueryRecord::Direct(payload) = &response.results["read"].records[0]
+    let crate::query::read::QueryRecord::Direct(payload) = &response.results[&OpSlot(0)].records[0]
     else {
         panic!("expected direct payload")
     };
@@ -289,7 +296,7 @@ async fn list_validators_owner_sees_seeded_binding() {
         .ops([shamir_query_types::WriteOp::Insert])
         .build();
     let mut seed = Batch::new();
-    seed.id("seed-validator");
+    seed.id(0);
     seed.op("create", create);
     seed.op("bind", bind);
     let req = seed.to_request_via_msgpack().unwrap();
@@ -305,7 +312,7 @@ async fn list_validators_owner_sees_seeded_binding() {
     .await
     .unwrap()
     .unwrap();
-    let crate::query::read::QueryRecord::Direct(payload) = &response.results["read"].records[0]
+    let crate::query::read::QueryRecord::Direct(payload) = &response.results[&OpSlot(0)].records[0]
     else {
         panic!("expected direct payload")
     };

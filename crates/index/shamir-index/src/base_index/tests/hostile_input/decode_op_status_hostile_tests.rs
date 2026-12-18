@@ -79,9 +79,7 @@ fn seed_op_id() -> RecordId {
 fn seed_succeeded() -> DdlOpStatus {
     DdlOpStatus {
         op_id: seed_op_id(),
-        kind: DdlOpKind::Other {
-            description: "x".to_string(),
-        },
+        kind: DdlOpKind::Other,
         state: DdlOpState::Succeeded {
             completed_at: 1_700_000_000_000,
         },

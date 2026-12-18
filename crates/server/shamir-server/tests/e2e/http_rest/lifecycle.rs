@@ -1,6 +1,7 @@
 use rustls::pki_types::pem::PemObject;
 use shamir_connect::server::token::TokenMode;
 use shamir_query_builder::{batch::Batch, ddl, Query};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use shamir_server::server::{BootstrapMode, ServerLauncher};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -148,12 +149,16 @@ async fn http_rest_allowed_owner_read_and_shutdown_restart_preserve_data() {
         .execute("default", create.build())
         .await
         .expect("create table");
+    let dict = crate::common::repo_field_dict(&client, "default", "main", &["marker"]).await;
     let mut insert = Batch::new();
-    insert.insert(
-        "ins",
-        shamir_query_builder::write::insert("items")
-            .rows([shamir_query_builder::doc! { "marker" => "http-owner-read" }]),
-    );
+    insert
+        .try_insert(
+            "ins",
+            shamir_query_builder::write::insert("items")
+                .rows([shamir_query_builder::doc! { "marker" => "http-owner-read" }]),
+            dict.as_ref(),
+        )
+        .expect("insert builder");
     client
         .execute("default", insert.build())
         .await
@@ -166,7 +171,7 @@ async fn http_rest_allowed_owner_read_and_shutdown_restart_preserve_data() {
         db: "default".into(),
         batch: {
             let mut batch = Batch::new();
-            batch.query("rd", Query::from("items"));
+            batch.query("rd", Query::from("items").build().expect("query build"));
             batch.build()
         },
     };
@@ -180,11 +185,16 @@ async fn http_rest_allowed_owner_read_and_shutdown_restart_preserve_data() {
         panic!("expected batch response: {response:?}");
     };
     assert_eq!(
-        response.results.get("rd").expect("rd alias").records.len(),
+        response
+            .results
+            .get(&OpSlot(0))
+            .expect("rd alias")
+            .records
+            .len(),
         1
     );
     assert_eq!(
-        response.results.get("rd").expect("rd alias").records[0].get_value_str("marker"),
+        response.results.get(&OpSlot(0)).expect("rd alias").records[0].get_value_str("marker"),
         Some("http-owner-read")
     );
 
@@ -216,11 +226,16 @@ async fn http_rest_allowed_owner_read_and_shutdown_restart_preserve_data() {
         panic!("expected batch response after restart: {response:?}");
     };
     assert_eq!(
-        response.results.get("rd").expect("rd alias").records.len(),
+        response
+            .results
+            .get(&OpSlot(0))
+            .expect("rd alias")
+            .records
+            .len(),
         1
     );
     assert_eq!(
-        response.results.get("rd").expect("rd alias").records[0].get_value_str("marker"),
+        response.results.get(&OpSlot(0)).expect("rd alias").records[0].get_value_str("marker"),
         Some("http-owner-read")
     );
     let report = restarted.shutdown().await;

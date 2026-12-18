@@ -21,14 +21,15 @@ function bytesOf(value: WireValue): Uint8Array {
 function numericBatchResponse(): Uint8Array {
   // DbResponse::Batch is root variant 3 whose single member (index 0) is the
   // BatchResponse map: id=0, results=1, execution_plan=2, execution_time_us=4.
-  // The `_` slot is the alias TokenHttpDb.run/rows read.
-  return bytesOf({ entries: [{ key: 3, value: { entries: [{ key: 0, value: { entries: [{ key: 0, value: 1 }, { key: 1, value: { entries: [{ key: '_', value: { entries: [{ key: 1, value: [{ entries: [{ key: 'name', value: 'ok' }] }] }] } }] } }, { key: 2, value: [] }, { key: 4, value: 2 }] } }] } }] });
+  // Slot 0 re-keys back to the request's alias (TokenHttpDb.run/rows read).
+  return bytesOf({ entries: [{ key: 3, value: { entries: [{ key: 0, value: { entries: [{ key: 0, value: 1 }, { key: 1, value: { entries: [{ key: 0, value: { entries: [{ key: 1, value: [{ entries: [{ key: 'name', value: 'ok' }] }] }] } }] } }, { key: 2, value: [] }, { key: 4, value: 2 }] } }] } }] });
 }
 function numericSubscribeReply(): Uint8Array {
-  // Same Batch wrapper with a granted subscribe slot for the `live` alias:
+  // Same Batch wrapper with a granted subscribe slot for the `live` alias
+  // (op slot 0, zero-based per body):
   // QueryResult.records (index 1) empty plus the grant result variant 9
   // ({0: granted, 1: sources_count, 2: sub id}).
-  return bytesOf({ entries: [{ key: 3, value: { entries: [{ key: 0, value: { entries: [{ key: 0, value: 1 }, { key: 1, value: { entries: [{ key: 'live', value: { entries: [{ key: 1, value: [] }, { key: 4, value: { entries: [{ key: 9, value: { entries: [{ key: 0, value: true }, { key: 1, value: 1 }, { key: 2, value: 7 }] } }] } }] } }] } }, { key: 2, value: [] }, { key: 4, value: 2 }] } }] } }] });
+  return bytesOf({ entries: [{ key: 3, value: { entries: [{ key: 0, value: { entries: [{ key: 0, value: 1 }, { key: 1, value: { entries: [{ key: 0, value: { entries: [{ key: 1, value: [] }, { key: 4, value: { entries: [{ key: 9, value: { entries: [{ key: 0, value: true }, { key: 1, value: 1 }, { key: 2, value: 7 }] } }] } }] } }] } }, { key: 2, value: [] }, { key: 4, value: 2 }] } }] } }] });
 }
 function numericVisibility(version: bigint): Uint8Array {
   return bytesOf({ entries: [{ key: 1, value: { entries: [{ key: 0, value: version }, { key: 1, value: 0 }] } }] });
@@ -79,7 +80,7 @@ const request = () => Batch.create().add('read', Query.from('items')).build();
     expect(requests[0]?.method).toBe('GET');
     expect(requests[1]?.url.href).toBe('https://example.test/shamir/v1/request');
     expect(requests[1]?.method).toBe('POST');
-    expect((requests[1]?.body as Record<string, { queries: Record<string, unknown> }>).batch.queries.read).toBeDefined();
+    expect(Object.keys((requests[1]?.body as Record<string, { queries: Record<string, unknown> }>).batch.queries)).toEqual(['0']);
     expect(requests[1]?.headers['Content-Type']).toBe('application/msgpack');
   });
   it('places normalized visibility waits on execute requests and supports bounded bigint versions', async () => {
@@ -149,14 +150,16 @@ const request = () => Batch.create().add('read', Query.from('items')).build();
       .forEach('loop', [{ $query: 'source' }], 'row', inner).build();
     await client.execute('db', batch);
     const wire = requests[0]?.body as { batch: { queries: Record<string, Record<string, unknown>> } };
-    expect((wire.batch.queries.nested?.op as Record<string, unknown>).variant).toBe('batch');
-    expect((wire.batch.queries.nested?.op as Record<string, unknown>).batch).toBeDefined();
-    expect((wire.batch.queries.loop?.op as Record<string, unknown>).variant).toBe('for_each');
+    // Lowered entries are keyed by their zero-based op slots.
+    const [nestedSlot, loopSlot] = Object.keys(wire.batch.queries);
+    expect((wire.batch.queries[nestedSlot]?.op as Record<string, unknown>).variant).toBe('batch');
+    expect((wire.batch.queries[nestedSlot]?.op as Record<string, unknown>).batch).toBeDefined();
+    expect((wire.batch.queries[loopSlot]?.op as Record<string, unknown>).variant).toBe('for_each');
     // The adapter ForEachOp member is `batch` (the public builder calls it
     // `for_each`); the captured request is the decoded numeric wire form.
-    expect((wire.batch.queries.loop?.op as Record<string, unknown>).batch).toBeDefined();
-    expect(((wire.batch.queries.loop?.op as Record<string, unknown>).batch as Record<string, unknown>).queries).toBeDefined();
-    expect((wire.batch.queries.loop?.op as Record<string, unknown>).bind_row).toBe('row');
+    expect((wire.batch.queries[loopSlot]?.op as Record<string, unknown>).batch).toBeDefined();
+    expect(((wire.batch.queries[loopSlot]?.op as Record<string, unknown>).batch as Record<string, unknown>).queries).toBeDefined();
+    expect((wire.batch.queries[loopSlot]?.op as Record<string, unknown>).bind_row).toBe(0);
   });
   it('rejects nested and wire-only token operations with exact errors before sending', async () => {
     const { client, requests } = harness();
@@ -236,7 +239,7 @@ const request = () => Batch.create().add('read', Query.from('items')).build();
     const update = Batch.create().add('change', { update: 'items', set: { count: 2 }, where: { op: 'eq', field: ['id'], value: 1 } }).build();
     await client.execute('db', update);
     const wire = requests[0]?.body as { batch: { queries: Record<string, Record<string, unknown>> } };
-    const query = wire.batch.queries.change;
+    const query = wire.batch.queries['0'];
     expect(query).toMatchObject({ op: { variant: 'update', where: { variant: 'eq', field: ['id'], value: { variant: 'Int', value: 1 } } } });
     expect((query?.op as Record<string, unknown>).where).toBeDefined();
   });

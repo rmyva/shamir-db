@@ -35,6 +35,7 @@ fn schema_migration_journal_round_trips_after_cold_restart() {
                 0,
                 metadata.clone(),
                 migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )
@@ -143,7 +144,15 @@ async fn schema_migration_journals_are_partitioned_by_identity_and_recreated_emp
     let metadata = migration.metadata.clone();
     let digest = checksum(&migration);
     let generation = store
-        .acquire_schema_migration_fence(alpha, 0, metadata.clone(), migration, false, &context())
+        .acquire_schema_migration_fence(
+            alpha,
+            0,
+            metadata.clone(),
+            migration.clone(),
+            checksum(&migration),
+            false,
+            &context(),
+        )
         .await
         .unwrap();
     store
@@ -209,7 +218,15 @@ async fn invalid_journal_transitions_leave_history_unchanged() {
 
     let gap = body("alpha-002", 2);
     assert!(store
-        .acquire_schema_migration_fence(identity, 0, gap.metadata.clone(), gap, false, &context(),)
+        .acquire_schema_migration_fence(
+            identity,
+            0,
+            gap.metadata.clone(),
+            gap.clone(),
+            checksum(&gap),
+            false,
+            &context(),
+        )
         .await
         .is_err());
     assert_eq!(
@@ -222,7 +239,15 @@ async fn invalid_journal_transitions_leave_history_unchanged() {
     );
 
     let generation = store
-        .acquire_schema_migration_fence(identity, 0, metadata.clone(), migration, false, &context())
+        .acquire_schema_migration_fence(
+            identity,
+            0,
+            metadata.clone(),
+            migration.clone(),
+            checksum(&migration),
+            false,
+            &context(),
+        )
         .await
         .unwrap();
     let initial = store.read_schema_migration_history(identity).await.unwrap();
@@ -429,7 +454,8 @@ async fn persisted_corruption_reports_record_context() {
                 identity,
                 0,
                 migration.metadata.clone(),
-                migration,
+                migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )
@@ -489,7 +515,14 @@ async fn persisted_corruption_reports_record_context() {
                         fields.insert("record_version".into(), QueryValue::Str("99".into()));
                     }
                 }
-                "body_checksum" => event.checksum = [9; 32],
+                // The canonical checksum is verified at the migration
+                // boundary (pinned dictionaries); the envelope detects the
+                // body/metadata identity drift instead.
+                "body_checksum" => {
+                    if let Some(body) = event.body.as_mut() {
+                        body.metadata.ordinal = body.metadata.ordinal.wrapping_add(1);
+                    }
+                }
                 "sequence_gap" => {
                     event.sequence = 2;
                     if let QueryValue::Map(fields) = &mut envelope {
@@ -522,7 +555,7 @@ async fn persisted_corruption_reports_record_context() {
         assert!(error.contains(&expected_record_id.to_string()), "{error}");
         let expected_detail = match corruption {
             "record_version" => "unknown mandatory record version",
-            "body_checksum" => "body metadata/checksum mismatch",
+            "body_checksum" => "body metadata mismatch",
             "sequence_gap" => "event sequence gap or duplicate",
             "duplicate_ordinal" => "duplicate migration ordinal",
             _ => unreachable!(),
@@ -553,7 +586,8 @@ async fn memory_system_store_refuses_durable_journal_operations() {
             identity,
             0,
             migration.metadata.clone(),
-            migration,
+            migration.clone(),
+            checksum(&migration),
             false,
             &context(),
         )
@@ -629,7 +663,8 @@ async fn frozen_legacy_journal(dir: &std::path::Path) -> ShamirDb {
             generated,
             0,
             metadata.clone(),
-            migration,
+            migration.clone(),
+            checksum(&migration),
             false,
             &context(),
         )

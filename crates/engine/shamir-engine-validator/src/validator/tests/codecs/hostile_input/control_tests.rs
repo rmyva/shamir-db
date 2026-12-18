@@ -1,15 +1,17 @@
 //! Accepted-path controls: seeded through `Validation` +
 //! `validation_to_query_value`, encoded with `QueryValue::to_bytes`.
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::value::QueryValue;
 
 use crate::validator::{decode_validation_result, validation_to_query_value, Validation};
 
-use super::harness::{guard_case, CaseCtx};
+use super::harness::{guard_case, hpath, resolve_hostile, spell_hostile, CaseCtx, HOSTILE_REPO};
+use crate::validator::encode::RULE_FAULT;
 
 fn seed() -> Validation {
     let mut v = Validation::accept();
-    v.field_error(vec!["address".into(), "zip".into()], "invalid_zip");
-    v.error("missing_name");
+    v.field_error(HOSTILE_REPO, &hpath(&["address", "zip"]), RULE_FAULT);
+    v.error(WireFaultCode::Validation);
     v.stop();
     v
 }
@@ -19,12 +21,12 @@ fn seed() -> Validation {
 fn variants() -> Vec<(&'static str, Validation)> {
     let pass = Validation::accept();
     let mut one_error = Validation::accept();
-    one_error.error("bad_code");
+    one_error.error(WireFaultCode::Validation);
     let mut nested_path = Validation::accept();
-    nested_path.field_error(vec!["a".into(), "b".into()], "bad_code");
+    nested_path.field_error(HOSTILE_REPO, &hpath(&["a", "b"]), RULE_FAULT);
     let mut multi_stop = Validation::accept();
-    multi_stop.field_error(vec!["address".into()], "invalid_zip");
-    multi_stop.error("missing_name");
+    multi_stop.field_error(HOSTILE_REPO, &hpath(&["address"]), RULE_FAULT);
+    multi_stop.error(WireFaultCode::Validation);
     multi_stop.stop();
     vec![
         ("pass", pass),
@@ -43,7 +45,8 @@ fn variants() -> Vec<(&'static str, Validation)> {
 #[test]
 fn producer_seed_round_trip_controls_all_variants() {
     for (name, v) in variants() {
-        let bytes = validation_to_query_value(&v)
+        let bytes = validation_to_query_value(&v, HOSTILE_REPO, &spell_hostile)
+            .expect("encode")
             .to_bytes()
             .expect("encode")
             .to_vec();
@@ -54,7 +57,7 @@ fn producer_seed_round_trip_controls_all_variants() {
             move || {
                 let qv = QueryValue::from_bytes(&bytes)
                     .map_err(|e| format!("canonical bytes must decode: {e}"))?;
-                let out = decode_validation_result(&qv)
+                let out = decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile)
                     .map_err(|e| format!("canonical value must decode: {e}"))?;
                 if out.errors != expected_errors {
                     return Err(format!(
@@ -69,7 +72,8 @@ fn producer_seed_round_trip_controls_all_variants() {
                     errors: out.errors.clone(),
                     stop: out.stop,
                 };
-                let bytes2 = validation_to_query_value(&rebuilt)
+                let bytes2 = validation_to_query_value(&rebuilt, HOSTILE_REPO, &spell_hostile)
+                    .map_err(|e| format!("re-encode failed: {e}"))?
                     .to_bytes()
                     .map_err(|e| format!("re-encode failed: {e}"))?
                     .to_vec();
@@ -86,8 +90,9 @@ fn producer_seed_round_trip_controls_all_variants() {
 #[test]
 fn accepted_control_matches_seed() {
     let v = seed();
-    let qv = validation_to_query_value(&v);
-    let out = decode_validation_result(&qv).expect("seed must decode");
+    let qv = validation_to_query_value(&v, HOSTILE_REPO, &spell_hostile).expect("encode");
+    let out =
+        decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile).expect("seed must decode");
     assert_eq!(out.errors, v.errors, "errors mismatch");
     assert_eq!(out.stop, v.stop, "stop mismatch");
 }
@@ -97,17 +102,20 @@ fn accepted_control_matches_seed() {
 #[test]
 fn canonical_msgpack_bytes_are_deterministic() {
     let v = seed();
-    let b1 = validation_to_query_value(&v)
+    let b1 = validation_to_query_value(&v, HOSTILE_REPO, &spell_hostile)
+        .expect("encode")
         .to_bytes()
         .expect("encode")
         .to_vec();
-    let b2 = validation_to_query_value(&v)
+    let b2 = validation_to_query_value(&v, HOSTILE_REPO, &spell_hostile)
+        .expect("encode")
         .to_bytes()
         .expect("encode")
         .to_vec();
     assert_eq!(b1, b2, "encoder must be byte-deterministic");
     let qv = QueryValue::from_bytes(&b1).expect("canonical bytes must decode");
-    let out = decode_validation_result(&qv).expect("canonical value must decode");
+    let out = decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile)
+        .expect("canonical value must decode");
     assert_eq!(out.errors, v.errors);
     assert!(out.stop);
 }
@@ -117,23 +125,27 @@ fn canonical_msgpack_bytes_are_deterministic() {
 #[test]
 fn accepted_decode_encode_decode_stability() {
     let v = seed();
-    let bytes = validation_to_query_value(&v)
+    let bytes = validation_to_query_value(&v, HOSTILE_REPO, &spell_hostile)
+        .expect("encode")
         .to_bytes()
         .expect("encode")
         .to_vec();
     let qv = QueryValue::from_bytes(&bytes).expect("decode bytes");
-    let out = decode_validation_result(&qv).expect("decode outcome");
+    let out =
+        decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile).expect("decode outcome");
     let rebuilt = Validation {
         errors: out.errors.clone(),
         stop: out.stop,
     };
-    let bytes2 = validation_to_query_value(&rebuilt)
+    let bytes2 = validation_to_query_value(&rebuilt, HOSTILE_REPO, &spell_hostile)
+        .expect("re-encode")
         .to_bytes()
         .expect("re-encode")
         .to_vec();
     assert_eq!(bytes, bytes2, "canonical bytes must be a fixpoint");
     let qv2 = QueryValue::from_bytes(&bytes2).expect("re-decode bytes");
-    let out2 = decode_validation_result(&qv2).expect("re-decode outcome");
+    let out2 =
+        decode_validation_result(&qv2, HOSTILE_REPO, &resolve_hostile).expect("re-decode outcome");
     assert_eq!(out2.errors, out.errors);
     assert_eq!(out2.stop, out.stop);
 }

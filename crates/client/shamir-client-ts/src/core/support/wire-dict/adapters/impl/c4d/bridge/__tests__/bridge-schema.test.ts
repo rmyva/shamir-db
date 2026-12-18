@@ -53,14 +53,20 @@ describe('numeric dial bridge coverage', () => {
   });
 
   it('every_batch_op_variant_has_a_payload_rule_or_the_typed_refusal', () => {
+    // `InsertOp` is not in the regenerated wire-dictionary slice (the id-keyed
+    // record BIN needs the dictionary lane): `insert_into` stays the ONE
+    // typed refusal (`BridgeUnsupportedError` at the lowering site).
+    const TYPED_REFUSALS: ReadonlySet<string> = new Set(['insert_into']);
     const unresolved: string[] = [];
     for (const [wire, payload] of BATCH_OP_VARIANTS) {
       const kind = payload === 'SchemaMigrationAdminOp' ? ADAPTER : payload === undefined ? undefined : classifyType(payload, BRIDGE_HANDLERS);
       if (kind === undefined) continue; // genuinely unsupported variant payload
+      if (TYPED_REFUSALS.has(wire)) continue;
       if (!RESOLVABLE.has(kind)) unresolved.push(`${wire} -> ${payload}: ${kind}`);
     }
     expect(unresolved).toEqual([]);
     expect(BATCH_OP_VARIANTS.filter(([, payload]) => payload === undefined)).toEqual([]);
+    expect(TYPED_REFUSALS).toContain('insert_into');
   });
 
   it('the_enum_payload_convention_covers_exactly_the_enum_payloads', () => {

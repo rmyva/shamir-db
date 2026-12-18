@@ -47,12 +47,6 @@ impl TryIntoBatchOp for crate::write::Delete {
     }
 }
 
-impl TryIntoBatchOp for crate::ddl::AddSchemaRuleBuilder {
-    fn try_into_batch_op(self) -> Result<BatchOp, BuilderError> {
-        self.build()
-    }
-}
-
 impl TryIntoBatchOp for crate::ddl::AlterSubscriptionBuilder {
     fn try_into_batch_op(self) -> Result<BatchOp, BuilderError> {
         self.build()

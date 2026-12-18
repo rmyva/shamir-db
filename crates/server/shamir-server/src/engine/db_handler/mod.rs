@@ -20,6 +20,8 @@ mod repo_audit;
 mod tx_binding;
 #[path = "repo_admin/tx_handlers.rs"]
 mod tx_handlers;
+#[path = "repo_admin/support/wire_faults.rs"]
+mod wire_faults;
 
 #[cfg(test)]
 mod tests;
@@ -37,3 +39,4 @@ pub(in crate::engine) use handler::{DisconnectCancel, MutationTasks};
 pub(crate) use handler::{ExportActivityProjection, ExportJobActivityGuard};
 pub use handlers::admin::AdminGlue;
 pub(crate) use repo_audit::CancelRefusalAudit;
+pub use wire_faults::{db_error_response, db_fault_label, db_fault_parts, fault_code};

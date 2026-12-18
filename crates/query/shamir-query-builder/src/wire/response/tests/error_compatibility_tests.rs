@@ -36,7 +36,10 @@ fn builder_error_messages_and_sources() {
         (BuilderError::MissingValue, "Upsert::build() requires a value — call .value(doc) before .build()"),
         (BuilderError::MissingRule, "AddSchemaRuleBuilder::build() requires a rule — call .rule(r) before .build()"),
         (BuilderError::MissingAction, "AlterSubscriptionBuilder::build() requires a terminal action — call .pause() / .resume() / .set_profile(_) before .build()"),
-        (BuilderError::FieldValueCodec("bad value".into()), "Doc::set() could not convert the field value to a QueryValue: bad value"),
+        (
+            BuilderError::FieldValueCodec("bad value".into()),
+            "field value nesting exceeds MAX_FILTER_DEPTH or failed conversion: bad value",
+        ),
         (BuilderError::MissingHmac, "this op is HMAC-gated — call .hmac(tag) before .build()"),
     ];
     for (error, message) in cases {

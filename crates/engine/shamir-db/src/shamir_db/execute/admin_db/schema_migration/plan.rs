@@ -18,9 +18,11 @@
 //! `operation_kind_and_target`) are shared with `apply.rs`.
 
 use shamir_collections::TFxSet;
+use shamir_query_types::admin::types::schema_migration::canonical::MigrationDictionaries;
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationBody, SchemaMigrationOp, SchemaMigrationPlanRequest,
-    SchemaMigrationPlanResult, SchemaMigrationPlannedOperation, SchemaMigrationPredecessor,
+    canonical_body_checksum_with, SchemaMigrationBody, SchemaMigrationOp,
+    SchemaMigrationOperationKind, SchemaMigrationPlanRequest, SchemaMigrationPlanResult,
+    SchemaMigrationPlannedOperation, SchemaMigrationPredecessor, SchemaMigrationRecoveryAdvice,
     SchemaMigrationSubmission, SchemaMigrationWarning,
 };
 
@@ -30,6 +32,7 @@ use crate::query::read::{QueryRecord, QueryResult};
 use crate::shamir_db::system_store::{DatabaseIdentity, MigrationHistory};
 
 use super::super::admin_dispatch::ShamirAdminExecutor;
+use super::dictionaries::{live_dictionaries, submissions_repos};
 use super::function_family::admission::{
     is_function_family, preflight_checks, preflight_dependencies, validate_binding_scope,
 };
@@ -119,7 +122,11 @@ pub(in crate::shamir_db::execute) async fn plan_application_schema(
             ),
         ));
     }
-    let next = validate_submissions(&history, request, predecessor.ordinal)?;
+    // One pin set over every submitted body's repos: each operation
+    // resolves through its own repo's LIVE dictionary (field-id wire §11).
+    let repos = submissions_repos(&request.migrations);
+    let dictionaries = live_dictionaries(&executor.shamir, &executor.db_name, &repos).await;
+    let next = validate_submissions(&history, request, predecessor.ordinal, &dictionaries)?;
     for operation in &next.operations {
         validate_binding_scope(&executor.db_name, operation)?;
     }
@@ -137,9 +144,9 @@ pub(in crate::shamir_db::execute) async fn plan_application_schema(
         dependencies_resolved,
     );
     Ok(QueryResult {
-        records: vec![QueryRecord::TypedReply(
+        records: vec![QueryRecord::TypedReply(Box::new(
             shamir_query_types::read::TypedReplyDto::SchemaMigrationPlanResult(result),
-        )],
+        ))],
         ..QueryResult::default()
     })
 }
@@ -154,6 +161,7 @@ fn validate_submissions<'a>(
     history: &MigrationHistory,
     request: &'a SchemaMigrationPlanRequest,
     last_applied_ordinal: u64,
+    dictionaries: &MigrationDictionaries,
 ) -> Result<&'a SchemaMigrationSubmission, BatchError> {
     let mut expected_ordinal = last_applied_ordinal.checked_add(1).ok_or_else(|| {
         coded(
@@ -170,12 +178,13 @@ fn validate_submissions<'a>(
             message: error.to_string(),
             code: None,
         })?;
-        let recomputed =
-            canonical_body_checksum(&body).map_err(|error| BatchError::QueryError {
+        let recomputed = canonical_body_checksum_with(&body, dictionaries).map_err(|error| {
+            BatchError::QueryError {
                 alias: String::new(),
                 message: error.to_string(),
                 code: None,
-            })?;
+            }
+        })?;
         if recomputed != submission.checksum {
             return Err(coded(
                 "schema_migration_checksum_mismatch",
@@ -315,7 +324,7 @@ fn plan_result(
             .collect();
         operations.push(SchemaMigrationPlannedOperation {
             operation_index: u32::try_from(index).unwrap_or(u32::MAX),
-            operation_kind: kind.to_string(),
+            operation_kind: kind,
             target: target.to_string(),
             work_bound: None,
             dependent_functions,
@@ -327,27 +336,16 @@ fn plan_result(
         warnings.push(SchemaMigrationWarning::ServerGlobalRegistrationBlastRadius);
         warnings.push(SchemaMigrationWarning::DependencyListMustBeReviewed);
     }
-    let mut recovery_summary =
-        "no down migrations; recovery is resume under a new fence, operator \
-         reconciliation, or restore of the pre-migration backup"
-            .to_string();
+    let mut recovery_summary = vec![
+        SchemaMigrationRecoveryAdvice::ResumeUnderNewFence,
+        SchemaMigrationRecoveryAdvice::Reconcile,
+        SchemaMigrationRecoveryAdvice::Restore,
+    ];
     if !dependencies_resolved {
-        recovery_summary.push_str("; apply is blocked by unresolved function dependencies");
+        recovery_summary.push(SchemaMigrationRecoveryAdvice::UnresolvedDependencies);
     }
     if !submission.function_dependencies.is_empty() {
-        recovery_summary.push_str(
-            "; apply requires current resolution of declared function dependencies \
-             (not a signature guarantee): ",
-        );
-        for (index, declaration) in submission.function_dependencies.iter().enumerate() {
-            if index != 0 {
-                recovery_summary.push_str("; ");
-            }
-            recovery_summary.push_str(&format!(
-                "{:?} depends on {:?}",
-                declaration.function, declaration.depends_on,
-            ));
-        }
+        recovery_summary.push(SchemaMigrationRecoveryAdvice::ReviewDeclaredDependencies);
     }
     SchemaMigrationPlanResult {
         protocol_version,
@@ -367,27 +365,103 @@ fn plan_result(
 /// Stable snake_case kind and target object of one admitted operation.
 pub(in crate::shamir_db::execute) fn operation_kind_and_target(
     operation: &SchemaMigrationOp,
-) -> (&'static str, &str) {
+) -> (SchemaMigrationOperationKind, &str) {
     match operation {
-        SchemaMigrationOp::CreateTable(op) => ("create_table", &op.create_table),
-        SchemaMigrationOp::DropTable(op) => ("drop_table", &op.drop_table),
-        SchemaMigrationOp::RenameTable(op) => ("rename_table", &op.rename_table),
-        SchemaMigrationOp::CreateIndex(op) => ("create_index", &op.create_index),
-        SchemaMigrationOp::DropIndex(op) => ("drop_index", &op.drop_index),
-        SchemaMigrationOp::RenameIndex(op) => ("rename_index", &op.rename_index),
-        SchemaMigrationOp::SetTableSchema(op) => ("set_table_schema", &op.set_table_schema),
-        SchemaMigrationOp::AddSchemaRule(op) => ("add_schema_rule", &op.add_schema_rule),
-        SchemaMigrationOp::RemoveSchemaRule(op) => ("remove_schema_rule", &op.remove_schema_rule),
-        SchemaMigrationOp::CreateFunction(op) => ("create_function", &op.create_function),
-        SchemaMigrationOp::DropFunction(op) => ("drop_function", &op.drop_function),
-        SchemaMigrationOp::RenameFunction(op) => ("rename_function", &op.rename_function),
-        SchemaMigrationOp::CheckFunction(_) => ("check_function", ""),
-        SchemaMigrationOp::AlterFunction(op) => ("alter_function", &op.alter_function),
-        SchemaMigrationOp::CreateValidator(op) => ("create_validator", &op.create_validator),
-        SchemaMigrationOp::DropValidator(op) => ("drop_validator", &op.drop_validator),
-        SchemaMigrationOp::RenameValidator(op) => ("rename_validator", &op.rename_validator),
-        SchemaMigrationOp::BindValidator(op) => ("bind_validator", &op.bind_validator),
-        SchemaMigrationOp::UnbindValidator(op) => ("unbind_validator", &op.unbind_validator),
+        SchemaMigrationOp::CreateTable(op) => {
+            (SchemaMigrationOperationKind::CreateTable, &op.create_table)
+        }
+        SchemaMigrationOp::DropTable(op) => {
+            (SchemaMigrationOperationKind::DropTable, &op.drop_table)
+        }
+        SchemaMigrationOp::RenameTable(op) => {
+            (SchemaMigrationOperationKind::RenameTable, &op.rename_table)
+        }
+        SchemaMigrationOp::CreateIndex(op) => {
+            (SchemaMigrationOperationKind::CreateIndex, &op.create_index)
+        }
+        SchemaMigrationOp::DropIndex(op) => {
+            (SchemaMigrationOperationKind::DropIndex, &op.drop_index)
+        }
+        SchemaMigrationOp::RenameIndex(op) => {
+            (SchemaMigrationOperationKind::RenameIndex, &op.rename_index)
+        }
+        SchemaMigrationOp::SetTableSchema(op) => (
+            SchemaMigrationOperationKind::SetTableSchema,
+            &op.set_table_schema,
+        ),
+        SchemaMigrationOp::AddSchemaRule(op) => (
+            SchemaMigrationOperationKind::AddSchemaRule,
+            &op.add_schema_rule,
+        ),
+        SchemaMigrationOp::RemoveSchemaRule(op) => (
+            SchemaMigrationOperationKind::RemoveSchemaRule,
+            &op.remove_schema_rule,
+        ),
+        SchemaMigrationOp::CreateFunction(op) => (
+            SchemaMigrationOperationKind::CreateFunction,
+            &op.create_function,
+        ),
+        SchemaMigrationOp::DropFunction(op) => (
+            SchemaMigrationOperationKind::DropFunction,
+            &op.drop_function,
+        ),
+        SchemaMigrationOp::RenameFunction(op) => (
+            SchemaMigrationOperationKind::RenameFunction,
+            &op.rename_function,
+        ),
+        SchemaMigrationOp::CheckFunction(_) => (SchemaMigrationOperationKind::CheckFunction, ""),
+        SchemaMigrationOp::AlterFunction(op) => (
+            SchemaMigrationOperationKind::AlterFunction,
+            &op.alter_function,
+        ),
+        SchemaMigrationOp::CreateValidator(op) => (
+            SchemaMigrationOperationKind::CreateValidator,
+            &op.create_validator,
+        ),
+        SchemaMigrationOp::DropValidator(op) => (
+            SchemaMigrationOperationKind::DropValidator,
+            &op.drop_validator,
+        ),
+        SchemaMigrationOp::RenameValidator(op) => (
+            SchemaMigrationOperationKind::RenameValidator,
+            &op.rename_validator,
+        ),
+        SchemaMigrationOp::BindValidator(op) => (
+            SchemaMigrationOperationKind::BindValidator,
+            &op.bind_validator,
+        ),
+        SchemaMigrationOp::UnbindValidator(op) => (
+            SchemaMigrationOperationKind::UnbindValidator,
+            &op.unbind_validator,
+        ),
+    }
+}
+
+/// Stable snake_case name of one [`SchemaMigrationOperationKind`], used for
+/// the human-readable HMAC admission error text in `apply.rs`.
+pub(in crate::shamir_db::execute) fn operation_kind_name(
+    kind: SchemaMigrationOperationKind,
+) -> &'static str {
+    match kind {
+        SchemaMigrationOperationKind::CreateTable => "create_table",
+        SchemaMigrationOperationKind::DropTable => "drop_table",
+        SchemaMigrationOperationKind::RenameTable => "rename_table",
+        SchemaMigrationOperationKind::CreateIndex => "create_index",
+        SchemaMigrationOperationKind::DropIndex => "drop_index",
+        SchemaMigrationOperationKind::RenameIndex => "rename_index",
+        SchemaMigrationOperationKind::SetTableSchema => "set_table_schema",
+        SchemaMigrationOperationKind::AddSchemaRule => "add_schema_rule",
+        SchemaMigrationOperationKind::RemoveSchemaRule => "remove_schema_rule",
+        SchemaMigrationOperationKind::CreateFunction => "create_function",
+        SchemaMigrationOperationKind::DropFunction => "drop_function",
+        SchemaMigrationOperationKind::RenameFunction => "rename_function",
+        SchemaMigrationOperationKind::CheckFunction => "check_function",
+        SchemaMigrationOperationKind::AlterFunction => "alter_function",
+        SchemaMigrationOperationKind::CreateValidator => "create_validator",
+        SchemaMigrationOperationKind::DropValidator => "drop_validator",
+        SchemaMigrationOperationKind::RenameValidator => "rename_validator",
+        SchemaMigrationOperationKind::BindValidator => "bind_validator",
+        SchemaMigrationOperationKind::UnbindValidator => "unbind_validator",
     }
 }
 

@@ -527,6 +527,12 @@ fn eval_node_raw(node: &FilterNode, bytes: &[u8]) -> Option<bool> {
         FilterNode::True => Some(true),
         FilterNode::False => Some(false),
 
+        // Output-slot predicates (HAVING) address a projected row, not the
+        // stored record bytes: undecidable here, fall through to full decode.
+        FilterNode::OutputCompare { .. }
+        | FilterNode::OutputIsNull { .. }
+        | FilterNode::OutputIn { .. } => None,
+
         // ── Compare ──────────────────────────────────────────────────────────
         FilterNode::Compare {
             field_path,

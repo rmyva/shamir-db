@@ -2,9 +2,9 @@
 //!
 //! A batch plan IS the `BatchRequest` record of the wire format: a typed
 //! record cell whose descriptor lists the fields in the order of the native
-//! serialization (`id`, `transactional`, `queries`, `return_all`, `limits`,
-//! `result_encoding`), so the shared encoder emits the exact DTO bytes. The
-//! constant parts (defaults, the `select` template, operator strings, field
+//! serialization (`id`, `transactional`, `queries`, `return_all`, `limits`),
+//! so the shared encoder emits the exact DTO bytes (the numeric wire: the
+//! retired `result_encoding` member is gone). The constant parts (defaults, the `select` template, operator strings, field
 //! paths) are baked once into the static image.
 
 use std::collections::BTreeMap;
@@ -27,14 +27,7 @@ const LIMIT_FIELDS: [(&str, u64); 10] = [
 ];
 
 /// The `BatchRequest` field names in serialization order.
-const REQUEST_FIELDS: [&str; 6] = [
-    "id",
-    "transactional",
-    "queries",
-    "return_all",
-    "limits",
-    "result_encoding",
-];
+const REQUEST_FIELDS: [&str; 5] = ["id", "transactional", "queries", "return_all", "limits"];
 
 /// Absolute addresses of the static builder templates plus the cache of
 /// per-field path cells.
@@ -43,7 +36,7 @@ pub(crate) struct BatchStatics {
     pub batch_cell: u32,
     /// Descriptor of the `BatchRequest` record.
     pub request_descriptor: u32,
-    request_fields: [(u32, u32, u64); 6],
+    request_fields: [(u32, u32, u64); 5],
     /// The constant `select` template (`{ items: [{ type: "all" }], distinct: false }`).
     pub select_cell: u32,
     /// A static `true` cell (`return_result`).
@@ -98,7 +91,6 @@ impl BatchStatics {
             .collect();
         let limits_descriptor = builder.record_descriptor(&limit_names)?;
         // the plan record
-        let (encoding_len, encoding_addr) = text(builder, b"name")?;
         let request_fields = [
             (cell_tag::NULL, 0, 0),
             (cell_tag::BOOL, 0, 0),
@@ -109,7 +101,6 @@ impl BatchStatics {
                 LIMIT_FIELDS.len() as u32,
                 record_payload(limits_descriptor, limits_region),
             ),
-            (cell_tag::STRING, encoding_len, encoding_addr),
         ];
         let request_region = builder.static_region(&request_fields)?;
         let request_descriptor = builder.record_descriptor(&names(&REQUEST_FIELDS))?;

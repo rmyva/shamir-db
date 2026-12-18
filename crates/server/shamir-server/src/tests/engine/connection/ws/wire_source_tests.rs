@@ -117,7 +117,9 @@ async fn rv_p2_u01_long_poll_does_not_serialize_other_pull_targets() {
         .await
         .expect("create db");
     assert!(
-        response.results.contains_key("mk"),
+        response
+            .results
+            .contains_key(&shamir_query_types::read::OpSlot(0)),
         "create_db must succeed"
     );
     for repo in ["first", "second"] {
@@ -128,7 +130,9 @@ async fn rv_p2_u01_long_poll_does_not_serialize_other_pull_targets() {
             .await
             .expect("create repo");
         assert!(
-            response.results.contains_key("mr"),
+            response
+                .results
+                .contains_key(&shamir_query_types::read::OpSlot(0)),
             "create_repo {repo} must succeed"
         );
     }

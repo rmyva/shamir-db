@@ -252,7 +252,7 @@ async fn elevated_owner_tokens_cannot_call_privileged_requests_or_batches() {
             let response: shamir_query_types::wire::DbResponse =
                 shamir_query_types::wire::codec::wire_decode::<shamir_query_types::wire::DbResponse>(&response).expect("decode denial");
             assert!(
-                matches!(response, shamir_query_types::wire::DbResponse::Error { code, .. } if code == "token_request_denied"),
+                matches!(response, shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied),
                 "{label}"
             );
         }
@@ -272,7 +272,7 @@ async fn elevated_owner_tokens_cannot_call_privileged_requests_or_batches() {
             let response: shamir_query_types::wire::DbResponse =
                 shamir_query_types::wire::codec::wire_decode::<shamir_query_types::wire::DbResponse>(&response).expect("decode denial");
             assert!(
-                matches!(response, shamir_query_types::wire::DbResponse::Error { code, .. } if code == "token_request_denied"),
+                matches!(response, shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied),
                 "{label}"
             );
         }
@@ -362,13 +362,13 @@ async fn metadata_scope_rules_are_observed_over_sockets() {
         if let Some(code) = denial_code {
             assert_eq!(status, 403, "{label}");
             assert!(
-                matches!(response, shamir_query_types::wire::DbResponse::Error { code: actual, .. } if actual == code),
+                matches!(response, shamir_query_types::wire::DbResponse::Error { ref fault } if shamir_server::db_handler::db_fault_label(fault) == code),
                 "{label}"
             );
         } else {
             assert_eq!(status, 200, "{label}");
             assert!(
-                !matches!(response, shamir_query_types::wire::DbResponse::Error { code, .. } if code.starts_with("token_")),
+                !matches!(response, shamir_query_types::wire::DbResponse::Error { ref fault } if shamir_server::db_handler::db_fault_label(fault).starts_with("token_")),
                 "{label}"
             );
         }
@@ -416,7 +416,7 @@ async fn online_export_ops_fail_closed_without_gate_or_root() {
         assert!(
             matches!(
                 plain.execute("default", batch.clone()).await,
-                Err(ClientError::Db { ref code, .. }) if code == "permission_denied"
+                Err(ClientError::Db { ref code, .. }) if code == "access_denied"
             ),
             "{label}: non-superuser must get permission_denied"
         );
@@ -437,12 +437,12 @@ async fn online_export_ops_fail_closed_without_gate_or_root() {
     let mut inner = Batch::new();
     inner.op("nested_export", ddl::start_export("default").build());
     let mut nested = Batch::new();
-    nested.for_each("loop", vec!["row"], "row", inner.build());
+    nested.for_each("loop", vec!["row"], 0, inner.build());
     let nested = nested.build();
     assert!(
         matches!(
             plain.execute("default", nested.clone()).await,
-            Err(ClientError::Db { ref code, .. }) if code == "permission_denied"
+            Err(ClientError::Db { ref code, .. }) if code == "access_denied"
         ),
         "nested export inside ForEach: non-superuser must get permission_denied"
     );

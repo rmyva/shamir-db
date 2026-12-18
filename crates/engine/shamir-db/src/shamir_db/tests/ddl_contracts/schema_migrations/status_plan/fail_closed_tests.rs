@@ -169,6 +169,7 @@ async fn unknown_journal_record_version_scenario() {
         0,
         metadata.clone(),
         migration.clone(),
+        checksum(&migration),
         false,
         &context(),
     ))

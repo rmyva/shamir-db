@@ -16,6 +16,7 @@ use shamir_client::{
 use shamir_query_types::admin::shape_stats::{ListShapeStatsReq, ResetShapeStatsReq};
 
 use super::common::{boot, read_batch, seed_batch, write_batch, TokenFixture};
+use shamir_query_types::read::OpSlot;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
@@ -96,14 +97,14 @@ async fn token_ws_execute_writes_and_reads() {
     let client = open(&fixture, &token).await;
     assert_eq!(client.auth_kind(), AuthKind::Token);
     client
-        .execute("default", seed_batch())
+        .execute("default", seed_batch(&fixture.items_dict))
         .await
         .expect("insert row");
     let resp = client
         .execute("default", read_batch())
         .await
         .expect("read items");
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp.results.get(&OpSlot(0)).expect("rd result");
     assert_eq!(rd.records.len(), 1);
     assert_eq!(rd.records[0].get_value_str("marker"), Some("token-rest"));
     client.close().await;
@@ -116,7 +117,7 @@ async fn token_ws_read_only_write_is_denied() {
     let token = fixture.issue_ws("ws-ro", TokenMode::ReadOnly, 3600).await;
     let client = open(&fixture, &token).await;
     let err = client
-        .execute("default", write_batch())
+        .execute("default", write_batch(&fixture.items_dict))
         .await
         .expect_err("read-only write must fail");
     let ClientError::Db { code, .. } = err else {

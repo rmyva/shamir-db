@@ -10,6 +10,7 @@ use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
 use shamir_query_types::wire::preflight::{
     decode_db_request, encode_reply, parse_body_codec_header, BodyCodec, DecodedRequest,
 };
+use shamir_query_types::wire::scalars::wire_fault::{WireFault, WireFaultCode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_transport_http::{ExecOutcome, ExecStatus, RequestMetadata, RestExecutor};
 
@@ -50,6 +51,21 @@ type NativeHandlerRid = dyn for<'a> Fn(
 /// Native typed handler adapter for requests accepted by REST scope policy.
 pub struct ScopedHandler {
     handler: Arc<NativeHandlerRid>,
+}
+
+/// Legacy string classification -> numeric fault code (FK1 §15). Unknown
+/// classifications use the fixed safe code `InvalidRequest`.
+fn wire_fault_code(code: &str) -> WireFaultCode {
+    match code {
+        "access_denied"
+        | "permission_denied"
+        | "token_read_only"
+        | "token_database_denied"
+        | "token_request_denied" => WireFaultCode::AccessDenied,
+        "validation" => WireFaultCode::Validation,
+        "internal_error" => WireFaultCode::Internal,
+        _ => WireFaultCode::InvalidRequest,
+    }
 }
 
 impl ScopedHandler {
@@ -218,35 +234,8 @@ impl RestHandler {
     }
 
     fn error(code: &'static str, status: ExecStatus, codec: BodyCodec) -> ExecOutcome {
-        Self::error_with_message(code, code, status, codec)
-    }
-
-    /// Gate-specific refusal: SAME code and status as the generic
-    /// invalid_request helper, but a distinctive message so tests and
-    /// logs can pin the EARLY depth-gate refusal against any later
-    /// decode/preflight refusal of the same code. The reply is encoded in
-    /// the codec the request body classifies as (named when unclassifiable).
-    fn depth_limit_error(codec: BodyCodec) -> ExecOutcome {
-        Self::error_with_message(
-            "invalid_request",
-            &format!(
-                "request container nesting exceeds the protocol depth limit ({})",
-                MAX_RAW_WIRE_DEPTH
-            ),
-            ExecStatus::BadRequest,
-            codec,
-        )
-    }
-
-    fn error_with_message(
-        code: &'static str,
-        message: &str,
-        status: ExecStatus,
-        codec: BodyCodec,
-    ) -> ExecOutcome {
         let response = DbResponse::Error {
-            code: code.to_string(),
-            message: message.to_string(),
+            fault: Box::new(WireFault::code(wire_fault_code(code))),
         };
         match encode_reply(&response, codec) {
             Ok(body) => ExecOutcome {
@@ -262,6 +251,13 @@ impl RestHandler {
                 hold: None,
             },
         }
+    }
+
+    /// Gate-specific refusal: the same invalid_request code and status as the generic
+    /// helper (the numeric fault carries no free text). The reply is encoded in the
+    /// codec the request body classifies as.
+    fn depth_limit_error(codec: BodyCodec) -> ExecOutcome {
+        Self::error("invalid_request", ExecStatus::BadRequest, codec)
     }
 }
 

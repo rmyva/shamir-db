@@ -89,11 +89,11 @@ impl Client {
             bodies,
             checksums,
         )?;
-        let (response, codec) = execute_admin(self, db, PLAN_ALIAS, plan_op(request))
+        let (response, codec, slot) = execute_admin(self, db, PLAN_ALIAS, plan_op(request))
             .await
             .map_err(MigrationError::from_read)?;
         let plan: SchemaMigrationPlanResult =
-            admin_record(&response, PLAN_ALIAS, codec).map_err(MigrationError::from_read)?;
+            admin_record(&response, PLAN_ALIAS, slot, codec).map_err(MigrationError::from_read)?;
         validate_plan(
             &plan,
             expected_predecessor,

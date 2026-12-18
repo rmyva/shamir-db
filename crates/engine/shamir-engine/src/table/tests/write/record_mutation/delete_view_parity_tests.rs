@@ -27,6 +27,7 @@ use shamir_types::types::value::InnerValue;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::{
     delete_via_tx, setup_empty_table,
 };
+use crate::table::tests::write::support::dict_scope;
 use crate::table::TableManager;
 
 // ============================================================================
@@ -311,8 +312,9 @@ async fn execute_delete_tx_removes_regular_and_unique_index_entries() {
     );
 
     // Delete via the production implicit-tx path (migrated RecordView lens).
+    let scope = dict_scope(&table, &["city"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("city", "NYC"))
+        .where_(filter::eq(scope.as_ref(), "city", "NYC").unwrap())
         .build()
         .unwrap();
     let refs = new_map();

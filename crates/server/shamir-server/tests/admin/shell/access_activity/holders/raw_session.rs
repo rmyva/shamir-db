@@ -94,7 +94,10 @@ pub(in crate::shell_tests) async fn exchange(
 pub(in crate::shell_tests) fn batch_reply(response: DbResponse, context: &str) -> BatchResponse {
     match response {
         DbResponse::Batch { response } | DbResponse::TxBatch { response } => response,
-        DbResponse::Error { code, .. } => panic!("{context}: server replied `{code}`"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+            panic!("{context}: server replied `{code}`")
+        }
         _ => panic!("{context}: unexpected reply shape"),
     }
 }
@@ -115,7 +118,8 @@ pub(in crate::shell_tests) fn rollback_tx(
             rolled_back, tx_handle,
             "session A rolls back the handle it opened"
         ),
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
             panic!("session A rolls back its transaction: server replied `{code}`")
         }
         _ => panic!("session A rolls back its transaction: unexpected reply shape"),

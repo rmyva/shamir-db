@@ -12,13 +12,16 @@ use shamir_db::access::{principal64, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::wire::admin::get_record;
 use shamir_query_builder::write::insert;
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
 use shamir_types::types::record_id::RecordId;
 
 use crate::byte_budget::ByteBudget;
@@ -29,7 +32,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const ALICE_SID: [u8; 32] = [0xAA; 32];
 const SEEDED_V: i64 = 42;
 const REPLACEMENT_V: i64 = 99;
-const REGISTRATION_CHANGED: &str = "the authorized table registration changed during the request";
 
 fn alice_session() -> Session {
     let mut session = Session::new(
@@ -64,10 +66,15 @@ async fn build_handler() -> (ShamirDbHandler, RecordId) {
     let handler = ShamirDbHandler::new(Arc::new(db))
         .with_query_limits(QueryLimitsCap::UNLIMITED)
         .with_byte_budget(ByteBudget::unbounded());
+    let (resolver, scope) = repo_scope(handler.db(), &["id", "v"]).await;
     let mut batch = Batch::new();
+    batch.scopes([scope]);
     batch.insert(
         "seed",
-        insert("items").row(doc! { "id" => "seed", "v" => SEEDED_V }),
+        insert("items")
+            .row(doc! { "id" => "seed", "v" => SEEDED_V })
+            .build(resolver.as_ref())
+            .expect("build insert"),
     );
     let response = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -78,15 +85,58 @@ async fn build_handler() -> (ShamirDbHandler, RecordId) {
     .await
     .expect("seed insert must complete within the 120s bound")
     .expect("seed insert must succeed");
-    let seeded = match response.results["seed"].records.first() {
+    let seeded = match response.results[&OpSlot(0)].records.first() {
         Some(QueryRecord::Inserted(record)) => record.id.expect("inserted storage id"),
+        // Numeric DML output rows carry the assigned id on the Full
+        // envelope (field-id wire tag 22).
+        Some(QueryRecord::Full(_, Some(id))) => *id,
         other => panic!("expected inserted row, got {other:?}"),
     };
     (handler, seeded)
 }
 
-fn get_record_req(id: RecordId) -> DbRequest {
-    get_record("app", "main", "items", id)
+/// Resolver + wire scope fence for `app.main`, built the public way (see
+/// `handler/common.rs::repo_scope`).
+async fn repo_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let instance = db.get_repo("main").expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
+}
+
+/// The 16-byte dictionary-incarnation fence for `app.main`.
+async fn main_inc(handler: &ShamirDbHandler) -> [u8; 16] {
+    let (_, scope) = repo_scope(handler.db(), &[]).await;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&scope.incarnation[..16]);
+    out
+}
+
+async fn get_record_req(handler: &ShamirDbHandler, id: RecordId) -> DbRequest {
+    get_record("app", "main", "items", id, main_inc(handler).await)
 }
 
 async fn send(handler: &ShamirDbHandler, session: &Session, request: DbRequest) -> DbResponse {
@@ -107,7 +157,7 @@ async fn get_record_refuses_when_the_table_is_replaced_between_precheck_and_acqu
     let handler = handler.with_get_record_identity_pause(Arc::clone(&reached), Arc::clone(&resume));
     let session = alice_session();
     let (response, ()) = tokio::join!(
-        async { send(&handler, &session, get_record_req(seeded)).await },
+        async { send(&handler, &session, get_record_req(&handler, seeded).await).await },
         async {
             tokio::time::timeout(CALL_TIMEOUT, reached.wait())
                 .await
@@ -146,13 +196,17 @@ async fn get_record_refuses_when_the_table_is_replaced_between_precheck_and_acqu
         },
     );
     match response {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "access_denied");
-            assert_eq!(message, REGISTRATION_CHANGED);
+        DbResponse::Error { fault } => {
+            assert_eq!(fault.code, WireFaultCode::AccessDenied);
         }
         other => panic!("replacement row must not be returned, got {other:?}"),
     }
-    let replacement_response = send(&handler, &alice_session(), get_record_req(seeded)).await;
+    let replacement_response = send(
+        &handler,
+        &alice_session(),
+        get_record_req(&handler, seeded).await,
+    )
+    .await;
     match replacement_response {
         DbResponse::Record { record } => {
             assert_eq!(record.get_value_i64("v"), Some(SEEDED_V));
@@ -170,7 +224,7 @@ async fn get_record_identity_pause_positive_control_returns_the_seeded_row() {
     let handler = handler.with_get_record_identity_pause(Arc::clone(&reached), Arc::clone(&resume));
     let session = alice_session();
     let (response, ()) = tokio::join!(
-        async { send(&handler, &session, get_record_req(seeded)).await },
+        async { send(&handler, &session, get_record_req(&handler, seeded).await).await },
         async {
             tokio::time::timeout(CALL_TIMEOUT, reached.wait())
                 .await

@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 use shamir_types::types::value::QueryValue;
 
-use super::{Cond, FieldPath, FilterExpr, FnCall};
+use super::filter_enum::validate_row10_navigation_step;
+use super::{Cond, FilterExpr, FnCall};
+use crate::ops::write::operand::DVal;
+use crate::read::FieldId;
+use crate::read::{BindingSlot, FieldTarget, NavStep, OpSlot, RefStep};
 
 #[path = "../filter_value_decoder.rs"]
 mod decoder;
@@ -20,13 +24,11 @@ pub enum FilterValue {
     Array(Vec<FilterValue>),
     /// Reference to another field in the same document
     FieldRef {
-        path: FieldPath,
+        path: FieldTarget,
     },
     /// Reference to another query's result in the same batch
     QueryRef {
-        alias: String,
-        /// Optional path into the result
-        path: Option<String>,
+        reference: RefStep,
     },
     /// System function call ($fn)
     FnCall {
@@ -40,11 +42,70 @@ pub enum FilterValue {
     Cond {
         cond: Box<Cond>,
     },
-    /// Parameter reference — reads a named binding from the sub-batch's
-    /// injected `bind` map.
+    /// Parameter reference to a request-local binding slot.
     Param {
-        name: String,
+        slot: BindingSlot,
     },
+    /// Literal document key (row 10 reflection): `{13: {0: F}}`.
+    LiteralKey {
+        key: FieldId,
+    },
+    /// Value navigation (row 10 reflection): `{14: {0: [step, ...]}}`.
+    /// An empty step list is the identity navigation.
+    Navigation {
+        steps: Vec<NavStep>,
+    },
+    /// Admitted literal document argument (row 10): `{15: {0: DVal}}`,
+    /// never an executable map. Boxed to break the `DVal::Executable`
+    /// recursion cycle.
+    LiteralDocument {
+        value: Box<DVal>,
+    },
+    /// Reactive builtin event field (wire tag 16): `16: {0: U}` where the
+    /// unsigned member `U` in `0..=3` selects the built-in event member.
+    /// A distinct variant from [`FilterValue::Param`]: it is never a user
+    /// binding slot.
+    Reactive {
+        field: ReactiveEventField,
+    },
+}
+
+/// Built-in event member selector for [`FilterValue::Reactive`].
+///
+/// Wire indices: `0` = table, `1` = op, `2` = key, `3` = commit_version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReactiveEventField {
+    /// Event member index 0.
+    Table,
+    /// Event member index 1.
+    Op,
+    /// Event member index 2.
+    Key,
+    /// Event member index 3.
+    CommitVersion,
+}
+
+impl ReactiveEventField {
+    /// Wire member index for this field.
+    pub fn index(self) -> u64 {
+        match self {
+            ReactiveEventField::Table => 0,
+            ReactiveEventField::Op => 1,
+            ReactiveEventField::Key => 2,
+            ReactiveEventField::CommitVersion => 3,
+        }
+    }
+
+    /// Strict, range-checked conversion from a wire member index.
+    pub fn from_index(value: u64) -> Option<Self> {
+        match value {
+            0 => Some(ReactiveEventField::Table),
+            1 => Some(ReactiveEventField::Op),
+            2 => Some(ReactiveEventField::Key),
+            3 => Some(ReactiveEventField::CommitVersion),
+            _ => None,
+        }
+    }
 }
 
 fn is_wire_mode() -> bool {
@@ -54,7 +115,27 @@ fn is_wire_mode() -> bool {
 impl Serialize for FilterValue {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if !is_wire_mode() {
+            if let FilterValue::FnCall { call } = self {
+                call.validate_arguments()
+                    .map_err(serde::ser::Error::custom)?;
+            }
+            if matches!(
+                self,
+                FilterValue::FieldRef { .. }
+                    | FilterValue::LiteralKey { .. }
+                    | FilterValue::Navigation { .. }
+                    | FilterValue::LiteralDocument { .. }
+                    | FilterValue::Reactive { .. }
+            ) {
+                return Err(serde::ser::Error::custom(
+                    "numeric filter value requires numeric wire encoding",
+                ));
+            }
             return named::serialize(self, serializer);
+        }
+        if let FilterValue::FnCall { call } = self {
+            call.validate_arguments()
+                .map_err(serde::ser::Error::custom)?;
         }
         wire::serialize(self, serializer)
     }
@@ -63,16 +144,26 @@ impl Serialize for FilterValue {
 impl<'de> Deserialize<'de> for FilterValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if !is_wire_mode() {
-            return decoder::deserialize_named(deserializer);
+            let value = decoder::deserialize_named(deserializer)?;
+            if let FilterValue::FnCall { call } = &value {
+                call.validate_arguments()
+                    .map_err(serde::de::Error::custom)?;
+            }
+            return Ok(value);
         }
-        decoder::deserialize_wire(deserializer)
+        let value = decoder::deserialize_wire(deserializer)?;
+        if let FilterValue::FnCall { call } = &value {
+            call.validate_arguments()
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(value)
     }
 }
 
 mod named {
     use serde::Serialize;
 
-    use super::{Cond, FieldPath, FilterExpr, FilterValue, FnCall};
+    use super::{Cond, FilterExpr, FilterValue, FnCall};
 
     #[derive(Serialize)]
     #[serde(untagged)]
@@ -84,16 +175,6 @@ mod named {
         Binary(&'a serde_bytes::Bytes),
         String(&'a String),
         Array(&'a Vec<FilterValue>),
-        FieldRef {
-            #[serde(rename = "$ref")]
-            path: &'a FieldPath,
-        },
-        QueryRef {
-            #[serde(rename = "$query")]
-            alias: &'a String,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            path: Option<&'a String>,
-        },
         FnCall {
             #[serde(rename = "$fn")]
             call: &'a FnCall,
@@ -105,10 +186,6 @@ mod named {
         Cond {
             #[serde(rename = "$cond")]
             cond: &'a Cond,
-        },
-        Param {
-            #[serde(rename = "$param")]
-            name: &'a String,
         },
     }
 
@@ -124,15 +201,35 @@ mod named {
             FilterValue::Binary(value) => NamedFilterValue::Binary(serde_bytes::Bytes::new(value)),
             FilterValue::String(value) => NamedFilterValue::String(value),
             FilterValue::Array(value) => NamedFilterValue::Array(value),
-            FilterValue::FieldRef { path } => NamedFilterValue::FieldRef { path },
-            FilterValue::QueryRef { alias, path } => NamedFilterValue::QueryRef {
-                alias,
-                path: path.as_ref(),
-            },
+            FilterValue::FieldRef { .. } => unreachable!(),
+            FilterValue::QueryRef { .. } => {
+                return Err(serde::ser::Error::custom(
+                    "query references require numeric batch slots",
+                ));
+            }
             FilterValue::FnCall { call } => NamedFilterValue::FnCall { call },
             FilterValue::Expr { expr } => NamedFilterValue::Expr { expr },
             FilterValue::Cond { cond } => NamedFilterValue::Cond { cond },
-            FilterValue::Param { name } => NamedFilterValue::Param { name },
+            FilterValue::Param { .. } => {
+                return Err(serde::ser::Error::custom(
+                    "parameter references require numeric binding slots",
+                ));
+            }
+            FilterValue::LiteralKey { .. } | FilterValue::LiteralDocument { .. } => {
+                return Err(serde::ser::Error::custom(
+                    "numeric filter value requires numeric wire encoding",
+                ));
+            }
+            FilterValue::Navigation { .. } => {
+                return Err(serde::ser::Error::custom(
+                    "navigation requires numeric wire encoding",
+                ));
+            }
+            FilterValue::Reactive { .. } => {
+                return Err(serde::ser::Error::custom(
+                    "reactive event fields require numeric wire encoding",
+                ));
+            }
         };
         value.serialize(serializer)
     }
@@ -142,7 +239,10 @@ mod wire {
     use serde::ser::SerializeMap;
     use serde::{Serialize, Serializer};
 
+    use super::super::filter_enum::Row10NavSteps;
     use super::FilterValue;
+    use super::{validate_literal_document, validate_row10_navigation_step};
+    use crate::read::BindingSlot;
 
     #[derive(Serialize)]
     struct SingleField<'a, T> {
@@ -150,10 +250,8 @@ mod wire {
     }
 
     #[derive(Serialize)]
-    struct QueryRefFields<'a> {
-        alias: &'a String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<&'a String>,
+    struct BindingPayload {
+        slot: BindingSlot,
     }
 
     fn serialize_payload<S: Serializer, T: Serialize + ?Sized>(
@@ -183,14 +281,7 @@ mod wire {
             FilterValue::FieldRef { path } => {
                 serialize_payload(serializer, 7, &SingleField { value: path })
             }
-            FilterValue::QueryRef { alias, path } => serialize_payload(
-                serializer,
-                8,
-                &QueryRefFields {
-                    alias,
-                    path: path.as_ref(),
-                },
-            ),
+            FilterValue::QueryRef { reference } => serialize_payload(serializer, 8, reference),
             FilterValue::FnCall { call } => {
                 serialize_payload(serializer, 9, &SingleField { value: call })
             }
@@ -200,10 +291,58 @@ mod wire {
             FilterValue::Cond { cond } => {
                 serialize_payload(serializer, 11, &SingleField { value: cond })
             }
-            FilterValue::Param { name } => {
-                serialize_payload(serializer, 12, &SingleField { value: name })
+            FilterValue::Param { slot } => {
+                serialize_payload(serializer, 12, &BindingPayload { slot: *slot })
             }
+            FilterValue::LiteralKey { key } => {
+                serialize_payload(serializer, 13, &SingleField { value: key })
+            }
+            FilterValue::Navigation { steps } => {
+                for step in steps {
+                    validate_row10_navigation_step(step).map_err(serde::ser::Error::custom)?;
+                }
+                serialize_payload(
+                    serializer,
+                    14,
+                    &SingleField {
+                        value: &Row10NavSteps(steps),
+                    },
+                )
+            }
+            FilterValue::LiteralDocument { value } => {
+                validate_literal_document(value).map_err(serde::ser::Error::custom)?;
+                serialize_payload(serializer, 15, &SingleField { value })
+            }
+            FilterValue::Reactive { field } => serialize_payload(
+                serializer,
+                16,
+                &SingleField {
+                    value: &field.index(),
+                },
+            ),
         }
+    }
+}
+
+/// A literal document never contains executable or reflective values.
+pub(super) fn validate_literal_document(value: &DVal) -> Result<(), &'static str> {
+    match value {
+        DVal::Executable(_) | DVal::ReflectiveKey { .. } => {
+            Err("literal document cannot contain executable or reflective values")
+        }
+        DVal::Array(values) => {
+            for value in values {
+                validate_literal_document(value)?;
+            }
+            Ok(())
+        }
+        DVal::Map(values) => {
+            for value in values.values() {
+                validate_literal_document(value)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -236,26 +375,23 @@ impl FilterValue {
         matches!(self, FilterValue::Null)
     }
 
-    /// Create a field reference from a single-segment field name
-    pub fn field_ref(path: impl Into<String>) -> Self {
-        FilterValue::FieldRef {
-            path: vec![path.into()],
-        }
+    pub fn field_ref(path: FieldTarget) -> Self {
+        FilterValue::FieldRef { path }
     }
 
     /// Create a query reference (references another query's result in a batch)
-    pub fn query_ref(alias: impl Into<String>) -> Self {
+    pub fn query_ref(op: OpSlot) -> Self {
         FilterValue::QueryRef {
-            alias: alias.into(),
-            path: None,
+            reference: RefStep {
+                op,
+                steps: Vec::new(),
+            },
         }
     }
 
-    /// Create a query reference with a path
-    pub fn query_ref_with_path(alias: impl Into<String>, path: impl Into<String>) -> Self {
+    pub fn query_ref_with_path(op: OpSlot, steps: Vec<NavStep>) -> Self {
         FilterValue::QueryRef {
-            alias: alias.into(),
-            path: Some(path.into()),
+            reference: RefStep { op, steps },
         }
     }
 }

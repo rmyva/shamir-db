@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::super::wire_dictionary_scan_authorization::registered_helper_target;
 use super::super::wire_dictionary_scan_tests::{
     check_completeness, check_snapshot_sanity, Corpus, Snapshot, FIXED_ROOTS,
 };
 use super::super::wire_dictionary_scan_typegraph::snapshot_pinned_path;
 use super::wire_dictionary_scan_fixture_tests::{
-    fixture_roots, fixture_scan_errors, fixture_scan_errors_at, fixture_snap_type, scan_of,
-    scan_sources_with_errors, subscription_root_snap_types, SUBSCRIPTION_ROOT_STUBS_SRC,
+    fixture_roots, fixture_scan_errors, fixture_snap_type, scan_of, scan_sources_with_errors,
+    subscription_root_snap_types, SUBSCRIPTION_ROOT_STUBS_SRC,
 };
 
 /// A required target is a real snapshot entry, but is reachable only by the
@@ -102,32 +103,18 @@ fn fixture_cfg_attr_serde_default_is_rejected_as_cfg_attr() {
     );
 }
 
-/// Same source file and helper spelling in both cases: the registered
-/// file-scope helper passes only at its exact module scope.
+/// Direct `IdPath` decoding needs no named helper registration; a stale
+/// `de_field_path` target is rejected even at its former module scope.
 #[test]
-fn fixture_helper_target_is_pinned_to_exact_file_and_module_scope() {
+fn fixture_path_decode_is_direct_id_path_without_named_fallback_helper() {
     let file = Path::new("src/read/filter/filter_enum.rs");
-    let positive = "pub struct DbRequest { #[serde(deserialize_with = \"de_field_path\")] a: u32 }";
-    let (scan, errs) = scan_sources_with_errors(&[(file.to_path_buf(), positive)]);
+    let source = "pub struct DbRequest { a: crate::read::IdPath }";
+    let ((scan, _, _), errs) = scan_sources_with_errors(&[(file.to_path_buf(), source)]);
+    assert!(errs.is_empty(), "direct IdPath field passes: {errs:?}");
+    assert_eq!(scan["DbRequest"].fields[0].ty, "crate::read::IdPath");
     assert!(
-        errs.is_empty(),
-        "registered helper at its exact scope passes: {errs:?}"
-    );
-    assert!(
-        scan.0.contains_key("DbRequest"),
-        "positive control is collected"
-    );
-
-    let negative = "mod unrelated { pub struct DbRequest { #[serde(deserialize_with = \"de_field_path\")] a: u32 } }";
-    let errs = fixture_scan_errors_at(file, negative);
-    assert!(
-        errs.iter().any(|error| {
-            error.contains("src/read/filter/filter_enum.rs")
-                && error.contains("DbRequest.a")
-                && error.contains("de_field_path")
-                && error.contains("unregistered")
-        }),
-        "same file and helper must fail only when module scope differs: {errs:?}"
+        !registered_helper_target(file, "read::filter::filter_enum", "de_field_path",)
+            .expect("helper registration lookup succeeds")
     );
 }
 

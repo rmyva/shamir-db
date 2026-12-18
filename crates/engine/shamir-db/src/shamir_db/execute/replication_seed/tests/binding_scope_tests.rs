@@ -11,7 +11,11 @@ use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
 use shamir_query_builder::doc;
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
-use shamir_query_types::batch::{BatchError, BatchResponse};
+use shamir_query_types::batch::BatchError;
+use shamir_query_types::read::OpSlot;
+
+use crate::shamir_db::dict_scope;
+use crate::shamir_db::dict_scope::field_scope;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
@@ -72,11 +76,15 @@ async fn setup() -> ShamirDb {
 async fn seed_row(shamir: &ShamirDb, db: &str, repo: &str, name: &str) {
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    let rs = field_scope(shamir, db, repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_insert(
         "ins",
         shamir_query_builder::write::Insert::with_repo(repo, "users")
             .row(doc! { "name" => name, "age" => 30 }),
-    );
+        &*rs.resolver,
+    )
+    .expect("fixture insert build");
     shamir
         .execute(
             db,
@@ -86,21 +94,27 @@ async fn seed_row(shamir: &ShamirDb, db: &str, repo: &str, name: &str) {
         .unwrap();
 }
 
-/// Plain SELECT against `{db}/{repo}.users`.
-async fn read_users(
-    db_handle: &ShamirDb,
-    db: &str,
-    repo: &str,
-) -> Result<BatchResponse, BatchError> {
+/// Plain SELECT against `{db}/{repo}.users`, returning the served row as a
+/// named `QueryValue` map: numeric wire rows are ID-keyed `Full` DVal maps,
+/// lowered through the fixture dictionary.
+async fn read_users(db_handle: &ShamirDb, db: &str, repo: &str) -> Result<QueryValue, BatchError> {
     let mut b = Batch::new();
     b.id(9);
-    b.query("r", Query::with_repo(repo, "users"));
-    db_handle
+    let rs = field_scope(db_handle, db, repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_query(
+        "r",
+        Query::with_repo(repo, "users").with_scope(std::rc::Rc::clone(&rs.resolver)),
+    )
+    .expect("fixture query build");
+    let resp = db_handle
         .execute(
             db,
             &b.to_request_via_msgpack().expect("batch request encoding"),
         )
-        .await
+        .await?;
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    Ok(dict_scope::served_row(rec, &*rs.resolver, &["name", "age"]))
 }
 
 /// Create a Pull profile + ACTIVE subscription whose durable binding is
@@ -161,10 +175,9 @@ async fn assert_unavailable_before_reseed(shamir: &ShamirDb, db: &str, repo: &st
 /// Assert the read SUCCEEDED and served the seeded row's actual data (parsed,
 /// not just `is_ok`).
 async fn assert_serves_named_row(shamir: &ShamirDb, db: &str, repo: &str, name: &str) {
-    let resp = read_users(shamir, db, repo)
+    let served = read_users(shamir, db, repo)
         .await
         .unwrap_or_else(|e| panic!("{db}/{repo} must stay readable: {e}"));
-    let served = resp.results["r"].records[0].as_value().into_owned();
     assert_eq!(
         served.get("name").and_then(|v| v.as_str()),
         Some(name),
@@ -189,12 +202,11 @@ async fn clear_subscription(shamir: &ShamirDb, name: &str) {
     let ctx = crate::query::filter::FilterContext::new(interner, &refs);
     let mut row = table
         .read(
-            &crate::query::read::ReadQuery::new("subscriptions").filter(
-                crate::query::filter::Filter::Eq {
-                    field: vec!["name".to_string()],
-                    value: crate::query::filter::FilterValue::String(name.to_string()),
-                },
-            ),
+            &crate::query::read::ReadQuery::new("subscriptions").filter(dict_scope::eq_filter(
+                interner,
+                "name",
+                crate::query::filter::FilterValue::String(name.to_string()),
+            )),
             &ctx,
         )
         .await
@@ -496,8 +508,7 @@ async fn binding_scope_resume_marker_removal_survives_reopen() {
     assert_eq!(row.get("status_message"), None);
     assert_eq!(row.get("resync_from_receipt"), None);
     assert_eq!(row.get("state").and_then(|v| v.as_str()), Some("active"));
-    let resp = read_users(&shamir, "testdb", "main").await.unwrap();
-    let served = resp.results["r"].records[0].as_value().into_owned();
+    let served = read_users(&shamir, "testdb", "main").await.unwrap();
     assert_eq!(
         served.get("name").and_then(|v| v.as_str()),
         Some("replacement")

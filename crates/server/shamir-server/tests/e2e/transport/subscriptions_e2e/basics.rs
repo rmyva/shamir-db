@@ -12,6 +12,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::{delete, insert};
 use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::subscribe::EventMask;
 use shamir_query_types::TableRef;
 
@@ -19,8 +20,9 @@ use shamir_server::db_handler::{DbResponse, ShamirDbHandler};
 use shamir_server::subscriptions::SubscriptionRegistry;
 
 use super::common::{
-    capture, conn_with, decode, encode, execute_built, make_db_one_repo, make_db_two_repos,
-    next_event_for, settle, sub_id_of, unwrap_batch, user_session,
+    capture, conn_with, decode, encode, execute_built, field_target, make_db_one_repo,
+    make_db_two_repos, next_event_for, repo_scope_dict, settle, sub_id_of, unwrap_batch,
+    user_session,
 };
 
 // ============================================================================
@@ -30,6 +32,8 @@ use super::common::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn basic_subscribe_yields_event_on_insert() {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (dict, scope) =
+        repo_scope_dict(&shamir, "app", "main", &["_id", "thread_id", "body"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session();
 
@@ -41,6 +45,7 @@ async fn basic_subscribe_yields_event_on_insert() {
     let sub_op = Subscribe::table(TableRef::with_repo("main", "messages")).build();
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("m", sub_op);
 
     let request = execute_built("app", sb.build());
@@ -48,7 +53,7 @@ async fn basic_subscribe_yields_event_on_insert() {
         &request,
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     ));
-    let sub_id = sub_id_of(&resp, "m");
+    let sub_id = sub_id_of(&resp, OpSlot(0));
     assert_eq!(registry.count(), 1);
 
     settle().await;
@@ -56,10 +61,13 @@ async fn basic_subscribe_yields_event_on_insert() {
     // Fire an insert — must emit at least one Event push for this sub.
     let mut wb = Batch::new();
     wb.id(2);
-    wb.insert(
+    wb.scopes([scope.clone()]);
+    wb.try_insert(
         "ins",
         insert("messages").row(doc! { "_id" => "k1", "thread_id" => 1, "body" => "hi" }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb.build())), &conn)
         .await
@@ -85,14 +93,22 @@ async fn basic_subscribe_yields_event_on_insert() {
         .value
         .as_ref()
         .expect("Event payload missing `value` field (interner-decode bug?)");
-    let obj = value
-        .as_object()
-        .expect("Event `value` is not a string-keyed object");
+    let thread_id = {
+        use shamir_query_builder::write::FieldResolver;
+        dict.field("thread_id").expect("thread_id in dictionary")
+    };
+    let thread_val = match value {
+        shamir_query_types::write::DVal::Map(m) => m.get(&thread_id),
+        other => panic!("Event `value` is not a map, got {:?}", other),
+    };
     assert_eq!(
-        obj.get("thread_id").and_then(|n| n.as_i64()),
+        thread_val.and_then(|n| match n {
+            shamir_query_types::write::DVal::Int(v) => Some(*v),
+            _ => None,
+        }),
         Some(1),
         "Event `value` must contain de-interned thread_id=1, got {:?}",
-        obj
+        value
     );
 }
 
@@ -111,6 +127,8 @@ async fn basic_subscribe_yields_event_on_insert() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn filter_drops_unmatched_events() {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (dict, scope) =
+        repo_scope_dict(&shamir, "app", "main", &["_id", "thread_id", "body"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session();
 
@@ -121,10 +139,13 @@ async fn filter_drops_unmatched_events() {
     // Seed a row BEFORE subscribing (subscription should not get its Put).
     let mut seed = Batch::new();
     seed.id(0);
-    seed.insert(
+    seed.scopes([scope.clone()]);
+    seed.try_insert(
         "seed",
         insert("messages").row(doc! { "_id" => "k1", "thread_id" => 7, "body" => "nope" }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", seed.build())), &conn)
         .await
@@ -137,23 +158,27 @@ async fn filter_drops_unmatched_events() {
     let sub_op = Subscribe::source(src).build();
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("m", sub_op);
     let request = execute_built("app", sb.build());
     let resp = unwrap_batch(decode(
         &request,
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     ));
-    let sub_id = sub_id_of(&resp, "m");
+    let sub_id = sub_id_of(&resp, OpSlot(0));
 
     settle().await;
 
     // Insert (Put) — must NOT yield an Event for this Delete-only subscription.
     let mut wb = Batch::new();
     wb.id(2);
-    wb.insert(
+    wb.scopes([scope.clone()]);
+    wb.try_insert(
         "ins",
         insert("messages").row(doc! { "_id" => "k2", "thread_id" => 42, "body" => "yes" }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb.build())), &conn)
         .await
@@ -169,11 +194,12 @@ async fn filter_drops_unmatched_events() {
     // Delete the seed row — must yield exactly one Event push.
     let mut db_op = Batch::new();
     db_op.id(3);
+    db_op.scopes([scope.clone()]);
     db_op
         .try_delete(
             "del",
             delete("messages").where_(Filter::Eq {
-                field: vec!["_id".into()],
+                field: field_target(&dict, "_id"),
                 value: FilterValue::String("k1".into()),
             }),
         )
@@ -218,8 +244,9 @@ async fn multi_repo_subscribe_rejected() {
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     );
     match resp {
-        DbResponse::Error { code, .. } => {
-            assert_eq!(code, "multi_repo_subscriptions_not_supported");
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "invalid_request");
         }
         other => panic!("expected multi-repo Error, got {:?}", other),
     }

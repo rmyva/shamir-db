@@ -7,15 +7,15 @@ use shamir_query_types::filter::Filter;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
+use crate::query::batch::fk::local_fk_refs::{id_path_label, local_action_refs, LocalActionRef};
 use crate::query::batch::BatchResolver;
 use crate::query::filter::FilterContext;
 use crate::query::TableRef;
-use crate::repo::fk_reverse_cache::ReverseFkEntry;
 use crate::table::TableManager;
 
 use super::helpers::{
     classify_row, collect_parent_values, cow_to_bytes, discover_action_refs,
-    extract_ref_field_value, field_is_nullable, index_candidate_ids, resolve_field_id_layered,
+    extract_ref_field_value, field_is_nullable, index_candidate_ids,
 };
 
 ///
@@ -30,10 +30,16 @@ pub(super) enum PendingMutation {
     /// Delete this child row (Cascade).
     Delete { table: TableManager, id: RecordId },
     /// Set this child row's FK field to Null (SetNull).
+    ///
+    /// `field_id` is the schema-authoritative numeric id (from the child's
+    /// own FK declaration via `local_fk_refs_for`); `field_label` is the
+    /// reverse-cache's best-effort display name (may be empty for a
+    /// never-interned child field — never used as data).
     SetNull {
         table: TableManager,
         id: RecordId,
-        field: String,
+        child_path: Vec<u64>,
+        field_label: String,
     },
 }
 
@@ -115,7 +121,7 @@ impl Drop for CascadePathGuard<'_> {
 /// the null pointless and potentially erroring if applied post-delete.
 struct MutationDedup {
     deletes: shamir_collections::TFxSet<(String, RecordId)>,
-    setnulls: shamir_collections::TFxSet<(String, RecordId, String)>,
+    setnulls: shamir_collections::TFxSet<(String, RecordId, Vec<u64>)>,
 }
 
 impl MutationDedup {
@@ -134,12 +140,12 @@ impl MutationDedup {
     /// Returns `true` if this SetNull should be scheduled: the row is not
     /// already slated for Delete and this `(table, id, field)` triple hasn't
     /// been scheduled yet.
-    fn try_set_null(&mut self, table: &str, id: RecordId, field: &str) -> bool {
+    fn try_set_null(&mut self, table: &str, id: RecordId, child_path: &[u64]) -> bool {
         if self.deletes.contains(&(table.to_string(), id)) {
             return false;
         }
         self.setnulls
-            .insert((table.to_string(), id, field.to_string()))
+            .insert((table.to_string(), id, child_path.to_vec()))
     }
 }
 
@@ -225,19 +231,52 @@ async fn plan_cascade_recursive(
         return Ok(());
     }
 
-    // 2. Collect distinct parent ref_field values from rows about to be deleted.
-    let parent_ref_fields: Vec<&str> = {
-        let mut fields: Vec<&str> = action_refs
-            .iter()
-            .map(|r| r.parent_ref_field.as_str())
-            .collect();
-        fields.sort_unstable();
-        fields.dedup();
-        fields
-    };
+    // 2. Group the cached membership refs by child table and resolve each
+    //    child handle, re-deriving the NUMERIC FK declarations from the
+    //    child's own schema (`local_fk_refs_for`). The cached name strings
+    //    are never used as data — a never-interned child `FieldId` (cached
+    //    as the `""` marker) still reaches the RI scan/barrier below via its
+    //    schema-authoritative numeric ids.
+    let mut by_table: shamir_collections::TFxMap<
+        String,
+        (crate::table::TableManager, Vec<LocalActionRef>),
+    > = shamir_collections::TFxMap::default();
+    for rref in &action_refs {
+        let child_table_ref = TableRef::with_repo(&parent_table_ref.repo, &rref.child_table);
+        let child_table =
+            resolver
+                .resolve(&child_table_ref)
+                .await
+                .map_err(|e| BatchError::QueryError {
+                    alias: alias.to_string(),
+                    message: format!(
+                        "fk_actions: cannot resolve child table '{}': {e}",
+                        rref.child_table
+                    ),
+                    code: Some("fk_actions".to_string()),
+                })?;
+        // Display labels now always resolve (numeric fallback), so there is
+        // no richer-label upgrade pass: the first discovery per child group
+        // seeds the refs.
+        by_table.entry(rref.child_table.clone()).or_insert_with(|| {
+            (
+                child_table.clone(),
+                local_action_refs(&child_table, &parent_table_ref.table, &rref.child_field),
+            )
+        });
+    }
+
+    // 3. Collect distinct parent ref_field values (numeric schema ids) from
+    //    rows about to be deleted.
+    let mut parent_ref_field_ids: Vec<u64> = by_table
+        .values()
+        .flat_map(|(_, refs)| refs.iter().map(|l| l.parent_ref_field))
+        .collect();
+    parent_ref_field_ids.sort_unstable();
+    parent_ref_field_ids.dedup();
 
     let parent_values =
-        collect_parent_values(parent_table, delete_where, ctx, &parent_ref_fields, tx)
+        collect_parent_values(parent_table, delete_where, ctx, &parent_ref_field_ids, tx)
             .await
             .map_err(|e| BatchError::QueryError {
                 alias: alias.to_string(),
@@ -249,95 +288,53 @@ async fn plan_cascade_recursive(
         return Ok(());
     }
 
-    // 3. Group refs by child table and resolve handles.
-    let mut by_table: shamir_collections::TFxMap<String, Vec<ReverseFkEntry>> =
-        shamir_collections::TFxMap::default();
-    for rref in action_refs {
-        by_table
-            .entry(rref.child_table.clone())
-            .or_default()
-            .push(rref);
-    }
-
-    for (child_name, refs) in by_table {
+    for (child_name, (child_table, refs)) in by_table {
         // Skip if none of this child's refs have a non-empty parent value set.
-        let has_values = refs.iter().any(|r| {
+        let has_values = refs.iter().any(|l| {
             parent_values
-                .get(r.parent_ref_field.as_str())
+                .get(&l.parent_ref_field)
                 .is_some_and(|v| !v.is_empty())
         });
         if !has_values {
             continue;
         }
 
-        let child_table_ref = TableRef::with_repo(&parent_table_ref.repo, &child_name);
-        let child_table =
-            resolver
-                .resolve(&child_table_ref)
-                .await
-                .map_err(|e| BatchError::QueryError {
-                    alias: alias.to_string(),
-                    message: format!(
-                        "fk_actions: cannot resolve child table '{}': {e}",
-                        child_name
-                    ),
-                    code: Some("fk_actions".to_string()),
-                })?;
-
-        // Build the probes for this child.
-        let mut probes: Vec<(&str, &QueryValue, FkAction)> = Vec::new();
-        for r in &refs {
-            if let Some(vals) = parent_values.get(r.parent_ref_field.as_str()) {
+        // Build the probes for this child — full numeric child path + parent
+        // value + declared action, taken verbatim from the child's own FK
+        // declaration (`local_action_refs` — never truncated). Nested paths
+        // (len > 1) are matched via the full `scalar_at(path)` scan fallback
+        // only; the index fast-path below is gated on `path.len() == 1`.
+        let mut probes: Vec<(&[u64], &QueryValue, FkAction)> = Vec::new();
+        for l in &refs {
+            if let Some(vals) = parent_values.get(&l.parent_ref_field) {
                 for v in vals {
-                    probes.push((r.child_field.as_str(), v, r.on_delete));
+                    probes.push((l.child_path.as_slice(), v, l.on_delete));
                 }
             }
         }
         if probes.is_empty() {
             continue;
         }
+        let field_label = match refs.first() {
+            Some(l) => id_path_label(&child_table, &l.label).await,
+            None => continue,
+        };
 
-        // Scan child rows, collecting matching IDs.
-        let interner = child_table
-            .interner()
-            .get()
-            .await
-            .map_err(|e| BatchError::QueryError {
-                alias: alias.to_string(),
-                message: format!("fk_actions: child interner: {e}"),
-                code: Some("fk_actions".to_string()),
-            })?;
-
-        // F-28 Step 2: resolve each probe's field id through the TX-LAYERED
-        // interner (base, then this tx's `interner_overlay`) — NOT base
-        // alone. A child row staged (inserted/updated) earlier in the SAME
-        // tx may use a field name that was interned for the first time in
-        // this tx (never in base yet, only in `tx.interner_overlay`); a
-        // base-only `interner.get_ind` lookup would return `None` for it and
-        // silently fail to match, even though `list_stream_tx` above already
-        // makes the staged row itself visible. Mirrors
-        // `ValidatorDb::exists_in_self`'s staged-writes step.
-        let mut resolved_probes: Vec<(u64, &QueryValue, FkAction, &str)> =
-            Vec::with_capacity(probes.len());
-        for (field, value, action) in &probes {
-            if let Some(field_id) = resolve_field_id_layered(interner, tx, field).await {
-                resolved_probes.push((field_id, value, *action, field));
-            }
-        }
         // F-28 Step 5 (memo §2.4): do NOT `continue` here when
-        // `resolved_probes` is empty (e.g. every probed field was never
-        // interned — a brand-new/empty child table). `list_stream_tx` below
-        // records the Serializable `TableScan` predicate at CONSTRUCTION
-        // time, before it is even polled; skipping the scan entirely would
-        // skip recording that predicate too, silently reopening the
-        // cross-transaction race for exactly the common case of a young
-        // child table. When `resolved_probes` is empty the per-row match
-        // loop below is naturally a no-op (0 iterations), so running the
-        // scan costs a harmless full pass with no matches — cheap insurance
-        // that keeps the SSI predicate recorded either way.
+        // `probes` is empty for a *table with refs* (e.g. every probed
+        // field was never interned — a brand-new/empty child table).
+        // `list_stream_tx` below records the Serializable `TableScan`
+        // predicate at CONSTRUCTION time, before it is even polled;
+        // skipping the scan entirely would skip recording that predicate
+        // too, silently reopening the cross-transaction race for exactly
+        // the common case of a young child table. When `probes` is empty
+        // the per-row match loop below is naturally a no-op (0
+        // iterations), so running the scan costs a harmless full pass
+        // with no matches — cheap insurance that keeps the SSI predicate
+        // recorded either way.
 
         let mut cascade_ids: Vec<RecordId> = Vec::new();
-        let mut setnull_ids: Vec<(RecordId, String)> = Vec::new();
+        let mut setnull_ids: Vec<(RecordId, Vec<u64>)> = Vec::new();
 
         // F-40b (RI barrier): record this child-table scan at ENTRY,
         // regardless of isolation, so an EXPLICIT `Snapshot`-isolation
@@ -353,11 +350,14 @@ async fn plan_cascade_recursive(
         tx.record_ri_barrier(child_table.table_token());
 
         // F-53c: index fast-path (mirrors `child_has_reference`'s index
-        // lookup for RESTRICT). When every probe's FK field resolves to a
-        // BASE interner id with a single-field index AND the current tx has
-        // no staged writes against this child table, fetch candidate
-        // RecordIds directly via `lookup_by_index` instead of streaming +
-        // matching every row. The "no staged writes" gate is the
+        // lookup for RESTRICT). When every probe's FK path is SINGLE-SEGMENT
+        // (a nested path's leading segment is not what the full
+        // `scalar_at(path)` match tests — an index hit on the leading
+        // segment would not imply a match at the nested path, so nested
+        // probes always fall back to the tx-aware scan below) AND the
+        // current tx has no staged writes against this child table, fetch
+        // candidate RecordIds directly via `lookup_by_index` instead of
+        // streaming + matching every row. The "no staged writes" gate is the
         // correctness boundary for CASCADE/SET NULL: the index reflects
         // committed state only, so staged inserts/updates/deletes
         // (invisible to the index) must be handled by the tx-aware scan
@@ -365,16 +365,18 @@ async fn plan_cascade_recursive(
         // (it only needs a bool); CASCADE/SET NULL need the full ID set, so
         // the clean correctness line is "use the index only when there is
         // nothing staged to reconcile".
-        let index_probes: Vec<(&str, &QueryValue)> = resolved_probes
+        let all_paths_single_segment = probes.iter().all(|p| p.0.len() == 1);
+        let index_probes: Vec<(u64, &QueryValue)> = probes
             .iter()
-            .map(|(_, value, _, field)| (*field, *value))
+            .filter(|p| p.0.len() == 1)
+            .map(|(path, value, _)| (path[0], *value))
             .collect();
         let no_staged_child_writes = tx
             .write_set
             .get(&child_table.table_token())
             .is_none_or(|s| s.is_empty());
-        let fast_path = if no_staged_child_writes {
-            index_candidate_ids(&child_table, interner, &index_probes)
+        let fast_path = if no_staged_child_writes && all_paths_single_segment {
+            index_candidate_ids(&child_table, &index_probes)
                 .await
                 .map_err(|e| BatchError::QueryError {
                     alias: alias.to_string(),
@@ -403,13 +405,13 @@ async fn plan_cascade_recursive(
                                 "fk_actions: child index fast-path re-read failed: {e}"
                             ),
                             code: Some("fk_actions".to_string()),
-                        })
+                        });
                     }
                 };
                 classify_row(
                     id,
                     bytes.as_ref(),
-                    &resolved_probes,
+                    &probes,
                     &mut cascade_ids,
                     &mut setnull_ids,
                 );
@@ -440,7 +442,7 @@ async fn plan_cascade_recursive(
                     classify_row(
                         id,
                         bytes.as_ref(),
-                        &resolved_probes,
+                        &probes,
                         &mut cascade_ids,
                         &mut setnull_ids,
                     );
@@ -461,27 +463,31 @@ async fn plan_cascade_recursive(
         }
 
         // ── Record SET NULL updates ─────────────────────────────────────
-        for (id, field) in &setnull_ids {
+        for (id, child_path) in &setnull_ids {
             // Enforce nullable at planning time (action-time check; the
             // engine-mirror schema is not reachable from the DDL bind path).
-            if !field_is_nullable(&child_table, field).await {
+            // The leaf segment is the scalar field validators describe; for
+            // a flat path this is the leading segment.
+            let leaf_field = child_path.last().copied().unwrap_or(0);
+            if !field_is_nullable(&child_table, leaf_field).await {
                 return Err(BatchError::query_coded(
                     alias,
                     "set_null_requires_nullable",
                     format!(
                         "SET NULL FK on '{}.{}' requires a nullable field",
                         child_table.name(),
-                        field
+                        field_label
                     ),
                 ));
             }
             // Dedup by row identity: skip if already scheduled (deleted or
             // nulled via another cascade path).
-            if dedup.try_set_null(&child_name, *id, field) {
+            if dedup.try_set_null(&child_name, *id, child_path) {
                 mutations.push(PendingMutation::SetNull {
                     table: child_table.clone(),
                     id: *id,
-                    field: field.clone(),
+                    child_path: child_path.clone(),
+                    field_label: field_label.to_string(),
                 });
             }
         }
@@ -546,50 +552,55 @@ async fn plan_cascade_for_ids(
         return Ok(());
     }
 
-    // Collect parent ref_field values from the specific cascaded rows.
-    let parent_ref_fields: Vec<&str> = {
-        let mut fields: Vec<&str> = action_refs
-            .iter()
-            .map(|r| r.parent_ref_field.as_str())
-            .collect();
-        fields.sort_unstable();
-        fields.dedup();
-        fields
-    };
-
-    let interner = parent_table
-        .interner()
-        .get()
-        .await
-        .map_err(|e| BatchError::QueryError {
-            alias: alias.to_string(),
-            message: format!("fk_actions: grandchild interner: {e}"),
-            code: Some("fk_actions".to_string()),
-        })?;
-
-    // Deduped (`TFxSet`, not `Vec`): several cascaded rows can share the
-    // same ref_field value, and a duplicated value would otherwise turn
-    // into a duplicated probe fed to `classify_row` for every grandchild row
-    // scanned below.
-    let mut parent_values: shamir_collections::TFxMap<
+    // Group the cached membership refs by grandchild table, resolving each
+    // handle and re-deriving the NUMERIC FK declarations from the child's
+    // own schema (mirrors `plan_cascade_recursive` above — cached name
+    // strings are never used as data).
+    let mut by_table: shamir_collections::TFxMap<
         String,
-        shamir_collections::TFxSet<QueryValue>,
+        (crate::table::TableManager, Vec<LocalActionRef>),
     > = shamir_collections::TFxMap::default();
-    for f in &parent_ref_fields {
-        parent_values.insert(f.to_string(), shamir_collections::TFxSet::default());
+    for rref in &action_refs {
+        let child_table_ref = TableRef::with_repo(&parent_table_ref.repo, &rref.child_table);
+        let child_table =
+            resolver
+                .resolve(&child_table_ref)
+                .await
+                .map_err(|e| BatchError::QueryError {
+                    alias: alias.to_string(),
+                    message: format!(
+                        "fk_actions: cannot resolve grandchild table '{}': {e}",
+                        rref.child_table
+                    ),
+                    code: Some("fk_actions".to_string()),
+                })?;
+        // Display labels now always resolve (numeric fallback), so there is
+        // no richer-label upgrade pass: the first discovery per child group
+        // seeds the refs.
+        by_table.entry(rref.child_table.clone()).or_insert_with(|| {
+            (
+                child_table.clone(),
+                local_action_refs(&child_table, &parent_table_ref.table, &rref.child_field),
+            )
+        });
     }
 
-    // F-28 Step 2: resolve each ref_field's id through the tx-layered
-    // interner — `parent_ids` here are CASCADED CHILD rows (this fn recurses
-    // into grandchildren), which may themselves have been inserted/updated
-    // earlier in this SAME tx with a field name never touched outside it
-    // (overlay-only until commit). See `resolve_field_id_layered`'s doc.
-    let mut field_ids: shamir_collections::TFxMap<&str, u64> =
+    // Collect parent ref_field values (numeric schema ids) from the specific
+    // cascaded rows. Deduped (`TFxSet`, not `Vec`): several cascaded rows can
+    // share the same ref_field value, and a duplicated value would otherwise
+    // turn into a duplicated probe fed to `classify_row` for every
+    // grandchild row scanned below.
+    let mut parent_ref_field_ids: Vec<u64> = by_table
+        .values()
+        .flat_map(|(_, refs)| refs.iter().map(|l| l.parent_ref_field))
+        .collect();
+    parent_ref_field_ids.sort_unstable();
+    parent_ref_field_ids.dedup();
+
+    let mut parent_values: shamir_collections::TFxMap<u64, shamir_collections::TFxSet<QueryValue>> =
         shamir_collections::TFxMap::default();
-    for &field in &parent_ref_fields {
-        if let Some(id) = resolve_field_id_layered(interner, tx, field).await {
-            field_ids.insert(field, id);
-        }
+    for &f in &parent_ref_field_ids {
+        parent_values.insert(f, shamir_collections::TFxSet::default());
     }
 
     for id in parent_ids {
@@ -603,30 +614,27 @@ async fn plan_cascade_for_ids(
                         "fk_actions: grandchild ref_field collection re-read failed: {e}"
                     ),
                     code: Some("fk_actions".to_string()),
-                })
+                });
             }
         };
-        for &field in &parent_ref_fields {
-            if let Some(&field_id) = field_ids.get(field) {
-                let key = shamir_types::core::interner::InternerKey::new(field_id);
-                let path = std::slice::from_ref(&key);
-                // Decode-corrupt cascaded row: fail closed instead of
-                // silently dropping this row's value from the grandchild
-                // discovery set (decode-error twin of the F-65/#891
-                // read-error fix — see `extract_ref_field_value`'s doc).
-                let qv =
-                    extract_ref_field_value(&bytes, path).map_err(|e| BatchError::QueryError {
-                        alias: alias.to_string(),
-                        message: format!("fk_actions: grandchild ref_field decode failed: {e}"),
-                        code: Some("fk_actions".to_string()),
-                    })?;
-                if let Some(qv) = qv {
-                    #[expect(
-                        clippy::unwrap_used,
-                        reason = "guard: parent_values is initialized for every parent_ref_field"
-                    )]
-                    parent_values.get_mut(field).unwrap().insert(qv);
-                }
+        for &field_id in &parent_ref_field_ids {
+            let key = shamir_types::core::interner::InternerKey::new(field_id);
+            let path = std::slice::from_ref(&key);
+            // Decode-corrupt cascaded row: fail closed instead of
+            // silently dropping this row's value from the grandchild
+            // discovery set (decode-error twin of the F-65/#891
+            // read-error fix — see `extract_ref_field_value`'s doc).
+            let qv = extract_ref_field_value(&bytes, path).map_err(|e| BatchError::QueryError {
+                alias: alias.to_string(),
+                message: format!("fk_actions: grandchild ref_field decode failed: {e}"),
+                code: Some("fk_actions".to_string()),
+            })?;
+            if let Some(qv) = qv {
+                #[expect(
+                    clippy::unwrap_used,
+                    reason = "guard: parent_values is initialized for every parent_ref_field"
+                )]
+                parent_values.get_mut(&field_id).unwrap().insert(qv);
             }
         }
     }
@@ -635,84 +643,36 @@ async fn plan_cascade_for_ids(
         return Ok(());
     }
 
-    // Group refs by child table and resolve handles.
-    let mut by_table: shamir_collections::TFxMap<String, Vec<ReverseFkEntry>> =
-        shamir_collections::TFxMap::default();
-    for rref in action_refs {
-        by_table
-            .entry(rref.child_table.clone())
-            .or_default()
-            .push(rref);
-    }
-
-    for (child_name, refs) in by_table {
-        let has_values = refs.iter().any(|r| {
+    for (child_name, (child_table, refs)) in by_table {
+        let has_values = refs.iter().any(|l| {
             parent_values
-                .get(r.parent_ref_field.as_str())
+                .get(&l.parent_ref_field)
                 .is_some_and(|v| !v.is_empty())
         });
         if !has_values {
             continue;
         }
 
-        let child_table_ref = TableRef::with_repo(&parent_table_ref.repo, &child_name);
-        let child_table =
-            resolver
-                .resolve(&child_table_ref)
-                .await
-                .map_err(|e| BatchError::QueryError {
-                    alias: alias.to_string(),
-                    message: format!(
-                        "fk_actions: cannot resolve grandchild table '{}': {e}",
-                        child_name
-                    ),
-                    code: Some("fk_actions".to_string()),
-                })?;
-
-        // Build probes for this grandchild.
-        let mut probes: Vec<(&str, &QueryValue, FkAction)> = Vec::new();
-        for r in &refs {
-            if let Some(vals) = parent_values.get(r.parent_ref_field.as_str()) {
+        // Build probes for this grandchild (full numeric probe paths — see
+        // `plan_cascade_recursive`; nested paths never truncated).
+        let mut probes: Vec<(&[u64], &QueryValue, FkAction)> = Vec::new();
+        for l in &refs {
+            if let Some(vals) = parent_values.get(&l.parent_ref_field) {
                 for v in vals {
-                    probes.push((r.child_field.as_str(), v, r.on_delete));
+                    probes.push((l.child_path.as_slice(), v, l.on_delete));
                 }
             }
         }
         if probes.is_empty() {
             continue;
         }
-
-        // Scan grandchild rows.
-        let gc_interner =
-            child_table
-                .interner()
-                .get()
-                .await
-                .map_err(|e| BatchError::QueryError {
-                    alias: alias.to_string(),
-                    message: format!("fk_actions: grandchild interner: {e}"),
-                    code: Some("fk_actions".to_string()),
-                })?;
-
-        // F-28 Step 2: resolve each probe's field id through the tx-layered
-        // interner — see the sibling comment in `plan_cascade_recursive`.
-        let mut resolved_probes: Vec<(u64, &QueryValue, FkAction, &str)> =
-            Vec::with_capacity(probes.len());
-        for (field, value, action) in &probes {
-            if let Some(field_id) = resolve_field_id_layered(gc_interner, tx, field).await {
-                resolved_probes.push((field_id, value, *action, field));
-            }
-        }
-        // F-28 Step 5 (memo §2.4): do NOT `continue` on an empty
-        // `resolved_probes` — see the identical rationale in
-        // `plan_cascade_recursive` above. `list_stream_tx` must run
-        // unconditionally so its Serializable `TableScan` predicate is
-        // recorded even for a grandchild table whose FK field was never
-        // interned; the per-row match loop below is a harmless no-op when
-        // `resolved_probes` is empty.
+        let field_label = match refs.first() {
+            Some(l) => id_path_label(&child_table, &l.label).await,
+            None => continue,
+        };
 
         let mut gc_cascade_ids: Vec<RecordId> = Vec::new();
-        let mut gc_setnull_ids: Vec<(RecordId, String)> = Vec::new();
+        let mut gc_setnull_ids: Vec<(RecordId, Vec<u64>)> = Vec::new();
 
         // F-40b (RI barrier): record this grandchild-table scan at ENTRY,
         // regardless of isolation — same recording as the direct-child scan
@@ -727,16 +687,18 @@ async fn plan_cascade_for_ids(
         // `plan_cascade_recursive` above (see that site's comment for the
         // rationale). See `index_candidate_ids`'s doc for the ordering
         // contract (RI barrier must already be recorded).
-        let index_probes: Vec<(&str, &QueryValue)> = resolved_probes
+        let all_paths_single_segment = probes.iter().all(|p| p.0.len() == 1);
+        let index_probes: Vec<(u64, &QueryValue)> = probes
             .iter()
-            .map(|(_, value, _, field)| (*field, *value))
+            .filter(|p| p.0.len() == 1)
+            .map(|(path, value, _)| (path[0], *value))
             .collect();
         let no_staged_child_writes = tx
             .write_set
             .get(&child_table.table_token())
             .is_none_or(|s| s.is_empty());
-        let fast_path = if no_staged_child_writes {
-            index_candidate_ids(&child_table, gc_interner, &index_probes)
+        let fast_path = if no_staged_child_writes && all_paths_single_segment {
+            index_candidate_ids(&child_table, &index_probes)
                 .await
                 .map_err(|e| BatchError::QueryError {
                     alias: alias.to_string(),
@@ -759,13 +721,13 @@ async fn plan_cascade_for_ids(
                                 "fk_actions: grandchild index fast-path re-read failed: {e}"
                             ),
                             code: Some("fk_actions".to_string()),
-                        })
+                        });
                     }
                 };
                 classify_row(
                     id,
                     bytes.as_ref(),
-                    &resolved_probes,
+                    &probes,
                     &mut gc_cascade_ids,
                     &mut gc_setnull_ids,
                 );
@@ -789,7 +751,7 @@ async fn plan_cascade_for_ids(
                     classify_row(
                         id,
                         bytes.as_ref(),
-                        &resolved_probes,
+                        &probes,
                         &mut gc_cascade_ids,
                         &mut gc_setnull_ids,
                     );
@@ -805,23 +767,27 @@ async fn plan_cascade_for_ids(
                 });
             }
         }
-        for (id, field) in &gc_setnull_ids {
-            if !field_is_nullable(&child_table, field).await {
+        for (id, child_path) in &gc_setnull_ids {
+            // Leaf segment is the scalar field validators describe; flat
+            // path → leading segment.
+            let leaf_field = child_path.last().copied().unwrap_or(0);
+            if !field_is_nullable(&child_table, leaf_field).await {
                 return Err(BatchError::query_coded(
                     alias,
                     "set_null_requires_nullable",
                     format!(
                         "SET NULL FK on '{}.{}' requires a nullable field",
                         child_table.name(),
-                        field
+                        field_label
                     ),
                 ));
             }
-            if dedup.try_set_null(&child_name, *id, field) {
+            if dedup.try_set_null(&child_name, *id, child_path) {
                 mutations.push(PendingMutation::SetNull {
                     table: child_table.clone(),
                     id: *id,
-                    field: field.clone(),
+                    child_path: child_path.clone(),
+                    field_label: field_label.to_string(),
                 });
             }
         }

@@ -2,43 +2,45 @@
 //!
 //! Every literal is transcribed from report 451 §2/§1 (row named in the
 //! comment) and was re-verified by hand; expected bytes are never
-//! produced by the serializer under test. Grant marker / active /
-//! refused-cap / unsubscribe / max-id literals are the report's
-//! "byte corpus to freeze" table, rows 1.
-
-use shamir_types::types::value::Value;
+//! produced by the serializer under test. Grant active / refused-cap /
+//! unsubscribe / max-id literals are the report's "byte corpus to freeze"
+//! table, rows 1.
 
 use crate::ops::subscription_wire::{
     decode_grant, encode_grant, SubscribeGrant, SubscriptionResultValue, UnsubscribeGrant,
     UNSUBSCRIBE_GRANT_TAG,
 };
-use crate::read::query_result::QueryResult;
+use crate::read::query_result::{QueryResultValue, QueryResultValueKind};
 use crate::wire::codec::wire_decode;
 use crate::wire::db_message::DbResponse;
 
-/// §1 named grant `g` — the legacy value-slot bytes (2 pairs).
-const NAMED_GRANT_HEX: &str =
-    "82b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401";
-/// §1 named unsubscribe grant (marker + sub_id 7).
-const NAMED_UNSUBSCRIBE_HEX: &str = "82b1756e7375627363726962655f6772616e74c3a67375625f696407";
-/// §2 row "Grant marker": `{9: {0: true, 1: 1}}`.
-const GRANT_MARKER_HEX: &str = "81098200c30101";
+/// §1 named grant `g` — the legacy named-shape bytes, extended with a valid
+/// required `sub` and a nil `error` so the refusal is caused by the named
+/// keys themselves (the name rejection), not by missing required members.
+const NAMED_GRANT_HEX: &str = concat!(
+    "84b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401",
+    "a373756207a56572726f72c0",
+);
+/// §2 incomplete marker-only shape.
+const GRANT_INCOMPLETE_HEX: &str = "81098200c30101";
 /// §2 row "active (n=1, sub=7)": `{9: {0: true, 1: 1, 2: 7}}`.
 const GRANT_ACTIVE_HEX: &str = "81098300c301010207";
-/// §2 row "refused cap=1": error is `d92d` + the 45-byte cap message.
-const GRANT_CAP_PREFIX_HEX: &str = "81098300c3010103d92d";
-/// The cap refusal text (report §1 `ERR`, exactly 45 ASCII bytes).
-const CAP_ERROR: &str = "subscription limit reached (1 per connection)";
+const GRANT_CAP_PREFIX_HEX: &str = "81098300c3010103";
+/// §2 committed `subresultvalue-grant-cap-refusal` vector:
+/// `{9: {0: true, 1: 1, 3: {0: 10}}}` — numeric WireFault, code 10
+/// (internal); 11 bytes, recount 1: 81 09 | 83 | 00 c3 | 01 01 | 03 81 00 0a.
+const GRANT_CAP_FAULT_HEX: &str = "81098300c301010381000a";
 /// §2 row "unsubscribe 7": `{10: {0: true, 1: 7}}`.
 const UNSUBSCRIBE_GRANT_HEX: &str = "810a8200c30107";
 /// §2 max-id unsubscribe: sub_id = u64::MAX as an unsigned `cf`.
 const UNSUBSCRIBE_MAX_HEX: &str = "810a8200c301cfffffffffffffffff";
-/// §2 row "minimal complete Batch": DB root kind 3 (Batch) wrapping
-/// `results["s"]` whose legacy numeric value slot carries the §1 named
-/// `g` bytes; BatchResponse holes 3/5/6 skipped, time 5.
-const MINIMAL_BATCH_HEX_PREFIX: &str = "810381008400070181a17382019004";
-/// §1 named grant `g` again, spliced into the minimal Batch slot.
-const MINIMAL_BATCH_HEX_SUFFIX: &str = "02900405";
+/// §2 row "minimal complete Batch": numeric DB root kind 3 (Batch) wrapping
+/// a numeric `BatchResponse` whose member 1 `results` maps slot 0 to a
+/// numeric `QueryResult` whose member 4 value slot carries the grant union
+/// bytes; execution_plan [] and time 0. Split around the value bytes so the
+/// same envelope serves the positive control and the negative named fixture.
+const NUMERIC_BATCH_HEX_PREFIX: &str = "8103810084000701810082019004";
+const NUMERIC_BATCH_HEX_SUFFIX: &str = "02900400";
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -47,42 +49,20 @@ fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// §1 marker row: the two-pair named grant decodes losslessly and
-/// projects back to the exact named bytes.
+/// §2 incomplete marker-only shape is refused by the typed union.
 #[test]
-fn named_grant_projection_is_byte_exact() {
-    let grant = SubscribeGrant {
+fn incomplete_grant_marker_is_refused() {
+    assert!(decode_grant(&hex(GRANT_INCOMPLETE_HEX)).is_err());
+    let incomplete = SubscribeGrant {
         subscription_grant: true,
         sources_count: 1,
         sub: None,
         error: None,
     };
-    let bytes = rmp_serde::to_vec_named(&grant.to_named_value()).expect("named encode");
-    assert_eq!(bytes, hex(NAMED_GRANT_HEX));
-}
-
-/// §1 unsubscribe row: the named twin keeps the original unsigned id in
-/// the fixture range (7).
-#[test]
-fn named_unsubscribe_projection_is_byte_exact() {
-    let bytes =
-        rmp_serde::to_vec_named(&UnsubscribeGrant::new(7).to_named_value()).expect("named encode");
-    assert_eq!(bytes, hex(NAMED_UNSUBSCRIBE_HEX));
-}
-
-/// §2 row "Grant marker": strict decode of the typed union.
-#[test]
-fn grant_marker_decodes() {
-    let value = decode_grant(&hex(GRANT_MARKER_HEX)).expect("grant marker");
-    assert_eq!(
-        value,
-        SubscriptionResultValue::Subscribe(SubscribeGrant {
-            subscription_grant: true,
-            sources_count: 1,
-            sub: None,
-            error: None,
-        })
-    );
+    assert!(encode_grant(&SubscriptionResultValue::Subscribe(incomplete.clone())).is_err());
+    assert!(rmp_serde::to_vec(&incomplete).is_err());
+    let direct = rmp_serde::from_slice::<SubscribeGrant>(&hex("8200c30101"));
+    assert!(direct.is_err());
 }
 
 /// §2 row "active (n=1, sub=7)": field ids and the assigned id.
@@ -98,19 +78,20 @@ fn grant_active_decodes_with_sub() {
     assert!(grant.error.is_none());
 }
 
-/// §2 row "refused cap=1": per-alias refusal carries the error text and
-/// no subscription id.
+/// §2 row "refused cap=1": per-alias refusal carries the typed fault
+/// and no subscription id; the exact source count is preserved.
 #[test]
 fn grant_cap_refusal_decodes() {
-    let mut bytes = hex(GRANT_CAP_PREFIX_HEX);
-    bytes.extend_from_slice(CAP_ERROR.as_bytes());
-    let value = decode_grant(&bytes).expect("cap refusal grant");
+    let value = decode_grant(&hex(GRANT_CAP_FAULT_HEX)).expect("cap refusal grant");
     let SubscriptionResultValue::Subscribe(grant) = &value else {
         panic!("expected tag 9");
     };
     assert_eq!(grant.sources_count, 1);
     assert!(grant.sub.is_none());
-    assert_eq!(grant.error.as_deref(), Some(CAP_ERROR));
+    assert_eq!(
+        grant.error.as_ref().unwrap().code,
+        crate::wire::WireFaultCode::Internal
+    );
 }
 
 /// §2 rows "unsubscribe 7" and max-id: tag 10 with the ORIGINAL
@@ -145,12 +126,29 @@ fn canonical_encoding_reproduces_the_corpus() {
     .expect("encode active");
     assert_eq!(active, hex(GRANT_ACTIVE_HEX));
     let refused = encode_grant(&SubscriptionResultValue::Subscribe(
-        SubscribeGrant::refused(1, CAP_ERROR.to_owned()),
+        SubscribeGrant::refused(
+            1,
+            crate::wire::WireFault::code(crate::wire::WireFaultCode::Internal),
+        ),
     ))
     .expect("encode refused");
-    let mut expected = hex(GRANT_CAP_PREFIX_HEX);
-    expected.extend_from_slice(CAP_ERROR.as_bytes());
-    assert_eq!(refused, expected);
+    let refusal_prefix = hex(GRANT_CAP_PREFIX_HEX);
+    assert!(refused.starts_with(&refusal_prefix));
+    assert_eq!(refused, hex(GRANT_CAP_FAULT_HEX));
+    let max_count = SubscribeGrant::granted(u64::MAX, 7);
+    let max_count_bytes = rmp_serde::to_vec(&max_count).expect("encode max count success");
+    // Hand-derived three-member grant: {0: true, 1: u64::MAX, 2: 7}.
+    assert_eq!(max_count_bytes, hex("8300c301cfffffffffffffffff0207"));
+    let max_refusal = SubscribeGrant::refused(
+        u64::MAX,
+        crate::wire::WireFault::code(crate::wire::WireFaultCode::Internal),
+    );
+    let max_refusal_bytes = rmp_serde::to_vec(&max_refusal).expect("encode max count refusal");
+    // Hand-derived three-member refusal: {0: true, 1: u64::MAX, 3: {0: 10}}.
+    assert_eq!(max_refusal_bytes, hex("8300c301cfffffffffffffffff0381000a"));
+    let decoded_max_refusal: SubscribeGrant =
+        rmp_serde::from_slice(&max_refusal_bytes).expect("decode max count refusal");
+    assert_eq!(decoded_max_refusal.sources_count, u64::MAX);
     let max = encode_grant(&SubscriptionResultValue::Unsubscribe(
         UnsubscribeGrant::new(u64::MAX),
     ))
@@ -158,46 +156,73 @@ fn canonical_encoding_reproduces_the_corpus() {
     assert_eq!(max, hex(UNSUBSCRIBE_MAX_HEX));
 }
 
-/// §2 row "minimal complete Batch": the whole DB root decodes and the
-/// legacy numeric value slot of alias `s` holds the named `g` bytes.
+/// §2 row "minimal complete Batch": a legacy named grant-shaped value in
+/// the numeric result-record slot is preserved by the generic reply decode
+/// (the value stays `Unresolved`) and must be refused when the slot is
+/// resolved as a grant.
 #[test]
-fn minimal_batch_root_decodes_with_named_grant_slot() {
-    let mut bytes = hex(MINIMAL_BATCH_HEX_PREFIX);
+fn minimal_batch_root_with_legacy_named_grant_slot_is_refused() {
+    let mut bytes = hex(NUMERIC_BATCH_HEX_PREFIX);
     bytes.extend_from_slice(&hex(NAMED_GRANT_HEX));
-    bytes.extend_from_slice(&hex(MINIMAL_BATCH_HEX_SUFFIX));
-    let (response, _codec) = decode_batch_root(&bytes);
-    let DbResponse::Batch { response } = response else {
-        panic!("expected DB root kind 3 (Batch)");
+    bytes.extend_from_slice(&hex(NUMERIC_BATCH_HEX_SUFFIX));
+    let mut reply: DbResponse =
+        wire_decode(&bytes).expect("numeric batch root decodes generically");
+    let DbResponse::Batch { response } = &mut reply else {
+        panic!("expected Batch reply");
     };
-    assert_eq!(response.id, Value::Int(7));
-    let slot = response.results.get("s").expect("alias s");
-    let Value::Map(map) = slot.value.as_ref().expect("grant value slot") else {
-        panic!("expected the named pair map in the value slot");
-    };
-    assert_eq!(map.get("subscription_grant"), Some(&Value::Bool(true)));
-    assert_eq!(map.get("sources_count"), Some(&Value::Int(1)));
-    assert_eq!(response.execution_time_us, 5);
-    assert!(response.results.get("missing").is_none());
+    let result = response
+        .results
+        .get_mut(&crate::read::OpSlot(0))
+        .expect("slot 0 result");
+    assert!(result.resolve_value(QueryResultValueKind::Grant).is_err());
 }
 
-/// §1 legacy numeric result row `82 01 90 04 <grant>`: the QueryResult
-/// carrier itself keeps ids 1 (records) and 4 (value) with the named
-/// value bytes — the value-slot DTO never replaces this carrier.
+/// Matching positive control: the same numeric envelope with the active
+/// grant union bytes in the value slot resolves slot 0 as a typed grant.
 #[test]
-fn legacy_numeric_query_result_carrier_keeps_named_slot() {
-    let mut bytes = hex("82019004");
-    bytes.extend_from_slice(&hex(NAMED_GRANT_HEX));
-    let result: QueryResult = wire_decode(&bytes).expect("legacy numeric QueryResult");
-    assert!(result.records.is_empty());
-    let Value::Map(map) = result.value.as_ref().expect("value slot") else {
-        panic!("expected the named pair map");
+fn minimal_batch_root_with_numeric_grant_slot_resolves() {
+    let mut bytes = hex(NUMERIC_BATCH_HEX_PREFIX);
+    bytes.extend_from_slice(&hex(GRANT_ACTIVE_HEX));
+    bytes.extend_from_slice(&hex(NUMERIC_BATCH_HEX_SUFFIX));
+    let mut reply: DbResponse = wire_decode(&bytes).expect("numeric batch root");
+    let DbResponse::Batch { response } = &mut reply else {
+        panic!("expected Batch reply");
     };
-    assert_eq!(map.get("subscription_grant"), Some(&Value::Bool(true)));
+    let result = response
+        .results
+        .get_mut(&crate::read::OpSlot(0))
+        .expect("slot 0 result");
+    result
+        .resolve_value(QueryResultValueKind::Grant)
+        .expect("grant slot resolves");
+    assert!(matches!(
+        result.value,
+        Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+            _
+        )))
+    ));
 }
 
-fn decode_batch_root(bytes: &[u8]) -> (DbResponse, &'static str) {
-    let response: DbResponse = wire_decode(bytes).expect("DB root decode");
-    let first = bytes.first().copied().expect("nonempty");
-    let codec = if first == 0x81 { "numeric" } else { "named" };
-    (response, codec)
+/// §1 legacy named grant-shaped value bytes are refused by the
+/// request-directed numeric grant decoder; row 14 never sniffs this shape.
+#[test]
+fn legacy_named_grant_value_is_refused() {
+    assert!(QueryResultValue::decode(&hex(NAMED_GRANT_HEX), QueryResultValueKind::Grant,).is_err());
+}
+
+/// Tags 9 and 10 remain grant values when the request directs decoding.
+#[test]
+fn request_directed_grant_decode_keeps_tags_9_and_10() {
+    assert!(matches!(
+        QueryResultValue::decode(&hex(GRANT_ACTIVE_HEX), QueryResultValueKind::Grant),
+        Ok(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+            _
+        )))
+    ));
+    assert!(matches!(
+        QueryResultValue::decode(&hex(UNSUBSCRIBE_GRANT_HEX), QueryResultValueKind::Grant),
+        Ok(QueryResultValue::Grant(
+            SubscriptionResultValue::Unsubscribe(_)
+        ))
+    ));
 }

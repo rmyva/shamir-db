@@ -1,4 +1,4 @@
-use super::contract::check_checked_call_import;
+use super::contract::{check_checked_call_import, check_dictionary_import};
 use crate::sanitizer::SANCTIONED_HOST_IMPORTS;
 use crate::types::AdmissionError;
 use wasmparser::{FuncType, ImportSectionReader, TypeRef};
@@ -31,6 +31,7 @@ pub(super) fn scan_imports(
         if import.module == "shamir_host" && import.name == crate::abi::IMPORT_CALL_CHECKED {
             check_checked_call_import(index, types)?;
         }
+        check_dictionary_import(import.module, import.name, index, types)?;
         if let Some(indices) = func_type_indices.as_deref_mut() {
             indices.push(index);
         }

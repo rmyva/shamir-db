@@ -30,7 +30,7 @@ impl DdlAction {
     }
 }
 
-fn function_request(name: &str, action: DdlAction, id: i64) -> BatchRequest {
+fn function_request(name: &str, action: DdlAction, id: u64) -> BatchRequest {
     let mut batch = Batch::new();
     batch.id(id);
     match action {
@@ -196,7 +196,7 @@ async fn former_owner_ddl_is_denied_after_admin_chown(action: DdlAction, name: &
     db.authorize_access(&Actor::User(41), &path, action.access_action())
         .await
         .expect("former owner is authorized against the pre-chown row");
-    let request = function_request(name, action, 101);
+    let request = function_request(name, action, 101u64);
     let contender_db = db.clone();
     let contender = tokio::spawn(async move {
         contender_db
@@ -290,7 +290,7 @@ async fn former_owner_drop_queued_during_recreation_cannot_drop_new_owner_functi
     // avoiding a competing DDL call trying to recursively acquire the lock.
     let admin_ddl_guard = db.function_ddl_locks.lock(name).await;
     let mut wait_rx = install_function_lock_wait_notice(&db);
-    let former_owner_request = function_request(name, DdlAction::Drop, 201);
+    let former_owner_request = function_request(name, DdlAction::Drop, 201u64);
     let former_owner_db = db.clone();
     let former_owner_drop = tokio::spawn(async move {
         former_owner_db

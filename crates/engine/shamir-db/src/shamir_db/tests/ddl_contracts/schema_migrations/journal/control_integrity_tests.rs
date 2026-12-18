@@ -16,8 +16,8 @@ use shamir_test_diag::FlakeGuard;
 
 use super::super::helpers::on_big_stack;
 use super::super::helpers::{
-    body, context, fence_generation_from_status, find_journal_row, journal_table, persistent_db,
-    predecessor, prepare_database, run_apply, run_plan, run_status, submission,
+    body, checksum, context, fence_generation_from_status, find_journal_row, journal_table,
+    persistent_db, predecessor, prepare_database, run_apply, run_plan, run_status, submission,
     try_init_waiting_for_locks, wal_delete_journal_row, wal_patch_journal_row,
     wal_replace_journal_row_without_key,
 };
@@ -220,7 +220,8 @@ async fn control_integrity_scenario(damage: Damage) {
             alpha,
             0,
             alpha_body.metadata.clone(),
-            alpha_body,
+            alpha_body.clone(),
+            checksum(&alpha_body),
             false,
             &context(),
         )
@@ -377,7 +378,8 @@ async fn unattributable_row_scenario(damage: UnattributableDamage) {
             alpha,
             0,
             alpha_body.metadata.clone(),
-            alpha_body,
+            alpha_body.clone(),
+            checksum(&alpha_body),
             false,
             &context(),
         )

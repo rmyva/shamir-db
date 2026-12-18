@@ -6,7 +6,6 @@ use std::path::Path;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig, SeedInstallState, SeedTable};
 use shamir_db::storage::types::RecordKey;
 use shamir_db::{ShamirDb, SystemStoreConfig};
-use shamir_query_builder::doc;
 use shamir_types::codecs::interned::{inner_value_to_query_value, query_value_to_inner};
 use shamir_types::types::record_id::RecordId;
 use tokio::runtime::{Builder, Runtime};
@@ -18,6 +17,16 @@ use crate::replication_seed::install;
 use crate::replication_seed::install::installer::install_with;
 use crate::replication_seed::install::staging::{destination, open_image};
 use crate::replication_seed::{verify, Manifest};
+
+// String-keyed record literal (the pre-interning shape `doc!` used to lower to).
+fn doc_value(
+    name: &str,
+    value: impl Into<shamir_db::types::value::QueryValue>,
+) -> shamir_db::types::value::QueryValue {
+    let mut fields = shamir_db::types::common::new_map();
+    fields.insert(name.to_string(), value.into());
+    shamir_db::types::value::QueryValue::Map(fields)
+}
 
 #[test]
 fn reserved_requested_seed_name_refuses_before_destination_probe() {
@@ -105,7 +114,7 @@ async fn artifact(root: &Path) -> String {
     let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
     let table = repo.get_table("rows").await.unwrap();
     let value = query_value_to_inner(
-        &doc! { "name" => "seeded" }.into(),
+        &doc_value("name", "seeded"),
         table.interner_for_test().get().await.unwrap(),
     )
     .unwrap();
@@ -141,12 +150,12 @@ async fn artifact_with_source_id(root: &Path) -> (String, String, Vec<RecordId>)
     let table = repo.get_table("rows").await.unwrap();
     let rows = [
         query_value_to_inner(
-            &doc! { "name" => "first" }.into(),
+            &doc_value("name", "first"),
             table.interner_for_test().get().await.unwrap(),
         )
         .unwrap(),
         query_value_to_inner(
-            &doc! { "name" => "second" }.into(),
+            &doc_value("name", "second"),
             table.interner_for_test().get().await.unwrap(),
         )
         .unwrap(),
@@ -202,7 +211,7 @@ fn imported_seed_ids_are_node_local_persisted_and_digest_is_logical() {
             let decoded =
                 inner_value_to_query_value(value.as_ref().unwrap(), interner.get().await.unwrap())
                     .unwrap();
-            assert_eq!(decoded, doc! { "name" => expected }.build());
+            assert_eq!(decoded, doc_value("name", expected));
         }
         home.rename_table("app", "main", "rows", "renamed")
             .await
@@ -400,7 +409,7 @@ fn seed_install_refuses_ascii_case_duplicate_catalogue_name() {
         let home = ShamirDb::init_seed(SystemStoreConfig::Fjall(data.join("shamir_db_meta.redb")))
             .await
             .unwrap();
-        let record: shamir_types::types::value::QueryValue = doc! { "name" => "APP" }.into();
+        let record = doc_value("name", "APP");
         home.system_store()
             .save_database("APP", &record, &shamir_db::access::ResourceMeta::default())
             .await

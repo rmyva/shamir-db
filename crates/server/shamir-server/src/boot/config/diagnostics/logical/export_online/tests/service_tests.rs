@@ -205,14 +205,54 @@ fn options() -> StartExportOp {
     options
 }
 
+async fn main_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    let database = db.get_db(DB).expect("db exists");
+    let repo = database.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    let key = interner
+        .touch_ind("value")
+        .expect("interner touch value")
+        .into_key();
+    let id = shamir_query_types::read::FieldId::new(key.id()).expect("nonzero field id");
+    dict.touch("value", id).expect("dictionary touch failed");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
+}
+
 async fn insert(db: &ShamirDb, value: i64) {
+    let (resolver, scope) = main_scope(db).await;
     let mut batch = Batch::new();
-    batch.op(
-        "put",
-        write::Insert::with_repo("main", "rows").row(doc! { "value" => value }),
-    );
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "put",
+            write::Insert::with_repo("main", "rows").row(doc! { "value" => value }),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
     let result = db.execute(DB, &batch.build()).await.unwrap();
-    assert!(!result.results.get("put").unwrap().skipped);
+    assert!(
+        !result
+            .results
+            .get(&shamir_query_types::read::OpSlot(0))
+            .unwrap()
+            .skipped
+    );
 }
 
 struct WriterWake(Notify);

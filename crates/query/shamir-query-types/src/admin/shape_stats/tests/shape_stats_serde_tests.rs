@@ -237,15 +237,10 @@ fn shape_stats_ops_wire_shape_and_classification() {
     // non-admin (skipping the audit/gate path), or naming them wrongly in
     // the activity view.
     let list = BatchOp::ListShapeStats(full_request());
-    assert_eq!(
-        serde_json::to_value(&list).expect("encode JSON"),
-        json!({"list_shape_stats": true, "repo": "main", "limit": 64})
-    );
-    assert_eq!(
-        serde_json::from_value::<BatchOp>(serde_json::to_value(&list).expect("encode JSON"))
-            .expect("decode JSON"),
-        list
-    );
+    // Numeric wire round-trip (the named JSON surface is removed).
+    let list_bytes = crate::wire::codec::wire_encode(&list).expect("encode");
+    let list_back: BatchOp = crate::wire::codec::wire_decode(&list_bytes).expect("decode");
+    assert_eq!(list_back, list);
     assert!(list.is_admin());
     assert!(!list.is_write());
     assert_eq!(list.table_ref(), None);
@@ -255,15 +250,9 @@ fn shape_stats_ops_wire_shape_and_classification() {
     let reset = BatchOp::ResetShapeStats(ResetShapeStatsReq {
         repo: "main".to_string(),
     });
-    assert_eq!(
-        serde_json::to_value(&reset).expect("encode JSON"),
-        json!({"reset_shape_stats": true, "repo": "main"})
-    );
-    assert_eq!(
-        serde_json::from_value::<BatchOp>(serde_json::to_value(&reset).expect("encode JSON"))
-            .expect("decode JSON"),
-        reset
-    );
+    let reset_bytes = crate::wire::codec::wire_encode(&reset).expect("encode");
+    let reset_back: BatchOp = crate::wire::codec::wire_decode(&reset_bytes).expect("decode");
+    assert_eq!(reset_back, reset);
     assert!(reset.is_admin());
     assert!(!reset.is_write());
     assert_eq!(reset.table_ref(), None);

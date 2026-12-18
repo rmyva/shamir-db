@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_query_types::admin::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::Store;
 use shamir_tx::IsolationLevel;
@@ -82,11 +83,11 @@ async fn field_id(tbl: &crate::table::TableManager, name: &str) -> u64 {
     }
 }
 
-fn vector_index_op(table: &str, name: &str) -> CreateIndexOp {
+fn vector_index_op(table: &str, name: &str, emb_id: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![IdPath::new(vec![FieldId::new(emb_id).unwrap()]).unwrap()],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -231,10 +232,10 @@ async fn rv_index_l3b_promote_order_stale_promote_loses_to_newer_vector() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = within(repo.get_table("vecs")).await.unwrap();
-    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx")))
+    let emb = within(field_id(&tbl, "embedding")).await;
+    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx", emb)))
         .await
         .unwrap();
-    let emb = within(field_id(&tbl, "embedding")).await;
     let backends = within(tbl.index2_registry().all_backends()).await;
     let backend = as_vector(&backends);
 
@@ -342,10 +343,10 @@ async fn rv_index_l3b_promote_order_upsert_then_delete_stays_absent() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = within(repo.get_table("vecs")).await.unwrap();
-    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx")))
+    let emb = within(field_id(&tbl, "embedding")).await;
+    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx", emb)))
         .await
         .unwrap();
-    let emb = within(field_id(&tbl, "embedding")).await;
     let backends = within(tbl.index2_registry().all_backends()).await;
     let backend = as_vector(&backends);
 
@@ -425,10 +426,10 @@ async fn rv_index_l3b_promote_order_delete_then_reinsert_present_newest() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = within(repo.get_table("vecs")).await.unwrap();
-    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx")))
+    let emb = within(field_id(&tbl, "embedding")).await;
+    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx", emb)))
         .await
         .unwrap();
-    let emb = within(field_id(&tbl, "embedding")).await;
     let backends = within(tbl.index2_registry().all_backends()).await;
     let backend = as_vector(&backends);
 
@@ -528,10 +529,10 @@ async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = within(repo.get_table("vecs")).await.unwrap();
-    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx")))
+    let emb = within(field_id(&tbl, "embedding")).await;
+    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx", emb)))
         .await
         .unwrap();
-    let emb = within(field_id(&tbl, "embedding")).await;
     let backends = within(tbl.index2_registry().all_backends()).await;
     let backend = as_vector(&backends);
 
@@ -653,14 +654,14 @@ async fn rv_index_l3b_promote_order_no_wait_cycle_across_tables_global_order() {
     repo.add_table_for_test(TableConfig::new("t2"));
     let tbl1 = within(repo.get_table("t1")).await.unwrap();
     let tbl2 = within(repo.get_table("t2")).await.unwrap();
-    within(tbl1.create_index_v2(&vector_index_op("t1", "t1_vec_idx")))
-        .await
-        .unwrap();
-    within(tbl2.create_index_v2(&vector_index_op("t2", "t2_vec_idx")))
-        .await
-        .unwrap();
     let emb1 = within(field_id(&tbl1, "embedding")).await;
     let emb2 = within(field_id(&tbl2, "embedding")).await;
+    within(tbl1.create_index_v2(&vector_index_op("t1", "t1_vec_idx", emb1)))
+        .await
+        .unwrap();
+    within(tbl2.create_index_v2(&vector_index_op("t2", "t2_vec_idx", emb2)))
+        .await
+        .unwrap();
     let backends1 = within(tbl1.index2_registry().all_backends()).await;
     let backends2 = within(tbl2.index2_registry().all_backends()).await;
     let be1 = as_vector(&backends1);
@@ -814,10 +815,10 @@ async fn rv_index_l3b_promote_order_transient_promote_failure_retries_in_turn() 
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = within(repo.get_table("vecs")).await.unwrap();
-    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx")))
+    let emb = within(field_id(&tbl, "embedding")).await;
+    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx", emb)))
         .await
         .unwrap();
-    let emb = within(field_id(&tbl, "embedding")).await;
     let backends = within(tbl.index2_registry().all_backends()).await;
     let backend = as_vector(&backends);
 

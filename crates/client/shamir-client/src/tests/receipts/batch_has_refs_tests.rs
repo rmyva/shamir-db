@@ -5,23 +5,28 @@
 //! `BatchRequest`, and all three composite constructors are public.
 
 use shamir_collections::TMap;
-use shamir_query_types::batch::{BatchOp, BatchRequest, ForEachOp, QueryEntry, ResultEncoding};
+use shamir_query_types::batch::{BatchOp, BatchRequest, ForEachOp, QueryEntry};
 use shamir_query_types::filter::{
     Cond, Filter, FilterExpr, FilterExprOp, FilterValue, FnCall, ValueCompareOp,
 };
-use shamir_query_types::read::{ReadQuery, Select, Temporal};
+use shamir_query_types::read::{
+    BindingSlot, FieldId, FieldTarget, IdPath, OpSlot, ReadQuery, RefStep, Select, Temporal,
+};
 use shamir_query_types::write::DeleteOp;
 use shamir_query_types::TableRef;
-use shamir_types::types::value::QueryValue;
 
 use crate::interner_cache::ops::batch_has_refs;
 
-fn read_op(field: &str, value: FilterValue) -> BatchOp {
+fn field(field_id: u64) -> FieldTarget {
+    FieldTarget::Source(IdPath::new(vec![FieldId::new(field_id).unwrap()]).unwrap())
+}
+
+fn read_op(field_id: u64, value: FilterValue) -> BatchOp {
     BatchOp::Read(ReadQuery {
         from: TableRef::new("t"),
         select: Select::all(),
         r#where: Some(Filter::Eq {
-            field: vec![field.to_string()],
+            field: field(field_id),
             value,
         }),
         group_by: None,
@@ -37,7 +42,7 @@ fn read_op(field: &str, value: FilterValue) -> BatchOp {
 fn batch_with(op: BatchOp) -> BatchRequest {
     let mut queries = TMap::default();
     queries.insert(
-        "q".to_string(),
+        OpSlot(0),
         QueryEntry {
             op,
             return_result: true,
@@ -47,7 +52,7 @@ fn batch_with(op: BatchOp) -> BatchRequest {
         },
     );
     BatchRequest {
-        id: QueryValue::Null,
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -58,18 +63,20 @@ fn batch_with(op: BatchOp) -> BatchRequest {
         return_all: true,
         return_only: None,
         limits: Default::default(),
-        result_encoding: ResultEncoding::Name,
         interner_epochs: TMap::default(),
+        scopes: Vec::new(),
     }
 }
 
 #[test]
 fn flat_query_ref_detected() {
     let op = read_op(
-        "name",
+        1,
         FilterValue::QueryRef {
-            alias: "other".into(),
-            path: None,
+            reference: RefStep {
+                op: OpSlot(1),
+                steps: Vec::new(),
+            },
         },
     );
     assert!(batch_has_refs(&batch_with(op)));
@@ -77,7 +84,7 @@ fn flat_query_ref_detected() {
 
 #[test]
 fn no_refs_is_false() {
-    let op = read_op("name", FilterValue::String("alice".into()));
+    let op = read_op(1, FilterValue::String("alice".into()));
     assert!(!batch_has_refs(&batch_with(op)));
 }
 
@@ -85,14 +92,16 @@ fn no_refs_is_false() {
 fn query_ref_nested_in_fn_call_is_detected() {
     // { "$fn": { "name": "COALESCE", "args": [{ "$query": "other" }, null] } }
     let op = read_op(
-        "name",
+        1,
         FilterValue::FnCall {
             call: FnCall::complex(
                 "COALESCE",
                 vec![
                     FilterValue::QueryRef {
-                        alias: "other".into(),
-                        path: None,
+                        reference: RefStep {
+                            op: OpSlot(1),
+                            steps: Vec::new(),
+                        },
                     },
                     FilterValue::Null,
                 ],
@@ -110,11 +119,16 @@ fn query_ref_nested_in_fn_call_is_detected() {
 fn param_ref_nested_in_expr_is_detected() {
     // { "$expr": { "op": "add", "args": [{ "$param": "x" }, 1] } }
     let op = read_op(
-        "name",
+        1,
         FilterValue::Expr {
             expr: FilterExpr::new(
                 FilterExprOp::Add,
-                vec![FilterValue::Param { name: "x".into() }, FilterValue::Int(1)],
+                vec![
+                    FilterValue::Param {
+                        slot: BindingSlot(0),
+                    },
+                    FilterValue::Int(1),
+                ],
             ),
         },
     );
@@ -128,17 +142,19 @@ fn param_ref_nested_in_expr_is_detected() {
 fn query_ref_nested_in_cond_branches_is_detected() {
     // { "$cond": { "if": <filter>, "then": lit, "else": { "$query": "other" } } }
     let op = read_op(
-        "name",
+        1,
         FilterValue::Cond {
             cond: Box::new(Cond::new(
                 Filter::Eq {
-                    field: vec!["flag".to_string()],
+                    field: field(2),
                     value: FilterValue::Bool(true),
                 },
                 FilterValue::String("yes".into()),
                 FilterValue::QueryRef {
-                    alias: "other".into(),
-                    path: None,
+                    reference: RefStep {
+                        op: OpSlot(1),
+                        steps: Vec::new(),
+                    },
                 },
             )),
         },
@@ -153,14 +169,16 @@ fn query_ref_nested_in_cond_branches_is_detected() {
 fn query_ref_nested_in_cond_condition_is_detected() {
     // { "$cond": { "if": { field: { "$query": "other" } }, "then": ..., "else": ... } }
     let op = read_op(
-        "name",
+        1,
         FilterValue::Cond {
             cond: Box::new(Cond::new(
                 Filter::Eq {
-                    field: vec!["flag".to_string()],
+                    field: field(2),
                     value: FilterValue::QueryRef {
-                        alias: "other".into(),
-                        path: None,
+                        reference: RefStep {
+                            op: OpSlot(1),
+                            steps: Vec::new(),
+                        },
                     },
                 },
                 FilterValue::String("yes".into()),
@@ -179,10 +197,12 @@ fn delete_where_clause_is_scanned() {
     let op = BatchOp::Delete(DeleteOp {
         delete_from: TableRef::new("t"),
         where_clause: Filter::Eq {
-            field: vec!["id".to_string()],
+            field: field(3),
             value: FilterValue::QueryRef {
-                alias: "other".into(),
-                path: None,
+                reference: RefStep {
+                    op: OpSlot(1),
+                    steps: Vec::new(),
+                },
             },
         },
         select: None,
@@ -196,25 +216,27 @@ fn rv_client_5212ed16_when_guard_and_foreach_are_scanned() {
     // `when` guard carrying a $query ref: the guard is evaluated against an
     // empty synthetic record and can legally reference an earlier alias's
     // result, so the batch must NOT request id-keyed intermediates.
-    let mut queries: TMap<String, QueryEntry> = TMap::default();
+    let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     queries.insert(
-        "q".to_string(),
+        OpSlot(0),
         QueryEntry {
-            op: read_op("name", FilterValue::String("alice".into())),
+            op: read_op(1, FilterValue::String("alice".into())),
             return_result: true,
             abort_on_skip: false,
             after: Vec::new(),
             when: Some(Filter::Eq {
-                field: vec!["flag".to_string()],
+                field: field(2),
                 value: FilterValue::QueryRef {
-                    alias: "other".into(),
-                    path: None,
+                    reference: RefStep {
+                        op: OpSlot(1),
+                        steps: Vec::new(),
+                    },
                 },
             }),
         },
     );
     let guarded = BatchRequest {
-        id: QueryValue::Null,
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -225,8 +247,8 @@ fn rv_client_5212ed16_when_guard_and_foreach_are_scanned() {
         return_all: true,
         return_only: None,
         limits: Default::default(),
-        result_encoding: ResultEncoding::Name,
         interner_epochs: TMap::default(),
+        scopes: Vec::new(),
     };
     assert!(
         batch_has_refs(&guarded),
@@ -236,13 +258,15 @@ fn rv_client_5212ed16_when_guard_and_foreach_are_scanned() {
 
     // ForEach whose `over` is a $query ref: the loop source consumes an
     // earlier alias's result, which must stay name-keyed.
-    let body = batch_with(read_op("name", FilterValue::String("x".into())));
+    let body = batch_with(read_op(1, FilterValue::String("x".into())));
     let fe = BatchOp::ForEach(ForEachOp {
         over: FilterValue::QueryRef {
-            alias: "other".into(),
-            path: None,
+            reference: RefStep {
+                op: OpSlot(1),
+                steps: Vec::new(),
+            },
         },
-        bind_row: "row".to_string(),
+        bind_row: BindingSlot(0),
         batch: body,
     });
     assert!(
@@ -253,14 +277,16 @@ fn rv_client_5212ed16_when_guard_and_foreach_are_scanned() {
 
 #[test]
 fn rv_client_236dad0a_valuecompare_operands_are_scanned() {
-    let mut q = read_op("name", FilterValue::String("alice".into()));
+    let mut q = read_op(1, FilterValue::String("alice".into()));
     let BatchOp::Read(ref mut rq) = q else {
         panic!("read_op builds a Read");
     };
     rq.r#where = Some(Filter::ValueCompare {
         left: FilterValue::QueryRef {
-            alias: "other".into(),
-            path: None,
+            reference: RefStep {
+                op: OpSlot(1),
+                steps: Vec::new(),
+            },
         },
         cmp: ValueCompareOp::Eq,
         right: FilterValue::Int(1),

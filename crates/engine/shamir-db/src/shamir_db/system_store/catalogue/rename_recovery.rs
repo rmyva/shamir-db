@@ -3,7 +3,7 @@ use crate::engine::repo::RenamePersistOutcome;
 use crate::types::value::QueryValue;
 use crate::{DbError, DbResult};
 
-use super::super::store::TABLE_TABLES;
+use super::super::store::{dval_from_qv, TABLE_TABLES};
 use super::super::SystemStore;
 use super::rename_key::TableRenameKey;
 
@@ -108,29 +108,34 @@ impl SystemStore {
             let table = self.table(TABLE_TABLES).await?;
             let op = crate::query::write::SetOp {
                 set: crate::query::TableRef::new(TABLE_TABLES),
-                key: QueryValue::Map({
-                    let mut key = crate::types::common::new_map();
-                    key.insert("db_name".into(), QueryValue::Str(db_name.into()));
-                    key.insert("repo_name".into(), QueryValue::Str(repo_name.into()));
-                    key.insert("table_name".into(), QueryValue::Str(to.into()));
-                    key
-                }),
-                value: expected_destination.clone(),
+                key: dval_from_qv(
+                    self,
+                    &table,
+                    &QueryValue::Map({
+                        let mut key = crate::types::common::new_map();
+                        key.insert("db_name".into(), QueryValue::Str(db_name.into()));
+                        key.insert("repo_name".into(), QueryValue::Str(repo_name.into()));
+                        key.insert("table_name".into(), QueryValue::Str(to.into()));
+                        key
+                    }),
+                )
+                .await?,
+                value: dval_from_qv(self, &table, expected_destination).await?,
             };
             let source_op = crate::query::write::DeleteOp {
                 delete_from: crate::query::TableRef::new(TABLE_TABLES),
                 where_clause: crate::query::filter::Filter::And {
                     filters: vec![
                         crate::query::filter::Filter::Eq {
-                            field: vec!["db_name".into()],
+                            field: SystemStore::field_target(&table, "db_name").await?,
                             value: crate::query::filter::FilterValue::String(db_name.into()),
                         },
                         crate::query::filter::Filter::Eq {
-                            field: vec!["repo_name".into()],
+                            field: SystemStore::field_target(&table, "repo_name").await?,
                             value: crate::query::filter::FilterValue::String(repo_name.into()),
                         },
                         crate::query::filter::Filter::Eq {
-                            field: vec!["table_name".into()],
+                            field: SystemStore::field_target(&table, "table_name").await?,
                             value: crate::query::filter::FilterValue::String(from.into()),
                         },
                     ],
@@ -138,7 +143,8 @@ impl SystemStore {
                 select: None,
                 expected_version: None,
             };
-            self.persist_table_interner(&table, Some(&op.value)).await?;
+            self.persist_table_interner(&table, Some(expected_destination))
+                .await?;
             let repo = self.system_repo()?;
             Ok((table, op, source_op, repo))
         }
@@ -157,12 +163,14 @@ impl SystemStore {
                 let op = owned_op.clone();
                 let source_op = owned_source_op.clone();
                 Box::pin(async move {
-                    table.execute_set_tx(&op, tx, None, &Actor::System).await?;
+                    table
+                        .execute_set_tx(&op, tx, None, &Actor::System, 0)
+                        .await?;
                     if source_row_present {
                         let refs = crate::types::common::new_map();
                         let ctx = table.info_store_read_view().filter_context(&refs).await?;
                         table
-                            .execute_delete_tx(&source_op, &ctx, tx, None, &Actor::System)
+                            .execute_delete_tx(&source_op, &ctx, tx, None, &Actor::System, 0)
                             .await?;
                     }
                     Ok(crate::query::write::WriteResult {

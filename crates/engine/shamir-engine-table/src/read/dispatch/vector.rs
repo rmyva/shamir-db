@@ -10,9 +10,7 @@ use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{
-    compile_filter_with_context, eval::intern_field_path, FilterNode,
-};
+use shamir_engine_query::query::filter::{compile_filter_with_context, FilterNode};
 use shamir_engine_query::query::read::{exec, CorruptRecordRef, QueryResult, ReadQuery};
 use shamir_index::backend::{IndexQuery, IndexResult};
 use shamir_index::vector::vector_backend::VectorBackend;
@@ -25,6 +23,7 @@ use shamir_types::types::record_id::RecordId;
 
 use crate::read::execution::candidate_set::index2_shortcut_eligible;
 use crate::read::execution::dispatch::DynBatchStream;
+use crate::read::numeric_row::RowContract;
 use crate::read::vector::filtered_vector::{resolve_oversample, FilteredVectorQuery};
 
 impl TableManager {
@@ -37,9 +36,15 @@ impl TableManager {
         interner: &Interner,
         fvq: &FilteredVectorQuery,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
-        let path = intern_field_path(&fvq.field, interner);
+        let path = match &fvq.field {
+            shamir_query_types::read::FieldTarget::Source(p) => {
+                Some(p.segments().iter().map(|id| id.get()).collect::<Vec<u64>>())
+            }
+            _ => None,
+        };
         let lease = match path {
             Some(path) => {
                 self.index2_registry()
@@ -50,7 +55,7 @@ impl TableManager {
         };
         let Some(lease) = lease else {
             return self
-                .read_fallback_no_vector_index(query, ctx, interner, tx, start)
+                .read_fallback_no_vector_index(query, ctx, interner, tx, contract, start)
                 .await;
         };
         let vb = lease
@@ -147,6 +152,7 @@ impl TableManager {
             "snapshot_vector_exact",
             start,
             corrupt,
+            contract,
         ))
         .await?;
         if let Some(stats) = result.stats.as_mut() {
@@ -189,11 +195,16 @@ impl TableManager {
         interner: &Interner,
         fvq: &FilteredVectorQuery,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         // Resolve the vector backend by field path + "vector" kind.
-        let field_path =
-            shamir_engine_query::query::filter::eval::intern_field_path(&fvq.field, interner);
+        let field_path: Option<Vec<u64>> = match &fvq.field {
+            shamir_query_types::read::FieldTarget::Source(p) => {
+                Some(p.segments().iter().map(|id| id.get()).collect())
+            }
+            _ => None,
+        };
         let lease_result = match &field_path {
             Some(fp) => {
                 self.index2_registry()
@@ -212,7 +223,7 @@ impl TableManager {
                 // the pre-V3.1 behaviour for a filtered-vector query without
                 // an index.
                 return self
-                    .read_fallback_no_vector_index(query, ctx, interner, tx, start)
+                    .read_fallback_no_vector_index(query, ctx, interner, tx, contract, start)
                     .await;
             }
         };
@@ -352,6 +363,7 @@ impl TableManager {
                                 &ranked,
                                 "pre_filter",
                                 corrupt,
+                                contract,
                             ))
                             .await;
                         } else if selectivity <= co_filter_max_selectivity {
@@ -386,6 +398,7 @@ impl TableManager {
                                 &ranked,
                                 "co_filter",
                                 corrupt,
+                                contract,
                             ))
                             .await;
                         }
@@ -435,7 +448,7 @@ impl TableManager {
                     // Vector backend returns Ranked; a Set is a contract
                     // violation. Fall back rather than panic.
                     return self
-                        .read_fallback_no_vector_index(query, ctx, interner, tx, start)
+                        .read_fallback_no_vector_index(query, ctx, interner, tx, contract, start)
                         .await;
                 }
             };
@@ -510,6 +523,7 @@ impl TableManager {
             "filtered_vector_scan",
             start,
             corrupt,
+            contract,
         ))
         .await
     }
@@ -525,6 +539,7 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         interner: &Interner,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         let batch_size = shamir_tunables::store_defaults::FULL_SCAN_BATCH;
@@ -547,6 +562,7 @@ impl TableManager {
                 batch_size,
                 start,
                 tx,
+                contract,
             )
             .await
         } else if query.count_total {
@@ -559,6 +575,7 @@ impl TableManager {
                 batch_size,
                 start,
                 tx,
+                RowContract::LocalDirect,
             )
             .await
         } else {
@@ -571,7 +588,7 @@ impl TableManager {
                 batch_size,
                 start,
                 tx,
-                ResultEncoding::Name,
+                RowContract::Numeric(ResultEncoding::Id),
             )
             .await
         }
@@ -739,6 +756,7 @@ impl TableManager {
         ranked: &[(RecordId, f32)],
         index_tag: &str,
         corrupt: Vec<CorruptRecordRef>,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         let rids: Vec<RecordId> = ranked.iter().map(|(r, _)| *r).collect();
         let raw = self.get_many_bytes_tx(&rids, tx).await?;
@@ -747,8 +765,10 @@ impl TableManager {
             .zip(raw)
             .filter_map(|(id, bytes)| bytes.map(|b| (id, b)))
             .collect();
-        Box::pin(self.postprocess_candidates(query, ctx, interner, rows, index_tag, start, corrupt))
-            .await
+        Box::pin(self.postprocess_candidates(
+            query, ctx, interner, rows, index_tag, start, corrupt, contract,
+        ))
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -761,6 +781,7 @@ impl TableManager {
         index_tag: &str,
         start: Instant,
         mut corrupt: Vec<CorruptRecordRef>,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         let total = rows.len() as u64;
         let eligible = index2_shortcut_eligible(query);
@@ -807,9 +828,10 @@ impl TableManager {
         } else {
             query
         };
-        let mut result =
-            Box::pin(self.read_collecting_from(effective, ctx, interner, None, stream, start))
-                .await?;
+        let mut result = Box::pin(
+            self.read_collecting_from(effective, ctx, interner, None, stream, start, contract),
+        )
+        .await?;
         if eligible {
             result.pagination = pagination;
         }

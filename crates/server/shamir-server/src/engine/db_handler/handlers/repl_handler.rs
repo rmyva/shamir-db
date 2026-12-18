@@ -55,6 +55,7 @@ use shamir_query_types::wire::replicated::{
     ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
     ReplicatedRecordChange as WireRecordChange,
 };
+use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::ReplicationServe;
 use shamir_sync::replication::LeaderStreamMetrics;
 
@@ -93,8 +94,7 @@ impl ShamirDbHandler {
         if !(session.permissions.is_superuser || session.permissions.is_replicator) {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "bad_role".into(),
-                message: "replication requires the `replicator` role".into(),
+                fault_code: WireFaultCode::AccessDenied,
             };
         }
 
@@ -112,11 +112,7 @@ impl ShamirDbHandler {
                 if proto_ver > CURRENT_REPL_PROTO_VER {
                     return ReplResponse::Error {
                         leader_epoch: self.leader_epoch,
-                        code: "proto_ver_unsupported".into(),
-                        message: format!(
-                            "follower proto_ver {proto_ver} exceeds this leader's supported \
-                             version {CURRENT_REPL_PROTO_VER}"
-                        ),
+                        fault_code: WireFaultCode::UnsupportedOperation,
                     };
                 }
                 self.handle_hello(session, capabilities.as_deref()).await
@@ -153,11 +149,10 @@ impl ShamirDbHandler {
         let actor = session_actor(session);
         let publications = match authorized_publications(&self.db, &actor).await {
             Ok(publications) => publications,
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 }
             }
         };
@@ -198,11 +193,7 @@ impl ShamirDbHandler {
         {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "legacy_follower_refused".into(),
-                message: format!(
-                    "leader advertises completed_reseed repos; follower must advertise the \
-                     '{REPL_CAP_IDENTITY_FENCE}' capability"
-                ),
+                fault_code: WireFaultCode::Validation,
             };
         }
 
@@ -218,11 +209,10 @@ impl ShamirDbHandler {
             {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(error) => {
+                Err(_) => {
                     return ReplResponse::Error {
                         leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
+                        fault_code: WireFaultCode::Internal,
                     };
                 }
             }
@@ -239,31 +229,28 @@ impl ShamirDbHandler {
             .await;
             let (identity, gap) = match metadata {
                 Ok(metadata) => metadata,
-                Err(error) => {
+                Err(_) => {
                     return ReplResponse::Error {
                         leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
+                        fault_code: WireFaultCode::Internal,
                     };
                 }
             };
             let schema_digest = match live_schema(&self.db, db_name, repo_name).await {
                 Ok(digest) => digest,
-                Err(error) => {
+                Err(_) => {
                     return ReplResponse::Error {
                         leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
+                        fault_code: WireFaultCode::Internal,
                     }
                 }
             };
             let settled_version = match instance.consistent_version().await {
                 Ok(version) => version,
-                Err(error) => {
+                Err(_) => {
                     return ReplResponse::Error {
                         leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
+                        fault_code: WireFaultCode::Internal,
                     }
                 }
             };
@@ -306,19 +293,22 @@ impl ShamirDbHandler {
 
         // Per-repo authorisation.
         let path = ResourcePath::store(db, repo);
-        if let Err(e) = self.db.authorize_access(&actor, &path, Action::Read).await {
+        if self
+            .db
+            .authorize_access(&actor, &path, Action::Read)
+            .await
+            .is_err()
+        {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "denied_repo".into(),
-                message: e.to_string(),
+                fault_code: WireFaultCode::AccessDenied,
             };
         }
 
         let Some(instance) = self.db.get_db(db).and_then(|db| db.get_repo(repo)) else {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "unknown_repo".into(),
-                message: format!("repository '{db}/{repo}' not found"),
+                fault_code: WireFaultCode::AccessDenied,
             };
         };
         // The authorized, existing repo is now known; only now register its
@@ -338,19 +328,14 @@ impl ShamirDbHandler {
             Ok(true) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "downstream_resync_required".into(),
-                    message: format!(
-                        "repository '{db}/{repo}' is covered by a resync_required downstream \
-                         subscription; refusing to serve"
-                    ),
+                    fault_code: WireFaultCode::Validation,
                 };
             }
             Ok(false) => {}
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 };
             }
         }
@@ -363,11 +348,7 @@ impl ShamirDbHandler {
         {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "legacy_follower_refused".into(),
-                message: format!(
-                    "repo '{db}/{repo}' runs replication_serve = completed_reseed; follower \
-                     must advertise the '{REPL_CAP_IDENTITY_FENCE}' capability"
-                ),
+                fault_code: WireFaultCode::Validation,
             };
         }
         // Clamp limit to a non-zero floor so the journal read always has
@@ -388,20 +369,17 @@ impl ShamirDbHandler {
             Ok(None) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "unknown_repo".into(),
-                    message: format!("repository '{db}/{repo}' not found"),
+                    fault_code: WireFaultCode::AccessDenied,
                 };
             }
             Err(error) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
-                        "downstream_resync_required"
+                    fault_code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
+                        WireFaultCode::Validation
                     } else {
-                        "replication_read_error"
-                    }
-                    .into(),
-                    message: error.to_string(),
+                        WireFaultCode::Internal
+                    },
                 };
             }
         };
@@ -416,8 +394,7 @@ impl ShamirDbHandler {
                     let Some(notify) = self.db.changelog_tail_notify(db, repo) else {
                         return ReplResponse::Error {
                             leader_epoch: self.leader_epoch,
-                            code: "unknown_repo".into(),
-                            message: format!("repository '{db}/{repo}' not found"),
+                            fault_code: WireFaultCode::AccessDenied,
                         };
                     };
                     #[cfg(test)]
@@ -471,25 +448,20 @@ impl ShamirDbHandler {
                             | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(None)) => {
                                 return ReplResponse::Error {
                                     leader_epoch: self.leader_epoch,
-                                    code: "unknown_repo".into(),
-                                    message: format!(
-                                        "repository '{db}/{repo}' disappeared during pull"
-                                    ),
+                                    fault_code: WireFaultCode::AccessDenied,
                                 };
                             }
                             Err(error) => {
                                 return ReplResponse::Error {
                                     leader_epoch: self.leader_epoch,
-                                    code: if matches!(
+                                    fault_code: if matches!(
                                         error,
                                         shamir_db::DbError::ResyncRequired { .. }
                                     ) {
-                                        "downstream_resync_required"
+                                        WireFaultCode::Validation
                                     } else {
-                                        "replication_read_error"
-                                    }
-                                    .into(),
-                                    message: error.to_string(),
+                                        WireFaultCode::Internal
+                                    },
                                 };
                             }
                         }
@@ -527,11 +499,10 @@ impl ShamirDbHandler {
                 .collect();
         let events_bytes = match wire_encode(&wire_events) {
             Ok(bytes) => bytes,
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "encode_error".into(),
-                    message: format!("failed to encode changelog events: {error}"),
+                    fault_code: WireFaultCode::Internal,
                 };
             }
         };
@@ -555,32 +526,27 @@ impl ShamirDbHandler {
         .await;
         let (current_version, identity, gap) = match metadata {
             Ok(metadata) => metadata,
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 };
             }
         };
 
         let schema_digest = match live_schema(&self.db, db, repo).await {
             Ok(digest) => digest,
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 }
             }
         };
-        if let Some(reason) = self.db.read_quarantine_reason(db, repo) {
+        if self.db.read_quarantine_reason(db, repo).is_some() {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "downstream_resync_required".into(),
-                message: format!(
-                    "repository '{db}/{repo}' is quarantined (resync_required): {reason}"
-                ),
+                fault_code: WireFaultCode::Validation,
             };
         }
         // The reported bookmark is durable progress, not the last event in this

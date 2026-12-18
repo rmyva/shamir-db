@@ -1,20 +1,18 @@
 use std::sync::Arc;
 
 use super::common::{
-    decode, encode, execute_built, expect_batch_ok, expect_error, make_db_with_table, root_session,
-    session_key,
+    decode, encode, execute_built, expect_batch_ok, expect_error, make_db_with_table, repo_scope,
+    root_session, session_key,
 };
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_types::admin::{
-    CreateFunctionOp, CreateValidatorOp, DropPublicationOp, DropReplicationProfileOp,
-    DropSubscriptionOp,
-};
+use shamir_query_types::admin::{DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::read::OpSlot;
 use shamir_server::db_handler::ShamirDbHandler;
 // --------------------------------------------------------------------------
 // drop_table
@@ -23,7 +21,7 @@ use shamir_server::db_handler::ShamirDbHandler;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_table_without_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
 
     let mut b = Batch::new();
@@ -50,13 +48,13 @@ async fn drop_table_without_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _msg) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_table_with_wrong_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
 
     let mut b = Batch::new();
@@ -81,13 +79,13 @@ async fn drop_table_with_wrong_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _msg) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_table_with_correct_hmac_accepted_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
 
     let key = session_key(&session);
@@ -126,7 +124,7 @@ async fn drop_table_with_correct_hmac_accepted_a3d93402() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["d"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("dropped_table"), Some("items"));
     assert_eq!(rec.get_value_bool("existed"), Some(true));
 }
@@ -140,7 +138,7 @@ async fn drop_table_tag_bound_to_target_table_a3d93402() {
         let db = shamir.get_db("prod").unwrap();
         db.create_table("main", "other").await.unwrap();
     }
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
 
     let key = session_key(&session);
@@ -180,7 +178,7 @@ async fn drop_table_tag_bound_to_target_table_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 // --------------------------------------------------------------------------
@@ -218,7 +216,7 @@ async fn drop_db_without_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -271,7 +269,7 @@ async fn drop_db_cascade_hmac_binding_rv_query_types_9cde03ef() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 
     // Reaching this assertion demonstrates neither the database nor its repo
     // was removed by the rejected request.
@@ -318,7 +316,7 @@ async fn drop_db_rejects_v1_tag_boundary_rv_query_types_f1dc8e9a() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -364,7 +362,7 @@ async fn drop_db_with_correct_hmac_accepted_a3d93402() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["d"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("dropped"), Some("victim"));
 }
 
@@ -375,13 +373,22 @@ async fn drop_db_with_correct_hmac_accepted_a3d93402() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_index_without_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
 
     // Pre-create an index (no HMAC needed for create_index).
+    let (resolver, scope) = repo_scope(&shamir, "prod", &["id"]).await;
     let mut b = Batch::new();
     b.id(0);
-    b.create_index("i", ddl::create_index("by_id", "items").field("id"));
+    b.scopes([scope]);
+    b.create_index(
+        "i",
+        ddl::create_index("by_id", "items")
+            .repo("main")
+            .field("id")
+            .build(resolver.as_ref())
+            .expect("index op"),
+    );
     let mk = execute_built("prod", b.build());
     let _ = handler
         .handle(&session, &encode(&mk), &ConnectionServices::without_push(0))
@@ -413,18 +420,27 @@ async fn drop_index_without_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_index_with_correct_hmac_accepted_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
 
+    let (resolver, scope) = repo_scope(&shamir, "prod", &["id"]).await;
     let mut b = Batch::new();
     b.id(0);
-    b.create_index("i", ddl::create_index("by_id", "items").field("id"));
+    b.scopes([scope]);
+    b.create_index(
+        "i",
+        ddl::create_index("by_id", "items")
+            .repo("main")
+            .field("id")
+            .build(resolver.as_ref())
+            .expect("index op"),
+    );
     let mk = execute_built("prod", b.build());
     let _ = handler
         .handle(&session, &encode(&mk), &ConnectionServices::without_push(0))
@@ -465,7 +481,7 @@ async fn drop_index_with_correct_hmac_accepted_a3d93402() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["d"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("dropped_index"), Some("by_id"));
     assert_eq!(rec.get_value_bool("existed"), Some(true));
 }
@@ -477,7 +493,7 @@ async fn drop_index_with_correct_hmac_accepted_a3d93402() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_function_without_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let mut b = Batch::new();
     b.id(1);
@@ -503,13 +519,13 @@ async fn drop_function_without_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_function_with_wrong_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let mut b = Batch::new();
     b.id(1);
@@ -533,13 +549,13 @@ async fn drop_function_with_wrong_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_function_with_valid_hmac_if_exists_is_noop_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let unsigned = shamir_query_types::batch::BatchOp::DropFunction(
         shamir_query_types::admin::DropFunctionOp {
@@ -563,7 +579,7 @@ async fn drop_function_with_valid_hmac_if_exists_is_noop_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(rejected);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
     let op = unsigned;
     let tag = canon::compute_tag_hex(
         &session_key(&session),
@@ -592,7 +608,7 @@ async fn drop_function_with_valid_hmac_if_exists_is_noop_a3d93402() {
     );
     let resp = expect_batch_ok(res);
     assert_eq!(
-        resp.results["d"].records[0].get_value_bool("existed"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed"),
         Some(false)
     );
 }
@@ -600,7 +616,7 @@ async fn drop_function_with_valid_hmac_if_exists_is_noop_a3d93402() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_validator_without_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let mut b = Batch::new();
     b.id(1);
@@ -626,13 +642,13 @@ async fn drop_validator_without_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_validator_with_wrong_hmac_rejected_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let mut b = Batch::new();
     b.id(1);
@@ -656,13 +672,13 @@ async fn drop_validator_with_wrong_hmac_rejected_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_validator_with_valid_hmac_if_exists_is_noop_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let unsigned = shamir_query_types::batch::BatchOp::DropValidator(
         shamir_query_types::admin::DropValidatorOp {
@@ -686,7 +702,7 @@ async fn drop_validator_with_valid_hmac_if_exists_is_noop_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(rejected);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
     let tag = canon::compute_tag_hex(
         &session_key(&session),
         &canon::canonical_batch_op("prod", &unsigned).expect("drop-validator canonical form"),
@@ -714,7 +730,7 @@ async fn drop_validator_with_valid_hmac_if_exists_is_noop_a3d93402() {
     );
     let resp = expect_batch_ok(res);
     assert_eq!(
-        resp.results["d"].records[0].get_value_bool("existed"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed"),
         Some(false)
     );
 }
@@ -730,7 +746,7 @@ async fn drop_replication_catalogue_ops_hmac_gate_a3d93402() {
         session: &shamir_connect::server::session::Session,
     ) -> shamir_query_types::wire::DbResponse {
         let shamir = make_db_with_table("prod", "items").await;
-        let handler = ShamirDbHandler::new(shamir);
+        let handler = ShamirDbHandler::new(shamir.clone());
         let mut batch = Batch::new();
         batch.id(1);
         batch.op("d", op);
@@ -772,7 +788,10 @@ async fn drop_replication_catalogue_ops_hmac_gate_a3d93402() {
     ];
     for (name, op, kind) in cases {
         let missing = match submit(op.clone(), &session).await {
-            shamir_query_types::wire::DbResponse::Error { code, .. } => code,
+            shamir_query_types::wire::DbResponse::Error { fault } => {
+                let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+                code
+            }
             other => panic!("expected missing-HMAC rejection, got {other:?}"),
         };
         assert_eq!(missing, "hmac_required", "{name}");
@@ -793,7 +812,10 @@ async fn drop_replication_catalogue_ops_hmac_gate_a3d93402() {
             _ => unreachable!(),
         };
         let wrong = match submit(wrong_op, &session).await {
-            shamir_query_types::wire::DbResponse::Error { code, .. } => code,
+            shamir_query_types::wire::DbResponse::Error { fault } => {
+                let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+                code
+            }
             other => panic!("expected wrong-HMAC rejection, got {other:?}"),
         };
         assert_eq!(wrong, "hmac_mismatch", "{name}");
@@ -821,12 +843,12 @@ async fn drop_replication_catalogue_ops_hmac_gate_a3d93402() {
         let response = expect_batch_ok(valid);
         if kind == 0 || kind == 1 {
             assert_eq!(
-                response.results["d"].records[0].get_value_bool("existed"),
+                response.results[&OpSlot(0)].records[0].get_value_bool("existed"),
                 Some(false)
             );
         } else {
             // The absent subscription is still accepted after authentication; its no-op result varies by runtime path.
-            assert!(response.results.contains_key("d"));
+            assert!(response.results.contains_key(&OpSlot(0)));
         }
     }
 }
@@ -860,131 +882,5 @@ async fn drop_user_requires_hmac_a3d93402() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
-}
-
-// --------------------------------------------------------------------------
-// replace function / validator HMAC gates
-// --------------------------------------------------------------------------
-
-fn replace_op(hmac: Option<String>) -> BatchOp {
-    BatchOp::CreateFunction(CreateFunctionOp {
-        create_function: "fn".into(),
-        source: Some("pub fn shamir_call() {}".into()),
-        wasm: None,
-        replace: true,
-        visibility: None,
-        security: None,
-        secret_grants: vec![],
-        net_grants: vec![],
-        lang: None,
-        optimize: None,
-        hmac,
-    })
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_function_replace_without_hmac_rejected_a3d93402() {
-    let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
-    let session = root_session();
-    let mut b = Batch::new();
-    b.id(1);
-    b.op("f", replace_op(None));
-    let res = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", b.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_function_replace_with_wrong_hmac_rejected_a3d93402() {
-    let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
-    let session = root_session();
-    let mut b = Batch::new();
-    b.id(1);
-    b.op("f", replace_op(Some("deadbeef".repeat(8))));
-    let res = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", b.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_validator_replace_without_hmac_rejected_a3d93402() {
-    let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
-    let session = root_session();
-    let mut b = Batch::new();
-    b.id(1);
-    b.op(
-        "v",
-        BatchOp::CreateValidator(CreateValidatorOp {
-            create_validator: "validator".into(),
-            source: Some("pub fn shamir_call() {}".into()),
-            wasm: None,
-            replace: true,
-            hmac: None,
-        }),
-    );
-    let res = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", b.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_validator_replace_with_wrong_hmac_rejected_a3d93402() {
-    let shamir = make_db_with_table("prod", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
-    let session = root_session();
-    let mut b = Batch::new();
-    b.id(1);
-    b.op(
-        "v",
-        BatchOp::CreateValidator(CreateValidatorOp {
-            create_validator: "validator".into(),
-            source: Some("pub fn shamir_call() {}".into()),
-            wasm: None,
-            replace: true,
-            hmac: Some("deadbeef".repeat(8)),
-        }),
-    );
-    let res = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", b.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }

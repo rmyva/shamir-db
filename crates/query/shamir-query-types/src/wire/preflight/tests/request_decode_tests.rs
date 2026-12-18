@@ -12,16 +12,17 @@
 use super::super::request_decode::{decode_db_request, RequestDecodeError};
 use crate::auth::SecretString;
 use crate::batch::{BatchOp, BatchRequest, IsolationLevel, QueryEntry, VisibilityWait};
-use crate::read::{ReadQuery, Select};
+use crate::read::{ReadQuery, ScopeTable, Select};
 use crate::wire::codec::{is_wire_mode, wire_encode, StrictIdsError};
 use crate::wire::preflight::numeric_caps::{AliasCollection, NumericPreflightError};
 use crate::wire::preflight::raw_cursor::RawCursorError;
 use crate::wire::preflight::root_sniff::{BodyCodec, RootSniffError};
-use crate::wire::{ChangePasswordSecrets, CursorId, DbRequest, ReplRequest};
+use crate::wire::{
+    ChangePasswordSecrets, CursorId, DbRequest, ReplRequest, CURRENT_QUERY_LANG_VERSION,
+};
 use crate::TableRef;
 use shamir_collections::TMap;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
 
 // ---------------------------------------------------------------------------
 // Sample-value builders (copied from the root-oracle table)
@@ -48,7 +49,7 @@ fn read_query() -> ReadQuery {
 fn batch_request() -> BatchRequest {
     let mut queries = TMap::default();
     queries.insert(
-        "r".to_string(),
+        crate::read::OpSlot(0),
         QueryEntry {
             op: BatchOp::Read(read_query()),
             return_result: true,
@@ -58,7 +59,7 @@ fn batch_request() -> BatchRequest {
         },
     );
     BatchRequest {
-        id: QueryValue::Null,
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -70,7 +71,12 @@ fn batch_request() -> BatchRequest {
         return_only: None,
         limits: Default::default(),
         interner_epochs: TMap::default(),
-        result_encoding: Default::default(),
+        // FK1 §B.6: outermost batch scope table; the shared main read is
+        // field-bearing, so the fence must be nonempty.
+        scopes: vec![ScopeTable {
+            repo: "main".into(),
+            incarnation: vec![0u8; 16],
+        }],
     }
 }
 
@@ -115,7 +121,7 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
             "WaitForVisibility",
             1,
             DbRequest::WaitForVisibility {
-                query_version: 4,
+                query_version: CURRENT_QUERY_LANG_VERSION,
                 db: "db0".into(),
                 repo: "main".into(),
                 version: 42,
@@ -126,7 +132,7 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
             "Execute",
             2,
             DbRequest::Execute {
-                query_version: 4,
+                query_version: CURRENT_QUERY_LANG_VERSION,
                 db: "db0".into(),
                 batch: batch_request(),
             },
@@ -145,7 +151,7 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
             "TxBegin",
             4,
             DbRequest::TxBegin {
-                query_version: 4,
+                query_version: CURRENT_QUERY_LANG_VERSION,
                 db: "db0".into(),
                 repo: "main".into(),
                 isolation: Some(IsolationLevel::Serializable),
@@ -155,7 +161,7 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
             "TxExecute",
             5,
             DbRequest::TxExecute {
-                query_version: 4,
+                query_version: CURRENT_QUERY_LANG_VERSION,
                 db: "db0".into(),
                 tx_handle: 9,
                 batch: batch_request(),
@@ -165,7 +171,7 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
             "TxCommit",
             6,
             DbRequest::TxCommit {
-                query_version: 4,
+                query_version: CURRENT_QUERY_LANG_VERSION,
                 visibility_wait: None,
                 db: "db0".into(),
                 tx_handle: 9,
@@ -264,10 +270,17 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
             "CreateCursor",
             17,
             DbRequest::CreateCursor {
-                query_version: 4,
+                query_version: CURRENT_QUERY_LANG_VERSION,
                 db: "db0".into(),
                 query: read_query(),
                 page_size: 10,
+                // Mandatory at v5 (§14): a nonempty fence so the numeric
+                // encode/decode round trip is symmetric (empty scopes are
+                // never emitted on the wire).
+                scopes: vec![ScopeTable {
+                    repo: "main".into(),
+                    incarnation: vec![0u8; 16],
+                }],
             },
         ),
         (
@@ -304,6 +317,10 @@ fn samples() -> Vec<(&'static str, u8, DbRequest)> {
                 repo: "main".into(),
                 table: "users".into(),
                 key: RecordId([7u8; 16]),
+                scopes: vec![ScopeTable {
+                    repo: "main".into(),
+                    incarnation: vec![0u8; 16],
+                }],
             },
         ),
     ]
@@ -328,13 +345,6 @@ fn decode_db_request_parity_all_23_variants_named_and_numeric() {
             continue;
         }
 
-        let named = match rmp_serde::to_vec_named(&value) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                failures.push(format!("[{name}/named-encode] rmp_serde error: {error}"));
-                continue;
-            }
-        };
         let numeric = match wire_encode(&value) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -367,34 +377,9 @@ fn decode_db_request_parity_all_23_variants_named_and_numeric() {
             failures.push(format!("[Status/literal] expected 15, got {numeric:02x?}"));
         }
 
-        // Named bytes decode under the Named codec; re-encode byte-identical.
-        match decode_db_request(&named) {
-            Ok(decoded) => {
-                if decoded.codec != BodyCodec::Named {
-                    failures.push(format!(
-                        "[{name}/named-codec] sniffed {:?} instead of Named",
-                        decoded.codec
-                    ));
-                }
-                if variant_name(&decoded.request) != name {
-                    failures.push(format!(
-                        "[{name}/named-variant] decoded as {} instead",
-                        variant_name(&decoded.request)
-                    ));
-                }
-                match rmp_serde::to_vec_named(&decoded.request) {
-                    Ok(re_encoded) if re_encoded == named => {}
-                    Ok(re_encoded) => failures.push(format!(
-                        "[{name}/named-equality] re-encoded {re_encoded:02x?} != original {named:02x?}"
-                    )),
-                    Err(error) => {
-                        failures.push(format!("[{name}/named-equality] re-encode error: {error}"))
-                    }
-                }
-            }
-            Err(error) => failures.push(format!("[{name}/named-decode] error: {error:?}")),
-        }
-
+        // Named request bodies are prohibited; use a stable manually encoded
+        // named fixture below rather than asking named serde to encode payloads
+        // (notably Select) that are numeric-only by design.
         // Numeric bytes decode under the Numeric codec; re-encode byte-identical.
         match decode_db_request(&numeric) {
             Ok(decoded) => {
@@ -447,6 +432,14 @@ fn decode_db_request_parity_all_23_variants_named_and_numeric() {
         }
     }
 
+    // Explicit named rejection control. Numeric parity never asks named serde
+    // to serialize numeric-only nested DTOs.
+    let named_bad_op = [0x81, 0xa2, b'o', b'p', 0x05];
+    assert!(matches!(
+        decode_db_request(&named_bad_op),
+        Err(RequestDecodeError::NamedDecode(_))
+    ));
+
     assert!(
         failures.is_empty(),
         "entry-point parity failures ({}):\n{}",
@@ -478,24 +471,18 @@ fn decode_db_request_does_not_retry_under_the_other_codec() {
         );
     }
 
-    // Named-classified body with a malformed `op` tag (integer, not a known
-    // string variant identifier): must surface NamedDecode, never a numeric
-    // retry.
+    // Named-classified body: the named grammar is retired, so the body is
+    // refused before any parsing with a fixed generic diagnostic — never a
+    // numeric retry, never an echo of the untrusted bytes.
     let named_bad_op = [0x81, 0xa2, b'o', b'p', 0x05];
-    let old_text = rmp_serde::from_slice::<DbRequest>(&named_bad_op)
-        .unwrap_err()
-        .to_string();
     match decode_db_request(&named_bad_op) {
         Err(RequestDecodeError::NamedDecode(error)) => {
-            let text = error.to_string();
-            if text != old_text {
-                failures.push(format!(
-                    "named malformed op payload: Display mismatch: old {old_text:?} vs new {text:?}"
-                ));
+            if error.to_string() != "numeric-only request body" {
+                failures.push(format!("named body: fixed diagnostic mismatch: {error:?}"));
             }
         }
         other => failures.push(format!(
-            "named malformed op payload: expected NamedDecode, got {other:?}"
+            "named body: expected NamedDecode refusal, got {other:?}"
         )),
     }
     if is_wire_mode() {
@@ -728,9 +715,21 @@ fn root_execute_queries() -> Vec<u8> {
 /// Map16 header for 1001 entries: `de 03 e9`.
 const MAP16_1001: [u8; 3] = [0xde, 0x03, 0xe9];
 
-/// One minimal queries-map entry: empty fixstr alias key + empty-map value.
-fn minimal_entry() -> Vec<u8> {
-    vec![0xa0, 0x80]
+/// One numeric operation-slot entry with empty-map value: slot as the
+/// shortest unsigned marker, then the value 0x80. Slots must be DISTINCT
+/// across the 1001 entries so the alias-cap check (not the duplicate-slot
+/// check) fires.
+fn slot_entry(slot: usize) -> Vec<u8> {
+    let mut entry = Vec::new();
+    if slot < 0x80 {
+        entry.push(slot as u8);
+    } else {
+        entry.push(0xCD);
+        entry.push((slot >> 8) as u8);
+        entry.push(slot as u8);
+    }
+    entry.push(0x80);
+    entry
 }
 
 #[test]
@@ -739,8 +738,8 @@ fn numeric_alias_cap_exceeded_before_strict_decode() {
 
     let mut over_cap = root_execute_queries();
     over_cap.extend_from_slice(&MAP16_1001);
-    for _ in 0..1001 {
-        over_cap.extend_from_slice(&minimal_entry());
+    for slot in 0..=1000usize {
+        over_cap.extend_from_slice(&slot_entry(slot));
     }
 
     match decode_db_request(&over_cap) {
@@ -764,52 +763,19 @@ fn numeric_alias_cap_exceeded_before_strict_decode() {
 
 #[test]
 fn named_alias_cap_exceeded_preflight_before_typed_decode() {
-    let mut failures = Vec::new();
-
-    // Named map root: {batch: {queries: <map16 1001 with 1000 entries + the
-    // 1001st truncated key>}}. The named preflight walker counts wire map
-    // entries directly, so the cap fires before typed decoding.
+    // No named alias-cap diagnostic is part of numeric parity; retain the
+    // same named over-cap body as the stimulus and require refusal only.
     let mut over_cap = vec![
-        0x81, 0xa5, b'b', b'a', b't', b'c', b'h', // {batch
-        0x81, 0xa7, b'q', b'u', b'e', b'r', b'i', b'e', b's', //   queries
+        0x81, 0xa5, b'b', b'a', b't', b'c', b'h', 0x81, 0xa7, b'q', b'u', b'e', b'r', b'i', b'e',
+        b's',
     ];
     over_cap.extend_from_slice(&MAP16_1001);
     for _ in 0..1000 {
-        over_cap.extend_from_slice(&minimal_entry());
+        over_cap.extend_from_slice(&[0xa0, 0x80]);
     }
     over_cap.push(0xa0);
-
-    match decode_db_request(&over_cap) {
-        Err(RequestDecodeError::NamedPreflight(error)) => {
-            let text = error.to_string();
-            if !text.contains("decode cap exceeded: alias map") {
-                failures.push(format!(
-                    "named over-cap: Display {:?} lacks 'decode cap exceeded: alias map'",
-                    text
-                ));
-            }
-            let old_text = crate::batch::options::validate_request_alias_caps(&over_cap)
-                .unwrap_err()
-                .to_string();
-            if text != old_text {
-                failures.push(format!(
-                    "named over-cap: Display mismatch: old {old_text:?} vs new {text:?}"
-                ));
-            }
-        }
-        other => failures.push(format!(
-            "named over-cap Execute: expected NamedPreflight, got {other:?}"
-        )),
-    }
-    if is_wire_mode() {
-        failures.push("named over-cap: wire mode left installed".to_string());
-    }
-
-    assert!(
-        failures.is_empty(),
-        "named preflight failures:\n{}",
-        failures.join("\n")
-    );
+    assert!(decode_db_request(&over_cap).is_err());
+    assert!(!is_wire_mode(), "named over-cap: wire mode left installed");
 }
 
 #[test]
@@ -841,14 +807,14 @@ fn numeric_depth_exceeded_before_typed_construction() {
 
 #[test]
 fn reply_codec_follows_the_failed_path() {
-    // (body, expected reply codec): unclassifiable and named failures answer
-    // named, numeric failures answer numeric.
+    // (body, expected reply codec): every failure answers numeric under the
+    // numeric-only grammar — unclassifiable, retired-named and numeric.
     let cases: [(&str, &[u8], BodyCodec); 3] = [
-        ("empty map", &[0x80], BodyCodec::Named),
+        ("empty map", &[0x80], BodyCodec::Numeric),
         (
             "named unknown variant",
             &[0x81, 0xa6, 0x70, 0x69, 0x6e, 0x67, 0x5f, 0x78, 0xc0],
-            BodyCodec::Named,
+            BodyCodec::Numeric,
         ),
         (
             "numeric unknown id",

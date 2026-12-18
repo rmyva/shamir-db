@@ -22,9 +22,12 @@ use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
 use shamir_engine::repo::RepoInstance;
+use shamir_engine::table::table_manager::TableManager;
 use shamir_index::kind::IndexKind;
 use shamir_index::IndexState;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_types::core::interner::TouchInd;
 use tokio::sync::oneshot;
 use tokio::time::timeout_at;
 // Deadlines use Tokio's `Instant` (required by `timeout_at`); StdInstant = std.
@@ -45,11 +48,17 @@ pub enum BuildOutcome {
     Failed,
 }
 
-fn create_op(name: &str, fields: &[&str]) -> CreateIndexOp {
+async fn create_op(mgr: &TableManager, name: &str, field: &str) -> CreateIndexOp {
+    let interner = mgr.interner_for_test().get().await.unwrap();
+    let key = match interner.touch_ind(field).unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k,
+    };
+    let fid = FieldId::new(key.id()).expect("interner ids are nonzero");
+    let path = IdPath::new(vec![fid]).expect("paths are nonempty");
     CreateIndexOp {
         create_index: name.into(),
         table: TABLE.into(),
-        fields: fields.iter().map(|f| vec![f.to_string()]).collect(),
+        fields: vec![path],
         unique: false,
         sorted: false,
         repo: "scale_envelope".into(),
@@ -83,25 +92,32 @@ pub enum BuildKind {
 }
 
 /// The concrete DDL for a family token (fts/functional/vector configs).
-pub fn build_for(family: &str) -> BuildKind {
+pub async fn build_for(mgr: &TableManager, family: &str) -> BuildKind {
     match family {
         "regular" => BuildKind::Regular("by_city", &["city"]),
         "unique" => BuildKind::Unique("by_id", &["id"]),
         "sorted" => BuildKind::Sorted("by_qty_sorted", &["qty"]),
-        "fts" => BuildKind::Index2(Box::new(op_with(create_op("title_fts", &["title"]), |o| {
-            o.index_type = Some("fts".into());
-        }))),
-        "functional" => {
-            BuildKind::Index2(Box::new(op_with(create_op("city_lower", &["city"]), |o| {
+        "fts" => BuildKind::Index2(Box::new(op_with(
+            create_op(mgr, "title_fts", "title").await,
+            |o| {
+                o.index_type = Some("fts".into());
+            },
+        ))),
+        "functional" => BuildKind::Index2(Box::new(op_with(
+            create_op(mgr, "city_lower", "city").await,
+            |o| {
                 o.index_type = Some("functional".into());
                 o.functional_op = Some("lower".into());
-            })))
-        }
-        "vector" => BuildKind::Index2(Box::new(op_with(create_op("vec_ann", &["vec"]), |o| {
-            o.index_type = Some("vector".into());
-            o.vector_dim = Some(VECTOR_DIM);
-            o.vector_metric = Some("cosine".into());
-        }))),
+            },
+        ))),
+        "vector" => BuildKind::Index2(Box::new(op_with(
+            create_op(mgr, "vec_ann", "vec").await,
+            |o| {
+                o.index_type = Some("vector".into());
+                o.vector_dim = Some(VECTOR_DIM);
+                o.vector_metric = Some("cosine".into());
+            },
+        ))),
         _ => unreachable!("unknown family token"),
     }
 }
@@ -163,7 +179,7 @@ pub async fn build_index_empty(
             return None;
         }
     };
-    let build = build_for(family);
+    let build = build_for(&mgr, family).await;
     let started = StdInstant::now();
     let outcome = timeout_at(deadline, async move {
         match build {
@@ -238,7 +254,7 @@ pub async fn build_family(
     repo: &RepoInstance,
     phase: &str,
     family: &str,
-    build: Option<BuildKind>,
+    build: Option<&str>,
     id_seq: Arc<AtomicU64>,
     pace: WriterPace,
 ) -> BuildOutcome {
@@ -303,7 +319,7 @@ pub async fn build_family(
         }
     };
     let build = match build {
-        Some(b) => b,
+        Some(f) => build_for(&mgr, f).await,
         None => {
             let _ = stop_writer(deadline, Arc::clone(&stop), &mut writer).await;
             rec_zero(run, phase, family, "error", "no_build_for_family");

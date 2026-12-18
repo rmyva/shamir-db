@@ -107,8 +107,8 @@ const REPL_RESPONSE_SPEC: RootEnumAdapterSpec = {
       newtype: false,
       fields: [
         field(0, 'leader_epoch', 'u64'),
-        field(1, 'code', 'string'),
-        field(2, 'message', 'string'),
+        // The flat numeric WireFaultCode; no prose message member exists.
+        field(1, 'fault_code', 'u64'),
       ],
     },
   ],

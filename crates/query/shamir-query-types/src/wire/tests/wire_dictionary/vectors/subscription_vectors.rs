@@ -27,8 +27,9 @@
 use serde::de::DeserializeOwned;
 
 use crate::ops::subscription_wire::{
-    ReactiveError, SubscribeGrant, SubscriptionData, SubscriptionKeyRecord, SubscriptionPush,
-    SubscriptionRecord, SubscriptionResultValue, UnsubscribeGrant,
+    decode_subscription_data, ReactiveError, SubscribeGrant, SubscriptionData,
+    SubscriptionKeyRecord, SubscriptionPush, SubscriptionRecord, SubscriptionResultValue,
+    SubscriptionWireError, UnsubscribeGrant,
 };
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 
@@ -69,6 +70,37 @@ fn classify<E>(error: &StrictIdsError<E>) -> Option<Expected> {
 pub(in crate::wire::tests::wire_dictionary) type RoundtripFn = fn(&[u8]) -> Result<Vec<u8>, String>;
 pub(in crate::wire::tests::wire_dictionary) type ObserveFn = fn(&[u8]) -> Option<Expected>;
 
+/// QueryResult CALL roundtrip: the generic [`roundtrip`] cannot pass through
+/// a decoded `QueryResultValue::Unresolved` (its serializer refuses
+/// unresolved values), so a present value slot resolves with the
+/// request-directed CALL role before the exact-bytes re-encode.
+pub(in crate::wire::tests::wire_dictionary) fn call_result_roundtrip(
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut result: crate::read::QueryResult =
+        wire_decode(bytes).map_err(|e| format!("decode failed: {e:?}"))?;
+    result
+        .resolve_value(crate::read::query_result::QueryResultValueKind::Call)
+        .map_err(|e| format!("resolve failed: {e}"))?;
+    wire_encode(&result).map_err(|e| format!("re-encode failed: {e}"))
+}
+
+/// QueryResult CALL refusal observer: some result-value refusals (e.g. the
+/// reflective +2 tuple of design §10 carrying a payload other than exactly
+/// one `[R, F]`) decode generically and are only rejected at the
+/// request-directed CALL resolution, so the classifier checks both stages.
+pub(in crate::wire::tests::wire_dictionary) fn observe_call_result_reject(
+    bytes: &[u8],
+) -> Option<Expected> {
+    match wire_decode::<crate::read::QueryResult>(bytes) {
+        Err(error) => classify(&error),
+        Ok(mut result) => result
+            .resolve_value(crate::read::query_result::QueryResultValueKind::Call)
+            .err()
+            .map(|_| Expected::Decode),
+    }
+}
+
 /// Decode-then-re-encode one frame and require the exact original bytes.
 pub(in crate::wire::tests::wire_dictionary) fn roundtrip<T>(bytes: &[u8]) -> Result<Vec<u8>, String>
 where
@@ -84,6 +116,23 @@ pub(in crate::wire::tests::wire_dictionary) fn observe_reject<T: DeserializeOwne
 ) -> Option<Expected> {
     let error = wire_decode::<T>(bytes).err()?;
     classify(&error)
+}
+
+/// Observe the typed-error class of a failed decode through the full
+/// `decode_subscription_data` entry — raw structural preflight first, then
+/// `wire_decode::<SubscriptionData>`. This is the only way the depth-over-256
+/// reject vector can exercise the §18 walk-before-typed-decode cap: a plain
+/// `wire_decode::<SubscriptionData>` bypasses the raw walker and would run
+/// the recursive `Value` decode before any depth bound applies. Any refusal
+/// class other than `Decode` yields `None` so the driver fails loudly.
+pub(in crate::wire::tests::wire_dictionary) fn observe_subscription_data_reject(
+    bytes: &[u8],
+) -> Option<Expected> {
+    match decode_subscription_data(bytes) {
+        Ok(_) => None,
+        Err(SubscriptionWireError::Decode(_)) => Some(Expected::Decode),
+        Err(_) => None,
+    }
 }
 
 /// The concatenated accept dispatch: the core tables plus the
@@ -127,12 +176,15 @@ pub(in crate::wire::tests::wire_dictionary) const ACCEPT_TABLE: &[(&str, Roundtr
 /// The push root refuses unknown kinds, duplicate ids, trailing bytes,
 /// per-kind field-role conflicts, an Event data array and nil optionals;
 /// the data union refuses grant tags, a value member inside Keys, bad op
-/// tags and DB-root-wrapped reactive bodies; the grant union refuses
-/// record-only ids, reserved id 3, second entries, false markers, sub +
-/// error together, missing/duplicate/signed ids and named substitutes.
+/// tags, DB-root-wrapped reactive bodies and raw nesting beyond the
+/// `MAX_RAW_WIRE_DEPTH` preflight cap (the depth vector routes through
+/// [`observe_subscription_data_reject`], the full `decode_subscription_data`
+/// entry, instead of the bare `wire_decode` observer); the grant union
+/// refuses record-only ids, reserved id 3, second entries, false markers,
+/// sub + error together, missing/duplicate/signed ids and named substitutes.
 pub(in crate::wire::tests::wire_dictionary) const REJECT_TABLE: &[(&str, ObserveFn)] = &[
     ("SubscriptionPush", observe_reject::<SubscriptionPush>),
-    ("SubscriptionData", observe_reject::<SubscriptionData>),
+    ("SubscriptionData", observe_subscription_data_reject),
     (
         "SubscriptionResultValue",
         observe_reject::<SubscriptionResultValue>,

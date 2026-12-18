@@ -3,12 +3,10 @@ use shamir_collections::TSet;
 use crate::index2::expr::IndexExpr;
 use crate::query::filter::evaluation::filter_node::{CompactPath, CompareOp, FilterNode};
 use crate::query::filter::evaluation::semantics::pattern_guard::{build_like_regex, build_regex};
-use crate::query::filter::evaluation::semantics::resolve::{
-    filter_value_to_query, intern_field_path, intern_field_path_compact,
-    intern_field_path_compact_with,
-};
+use crate::query::filter::evaluation::semantics::resolve::{filter_value_to_query, id_path_keys};
 use crate::query::filter::{Filter, FilterValue};
 use shamir_query_types::filter::ValueCompareOp;
+use shamir_query_types::read::{FieldTarget, IdPath, OutputSlot};
 use shamir_types::core::interner::Interner;
 
 /// Convert the DTO-level `ValueCompareOp` (defined in `shamir-query-types`,
@@ -52,100 +50,103 @@ pub fn compile_filter_with_context(
 
 pub(crate) fn try_compile_filter_with_context(
     filter: &Filter,
-    ctx: &crate::query::filter::FilterContext<'_>,
+    _ctx: &crate::query::filter::FilterContext<'_>,
 ) -> Result<FilterNode, String> {
-    try_compile_filter_with_overlay(filter, ctx.interner, ctx.interner_overlay_ids.as_deref())
+    // Field paths are ID-native: compilation no longer consults the context
+    // (no overlay, no interner). The signature is kept for call-site shape.
+    try_compile_filter_inner(filter)
 }
 
-pub fn try_compile_filter(filter: &Filter, interner: &Interner) -> Result<FilterNode, String> {
-    try_compile_filter_with_overlay(filter, interner, None)
+pub fn try_compile_filter(filter: &Filter, _interner: &Interner) -> Result<FilterNode, String> {
+    // Field paths are ID-native: the interner is no longer consulted during
+    // compilation (kept in the signature for call-site compatibility).
+    try_compile_filter_inner(filter)
 }
 
-fn try_compile_filter_with_overlay(
-    filter: &Filter,
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
-) -> Result<FilterNode, String> {
+fn try_compile_filter_inner(filter: &Filter) -> Result<FilterNode, String> {
     match filter {
         Filter::And { filters } => Ok(FilterNode::And(
             filters
                 .iter()
-                .map(|f| try_compile_filter_with_overlay(f, interner, overlay_ids))
+                .map(try_compile_filter_inner)
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         Filter::Or { filters } => Ok(FilterNode::Or(
             filters
                 .iter()
-                .map(|f| try_compile_filter_with_overlay(f, interner, overlay_ids))
+                .map(try_compile_filter_inner)
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        Filter::Not { filter } => Ok(FilterNode::Not(Box::new(try_compile_filter_with_overlay(
-            filter,
-            interner,
-            overlay_ids,
-        )?))),
+        Filter::Not { filter } => Ok(FilterNode::Not(Box::new(try_compile_filter_inner(filter)?))),
         Filter::Regex { field, pattern } => {
             let regex = build_regex(pattern)?;
-            Ok(match intern_path(field, interner, overlay_ids) {
-                Some(path) => FilterNode::Regex {
-                    field_path: path,
-                    regex,
-                },
-                None => FilterNode::False,
+            Ok(FilterNode::Regex {
+                field_path: compile_source_keys(field)?,
+                regex,
             })
         }
         Filter::Like { field, pattern } | Filter::ILike { field, pattern } => {
             let regex = build_like_regex(pattern, matches!(filter, Filter::ILike { .. }))?;
-            Ok(match intern_path(field, interner, overlay_ids) {
-                Some(path) => FilterNode::Like {
-                    field_path: path,
-                    regex,
-                },
-                None => FilterNode::False,
+            Ok(FilterNode::Like {
+                field_path: compile_source_keys(field)?,
+                regex,
             })
         }
-        _ => Ok(compile_non_pattern(filter, interner, overlay_ids)),
+        _ => compile_non_pattern(filter),
     }
 }
 
-fn intern_path(
-    field: &[String],
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
-) -> Option<CompactPath> {
-    match overlay_ids {
-        Some(ids) => intern_field_path_compact_with(field, interner, Some(ids)),
-        None => intern_field_path_compact(field, interner),
+/// Resolve a leaf filter's `FieldTarget` to either record lens keys (`Source`)
+/// or a request-local output slot (`Output`). Record identity is not
+/// addressable as a filter field and fails closed — the error propagates
+/// through `Not`/`And`/`Or`, so an invalid target can never be inverted into
+/// a match-everything predicate.
+fn compile_leaf_target(field: &FieldTarget) -> Result<LeafTarget, String> {
+    match field {
+        FieldTarget::Source(path) => Ok(LeafTarget::Source(id_path_keys(path))),
+        FieldTarget::Output(slot) => Ok(LeafTarget::Output(*slot)),
+        FieldTarget::RecordIdentity => {
+            Err("record identity is not addressable as a filter field".to_string())
+        }
     }
 }
 
-fn compile_non_pattern(
-    filter: &Filter,
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
-) -> FilterNode {
-    match filter {
-        Filter::Eq { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Eq, interner, overlay_ids)
+enum LeafTarget {
+    Source(CompactPath),
+    Output(OutputSlot),
+}
+
+/// Lens-key path for a strictly Source leaf; output-slot and record-identity
+/// leaves refuse (they have no record path — never coerced to a field key).
+fn compile_source_keys(field: &FieldTarget) -> Result<CompactPath, String> {
+    match field {
+        FieldTarget::Source(path) => Ok(id_path_keys(path)),
+        FieldTarget::Output(_) => {
+            Err("output-slot filter field has no record field path".to_string())
         }
-        Filter::Ne { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Ne, interner, overlay_ids)
+        FieldTarget::RecordIdentity => {
+            Err("record identity is not addressable as a filter field".to_string())
         }
-        Filter::Gt { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Gt, interner, overlay_ids)
-        }
-        Filter::Gte { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Gte, interner, overlay_ids)
-        }
-        Filter::Lt { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Lt, interner, overlay_ids)
-        }
-        Filter::Lte { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Lte, interner, overlay_ids)
-        }
-        Filter::FieldEq { field, value } => {
-            compile_compare_with_overlay(field, value, CompareOp::Eq, interner, overlay_ids)
-        }
+    }
+}
+
+/// Compile the leaf (non-logical) `Filter` shapes.
+///
+/// Every unsupported / invalid leaf (unknown comparison operator, extra
+/// `expr_args`, unbuildable `IndexExpr`) is a typed compile FAILURE — a
+/// `Result::Err` that propagates through `try_compile_filter_inner`'s
+/// `Not`/`And`/`Or` arms. Folding to `FilterNode::False` here instead would
+/// let `NOT <invalid>` compile to `Not(False)` = match-everything; the
+/// fail-closed boundary is the top-level adapters only.
+fn compile_non_pattern(filter: &Filter) -> Result<FilterNode, String> {
+    Ok(match filter {
+        Filter::Eq { field, value } => compile_compare(field, value, CompareOp::Eq)?,
+        Filter::Ne { field, value } => compile_compare(field, value, CompareOp::Ne)?,
+        Filter::Gt { field, value } => compile_compare(field, value, CompareOp::Gt)?,
+        Filter::Gte { field, value } => compile_compare(field, value, CompareOp::Gte)?,
+        Filter::Lt { field, value } => compile_compare(field, value, CompareOp::Lt)?,
+        Filter::Lte { field, value } => compile_compare(field, value, CompareOp::Lte)?,
+        Filter::FieldEq { field, value } => compile_compare(field, value, CompareOp::Eq)?,
         // Value-vs-value comparison (#651 fix) — no field path to resolve,
         // so no compile-time folding: both sides are resolved at MATCH
         // time via `resolve_filter_query` (their `$query` refs vary per
@@ -162,55 +163,75 @@ fn compile_non_pattern(
         | Filter::Like { .. }
         | Filter::ILike { .. }
         | Filter::Regex { .. } => unreachable!("handled by checked compiler"),
-        Filter::IsNull { field } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::IsNull { field_path: path },
-            None => FilterNode::True,
-        },
-        Filter::IsNotNull { field } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::IsNotNull { field_path: path },
-            None => FilterNode::False,
-        },
-        Filter::In { field, values } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => compile_in_node(path, values, false),
-            None => FilterNode::False,
-        },
-        Filter::NotIn { field, values } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => compile_in_node(path, values, true),
-            None => FilterNode::True,
-        },
-        Filter::Contains { field, value } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::Contains {
-                field_path: path,
-                pre_resolved: filter_value_to_query(value),
-                value: value.clone(),
+        // Field paths are ID-native and always resolvable: every arm below
+        // builds its lens-key path directly from the published field ids.
+        // `Output` slot leaves compile to the dedicated slot-resolving nodes
+        // (operands read from `ctx.slot_values` — HAVING semantics); only the
+        // operators those nodes can represent are admitted, everything else
+        // fails closed.
+        Filter::IsNull { field } => match compile_leaf_target(field)? {
+            LeafTarget::Source(field_path) => FilterNode::IsNull { field_path },
+            LeafTarget::Output(slot) => FilterNode::OutputIsNull {
+                slot,
+                negated: false,
             },
-            None => FilterNode::False,
         },
-        Filter::ContainsAny { field, values } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => compile_contains_any_node(path, values),
-            None => FilterNode::False,
-        },
-        Filter::ContainsAll { field, values } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => compile_contains_all_node(path, values),
-            None => FilterNode::False,
-        },
-        Filter::Between { field, from, to } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::Between {
-                field_path: path,
-                pre_from: filter_value_to_query(from),
-                pre_to: filter_value_to_query(to),
-                from: from.clone(),
-                to: to.clone(),
+        Filter::IsNotNull { field } => match compile_leaf_target(field)? {
+            LeafTarget::Source(field_path) => FilterNode::IsNotNull { field_path },
+            LeafTarget::Output(slot) => FilterNode::OutputIsNull {
+                slot,
+                negated: true,
             },
-            None => FilterNode::False,
         },
-        Filter::Exists { field } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::Exists { field_path: path },
-            None => FilterNode::False,
+        Filter::In { field, values } => match compile_leaf_target(field)? {
+            LeafTarget::Source(field_path) => compile_in_node(field_path, values, false),
+            LeafTarget::Output(slot) => FilterNode::OutputIn {
+                slot,
+                values: values.to_vec(),
+                negate: false,
+            },
         },
-        Filter::NotExists { field } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::NotExists { field_path: path },
-            None => FilterNode::True,
+        Filter::NotIn { field, values } => match compile_leaf_target(field)? {
+            LeafTarget::Source(field_path) => compile_in_node(field_path, values, true),
+            LeafTarget::Output(slot) => FilterNode::OutputIn {
+                slot,
+                values: values.to_vec(),
+                negate: true,
+            },
+        },
+        Filter::Contains { field, value } => FilterNode::Contains {
+            field_path: compile_source_keys(field)?,
+            pre_resolved: filter_value_to_query(value),
+            value: value.clone(),
+        },
+        Filter::ContainsAny { field, values } => match compile_leaf_target(field)? {
+            LeafTarget::Source(field_path) => compile_contains_any_node(field_path, values),
+            LeafTarget::Output(_) => {
+                return Err(
+                    "contains_any is not supported on output-slot filter fields".to_string()
+                );
+            }
+        },
+        Filter::ContainsAll { field, values } => match compile_leaf_target(field)? {
+            LeafTarget::Source(field_path) => compile_contains_all_node(field_path, values),
+            LeafTarget::Output(_) => {
+                return Err(
+                    "contains_all is not supported on output-slot filter fields".to_string()
+                );
+            }
+        },
+        Filter::Between { field, from, to } => FilterNode::Between {
+            field_path: compile_source_keys(field)?,
+            pre_from: filter_value_to_query(from),
+            pre_to: filter_value_to_query(to),
+            from: from.clone(),
+            to: to.clone(),
+        },
+        Filter::Exists { field } => FilterNode::Exists {
+            field_path: compile_source_keys(field)?,
+        },
+        Filter::NotExists { field } => FilterNode::NotExists {
+            field_path: compile_source_keys(field)?,
         },
         // Vector similarity cannot be brute-forced per-record
         // (would be O(n×dim) without an index). Planner must handle.
@@ -219,13 +240,10 @@ fn compile_non_pattern(
         // FTS brute-force fallback (when no FTS index exists).
         Filter::Fts {
             field, query, mode, ..
-        } => match intern_path(field, interner, overlay_ids) {
-            Some(path) => FilterNode::FtsMatch {
-                field_path: path,
-                query_tokens: query.split_whitespace().map(|w| w.to_lowercase()).collect(),
-                mode_and: mode != "or",
-            },
-            None => FilterNode::False,
+        } => FilterNode::FtsMatch {
+            field_path: compile_source_keys(field)?,
+            query_tokens: query.split_whitespace().map(|w| w.to_lowercase()).collect(),
+            mode_and: mode != "or",
         },
 
         // Computed expression comparison.
@@ -243,41 +261,63 @@ fn compile_non_pattern(
                 "gte" => CompareOp::Gte,
                 "lt" => CompareOp::Lt,
                 "lte" => CompareOp::Lte,
-                _ => return FilterNode::False,
+                _ => {
+                    return Err(format!(
+                        "unsupported computed-expression comparison operator {:?}",
+                        cmp
+                    ));
+                }
             };
-            match build_index_expr_with_overlay(
-                expr_op,
-                field,
-                expr_args.as_deref(),
-                interner,
-                overlay_ids,
-            ) {
+            // Fail closed: `expr_args` are extra scalar-call arguments the
+            // compiled `IndexExpr` cannot carry (it wraps only the field).
+            // Silently discarding them would change the comparison's
+            // meaning; a nonempty argument list refuses to compile.
+            if expr_args.as_ref().is_some_and(|args| !args.is_empty()) {
+                return Err(
+                    "computed-expression comparison carries extra expr_args the compiled \
+                     node cannot represent"
+                        .to_string(),
+                );
+            }
+            // Computed expressions index a record FIELD — output slots and
+            // record identity have no field path and refuse (fail closed).
+            let source_path: &IdPath = match field {
+                FieldTarget::Source(path) => path,
+                FieldTarget::Output(_) => {
+                    return Err(
+                        "computed-expression comparison is not supported on output-slot \
+                         filter fields"
+                            .to_string(),
+                    );
+                }
+                FieldTarget::RecordIdentity => {
+                    return Err("record identity is not addressable as a filter field".to_string());
+                }
+            };
+            match build_index_expr(expr_op, source_path) {
                 Some(expr) => FilterNode::ComputedCompare {
                     expr: Box::new(expr),
                     pre_resolved: filter_value_to_query(value),
                     value: value.clone(),
                     op,
                 },
-                None => FilterNode::False,
+                None => {
+                    return Err(format!(
+                        "computed-expression operator {:?} has no compilable index expression",
+                        expr_op
+                    ));
+                }
             }
         }
-    }
+    })
 }
 
-fn build_index_expr_with_overlay(
+fn build_index_expr(
     expr_op: &str,
-    field: &[String],
-    _expr_args: Option<&[FilterValue]>,
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
+    field: &shamir_query_types::read::IdPath,
 ) -> Option<crate::index2::expr::IndexExpr> {
-    let path = match overlay_ids {
-        Some(ids) => intern_field_path(field, interner).or_else(|| {
-            let compact = intern_path(field, interner, Some(ids))?;
-            Some(compact.iter().map(|key| key.id()).collect())
-        })?,
-        None => intern_field_path(field, interner)?,
-    };
+    // Numeric path: the published field ids ARE the index path.
+    let path: Vec<u64> = field.segments().iter().map(|id| id.get()).collect();
     let base = IndexExpr::Field(path);
     Some(match expr_op {
         "lower" => IndexExpr::Lower(Box::new(base)),
@@ -377,20 +417,23 @@ fn compile_contains_all_node(path: CompactPath, values: &[FilterValue]) -> Filte
     }
 }
 
-fn compile_compare_with_overlay(
-    field: &[String],
+fn compile_compare(
+    field: &FieldTarget,
     value: &FilterValue,
     op: CompareOp,
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
-) -> FilterNode {
-    match intern_path(field, interner, overlay_ids) {
-        Some(path) => FilterNode::Compare {
-            field_path: path,
+) -> Result<FilterNode, String> {
+    Ok(match compile_leaf_target(field)? {
+        LeafTarget::Source(field_path) => FilterNode::Compare {
+            field_path,
             pre_resolved: filter_value_to_query(value),
             value: value.clone(),
             op,
         },
-        None => FilterNode::False,
-    }
+        LeafTarget::Output(slot) => FilterNode::OutputCompare {
+            slot,
+            pre_resolved: filter_value_to_query(value),
+            value: value.clone(),
+            op,
+        },
+    })
 }

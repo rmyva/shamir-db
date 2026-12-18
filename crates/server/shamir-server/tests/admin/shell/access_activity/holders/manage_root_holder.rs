@@ -120,5 +120,5 @@ fn root_owner_without_superuser_manages_root_and_non_owner_is_denied() {
             && !denied.contains_canary(other_secret.as_str()),
         "secret leaked in the non-owner denial"
     );
-    refusal(&denied, "user", "permission_denied", 4);
+    refusal(&denied, "user", "access_denied", 4);
 }

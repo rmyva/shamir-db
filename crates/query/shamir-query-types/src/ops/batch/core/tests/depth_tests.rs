@@ -31,7 +31,8 @@ const DEPTH_ACCEPTED: u32 = 1022;
 const DEPTH_FIRST_FAILING: u32 = 1023;
 
 /// Shallow `blob`-map decode helper: the accepted-depth fixture is produced
-/// by a serializer as a plain map `{"blob": nested arrays}` with no `op`
+/// by the NAMED serializer (`rmp_serde::to_vec_named` in `depth_wire`) as a
+/// string-keyed one-value map `{"blob": nested arrays}` with no `op`
 /// discriminator, so it is NOT a valid `DbRequest`. Decode it depth-only via
 /// `serde::de::IgnoredAny` (same rmp-serde depth accounting applies).
 fn decode_ignored(bytes: &[u8]) -> Result<serde::de::IgnoredAny, RmpError> {
@@ -71,6 +72,25 @@ fn q302_ignored_field_nested_depth_boundaries() {
     // 1022 nested arrays: accepted by the preflight (the top-level map plus
     // 1022 arrays stays within the 1024-slot budget).
     let accepted = depth_wire(DEPTH_ACCEPTED);
+    // Named byte assertion: the fixture is the NAMED one-value map — a
+    // fixmap(1) header (0x81) followed by the fixstr(4) key "blob"
+    // (0xa4 'b' 'l' 'o' 'b') — exactly the shape the string-key walker in
+    // `validate_request_alias_caps` and `decode_ignored` both accept. The
+    // nested-array splice starts after that named key, so this prefix is
+    // byte-identical across all three depth cases.
+    let named_prefix: &[u8] = &[0x81, 0xa4, b'b', b'l', b'o', b'b'];
+    assert!(
+        accepted.starts_with(named_prefix),
+        "the depth fixture must be the named {{\"blob\": ...}} map, got prefix \
+         {:x?}: {}",
+        accepted.get(..named_prefix.len()).unwrap_or(&accepted),
+        diag(
+            &format!("{DEPTH_ACCEPTED}-fixture-prefix"),
+            None,
+            None,
+            &accepted
+        ),
+    );
     let accepted_case = format!("q302_nested_depth/accepted={DEPTH_ACCEPTED}");
     assert!(
         watched(&accepted_case, &accepted, |bytes| {
@@ -80,7 +100,7 @@ fn q302_ignored_field_nested_depth_boundaries() {
         "{DEPTH_ACCEPTED} nested arrays must stay within the 1024-slot depth budget: {}",
         diag(&accepted_case, None, None, &accepted),
     );
-    // Depth-only decode control: the fixture is a serializer-produced shallow
+    // Depth-only decode control: the fixture is a named-serializer shallow
     // map `{"blob": nested arrays}` without the `op` discriminator, so typed
     // `DbRequest` decode would (correctly) fail for a missing request shape
     // even under the depth bound. Assert depth alone via `IgnoredAny`.
@@ -128,21 +148,34 @@ fn q302_ignored_field_nested_depth_boundaries() {
          DepthLimitExceeded, got {err:?}: {}",
         diag(&deep_case, None, None, &deep),
     );
-    // Watched typed decode agreement on the boundary: the same specific
-    // DepthLimitExceeded from the typed decoder.
+    // Watched typed decode agreement on the boundary: the named grammar is
+    // retired (request_decode.rs), so the strict NUMERIC decoder refuses the
+    // named frame outright with the fixed unsigned-identifier diagnostic
+    // (StrictIds rejects the fixstr root key before any value descent).
     let typed = watched(&format!("{boundary_case}/typed"), &boundary, decode_typed);
     assert!(
-        matches!(typed, Err(RmpError::DepthLimitExceeded)),
-        "typed decode must hit the same DepthLimitExceeded on the boundary, got {typed:?}: {}",
+        matches!(
+            &typed,
+            Err(RmpError::Syntax(msg)) if msg.contains("unsigned MessagePack integer")
+        ),
+        "typed numeric decode must refuse the retired named frame with the \
+         unsigned-identifier diagnostic, got {typed:?}: {}",
         diag(&boundary_case, None, None, &boundary),
     );
-    // Named watched typed decode agreement on the 10,000-depth case too:
-    // specifically `RmpError::DepthLimitExceeded`.
+    // Named watched typed decode refusal on the 10,000-depth case too. Both
+    // numeric-decoder refusal classes are valid here: the depth pre-scan in
+    // `wire_decode` (entry.rs) mirrors rmp-serde's 1024-slot budget and
+    // refuses with `DepthLimitExceeded` before recursion, and otherwise the
+    // StrictIds identifier check refuses the named frame outright.
     let deep_typed = watched(&format!("{deep_case}/typed"), &deep, decode_typed);
     assert!(
-        matches!(deep_typed, Err(RmpError::DepthLimitExceeded)),
-        "typed decode of the {IGNORED_DEPTH}-array case must hit DepthLimitExceeded \
-         specifically, got {deep_typed:?}: {}",
+        match &deep_typed {
+            Err(RmpError::DepthLimitExceeded) => true,
+            Err(RmpError::Syntax(msg)) => msg.contains("unsigned MessagePack integer"),
+            _ => false,
+        },
+        "typed numeric decode must refuse the retired named {IGNORED_DEPTH}-array \
+         frame (depth pre-scan or unsigned-identifier diagnostic), got {deep_typed:?}: {}",
         diag(&deep_case, None, None, &deep),
     );
 }

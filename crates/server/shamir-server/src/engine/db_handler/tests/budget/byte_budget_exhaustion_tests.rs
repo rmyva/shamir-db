@@ -25,9 +25,11 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::{FieldId, ScopeTable};
 
 use crate::byte_budget::{run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard};
 use crate::db_handler::config::QueryLimitsCap;
@@ -89,12 +91,16 @@ async fn build_handler(
     // Seed rows through the handler path (execute) so table state is
     // identical to how a real client would populate it.
     let padding = "x".repeat(256);
+    let (dict, scope) = seed_dict_and_scope(&shamir, &["id", "pad"]).await;
     let mut b = Batch::new();
+    b.scopes([scope]);
     for i in 0..n_rows {
-        b.insert(
+        b.try_insert(
             format!("i{i}"),
             insert("items").row(doc! { "id" => format!("k{i}"), "pad" => padding.clone() }),
-        );
+            &dict,
+        )
+        .expect("seed insert registers");
     }
     let session = alice_session();
     let conn = ConnectionServices::without_push(0);
@@ -116,10 +122,32 @@ async fn build_handler(
         .with_byte_budget(byte_budget)
 }
 
-fn select_all_batch() -> shamir_query_builder::BatchRequest {
+async fn select_all_batch(handler: &ShamirDbHandler) -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.query("r1", Query::from("items"));
+    b.scopes([main_scope(handler).await]);
+    b.try_query("r1", Query::from("items"))
+        .expect("query registers");
     b.build()
+}
+/// Live `app.main` scope fence for the fixture repo (public fixture path:
+/// write admission + dictionary incarnation, mirrors
+/// `shamir-db/tests/rename_repo_e2e/scope_util.rs`).
+async fn main_scope(handler: &ShamirDbHandler) -> ScopeTable {
+    let db = handler.db().get_db("app").expect("db exists");
+    let instance = db.get_repo("main").expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
 }
 
 /// Run the raw numeric wire handler for a SELECT-all batch, scoped like a
@@ -130,7 +158,7 @@ async fn execute_select_with_guard(
     let req = shamir_query_types::wire::DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".to_string(),
-        batch: select_all_batch(),
+        batch: select_all_batch(handler).await,
     };
     let req_bytes = shamir_query_types::wire::codec::wire_encode(&req).expect("encode request");
     let session = alice_session();
@@ -157,7 +185,7 @@ async fn measure_one_response_size(n_rows: usize) -> usize {
     let request = shamir_query_types::wire::DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".into(),
-        batch: select_all_batch(),
+        batch: select_all_batch(&handler).await,
     };
     let req_bytes = shamir_query_types::wire::codec::wire_encode(&request).expect("encode request");
     let response_bytes = handler
@@ -311,4 +339,41 @@ async fn release_on_simulated_write_error_recovers_budget() {
     let (resp2, guard2) = execute_select_with_guard(&handler).await;
     assert!(matches!(resp2, DbResponse::Batch { .. }));
     drop(guard2);
+}
+
+/// Touch the fixture fields in the live repo interner (public fixture path,
+/// mirrors `shamir-db/tests/rename_repo_e2e/scope_util.rs`) and mint the
+/// write-admission scope fence. The returned dictionary carries the LIVE
+/// field ids, so op lowering matches the interner exactly.
+async fn seed_dict_and_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (LocalFieldDictionary, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let instance = db.get_repo("main").expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (dict, scope)
 }

@@ -4,9 +4,10 @@
 use shamir_funclib::scalar_resolver::ScalarResolver;
 use shamir_types::types::value::QueryValue;
 
+use super::helpers::{empty_slot_keys, order_asc, order_field};
 use crate::query::read::exec::{apply_distinct_qv, apply_select_value};
 use crate::query::read::order::apply_order_by_qv;
-use crate::query::read::{OrderBy, Select};
+use crate::query::read::Select;
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
@@ -76,7 +77,11 @@ pub(in crate::query::read::tests) fn make_test_records(
 fn select_value_specific_fields() {
     let interner = Interner::default();
     let records = make_test_records(&interner);
-    let select = Select::fields(["name", "age", "city"]);
+    let select = Select::fields([
+        order_field(&interner, &["name"]),
+        order_field(&interner, &["age"]),
+        order_field(&interner, &["city"]),
+    ]);
 
     let result = apply_select_value(
         &records,
@@ -123,7 +128,10 @@ fn path_b_distinct_order_qv() {
     // Path B: apply_select_value -> distinct_qv -> order_by_qv
     let interner = Interner::default();
     let records = make_test_records(&interner);
-    let select = Select::fields(["city", "age"]);
+    let select = Select::fields([
+        order_field(&interner, &["city"]),
+        order_field(&interner, &["age"]),
+    ]);
 
     let qv_result = apply_select_value(
         &records,
@@ -138,7 +146,12 @@ fn path_b_distinct_order_qv() {
     assert_eq!(q_distinct.len(), 3);
 
     let mut q_sorted = q_distinct;
-    apply_order_by_qv(&mut q_sorted, &OrderBy::asc("age"));
+    apply_order_by_qv(
+        &mut q_sorted,
+        &order_asc(&interner, "age"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     // sorted by age: 25, 30, 35
     assert_eq!(q_sorted[0]["age"], QueryValue::Int(25));

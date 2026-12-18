@@ -18,6 +18,7 @@ use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 
 use crate::read::execution::dispatch::{collect_versions, DynBatchStream};
+use crate::read::numeric_row::RowContract;
 
 impl TableManager {
     /// Collecting path: streams batches, accumulates what's needed, then applies
@@ -37,6 +38,7 @@ impl TableManager {
         batch_size: usize,
         start: Instant,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         // Use bytes-level pre-filter when a compiled filter is present: rows
         // that definitely don't match are skipped before full InnerValue decode.
@@ -55,9 +57,16 @@ impl TableManager {
             Box::pin(self.list_stream(batch_size))
         };
 
-        Box::pin(self.read_collecting_from(query, ctx, interner, filter_cb, stream, start)).await
+        Box::pin(
+            self.read_collecting_from(query, ctx, interner, filter_cb, stream, start, contract),
+        )
+        .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "row contract added as the eighth input of the shared collecting path"
+    )]
     pub(in crate::read) async fn read_collecting_from(
         &self,
         query: &ReadQuery,
@@ -66,6 +75,7 @@ impl TableManager {
         filter_cb: Option<&FilterNode>,
         mut stream: DynBatchStream<'_>,
         start: Instant,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         let has_group_by = query.group_by.is_some();
         let has_agg = exec::has_aggregates(&query.select);
@@ -143,6 +153,15 @@ impl TableManager {
         // `use_topk`; the scan loop pushes into it instead of `rec_acc`.
         // `with_ids` mirrors `tracking_versions` so the post-heap version
         // rebuild (`collect_versions`) still gets the surviving page's ids.
+        let slot_keys = if use_topk {
+            Some(crate::read::dispatch::explain::select_slot_keys(
+                &query.select,
+                interner,
+                ctx.interner_overlay_reverse(),
+            )?)
+        } else {
+            None
+        };
         let mut topk_heap: Option<exec::TopKHeap<'_>> = if use_topk {
             #[expect(
                 clippy::unwrap_used,
@@ -156,6 +175,12 @@ impl TableManager {
             let take = take_resolved.unwrap() as usize;
             Some(exec::TopKHeap::new(
                 order_by,
+                interner,
+                slot_keys.as_ref().ok_or_else(|| {
+                    shamir_storage::error::DbError::Validation(
+                        "top-K output slot keys are unavailable".to_string(),
+                    )
+                })?,
                 skip_resolved as usize,
                 take,
                 tracking_versions,
@@ -392,9 +417,28 @@ impl TableManager {
                     // records AND the companion id_acc with the SAME
                     // permutation so the per-record versions array stays
                     // aligned with records after the reorder.
-                    exec::apply_order_by_qv_with_ids(&mut qv_result, &mut id_acc, order_by);
+                    exec::apply_order_by_qv_with_ids(
+                        &mut qv_result,
+                        &mut id_acc,
+                        order_by,
+                        interner,
+                        &crate::read::dispatch::explain::select_slot_keys(
+                            &query.select,
+                            interner,
+                            ctx.interner_overlay_reverse(),
+                        )?,
+                    );
                 } else {
-                    exec::apply_order_by_qv(&mut qv_result, order_by);
+                    exec::apply_order_by_qv(
+                        &mut qv_result,
+                        order_by,
+                        interner,
+                        &crate::read::dispatch::explain::select_slot_keys(
+                            &query.select,
+                            interner,
+                            ctx.interner_overlay_reverse(),
+                        )?,
+                    );
                 }
             }
             if tracking_versions {
@@ -416,10 +460,25 @@ impl TableManager {
                 exec::apply_pagination(qv_result, &query.pagination, query.count_total)
             }
         };
-        let final_records: Vec<shamir_engine_query::query::read::QueryRecord> = paged
-            .into_iter()
-            .map(shamir_engine_query::query::read::QueryRecord::Direct)
-            .collect();
+        let final_records: Vec<shamir_engine_query::query::read::QueryRecord>;
+        if let RowContract::Numeric(_) = contract {
+            let ids: Vec<RecordId> = std::mem::take(&mut paged_ids);
+            final_records = crate::read::numeric_row::records_from_qvs(
+                paged,
+                contract,
+                &query.select,
+                query.group_by.as_ref(),
+                &ids,
+                interner,
+                ctx,
+            )?;
+            paged_ids = ids;
+        } else {
+            final_records = paged
+                .into_iter()
+                .map(shamir_engine_query::query::read::QueryRecord::Direct)
+                .collect();
+        }
 
         if !needs_raw {
             if let Some(meter) = ctx

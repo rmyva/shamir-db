@@ -4,4 +4,5 @@
 mod cond;
 mod for_each;
 mod sequencing;
+mod util;
 mod when;

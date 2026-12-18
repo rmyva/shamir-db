@@ -29,6 +29,7 @@ use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Filter, FilterValue};
 use shamir_query_types::filter::ValueCompareOp;
+use shamir_query_types::read::BindingSlot;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::InnerValue;
@@ -61,10 +62,10 @@ fn build_and_match(left: FilterValue, cmp: ValueCompareOp, right: FilterValue) -
 #[test]
 fn both_sides_unresolvable_param_eq_is_false() {
     let left = FilterValue::Param {
-        name: "left_unbound".to_string(),
+        slot: BindingSlot(1),
     };
     let right = FilterValue::Param {
-        name: "right_unbound".to_string(),
+        slot: BindingSlot(2),
     };
     assert!(
         !build_and_match(left, ValueCompareOp::Eq, right),
@@ -76,10 +77,10 @@ fn both_sides_unresolvable_param_eq_is_false() {
 #[test]
 fn both_sides_unresolvable_param_ne_is_true() {
     let left = FilterValue::Param {
-        name: "left_unbound".to_string(),
+        slot: BindingSlot(1),
     };
     let right = FilterValue::Param {
-        name: "right_unbound".to_string(),
+        slot: BindingSlot(2),
     };
     assert!(
         build_and_match(left, ValueCompareOp::Ne, right),
@@ -94,10 +95,10 @@ fn both_sides_unresolvable_param_gte_lte_are_false() {
     let mk = || {
         (
             FilterValue::Param {
-                name: "left_unbound".to_string(),
+                slot: BindingSlot(1),
             },
             FilterValue::Param {
-                name: "right_unbound".to_string(),
+                slot: BindingSlot(2),
             },
         )
     };
@@ -124,7 +125,7 @@ fn one_side_unresolvable_param_matches_same_shape_as_both_sides_unresolvable() {
     // left is a literal, right is an unbound $param.
     let left = FilterValue::Int(5);
     let right = FilterValue::Param {
-        name: "right_unbound".to_string(),
+        slot: BindingSlot(2),
     };
     assert!(
         !build_and_match(left.clone(), ValueCompareOp::Eq, right.clone()),
@@ -148,7 +149,7 @@ fn one_side_unresolvable_param_matches_same_shape_as_both_sides_unresolvable() {
     // Mirror: left is the unbound $param, right is the literal — proves the
     // arm is symmetric (neither side is special-cased).
     let left = FilterValue::Param {
-        name: "left_unbound".to_string(),
+        slot: BindingSlot(1),
     };
     let right = FilterValue::Int(5);
     assert!(

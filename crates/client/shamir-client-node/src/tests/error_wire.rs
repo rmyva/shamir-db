@@ -6,44 +6,29 @@ use std::collections::BTreeMap;
 use serde::de::IgnoredAny;
 use shamir_client as core;
 use shamir_query_types::batch::BatchOp;
-use shamir_query_types::read::QueryResult;
-use shamir_query_types::subscription_wire::{SubscribeGrant, UnsubscribeGrant};
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, QueryResult};
+use shamir_query_types::subscription_wire::{
+    SubscribeGrant, SubscriptionResultValue, UnsubscribeGrant,
+};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
+use shamir_query_types::write::DVal;
 use shamir_query_types::TableRef;
 use zeroize::Zeroizing;
 
 // TMap reaches the test through the query-builder re-export: the response
-// `results` map is a real `TMap<String, QueryResult>`, never hand-assembled
+// `results` map is a real `TMap<OpSlot, QueryResult>`, never hand-assembled
 // bytes.
 use core::builder::shamir_collections::TMap;
 
+// Captured bytes of the RETIRED named grammar. They are refusal stimulus
+// now (FK1 §A release rule): the typed FFI boundary admits the numeric
+// grammar only — string batch ids, string op aliases and named error
+// markers must all be refused, never sniffed or normalized.
 const LEGACY_NAMED_BATCH_REQUEST: &[u8] = &[
     0x82, 0xa2, b'i', b'd', 0xa1, b'q', 0xa7, b'q', b'u', b'e', b'r', b'i', b'e', b's', 0x81, 0xa4,
     b'r', b'o', b'w', b's', 0x81, 0xa4, b'f', b'r', b'o', b'm', 0xa5, b'i', b't', b'e', b'm', b's',
-];
-
-const NORMALIZED_NAMED_BATCH_REQUEST: &[u8] = &[
-    0x86, 0xa2, b'i', b'd', 0xa1, b'q', 0xad, b't', b'r', b'a', b'n', b's', b'a', b'c', b't', b'i',
-    b'o', b'n', b'a', b'l', 0xc2, 0xa7, b'q', b'u', b'e', b'r', b'i', b'e', b's', 0x81, 0xa4, b'r',
-    b'o', b'w', b's', 0x83, 0xa4, b'f', b'r', b'o', b'm', 0xa5, b'i', b't', b'e', b'm', b's', 0xa6,
-    b's', b'e', b'l', b'e', b'c', b't', 0x82, 0xa5, b'i', b't', b'e', b'm', b's', 0x91, 0x81, 0xa4,
-    b't', b'y', b'p', b'e', 0xa3, b'a', b'l', b'l', 0xa8, b'd', b'i', b's', b't', b'i', b'n', b'c',
-    b't', 0xc2, 0xad, b'r', b'e', b't', b'u', b'r', b'n', b'_', b'r', b'e', b's', b'u', b'l', b't',
-    0xc3, 0xaa, b'r', b'e', b't', b'u', b'r', b'n', b'_', b'a', b'l', b'l', 0xc3, 0xa6, b'l', b'i',
-    b'm', b'i', b't', b's', 0x8a, 0xab, b'm', b'a', b'x', b'_', b'q', b'u', b'e', b'r', b'i', b'e',
-    b's', b'2', 0xb4, b'm', b'a', b'x', b'_', b'd', b'e', b'p', b'e', b'n', b'd', b'e', b'n', b'c',
-    b'y', b'_', b'd', b'e', b'p', b't', b'h', 0x0a, 0xb7, b'm', b'a', b'x', b'_', b'e', b'x', b'e',
-    b'c', b'u', b't', b'i', b'o', b'n', b'_', b't', b'i', b'm', b'e', b'_', b's', b'e', b'c', b's',
-    0x1e, 0xaf, b'm', b'a', b'x', b'_', b'r', b'e', b's', b'u', b'l', b't', b'_', b's', b'i', b'z',
-    b'e', 0xce, 0x00, 0xa0, 0x00, 0x00, 0xb1, b'm', b'a', b'x', b'_', b'n', b'e', b's', b't', b'i',
-    b'n', b'g', b'_', b'd', b'e', b'p', b't', b'h', 0x04, 0xae, b'm', b'a', b'x', b'_', b'i', b't',
-    b'e', b'r', b'a', b't', b'i', b'o', b'n', b's', 0xcd, 0x03, 0xe8, 0xb1, b'm', b'a', b'x', b'_',
-    b't', b'o', b't', b'a', b'l', b'_', b'q', b'u', b'e', b'r', b'i', b'e', b's', 0xcd, 0x27, 0x10,
-    0xae, b'm', b'a', b'x', b'_', b't', b'o', b't', b'a', b'l', b'_', b'w', b'o', b'r', b'k', 0xce,
-    0x00, 0x0f, b'B', 0x40, 0xad, b'm', b'a', b'x', b'_', b'p', b'a', b'g', b'e', b'_', b's', b'i',
-    b'z', b'e', 0xce, 0x00, 0x01, 0x86, 0xa0, 0xaa, b'm', b'a', b'x', b'_', b'o', b'f', b'f', b's',
-    b'e', b't', 0xce, 0x00, 0x0f, b'B', 0x40, 0xaf, b'r', b'e', b's', b'u', b'l', b't', b'_', b'e',
-    b'n', b'c', b'o', b'd', b'i', b'n', b'g', 0xa4, b'n', b'a', b'm', b'e',
 ];
 
 const LEGACY_NAMED_BATCH_RESPONSE: &[u8] = &[
@@ -53,15 +38,6 @@ const LEGACY_NAMED_BATCH_RESPONSE: &[u8] = &[
     0xae, b'e', b'x', b'e', b'c', b'u', b't', b'i', b'o', b'n', b'_', b'p', b'l', b'a', b'n', 0x91,
     0x91, 0xa4, b'r', b'o', b'w', b's', 0xd9, 0x11, b'e', b'x', b'e', b'c', b'u', b't', b'i', b'o',
     b'n', b'_', b't', b'i', b'm', b'e', b'_', b'u', b's', 0x07,
-];
-
-const NORMALIZED_NAMED_BATCH_RESPONSE: &[u8] = &[
-    0x84, 0xa2, b'i', b'd', 0xa1, b'q', 0xa7, b'r', b'e', b's', b'u', b'l', b't', b's', 0x81, 0xa4,
-    b'r', b'o', b'w', b's', 0x81, 0xa7, b'r', b'e', b'c', b'o', b'r', b'd', b's', 0x91, 0x82, 0xa2,
-    b'i', b'd', 0x29, 0xa5, b'l', b'a', b'b', b'e', b'l', 0xa6, b'l', b'e', b'g', b'a', b'c', b'y',
-    0xae, b'e', b'x', b'e', b'c', b'u', b't', b'i', b'o', b'n', b'_', b'p', b'l', b'a', b'n', 0x91,
-    0x91, 0xa4, b'r', b'o', b'w', b's', 0xb1, b'e', b'x', b'e', b'c', b'u', b't', b'i', b'o', b'n',
-    b'_', b't', b'i', b'm', b'e', b'_', b'u', b's', 0x07,
 ];
 
 const CLIENT_RS: &str = include_str!("../client.rs");
@@ -92,54 +68,312 @@ const TOKEN_MOD_RS: &str = include_str!("../token/mod.rs");
 const TOKEN_VIEWS_RS: &str = include_str!("../token/views.rs");
 const TOKEN_WS_RS: &str = include_str!("../token/ws.rs");
 
+/// `true` if the bytes decode under the addon's strict numeric reader.
+fn numeric_decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    wire_decode::<T>(bytes).map_err(|error| error.to_string())
+}
+
 #[test]
-fn captured_named_batch_fixture_normalizes_at_the_typed_ffi_boundary() {
-    let request: core::BatchRequest = rmp_serde::from_slice(LEGACY_NAMED_BATCH_REQUEST)
-        .expect("native FFI accepts the captured legacy named request");
-    assert_eq!(request.id.as_str(), Some("q"));
-    assert!(request.queries.contains_key("rows"));
-    let response = rmp_serde::from_slice::<core::BatchResponse>(LEGACY_NAMED_BATCH_RESPONSE)
-        .expect("native FFI accepts the captured legacy named response");
-    assert_eq!(response.results["rows"].records.len(), 1);
+fn captured_named_batch_fixture_is_refused_at_the_typed_ffi_boundary() {
+    let request_refusal = numeric_decode::<core::BatchRequest>(LEGACY_NAMED_BATCH_REQUEST)
+        .expect_err("string batch id / op aliases must not decode");
+    assert!(
+        !request_refusal.is_empty(),
+        "the numeric reader reports a concrete refusal"
+    );
+    numeric_decode::<core::BatchResponse>(LEGACY_NAMED_BATCH_RESPONSE)
+        .expect_err("string result aliases must not decode");
+    // The retired named error marker (`{kind: "error", code, message}`) is
+    // not a numeric reply root: member names are refused, never sniffed.
+    let legacy_error_marker: &[u8] = &[
+        0x83, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa5, 0x65, 0x72, 0x72, 0x6f, 0x72, 0xa4, 0x63, 0x6f,
+        0x64, 0x65, 0xa1, 0x78, 0xa7, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0xa1, 0x79,
+    ];
+    numeric_decode::<DbResponse>(legacy_error_marker)
+        .expect_err("named error fields must not decode on the numeric channel");
+}
+
+/// Numeric replacement for the retired normalization fixture: a request
+/// built as the real client builds it (numeric batch id, declaration-order
+/// op slots) round-trips through the addon's strict numeric reader and
+/// re-encodes byte-identically. Counterexample caught: a boundary change
+/// that reintroduces a named decode, drops the repo-qualified subscribe
+/// source, or mangles the u64::MAX unsubscribe id.
+#[test]
+fn builder_id_subscription_batch_request_roundtrips_numeric_at_the_ffi_boundary() {
+    let mut batch = core::builder::batch::Batch::new();
+    batch.id(7);
+    batch.subscribe(
+        "sub",
+        core::builder::batch::Subscribe::table(TableRef::with_repo("main", "items")).build(),
+    );
+    batch.unsubscribe("unsub", u64::MAX);
+    let request = batch.build();
+    assert_eq!(request.id, 7);
+    assert_eq!(request.queries.len(), 2, "declaration-order op slots");
     assert_eq!(
-        response.results["rows"].records[0].get_value_i64("id"),
-        Some(41)
+        request.queries.get_index(0).map(|(slot, _)| *slot),
+        Some(OpSlot(0))
     );
     assert_eq!(
-        response.results["rows"].records[0].get_value_str("label"),
-        Some("legacy")
+        request.queries.get_index(1).map(|(slot, _)| *slot),
+        Some(OpSlot(1))
     );
-    let named_request = rmp_serde::to_vec_named(&request).expect("encode normalized named request");
-    assert_eq!(named_request, NORMALIZED_NAMED_BATCH_REQUEST);
-    let decoded_normalized: core::BatchRequest =
-        rmp_serde::from_slice(&named_request).expect("decode normalized named request");
+
+    let numeric = wire_encode(&request).expect("encode the numeric request");
+    let decoded: core::BatchRequest = numeric_decode(&numeric).unwrap_or_else(|error| {
+        panic!(
+            "native FFI decode of the numeric subscription request failed ({error}); \
+                 input hex: {}",
+            hex_bounded(&numeric)
+        )
+    });
+    assert_eq!(decoded.id, 7, "numeric batch id kept unsigned");
+    assert!(decoded.queries.contains_key(&OpSlot(0)));
+    assert!(decoded.queries.contains_key(&OpSlot(1)));
+    match &decoded.queries[&OpSlot(0)].op {
+        BatchOp::Subscribe(subscribe) => {
+            assert_eq!(subscribe.subscribe.len(), 1, "one subscription source");
+            assert_eq!(
+                subscribe.subscribe[0].table,
+                TableRef::with_repo("main", "items"),
+                "repo-qualified source kept"
+            );
+        }
+        other => panic!("slot 0 must carry a subscribe op, got {other:?}"),
+    }
+    match &decoded.queries[&OpSlot(1)].op {
+        BatchOp::Unsubscribe(unsubscribe) => {
+            assert_eq!(unsubscribe.unsubscribe, u64::MAX, "max id kept unsigned");
+        }
+        other => panic!("slot 1 must carry an unsubscribe op, got {other:?}"),
+    }
     assert_eq!(
-        rmp_serde::to_vec_named(&decoded_normalized).expect("re-encode normalized named request"),
-        named_request,
-        "named FFI normalization is idempotent"
+        wire_encode(&decoded).expect("re-encode the decoded request"),
+        numeric,
+        "numeric FFI normalization is idempotent"
     );
-    let named_output = rmp_serde::to_vec_named(&response).expect("encode named FFI output");
-    assert_eq!(named_output, NORMALIZED_NAMED_BATCH_RESPONSE);
-    let decoded_output: core::BatchResponse =
-        rmp_serde::from_slice(&named_output).expect("decode normalized named response");
-    assert_eq!(
-        rmp_serde::to_vec_named(&decoded_output).expect("re-encode normalized named response"),
-        named_output,
-        "named FFI output normalization is idempotent"
+    // The named serialization of the same request is NOT accepted by the
+    // numeric reader: no codec fallback at the boundary.
+    let named = rmp_serde::to_vec_named(&request).expect("encode the named counterpart");
+    numeric_decode::<core::BatchRequest>(&named)
+        .expect_err("named encoding must not decode on the numeric channel");
+}
+
+/// Numeric output leg: the whole local batch response Buffer the addon hands
+/// to JS is built as a real `BatchResponse` value — grant values in the typed
+/// `QueryResultValue` slot keyed by op slots, one ordinary full-row record
+/// keyed by field IDs — encoded with the strict numeric encoder the FFI uses,
+/// decoded back through the same boundary, and checked against independently
+/// written expected values. Counterexample caught: an FFI serializer that
+/// puts a grant lookalike inside `records`, drops or renames a slot, or
+/// emits a named-key map instead of numeric slots.
+#[test]
+fn id_slot_batch_response_is_the_local_ffi_buffer_twin() {
+    let mut row = TMap::default();
+    row.insert(FieldId::new(1).expect("field id 1"), DVal::Int(41));
+    row.insert(
+        FieldId::new(2).expect("field id 2"),
+        DVal::String("legacy".to_owned()),
     );
-    let error = DbResponse::Error {
-        code: "x".to_owned(),
-        message: "y".to_owned(),
+    let ordinary_row = QueryRecord::Full(DVal::Map(row), None);
+
+    let mut results = TMap::default();
+    results.insert(
+        OpSlot(0),
+        QueryResult {
+            records: Vec::new(),
+            value: Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+                SubscribeGrant::granted(1, 7),
+            ))),
+            ..Default::default()
+        },
+    );
+    results.insert(
+        OpSlot(1),
+        QueryResult {
+            records: Vec::new(),
+            value: Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+                SubscribeGrant::refused(1, WireFault::code(WireFaultCode::UnsupportedOperation)),
+            ))),
+            ..Default::default()
+        },
+    );
+    results.insert(
+        OpSlot(2),
+        QueryResult {
+            records: Vec::new(),
+            value: Some(QueryResultValue::Grant(
+                SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(u64::MAX)),
+            )),
+            ..Default::default()
+        },
+    );
+    results.insert(
+        OpSlot(3),
+        QueryResult {
+            records: vec![ordinary_row],
+            value: None,
+            ..Default::default()
+        },
+    );
+    let built = core::BatchResponse {
+        id: 7,
+        results,
+        execution_plan: Vec::new(),
+        edge_provenance: TMap::default(),
+        execution_time_us: 0,
+        transaction: None,
+        interner_delta: TMap::default(),
     };
-    let bytes = rmp_serde::to_vec_named(&error).expect("encode native error");
+
+    // Result values carry no named serialization at all: the retired named
+    // output channel is structurally impossible, not merely unpreferred.
+    assert!(
+        rmp_serde::to_vec_named(&built).is_err(),
+        "result values refuse named encoding"
+    );
+
+    let input = wire_encode(&built).expect("encode the numeric response");
+    assert_eq!(
+        input[0], 0x87,
+        "fixmap with all seven BatchResponse members"
+    );
+    assert_eq!(input[1], 0x00, "member 0 is the echoed numeric batch id");
+    assert_eq!(input[2], 0x07);
+    let mut decoded: core::BatchResponse = numeric_decode(&input).unwrap_or_else(|error| {
+        panic!(
+            "native FFI decode of the built grant response failed ({error}); input hex: {}",
+            hex_bounded(&input)
+        )
+    });
+    assert_eq!(
+        wire_encode(&decoded).expect("re-encode the decoded response"),
+        input,
+        "decode-then-re-encode is the identity"
+    );
+    // Grant values resolve only under their request-directed kind: the raw
+    // slot stays unresolved until the caller supplies the role (FK1 §14).
+    for slot in [OpSlot(0), OpSlot(1), OpSlot(2)] {
+        decoded
+            .results
+            .get_mut(&slot)
+            .expect("slot present")
+            .resolve_value(shamir_query_types::read::query_result::QueryResultValueKind::Grant)
+            .expect("grant slot resolves as a grant");
+    }
+    for slot in [OpSlot(0), OpSlot(1), OpSlot(2)] {
+        assert_eq!(
+            decoded.results[&slot].records.len(),
+            0,
+            "slot {slot:?} must not fabricate records"
+        );
+    }
+    assert_eq!(
+        decoded.results[&OpSlot(3)].records.len(),
+        1,
+        "ordinary slot keeps its row"
+    );
+    let QueryRecord::Full(DVal::Map(fields), _) = &decoded.results[&OpSlot(3)].records[0] else {
+        panic!("full row carries a DVal map")
+    };
+    assert_eq!(
+        fields.get(&FieldId::new(1).expect("field id 1")),
+        Some(&DVal::Int(41))
+    );
+    assert_eq!(
+        fields.get(&FieldId::new(2).expect("field id 2")),
+        Some(&DVal::String("legacy".to_owned()))
+    );
+
+    let QueryResultValue::Grant(SubscriptionResultValue::Subscribe(sub)) = decoded.results
+        [&OpSlot(0)]
+        .value
+        .as_ref()
+        .expect("granted value slot present")
+    else {
+        panic!("slot 0 carries a subscribe grant")
+    };
+    assert!(sub.subscription_grant);
+    assert_eq!(sub.sources_count, 1);
+    assert_eq!(sub.sub, Some(7));
+    assert!(sub.error.is_none(), "granted slot carries no fault");
+
+    let QueryResultValue::Grant(SubscriptionResultValue::Subscribe(capped)) = decoded.results
+        [&OpSlot(1)]
+        .value
+        .as_ref()
+        .expect("cap-refusal value slot present")
+    else {
+        panic!("slot 1 carries a subscribe grant")
+    };
+    assert_eq!(capped.sources_count, 1);
+    assert_eq!(capped.sub, None, "cap refusal carries no id");
+    assert_eq!(
+        capped.error.as_ref().map(|fault| fault.code),
+        Some(WireFaultCode::UnsupportedOperation),
+        "refusal carries a typed fault, never prose"
+    );
+
+    let QueryResultValue::Grant(SubscriptionResultValue::Unsubscribe(echo)) = decoded.results
+        [&OpSlot(2)]
+        .value
+        .as_ref()
+        .expect("unsubscribe value slot present")
+    else {
+        panic!("slot 2 carries an unsubscribe grant")
+    };
+    assert!(echo.unsubscribe_grant);
+    assert_eq!(echo.sub_id, u64::MAX, "max id stays the unsigned integer");
+
+    // Exact numeric grant bytes inside the buffer: {0:true, 1:count, 2:sub}.
+    let granted_twin = [0x83, 0x00, 0xc3, 0x01, 0x01, 0x02, 0x07];
+    assert!(
+        input
+            .windows(granted_twin.len())
+            .any(|window| window == granted_twin),
+        "local buffer carries the numeric grant bytes"
+    );
+    assert!(
+        !input
+            .windows(9)
+            .any(|window| window[0] == 0xcf && window[1..].iter().all(|&byte| byte == 0xff)),
+        "max sub id must stay the shortest unsigned form, not a padded uint64 marker"
+    );
+    assert!(
+        !input
+            .windows(20)
+            .any(|window| window == b"18446744073709551615".as_ref()),
+        "max sub id must not appear as decimal text"
+    );
+}
+
+/// The local DB-error marker Buffer the addon hands to JS is the typed
+/// numeric fault record `{14: {0: code}}` — never named fields, never prose.
+#[test]
+fn db_error_marker_is_the_typed_numeric_fault_record() {
+    let error = DbResponse::Error {
+        fault: Box::new(WireFault::code(WireFaultCode::Validation)),
+    };
+    let bytes = wire_encode(&error).expect("encode numeric error marker");
     assert_eq!(
         bytes,
-        [
-            0x83, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa5, 0x65, 0x72, 0x72, 0x6f, 0x72, 0xa4, 0x63,
-            0x6f, 0x64, 0x65, 0xa1, 0x78, 0xa7, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0xa1,
-            0x79,
-        ]
+        [0x81, 0x0e, 0x81, 0x00, 0x06],
+        "one-entry map {{Error variant 14: WireFault {{0: validation(6)}}}}"
     );
+    let decoded: DbResponse = numeric_decode(&bytes).expect("decode the error marker");
+    let DbResponse::Error { fault } = &decoded else {
+        panic!("marker decodes as DbResponse::Error")
+    };
+    assert_eq!(fault.code, WireFaultCode::Validation);
+    assert!(
+        fault.repo.is_none() && fault.path.is_none(),
+        "bare code fault"
+    );
+    // Former DB-message member 1 stays forbidden on the wire, even by hand.
+    let with_prose: &[u8] = &[0x82, 0x00, 0x06, 0xa1, b'x'];
+    numeric_decode::<WireFault>(with_prose)
+        .expect_err("WireFault member 1 (former DB message) must be refused");
 }
 
 /// Bounded hex preview of decoder input, so a CI decode failure names its
@@ -154,224 +388,6 @@ fn hex_bounded(bytes: &[u8]) -> String {
         hex.push("...".to_owned());
     }
     hex.join(" ")
-}
-
-/// Named input leg: the complete subscription batch request is built with
-/// the Rust query builder (as the real client builds it), encoded with the
-/// named encoder the FFI decodes, and must survive the addon's
-/// `execute`-path deserialization unchanged. Counterexample caught: an FFI
-/// or codec change that drops the repo-qualified subscribe source, mangles
-/// the u64::MAX unsubscribe id, or reorders the alias map.
-#[test]
-fn builder_named_subscription_batch_request_decodes_at_the_ffi_boundary() {
-    let mut batch = core::builder::batch::Batch::new();
-    batch.id("gx");
-    batch.subscribe(
-        "sub",
-        core::builder::batch::Subscribe::table(TableRef::with_repo("main", "items")).build(),
-    );
-    batch.unsubscribe("unsub", u64::MAX);
-    let request = batch.build();
-    let named = rmp_serde::to_vec_named(&request).expect("encode the builder-built named request");
-    let decoded: core::BatchRequest = rmp_serde::from_slice(&named).unwrap_or_else(|error| {
-        panic!(
-            "native FFI decode of the builder-built subscription request failed ({error}); \
-             input hex: {}",
-            hex_bounded(&named)
-        )
-    });
-    assert_eq!(decoded.id.as_str(), Some("gx"));
-    assert!(decoded.queries.contains_key("sub"));
-    assert!(decoded.queries.contains_key("unsub"));
-    match &decoded.queries["sub"].op {
-        BatchOp::Subscribe(subscribe) => {
-            assert_eq!(subscribe.subscribe.len(), 1, "one subscription source");
-            assert_eq!(
-                subscribe.subscribe[0].table,
-                TableRef::with_repo("main", "items"),
-                "repo-qualified source kept"
-            );
-        }
-        other => panic!("alias 'sub' must carry a subscribe op, got {other:?}"),
-    }
-    match &decoded.queries["unsub"].op {
-        BatchOp::Unsubscribe(unsubscribe) => {
-            assert_eq!(unsubscribe.unsubscribe, u64::MAX, "max id kept unsigned");
-        }
-        other => panic!("alias 'unsub' must carry an unsubscribe op, got {other:?}"),
-    }
-    assert_eq!(
-        rmp_serde::to_vec_named(&decoded).expect("re-encode normalized named request"),
-        named,
-        "named FFI normalization is idempotent"
-    );
-}
-
-/// Named output leg: the whole local batch response Buffer the addon hands
-/// to JS is built as a real `BatchResponse` value (granted subscribe,
-/// cap-refusal subscribe, max-id unsubscribe echo, plus an ordinary row
-/// alias), encoded with the same named encoder the FFI decoder expects,
-/// decoded through the FFI path, and checked against independently written
-/// expected named values — marker map, `sources_count`, `sub`, and the max
-/// id in the named `ff` integer form (never a uint64 marker or decimal
-/// text). Counterexample caught: an FFI serializer that puts a grant
-/// lookalike inside `records`, drops or renames an alias field, widens the
-/// id to a `cf`-prefixed uint64, or reorders the value map.
-#[test]
-fn named_grant_batch_response_is_the_local_ffi_buffer_twin() {
-    let legacy: core::BatchResponse = rmp_serde::from_slice(LEGACY_NAMED_BATCH_RESPONSE)
-        .expect("the legacy named row twin decodes");
-    let ordinary_row = legacy.results["rows"].records[0].clone();
-    let mut results = TMap::default();
-    results.insert(
-        "sub".to_owned(),
-        QueryResult {
-            records: Vec::new(),
-            value: Some(SubscribeGrant::granted(1, 7).to_named_value()),
-            ..Default::default()
-        },
-    );
-    results.insert(
-        "capped".to_owned(),
-        QueryResult {
-            records: Vec::new(),
-            value: Some(SubscribeGrant::refused(1, "cap reached".to_owned()).to_named_value()),
-            ..Default::default()
-        },
-    );
-    results.insert(
-        "unsub".to_owned(),
-        QueryResult {
-            records: Vec::new(),
-            value: Some(UnsubscribeGrant::new(u64::MAX).to_named_value()),
-            ..Default::default()
-        },
-    );
-    results.insert(
-        "rd".to_owned(),
-        QueryResult {
-            records: vec![ordinary_row.clone()],
-            value: None,
-            ..Default::default()
-        },
-    );
-    let built = core::BatchResponse {
-        id: "gx".into(),
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    };
-    let input = rmp_serde::to_vec_named(&built).expect("encode the built named response");
-    let decoded: core::BatchResponse = rmp_serde::from_slice(&input).unwrap_or_else(|error| {
-        panic!(
-            "native FFI decode of the built grant response failed ({error}); input hex: {}",
-            hex_bounded(&input)
-        )
-    });
-    let named_output = rmp_serde::to_vec_named(&decoded).expect("encode named FFI output");
-    assert_eq!(named_output, input, "decode-then-re-encode is the identity");
-    for alias in ["sub", "capped", "unsub"] {
-        assert_eq!(
-            decoded.results[alias].records.len(),
-            0,
-            "{alias} must not fabricate records"
-        );
-    }
-    assert_eq!(
-        decoded.results["rd"].records.len(),
-        1,
-        "ordinary alias keeps its row"
-    );
-    assert_eq!(
-        decoded.results["rd"].records[0].get_value_i64("id"),
-        Some(41)
-    );
-    assert_eq!(
-        decoded.results["rd"].records[0].get_value_str("label"),
-        Some("legacy")
-    );
-    let sub = decoded.results["sub"]
-        .value
-        .as_ref()
-        .expect("granted value slot present");
-    assert_eq!(
-        sub.get("subscription_grant")
-            .and_then(|value| value.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        sub.get("sources_count").and_then(|value| value.as_i64()),
-        Some(1)
-    );
-    assert_eq!(sub.get("sub").and_then(|value| value.as_i64()), Some(7));
-    assert!(
-        sub.get("error").is_none(),
-        "granted alias carries no error text"
-    );
-    let capped = decoded.results["capped"]
-        .value
-        .as_ref()
-        .expect("cap-refusal value slot present");
-    assert_eq!(
-        capped
-            .get("subscription_grant")
-            .and_then(|value| value.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        capped.get("sources_count").and_then(|value| value.as_i64()),
-        Some(1)
-    );
-    assert_eq!(
-        capped.get("error").and_then(|value| value.as_str()),
-        Some("cap reached")
-    );
-    assert!(capped.get("sub").is_none(), "cap refusal carries no id");
-    let echo = decoded.results["unsub"]
-        .value
-        .as_ref()
-        .expect("unsubscribe value slot present");
-    assert_eq!(
-        echo.get("unsubscribe_grant")
-            .and_then(|value| value.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        echo.get("sub_id").and_then(|value| value.as_i64()),
-        Some(-1),
-        "max id stays the named ff cast"
-    );
-    let granted = rmp_serde::to_vec_named(&SubscribeGrant::granted(1, 7).to_named_value())
-        .expect("encode granted twin");
-    let refused = rmp_serde::to_vec_named(
-        &SubscribeGrant::refused(1, "cap reached".to_owned()).to_named_value(),
-    )
-    .expect("encode refused twin");
-    let echo_bytes = rmp_serde::to_vec_named(&UnsubscribeGrant::new(u64::MAX).to_named_value())
-        .expect("encode unsubscribe twin");
-    for twin in [&granted, &refused, &echo_bytes] {
-        assert!(
-            named_output
-                .windows(twin.len())
-                .any(|window| window == *twin),
-            "local buffer carries the legacy named grant bytes"
-        );
-    }
-    assert!(
-        !named_output
-            .windows(9)
-            .any(|window| window[0] == 0xcf && window[1..].iter().all(|&byte| byte == 0xff)),
-        "max sub id must stay the named ff cast, not a uint64 marker"
-    );
-    assert!(
-        !named_output
-            .windows(20)
-            .any(|window| window == b"18446744073709551615".as_ref()),
-        "max sub id must not appear as decimal text"
-    );
 }
 
 fn key_set(bytes: &[u8]) -> Vec<String> {
@@ -417,10 +433,8 @@ fn created_token_view_wire_shape_is_named_and_not_an_error_marker() {
     );
     assert_eq!(bytes[0], 0x89);
     assert_eq!(&bytes[1..4], [0xa2, b'i', b'd']);
-    assert_ne!(
-        &bytes[..12],
-        [0x83, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa5, 0x65, 0x72, 0x72, 0x6f, 0x72]
-    );
+    // Not the numeric DbResponse::Error marker (`81 0e …`).
+    assert_ne!(&bytes[..2], [0x81, 0x0e]);
 }
 
 #[test]
@@ -458,6 +472,8 @@ fn login_view_wire_shape_has_binary_id_and_is_not_an_error_marker() {
     assert!(bytes
         .windows(18)
         .any(|window| window[0] == 0xc4 && window[1] == 0x10 && window[2..] == id));
+    // Not the numeric DbResponse::Error marker (`81 0e …`).
+    assert_ne!(&bytes[..2], [0x81, 0x0e]);
 }
 
 fn derive_lines_with_debug(source: &str) -> Vec<&str> {

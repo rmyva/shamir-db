@@ -115,7 +115,7 @@ fn wrapped_busy_batch(session: &Session) -> BatchRequest {
     outer.for_each(
         "loop",
         FilterValue::Array(vec![FilterValue::Int(1)]),
-        "row",
+        0,
         loop_body.build(),
     );
     outer.build()
@@ -166,8 +166,7 @@ async fn for_each_nested_busy_with_engine_byte_meter_on() {
     let fixture = busy_fixture(&gate, ByteBudget::new(Some(4608)), true).await;
     let response = execute(&fixture, wrapped_busy_batch(&fixture.session)).await;
     assert!(
-        matches!(&response, DbResponse::Error { code, message }
-        if code == "server_busy" && message == "server_busy"),
+        matches!(&response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest),
         "nested refusal must remain typed exactly once: {response:?}"
     );
     drop(fixture.held);

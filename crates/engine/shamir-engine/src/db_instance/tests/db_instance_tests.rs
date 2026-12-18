@@ -1,6 +1,7 @@
 use crate::db_instance::db_instance::DbInstance;
 use crate::repo::{BoxRepoFactory, RepoConfig};
 use crate::table::TableConfig;
+use shamir_types::types::value::InnerValue;
 
 #[tokio::test]
 async fn test_db_instance_new() {
@@ -109,7 +110,6 @@ async fn test_table_context_components() {
 
     assert_eq!(ctx.name(), "users");
 
-    use shamir_types::types::value::InnerValue;
     let value = InnerValue::Str("test".to_string());
     let record_id = ctx.insert(&value).await.unwrap();
     assert_eq!(ctx.count().await.unwrap(), 1);

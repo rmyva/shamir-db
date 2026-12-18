@@ -12,7 +12,10 @@ use shamir_query_builder::doc;
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::batch::{BatchError, BatchResponse};
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
+
+use crate::shamir_db::dict_scope;
+use crate::shamir_db::dict_scope::field_scope;
 
 use crate::access::Actor;
 use crate::engine::repo::repo_types::BoxRepoFactory;
@@ -49,25 +52,39 @@ pub(super) async fn setup() -> ShamirDb {
 pub(super) async fn seed_row(shamir: &ShamirDb, repo: &str) {
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    let rs = field_scope(shamir, "testdb", repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_insert(
         "ins",
         shamir_query_builder::write::Insert::with_repo(repo, "users")
             .row(doc! { "name" => "Alice", "age" => 30 }),
-    );
+        &*rs.resolver,
+    )
+    .expect("fixture insert build");
     shamir
         .execute("testdb", &b.to_request_via_msgpack().unwrap())
         .await
         .unwrap();
 }
 
-/// Plain SELECT against `{db}/{repo}.users`.
-async fn read_users(shamir: &ShamirDb, db: &str, repo: &str) -> Result<BatchResponse, BatchError> {
+/// Plain SELECT against `{db}/{repo}.users`, returning the served row as a
+/// named `QueryValue` map: numeric wire rows are ID-keyed `Full` DVal maps,
+/// lowered through the fixture dictionary.
+async fn read_users(shamir: &ShamirDb, db: &str, repo: &str) -> Result<QueryValue, BatchError> {
     let mut b = Batch::new();
     b.id(9);
-    b.query("r", Query::with_repo(repo, "users"));
-    shamir
+    let rs = field_scope(shamir, db, repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_query(
+        "r",
+        Query::with_repo(repo, "users").with_scope(std::rc::Rc::clone(&rs.resolver)),
+    )
+    .expect("fixture query build");
+    let resp = shamir
         .execute(db, &b.to_request_via_msgpack().unwrap())
-        .await
+        .await?;
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    Ok(dict_scope::served_row(rec, &*rs.resolver, &["name", "age"]))
 }
 
 /// Create ONE Pull profile over a single `(db, repo)` scope (builder-only).
@@ -114,12 +131,11 @@ async fn subscription_row(shamir: &ShamirDb, name: &str) -> QueryValue {
     let ctx = crate::query::filter::FilterContext::new(interner, &refs);
     table
         .read(
-            &crate::query::read::ReadQuery::new("subscriptions").filter(
-                crate::query::filter::Filter::Eq {
-                    field: vec!["name".to_string()],
-                    value: crate::query::filter::FilterValue::String(name.to_string()),
-                },
-            ),
+            &crate::query::read::ReadQuery::new("subscriptions").filter(dict_scope::eq_filter(
+                interner,
+                "name",
+                crate::query::filter::FilterValue::String(name.to_string()),
+            )),
             &ctx,
         )
         .await
@@ -391,7 +407,7 @@ async fn binding_quarantined_destination_drop_rename_and_subscription_drop_refus
         .execute("testdb", &b.to_request_via_msgpack().unwrap())
         .await
         .unwrap();
-    let subs = resp.results["ls"].records[0]
+    let subs = resp.results[&OpSlot(0)].records[0]
         .as_value()
         .into_owned()
         .get("subscriptions")
@@ -476,8 +492,7 @@ async fn binding_cascade_drop_repo_over_bound_destination_refused_and_intact() {
         shamir.get_db("testdb").unwrap().get_repo("main").is_some(),
         "the refused cascade must not remove the repo"
     );
-    let resp = read_users(&shamir, "testdb", "main").await.unwrap();
-    let served = resp.results["r"].records[0].as_value().into_owned();
+    let served = read_users(&shamir, "testdb", "main").await.unwrap();
     assert_eq!(served.get("name").and_then(|v| v.as_str()), Some("Alice"));
 }
 
@@ -517,8 +532,7 @@ async fn binding_cascade_drop_db_over_bound_destination_refused_and_intact() {
     let instance = shamir.get_db("testdb").unwrap();
     assert!(instance.get_repo("main").is_some());
     assert!(instance.get_repo("side").is_some());
-    let resp = read_users(&shamir, "testdb", "main").await.unwrap();
-    let served = resp.results["r"].records[0].as_value().into_owned();
+    let served = read_users(&shamir, "testdb", "main").await.unwrap();
     assert_eq!(served.get("name").and_then(|v| v.as_str()), Some("Alice"));
     assert!(read_users(&shamir, "testdb", "side").await.is_ok());
 }
@@ -642,8 +656,21 @@ async fn binding_corrupted_profile_stream_refuses_creation_and_never_unblocks() 
     );
     let set_op = crate::query::write::SetOp {
         set: crate::query::TableRef::new("replication_profiles"),
-        key: mpack!({"name": @(QueryValue::Str("corrupt".to_string()))}),
-        value: QueryValue::Map(m),
+        key: crate::shamir_db::system_store::dval_map1(
+            shamir.system_store(),
+            &table,
+            "name",
+            QueryValue::Str("corrupt".to_string()),
+        )
+        .await
+        .unwrap(),
+        value: crate::shamir_db::system_store::dval_from_qv(
+            shamir.system_store(),
+            &table,
+            &QueryValue::Map(m),
+        )
+        .await
+        .unwrap(),
     };
     shamir
         .system_store()
@@ -688,16 +715,29 @@ async fn binding_corrupted_profile_stream_refuses_creation_and_never_unblocks() 
         "streams".to_string(),
         QueryValue::Str("not-a-stream-list".to_string()),
     );
-    let set_op = crate::query::write::SetOp {
-        set: crate::query::TableRef::new("replication_profiles"),
-        key: mpack!({"name": @(QueryValue::Str("prof".to_string()))}),
-        value: QueryValue::Map(m),
-    };
     let table = shamir
         .system_store()
         .replication_profiles_table()
         .await
         .unwrap();
+    let set_op = crate::query::write::SetOp {
+        set: crate::query::TableRef::new("replication_profiles"),
+        key: crate::shamir_db::system_store::dval_map1(
+            shamir.system_store(),
+            &table,
+            "name",
+            QueryValue::Str("prof".to_string()),
+        )
+        .await
+        .unwrap(),
+        value: crate::shamir_db::system_store::dval_from_qv(
+            shamir.system_store(),
+            &table,
+            &QueryValue::Map(m),
+        )
+        .await
+        .unwrap(),
+    };
     shamir
         .system_store()
         .set_via_implicit_tx(&table, &set_op)
@@ -720,12 +760,11 @@ pub(super) async fn subscription_row_opt(shamir: &ShamirDb, name: &str) -> Optio
     let ctx = crate::query::filter::FilterContext::new(interner, &refs);
     let mut records = table
         .read(
-            &crate::query::read::ReadQuery::new("subscriptions").filter(
-                crate::query::filter::Filter::Eq {
-                    field: vec!["name".to_string()],
-                    value: crate::query::filter::FilterValue::String(name.to_string()),
-                },
-            ),
+            &crate::query::read::ReadQuery::new("subscriptions").filter(dict_scope::eq_filter(
+                interner,
+                "name",
+                crate::query::filter::FilterValue::String(name.to_string()),
+            )),
             &ctx,
         )
         .await
@@ -799,8 +838,7 @@ async fn binding_cascade_interlock_serializes_create_and_never_partial_drops() {
     assert!(shamir.get_db("testdb").unwrap().get_repo("side").is_some());
     assert!(shamir.get_db("otherdb").unwrap().get_repo("main").is_some());
     let resp = read_users(&shamir, "testdb", "main").await.unwrap();
-    let served = resp.results["r"].records[0].as_value().into_owned();
-    assert_eq!(served.get("name").and_then(|v| v.as_str()), Some("Alice"));
+    assert_eq!(resp.get("name").and_then(|v| v.as_str()), Some("Alice"));
 
     // The creation must wait on the lock the cascade HOLDS.
     assert!(

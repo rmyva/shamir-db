@@ -19,6 +19,7 @@ use shamir_query_types::wire::repl::ReplResponse;
 use tokio::sync::Notify;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::ApplyParkHook;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -66,23 +67,25 @@ async fn write_other_rows(leader: &ShamirDb, base: usize, n: usize) {
         shamir_db::access::Actor::User(shamir_db::access::principal64_from_username("alice"));
     for i in base..(base + n) {
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            Insert::with_repo("other", "items").rows([doc! {
-                "id" => format!("o{i}"),
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "other", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                Insert::with_repo("other", "items").row(doc! {
+                    "id" => format!("o{i}"),
+                    "v" => i as i64,
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write");
-        assert!(
-            !resp.results.contains_key("__error"),
-            "write failed: {resp:?}"
-        );
+        assert!(!resp.results.is_empty(), "write failed: {resp:?}");
     }
 }
 

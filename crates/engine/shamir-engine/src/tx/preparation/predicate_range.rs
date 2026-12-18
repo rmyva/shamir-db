@@ -12,8 +12,8 @@ use bytes::Bytes;
 use std::ops::Bound;
 
 use crate::index::sorted_index_manager::SortedIndexManager;
-use crate::query::filter::eval::intern_field_path;
 use crate::query::filter::{Filter, FilterValue};
+use shamir_query_types::read::FieldTarget;
 use shamir_tx::predicate_set::{PredicateDep, SORTED_PREFIX_LEN, SORTED_TAG};
 use shamir_types::core::interner::Interner;
 use shamir_types::core::sort_codec;
@@ -136,12 +136,15 @@ fn make_bound_hi_open(prefix: &[u8]) -> Bound<Bytes> {
 pub fn predicate_to_index_range(
     f: &Filter,
     sorted: &SortedIndexManager,
-    interner: &Interner,
+    _interner: &Interner,
     table_token: u64,
 ) -> Option<PredicateDep> {
-    let lookup = |field: &[String]| -> Option<(u64, [u8; SORTED_PREFIX_LEN])> {
-        let path = intern_field_path(field, interner)?;
-        let def = sorted.find_by_field(&path)?;
+    let lookup = |field: &FieldTarget| -> Option<(u64, [u8; SORTED_PREFIX_LEN])> {
+        let FieldTarget::Source(path) = field else {
+            return None;
+        };
+        let keys: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+        let def = sorted.find_by_field(&keys)?;
         let prefix = entry_prefix(def.name_interned);
         Some((def.name_interned, prefix))
     };
@@ -231,18 +234,18 @@ pub fn predicate_to_index_range(
 pub fn predicate_to_index_deps(
     f: &Filter,
     sorted: &SortedIndexManager,
-    interner: &Interner,
+    _interner: &Interner,
     table_token: u64,
 ) -> (Vec<PredicateDep>, bool) {
     let mut out = Vec::new();
-    let precise = walk(f, sorted, interner, table_token, &mut out);
+    let precise = walk(f, sorted, _interner, table_token, &mut out);
     (out, precise)
 }
 
 fn walk(
     f: &Filter,
     sorted: &SortedIndexManager,
-    interner: &Interner,
+    _interner: &Interner,
     table_token: u64,
     out: &mut Vec<PredicateDep>,
 ) -> bool {
@@ -254,7 +257,7 @@ fn walk(
             // anyway -> coarse.
             let mut all = true;
             for sub in filters {
-                if !walk(sub, sorted, interner, table_token, out) {
+                if !walk(sub, sorted, _interner, table_token, out) {
                     all = false;
                 }
             }
@@ -264,7 +267,7 @@ fn walk(
         // Or (we'd need ALL disjuncts to be present, not the union).
         Filter::Or { .. } | Filter::Not { .. } => false,
         // Scalar form.
-        _ => match predicate_to_index_range(f, sorted, interner, table_token) {
+        _ => match predicate_to_index_range(f, sorted, _interner, table_token) {
             Some(d) => {
                 out.push(d);
                 true

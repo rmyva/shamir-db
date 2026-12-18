@@ -31,13 +31,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use shamir_engine::query::read::exec::{apply_order_by_qv, apply_pagination, apply_select_value};
-use shamir_engine::query::read::{
-    OrderBy, OrderByItem, OrderDirection, Pagination, Select, SelectItem,
-};
+use shamir_engine_query::query::read::{apply_order_by_qv, apply_pagination, apply_select_value};
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::read::{
+    FieldId, FieldTarget, IdPath, OrderBy, OrderByItem, OrderDirection, Pagination, Select,
+    SelectItem,
+};
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
-use shamir_types::types::common::new_map_wc;
+use shamir_types::types::common::{new_map, new_map_wc};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
@@ -79,6 +80,12 @@ fn touch(interner: &Interner, s: &str) -> InternerKey {
     match interner.touch_ind(s).unwrap() {
         TouchInd::Exists(k) | TouchInd::New(k) => k,
     }
+}
+
+fn single_field(interner: &Interner, name: &str) -> FieldTarget {
+    FieldTarget::Source(
+        IdPath::new(vec![FieldId::new(touch(interner, name).id()).unwrap()]).unwrap(),
+    )
 }
 
 fn make_record(interner: &Interner, idx: u32) -> InnerValue {
@@ -142,15 +149,18 @@ fn main() {
     // ── Phase 3: apply_order_by_qv ─────────────────────────────────
     let order_by_email = OrderBy {
         items: vec![OrderByItem {
-            field: vec!["email".to_string()],
+            field: single_field(&interner, "email"),
             direction: OrderDirection::Asc,
             nulls: None,
         }],
     };
 
+    // No projected output slots are referenced by the ORDER BY (it sorts on
+    // the source `email` field), so the output-slot key map is empty.
+    let slot_keys = new_map();
     let mut sorted = projected.clone();
     let t2 = Instant::now();
-    apply_order_by_qv(&mut sorted, &order_by_email);
+    apply_order_by_qv(&mut sorted, &order_by_email, &interner, &slot_keys);
     let t_order = t2.elapsed();
     let (a3, b3, d3) = snapshot();
 

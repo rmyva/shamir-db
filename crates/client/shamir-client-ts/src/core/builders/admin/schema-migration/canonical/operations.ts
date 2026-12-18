@@ -27,8 +27,8 @@ import type { WriteOpKind } from '../../../../types/schema/ddl.js';
 import { canonicalBatchOp } from '../../../../protocol/hmac.js';
 import { Encoder } from './encoder.js';
 import { MigrationError } from '../client/error.js';
+import { MigrationDictionaries, encodePinnedPath, encodePinnedPaths } from './dictionary.js';
 import { encodeRule, encodeRules } from './rules.js';
-import { encodeQueryValue } from './values.js';
 
 const utf8 = new TextEncoder();
 const PREFIX = utf8.encode('shamir-db schema migration op v1\0');
@@ -57,10 +57,8 @@ const writeOpByte = (kind: WriteOpKind): number => {
   }
 };
 
-/** `count || (count || str*)*` — a list of string paths (order preserved). */
-function paths(e: Encoder, values: readonly string[][]): void {
-  e.count(values.length);
-  for (const path of values) e.strings(path);
+function failCanonical(message: string): never {
+  throw new MigrationError('canonical', message);
 }
 
 /**
@@ -68,7 +66,10 @@ function paths(e: Encoder, values: readonly string[][]): void {
  * `u32`-length-prefixed body entry — the length prefix is added by the body
  * encoder in `./body.ts`).
  */
-export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
+export function encodeMigrationOperation(
+  op: SchemaMigrationOp,
+  dictionaries: MigrationDictionaries,
+): Uint8Array {
   try {
     switch (op.operation) {
       case 'create_table': {
@@ -82,7 +83,7 @@ export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
           e.opt(r.max_count, (v) => e.u64(v));
           e.opt(r.min_count, (v) => e.u64(v));
         });
-        e.opt(schema, (s) => encodeRules(e, s));
+        e.opt(schema, (s) => encodeRules(e, s, repo, dictionaries));
         return e.finish();
       }
       case 'drop_table':
@@ -114,10 +115,14 @@ export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
           include,
           if_not_exists,
         } = op.payload;
+        // Refusal FIRST, before any bytes (mirror of Rust `encode_create_index`).
+        if (functional_args !== undefined) {
+          failCanonical('functional_args are not admitted in the canonical encoding');
+        }
         const e = start(4);
         e.str(create_index);
         e.str(table);
-        paths(e, fields);
+        encodePinnedPaths(e, fields, repo, dictionaries);
         e.bool(unique);
         e.bool(sorted);
         e.str(repo);
@@ -125,14 +130,11 @@ export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
         e.opt(fts_tokenizer, (v) => e.str(v));
         e.opt(fts_language, (v) => e.str(v));
         e.opt(functional_op, (v) => e.str(v));
-        e.opt(functional_args, (args) => {
-          e.count(args.length);
-          for (const value of args) encodeQueryValue(e, value, 0);
-        });
+        e.u8(0);
         e.opt(vector_dim, (v) => e.u32(v));
         e.opt(vector_metric, (v) => e.str(v));
         e.opt(vector_quantization, (v) => e.str(v));
-        paths(e, include ?? []);
+        encodePinnedPaths(e, include ?? [], repo, dictionaries);
         e.bool(if_not_exists === true);
         return e.finish();
       }
@@ -153,7 +155,7 @@ export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
         const e = start(7);
         e.str(set_table_schema);
         e.str(repo);
-        encodeRules(e, schema);
+        encodeRules(e, schema, repo, dictionaries);
         e.opt(expected_version, (v) => e.u64(v));
         return e.finish();
       }
@@ -162,7 +164,7 @@ export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
         const e = start(8);
         e.str(add_schema_rule);
         e.str(repo);
-        encodeRule(e, rule);
+        encodeRule(e, rule, repo, dictionaries);
         return e.finish();
       }
       case 'remove_schema_rule': {
@@ -170,7 +172,7 @@ export function encodeMigrationOperation(op: SchemaMigrationOp): Uint8Array {
         const e = start(9);
         e.str(remove_schema_rule);
         e.str(repo);
-        e.strings(path);
+        encodePinnedPath(e, path, repo, dictionaries);
         return e.finish();
       }
       case 'create_function': {

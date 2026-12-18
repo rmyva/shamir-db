@@ -5,6 +5,8 @@
 //! (RV-CONNECT-FED6910E). The `server` modules re-export them so all
 //! existing `server::<module>::` paths keep working.
 
+use serde::de::Error as DeError;
+use serde::ser::{Error as SerError, SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -347,5 +349,278 @@ impl RotationInProgressWire {
             transition_until_ns: self.transition_until_ns,
             rotation_proof: self.rotation_proof.try_into().ok()?,
         })
+    }
+}
+
+/// Decode-side caps for one repo dictionary snapshot (field-id-dictionary-
+/// delivery §1): the entry list is additionally bounded by the transport
+/// frame budget and the repo dump cap; these keep a single snapshot from
+/// staging an unbounded vector.
+pub mod dictionary_caps {
+    /// Maximum entries per repo snapshot.
+    pub const MAX_ENTRIES: usize = 1 << 20;
+    /// Maximum registered spelling length in bytes (mirrors the interner
+    /// registration quota).
+    pub const MAX_NAME_BYTES: usize = 256;
+    /// `Inc` = opaque BIN16 dictionary-instance token.
+    pub const INC_BYTES: usize = 16;
+}
+
+/// One repo's dictionary snapshot delivered at authorization
+/// (field-id-dictionary-delivery §1; numeric positional map, no named
+/// surface):
+///
+/// ```text
+/// {0:database, 1:repo, 2:Inc BIN16, 3:watermark U, 4:complete Bool,
+///  5:[[F, name]…] sorted by F ascending}
+/// ```
+///
+/// - `complete=false` ⇒ `entries` MUST be empty (`Inc` and `watermark`
+///   stay accurate); the client bootstraps that repo with control op 60.
+/// - `watermark` is the contiguous id prefix `W` of this `Inc` (0 if the
+///   dictionary is empty).
+/// - Entries are the registered spellings only — no guest strings, no
+///   language-dictionary members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoDictionarySnapshot {
+    /// Database the repo belongs to.
+    pub database: String,
+    /// Repo name; one snapshot per authorized repo.
+    pub repo: String,
+    /// `Inc` of the live dictionary (BIN16).
+    pub incarnation: [u8; dictionary_caps::INC_BYTES],
+    /// Contiguous watermark `W` within this `Inc`.
+    pub watermark: u64,
+    /// `false` ⇒ entries omitted, refetch via control op 60.
+    pub complete: bool,
+    /// `[F, name]` pairs, strictly ascending by `F`; empty when
+    /// `complete == false`.
+    pub entries: Vec<(u64, String)>,
+}
+
+/// MessagePack BIN wrapper (serde has no byte-array serializer for
+/// `[u8; 16]` in the generic path).
+struct DictionaryBin<'a>(&'a [u8]);
+
+impl Serialize for DictionaryBin<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+impl Serialize for RepoDictionarySnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !self.complete && !self.entries.is_empty() {
+            return Err(SerError::custom(
+                "incomplete dictionary snapshot must omit entries (member 5)",
+            ));
+        }
+        if self.entries.len() > dictionary_caps::MAX_ENTRIES {
+            return Err(SerError::custom(
+                "dictionary snapshot exceeds the entry cap (member 5)",
+            ));
+        }
+        let mut map = serializer.serialize_map(Some(6))?;
+        map.serialize_entry(&0u8, &self.database)?;
+        map.serialize_entry(&1u8, &self.repo)?;
+        map.serialize_entry(&2u8, &DictionaryBin(&self.incarnation))?;
+        map.serialize_entry(&3u8, &self.watermark)?;
+        map.serialize_entry(&4u8, &self.complete)?;
+        map.serialize_entry(&5u8, &SnapshotEntries(&self.entries))?;
+        map.end()
+    }
+}
+
+struct SnapshotEntries<'a>(&'a [(u64, String)]);
+
+impl Serialize for SnapshotEntries<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (id, name) in self.0 {
+            seq.serialize_element(&(id, name))?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RepoDictionarySnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(SnapshotVisitor)
+    }
+}
+
+struct SnapshotVisitor;
+
+impl<'de> serde::de::Visitor<'de> for SnapshotVisitor {
+    type Value = RepoDictionarySnapshot;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(
+            "dictionary snapshot {0:database, 1:repo, 2:Inc BIN16, 3:watermark, 4:complete, 5:entries}",
+        )
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut database = None;
+        let mut repo = None;
+        let mut incarnation = None;
+        let mut watermark = None;
+        let mut complete = None;
+        let mut entries = None;
+        while let Some(key) = map.next_key::<SnapshotMember>()? {
+            macro_rules! once {
+                ($slot:ident, $member:literal, $ty:ty) => {{
+                    if $slot.is_some() {
+                        return Err(DeError::custom(concat!(
+                            "duplicate dictionary snapshot member ",
+                            $member
+                        )));
+                    }
+                    $slot = Some(map.next_value::<$ty>()?);
+                }};
+            }
+            match key.0 {
+                0 => once!(database, "0 (database)", String),
+                1 => once!(repo, "1 (repo)", String),
+                2 => {
+                    if incarnation.is_some() {
+                        return Err(DeError::custom(
+                            "duplicate dictionary snapshot member 2 (Inc)",
+                        ));
+                    }
+                    let bytes: Vec<u8> = map.next_value()?;
+                    incarnation = Some(bytes.try_into().map_err(|_| {
+                        DeError::custom("dictionary snapshot member 2 (Inc) must be a 16-byte bin")
+                    })?);
+                }
+                3 => once!(watermark, "3 (watermark)", u64),
+                4 => once!(complete, "4 (complete)", bool),
+                5 => {
+                    if entries.is_some() {
+                        return Err(DeError::custom(
+                            "duplicate dictionary snapshot member 5 (entries)",
+                        ));
+                    }
+                    entries = Some(map.next_value::<SnapshotEntryList>()?.0);
+                }
+                _ => {
+                    return Err(DeError::custom(
+                        "invalid dictionary snapshot member (0..=5)",
+                    ))
+                }
+            }
+        }
+        let database = database
+            .ok_or_else(|| DeError::custom("dictionary snapshot missing member 0 (database)"))?;
+        let repo =
+            repo.ok_or_else(|| DeError::custom("dictionary snapshot missing member 1 (repo)"))?;
+        let incarnation = incarnation
+            .ok_or_else(|| DeError::custom("dictionary snapshot missing member 2 (Inc)"))?;
+        let watermark = watermark
+            .ok_or_else(|| DeError::custom("dictionary snapshot missing member 3 (watermark)"))?;
+        let complete = complete
+            .ok_or_else(|| DeError::custom("dictionary snapshot missing member 4 (complete)"))?;
+        let entries = entries.unwrap_or_default();
+        if !complete && !entries.is_empty() {
+            return Err(DeError::custom(
+                "dictionary snapshot member 5 must be empty when member 4 (complete) is false",
+            ));
+        }
+        if entries.len() > dictionary_caps::MAX_ENTRIES {
+            return Err(DeError::custom(
+                "dictionary snapshot member 5 exceeds the entry cap",
+            ));
+        }
+        let mut previous = 0u64;
+        let mut names = std::collections::BTreeSet::new();
+        for (id, name) in &entries {
+            let id = *id;
+            if id == 0 {
+                return Err(DeError::custom(
+                    "dictionary snapshot member 5: entry id must be nonzero",
+                ));
+            }
+            if id <= previous {
+                return Err(DeError::custom(
+                    "dictionary snapshot member 5: entries must be strictly ascending by id",
+                ));
+            }
+            previous = id;
+            if name.is_empty() || name.len() > dictionary_caps::MAX_NAME_BYTES {
+                return Err(DeError::custom(
+                    "dictionary snapshot member 5: name length out of range",
+                ));
+            }
+            if !names.insert(name.clone()) {
+                return Err(DeError::custom(
+                    "dictionary snapshot member 5: duplicate name (bijection required)",
+                ));
+            }
+        }
+        Ok(RepoDictionarySnapshot {
+            database,
+            repo,
+            incarnation,
+            watermark,
+            complete,
+            entries,
+        })
+    }
+}
+
+/// Unsigned member-key reader for the snapshot map; signed, string and
+/// byte keys are refused so a named frame can never alias a member.
+struct SnapshotMember(u64);
+
+impl<'de> Deserialize<'de> for SnapshotMember {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MemberVisitor;
+        impl<'de> serde::de::Visitor<'de> for MemberVisitor {
+            type Value = SnapshotMember;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("an unsigned numeric member key")
+            }
+
+            fn visit_u8<E: serde::de::Error>(self, v: u8) -> Result<Self::Value, E> {
+                Ok(SnapshotMember(u64::from(v)))
+            }
+
+            fn visit_u16<E: serde::de::Error>(self, v: u16) -> Result<Self::Value, E> {
+                Ok(SnapshotMember(u64::from(v)))
+            }
+
+            fn visit_u32<E: serde::de::Error>(self, v: u32) -> Result<Self::Value, E> {
+                Ok(SnapshotMember(u64::from(v)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(SnapshotMember(v))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Err(DeError::custom("named member key refused"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Err(DeError::custom("signed member key refused"))
+            }
+        }
+        deserializer.deserialize_any(MemberVisitor)
+    }
+}
+
+/// Member-5 entry list with per-entry admission caps.
+struct SnapshotEntryList(Vec<(u64, String)>);
+
+impl<'de> Deserialize<'de> for SnapshotEntryList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<(u64, String)>::deserialize(deserializer)?;
+        if entries.len() > dictionary_caps::MAX_ENTRIES {
+            return Err(DeError::custom(
+                "dictionary snapshot member 5 exceeds the entry cap",
+            ));
+        }
+        Ok(SnapshotEntryList(entries))
     }
 }

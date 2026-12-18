@@ -10,26 +10,25 @@
 //! and `docs/dev-artifacts/prompts/gap-666-followup/
 //! 01-cancel-safe-execution-timeout-redesign.md` for the full background.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
+use shamir_query_builder::batch::{Batch, Isolation};
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::filter;
-use shamir_query_builder::write::{self, doc};
-use shamir_query_types::batch::{
-    BatchLimits, BatchOp, BatchRequest, ForEachOp, QueryEntry, ResultEncoding,
-};
+use shamir_query_builder::write::{self, doc, insert};
+use shamir_query_types::batch::{BatchLimits, BatchRequest, TransactionStatus};
 use shamir_query_types::filter::FilterValue;
-use shamir_query_types::write::InsertOp;
+use shamir_query_types::read::{FieldId, OpSlot};
 use shamir_types::access::Actor;
-use shamir_types::mpack;
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
 
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::query_runner::{
     effective_max_iterations, ABSOLUTE_MAX_FOR_EACH_ITERATIONS,
 };
+use crate::query::batch::tests::executor::common::{default_repo_scope, test_repo_scope};
 use crate::query::batch::ExecutionDeadline;
 use crate::query::batch::{
     execute_batch_unchecked as execute_batch, BatchError, BatchResolver, TableResolver,
@@ -38,11 +37,34 @@ use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::{RepoConfig, RepoInstance};
 use crate::table::{TableConfig, TableManager};
-use shamir_storage::error::DbResult;
+use crate::tx::RepoCore;
+use shamir_storage::error::{DbError, DbResult};
 
 // ============================================================================
 // Shared infrastructure
 // ============================================================================
+
+/// Intern `fields` in `repo`'s own dictionary (FK1 §B: allocation happens
+/// against the owning repository) and publish the returned ids as a builder
+/// scope — no guessed fixture ids before a data write is lowered.
+async fn interned_scope(
+    repo: &RepoInstance,
+    table: &str,
+    fields: &[&str],
+) -> Rc<dyn FieldResolver> {
+    let tbl = repo.get_table(table).await.unwrap();
+    let interner = tbl.interner().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|_| panic!("failed to intern field {field:?}"))
+            .into_key();
+        dict.touch(field, FieldId::new(key.id()).unwrap()).unwrap();
+    }
+    tbl.interner().persist().await.unwrap();
+    Rc::new(dict)
+}
 
 struct TestResolver {
     db: DbInstance,
@@ -57,13 +79,11 @@ impl TableResolver for TestResolver {
 
 #[async_trait::async_trait]
 impl BatchResolver for TestResolver {
-    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<crate::tx::RepoCore> {
+    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<RepoCore> {
         self.db
             .get_repo("default")
             .map(|repo| repo.core.clone())
-            .ok_or_else(|| {
-                shamir_storage::error::DbError::NotFound("repo 'default' not found".into())
-            })
+            .ok_or_else(|| DbError::NotFound("repo 'default' not found".into()))
     }
 }
 
@@ -106,7 +126,7 @@ impl<R: TableResolver + Send + Sync> TableResolver for SlowResolver<R> {
 
 #[async_trait::async_trait]
 impl<R: BatchResolver> BatchResolver for SlowResolver<R> {
-    async fn resolve_repo(&self, repo_name: &str) -> DbResult<crate::tx::RepoCore> {
+    async fn resolve_repo(&self, repo_name: &str) -> DbResult<RepoCore> {
         self.inner.resolve_repo(repo_name).await
     }
 }
@@ -144,7 +164,7 @@ impl<R: TableResolver + Send + Sync> TableResolver for OpPathSlowResolver<R> {
 
 #[async_trait::async_trait]
 impl<R: BatchResolver> BatchResolver for OpPathSlowResolver<R> {
-    async fn resolve_repo(&self, repo_name: &str) -> DbResult<crate::tx::RepoCore> {
+    async fn resolve_repo(&self, repo_name: &str) -> DbResult<RepoCore> {
         self.inner.resolve_repo(repo_name).await
     }
 }
@@ -164,7 +184,7 @@ impl TableResolver for RepoResolver {
 
 #[async_trait::async_trait]
 impl BatchResolver for RepoResolver {
-    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<crate::tx::RepoCore> {
+    async fn resolve_repo(&self, _repo_name: &str) -> DbResult<RepoCore> {
         Ok(self.repo.core.clone())
     }
 }
@@ -181,46 +201,22 @@ async fn count_rows(repo: &RepoInstance, table: &str) -> usize {
     count
 }
 
-fn insert_body_of(table: &str, field: &str, value: i64) -> BatchRequest {
-    // `mpack!` needs its keys as literal tokens; `field` is a runtime `&str`
-    // parameter here, so the record is built directly instead (same
-    // constraint `for_each_tests.rs`'s `insert_order_body` documents).
-    let mut insert_value = new_map();
-    insert_value.insert(field.to_string(), QueryValue::Int(value));
-
-    let mut queries = new_map();
-    queries.insert(
-        "ins".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(InsertOp {
-                insert_into: TableRef::new(table),
-                values: vec![QueryValue::Map(insert_value)],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    BatchRequest {
-        id: QueryValue::Int(1),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    }
+/// Single returned insert (`"ins"`, request slot 0) into `table`, setting
+/// the runtime-named `field` column to `value`. FK1 grammar: slots are
+/// numeric, so the insert is asserted via `OpSlot(0)`.
+async fn insert_body_of(repo: &RepoInstance, table: &str, field: &str, value: i64) -> BatchRequest {
+    let scope = interned_scope(repo, table, &[field]).await;
+    let mut batch = Batch::new();
+    batch.return_all();
+    batch
+        .try_insert(
+            "ins",
+            insert(table).row(doc().set(field, value).unwrap()),
+            scope.as_ref(),
+        )
+        .unwrap();
+    batch.scopes([test_repo_scope(repo, "main").await]);
+    batch.build()
 }
 
 // ============================================================================
@@ -299,47 +295,35 @@ fn for_each_max_iterations_below_ceiling_is_respected_unchanged() {
 #[tokio::test]
 async fn for_each_max_iterations_below_ceiling_end_to_end() {
     let resolver = setup().await;
+    let wire_scope = default_repo_scope(&resolver.db).await;
 
-    let mut body = insert_body_of("orders", "user_id", 0);
+    let mut body = insert_body_of(
+        &resolver.db.get_repo("default").unwrap(),
+        "orders",
+        "user_id",
+        0,
+    )
+    .await;
     body.limits = BatchLimits {
         max_iterations: 2,
         ..BatchLimits::default()
     };
 
-    let fe = ForEachOp {
-        over: FilterValue::Array(vec![
+    let mut batch = Batch::new();
+    batch.return_all();
+    batch.for_each(
+        "loop",
+        FilterValue::Array(vec![
             FilterValue::Int(1),
             FilterValue::Int(2),
             FilterValue::Int(3),
         ]),
-        bind_row: "uid".to_string(),
-        batch: body,
-    };
-    let mut queries = new_map();
-    queries.insert(
-        "loop".to_string(),
-        QueryEntry {
-            op: BatchOp::ForEach(fe),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
+        0,
+        body,
     );
-    let req = BatchRequest {
-        id: QueryValue::Int(1),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+    let req = {
+        batch.scopes([wire_scope.clone()]);
+        batch.build()
     };
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
@@ -368,19 +352,27 @@ async fn for_each_max_iterations_below_ceiling_end_to_end() {
 #[tokio::test]
 async fn execute_batch_exceeding_time_budget_returns_execution_timed_out() {
     let resolver = setup().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
     // `max_execution_time_secs` is `u64` seconds; `.max(1)` inside
     // `ExecutionDeadline::from_budget_secs` means the smallest real budget
     // is 1 real second. The slow mock's delay must genuinely exceed that so
     // the deadline is deterministically (not racily) expired by the time
     // the next cooperative checkpoint runs — 1.3s gives comfortable margin
     // without making the test unreasonably slow.
+    let mut req = insert_body_of(
+        &resolver.db.get_repo("default").unwrap(),
+        "orders",
+        "user_id",
+        1,
+    )
+    .await;
+
     let slow = SlowResolver {
         inner: resolver,
         delay: Duration::from_millis(1300),
         calls: AtomicUsize::new(0),
     };
 
-    let mut req = insert_body_of("orders", "user_id", 1);
     req.limits = BatchLimits {
         max_execution_time_secs: 1,
         ..BatchLimits::default()
@@ -404,8 +396,15 @@ async fn execute_batch_exceeding_time_budget_returns_execution_timed_out() {
 #[tokio::test]
 async fn execute_batch_within_time_budget_succeeds_unaffected() {
     let resolver = setup().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
 
-    let mut req = insert_body_of("orders", "user_id", 2);
+    let mut req = insert_body_of(
+        &resolver.db.get_repo("default").unwrap(),
+        "orders",
+        "user_id",
+        2,
+    )
+    .await;
     req.limits = BatchLimits {
         max_execution_time_secs: 30, // default — generous, no artificial delay
         ..BatchLimits::default()
@@ -415,7 +414,7 @@ async fn execute_batch_within_time_budget_succeeds_unaffected() {
         .await
         .expect("a fast batch well within its time budget must succeed normally");
     assert!(
-        resp.results.get("ins").is_some(),
+        resp.results.get(&OpSlot(0)).is_some(),
         "the insert must have actually run and produced a result"
     );
 }
@@ -445,8 +444,15 @@ fn execution_deadline_from_absurd_budget_does_not_panic() {
 #[tokio::test]
 async fn execute_batch_with_absurd_budget_succeeds_without_panicking() {
     let resolver = setup().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
 
-    let mut req = insert_body_of("orders", "user_id", 3);
+    let mut req = insert_body_of(
+        &resolver.db.get_repo("default").unwrap(),
+        "orders",
+        "user_id",
+        3,
+    )
+    .await;
     req.limits = BatchLimits {
         max_execution_time_secs: u64::MAX, // the QueryLimitsCap::UNLIMITED sentinel
         ..BatchLimits::default()
@@ -456,7 +462,7 @@ async fn execute_batch_with_absurd_budget_succeeds_without_panicking() {
         .await
         .expect("a u64::MAX budget must not panic and must not spuriously time out");
     assert!(
-        resp.results.get("ins").is_some(),
+        resp.results.get(&OpSlot(0)).is_some(),
         "the insert must have actually run and produced a result"
     );
 }
@@ -509,45 +515,31 @@ async fn execute_batch_timeout_during_transactional_batch_rolls_back_partial_wri
         delay: Duration::from_millis(300),
         calls: AtomicUsize::new(0),
     };
+    let wire_scope = test_repo_scope(&repo, "main").await;
 
     // Loop body: one insert into `users` per iteration. Non-transactional
     // body — the only reachable shape inside a transactional outer batch
     // (the `nested_tx_not_supported` guard) — whose writes join the OUTER
     // tx via #661's tx threading.
-    let body = insert_body_of("users", "staged", 1);
-    let fe = ForEachOp {
-        over: FilterValue::Array((0..8i64).map(FilterValue::Int).collect()),
-        bind_row: "uid".to_string(),
-        batch: body,
-    };
-    let mut outer_queries = new_map();
-    outer_queries.insert(
-        "loop".to_string(),
-        QueryEntry {
-            op: BatchOp::ForEach(fe),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    let outer_req = BatchRequest {
-        id: QueryValue::Int(666),
-        name: None,
-        transactional: true, // atomic — completed iterations must roll back too
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits {
+    let body = insert_body_of(&repo, "users", "staged", 1).await;
+    let mut batch = Batch::new();
+    batch
+        .transactional()
+        .return_all()
+        .limits(BatchLimits {
             max_execution_time_secs: 1,
             ..BatchLimits::default()
-        },
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        })
+        .id(666);
+    batch.for_each(
+        "loop",
+        FilterValue::Array((0..8i64).map(FilterValue::Int).collect()),
+        0,
+        body,
+    );
+    let outer_req = {
+        batch.scopes([wire_scope.clone()]);
+        batch.build()
     };
 
     // (a) the call returns Err(ExecutionTimedOut { .. }).
@@ -627,6 +619,7 @@ async fn deadline_expired_before_commit_aborts_via_err_path_without_committing()
         .await
         .unwrap();
 
+    let wire_scope = test_repo_scope(&repo, "main").await;
     let slow = OpPathSlowResolver {
         inner: RepoResolver { repo: repo.clone() },
         delay: Duration::from_millis(1300),
@@ -634,41 +627,26 @@ async fn deadline_expired_before_commit_aborts_via_err_path_without_committing()
         slow_table_calls: AtomicUsize::new(0),
     };
 
-    let mut queries = new_map();
-    queries.insert(
-        "ins".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(InsertOp {
-                insert_into: TableRef::new("users"),
-                values: vec![mpack!({ "name": "must_not_commit" })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    let req = BatchRequest {
-        id: QueryValue::Int(667),
-        name: None,
-        transactional: true,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits {
+    let scope = interned_scope(&repo, "users", &["name"]).await;
+    let mut batch = Batch::new();
+    batch
+        .id(667)
+        .transactional()
+        .return_all()
+        .limits(BatchLimits {
             max_execution_time_secs: 1,
             ..BatchLimits::default()
-        },
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        });
+    batch
+        .try_insert(
+            "ins",
+            insert("users").row(doc().set("name", "must_not_commit").unwrap()),
+            scope.as_ref(),
+        )
+        .unwrap();
+    let req = {
+        batch.scopes([wire_scope.clone()]);
+        batch.build()
     };
 
     let err = execute_batch(&req, &slow, None, None, Actor::System, "test")
@@ -742,40 +720,22 @@ async fn pessimistic_batch_timeout_releases_level3_locks_for_subsequent_tx() {
     .await
     .unwrap();
     let plain = RepoResolver { repo: repo.clone() };
+    let wire_scope = test_repo_scope(&repo, "main").await;
+    let scope = interned_scope(&repo, "users", &["k", "v", "note"]).await;
 
     // Seed the contended row (committed outside the batches under test).
-    let mut seed_queries = new_map();
-    seed_queries.insert(
-        "seed".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(InsertOp {
-                insert_into: TableRef::new("users"),
-                values: vec![mpack!({ "k": 1, "v": 0 })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: false,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    let seed_req = BatchRequest {
-        id: QueryValue::Int(1),
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: seed_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+    let mut seed_batch = Batch::new();
+    seed_batch.return_all();
+    seed_batch
+        .try_insert(
+            "seed",
+            insert("users").row(doc().set("k", 1_i64).unwrap().set("v", 0_i64).unwrap()),
+            scope.as_ref(),
+        )
+        .unwrap();
+    let seed_req = {
+        seed_batch.scopes([wire_scope.clone()]);
+        seed_batch.build()
     };
     execute_batch(&seed_req, &plain, None, None, Actor::System, "test")
         .await
@@ -788,74 +748,44 @@ async fn pessimistic_batch_timeout_releases_level3_locks_for_subsequent_tx() {
         slow_table: "orders",
         slow_table_calls: AtomicUsize::new(0),
     };
-    let mut queries = new_map();
-    queries.insert(
-        "lock".to_string(),
-        QueryEntry {
-            op: BatchOp::Update(
-                write::update("users")
-                    .set(doc().set("v", 10_i64).unwrap())
-                    .where_(filter::eq("k", 1_i64))
-                    .build()
-                    .unwrap(),
-            ),
-            return_result: false,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
-    );
-    queries.insert(
-        "slow".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(InsertOp {
-                insert_into: TableRef::new("orders"),
-                values: vec![mpack!({ "note": "blows_the_budget" })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: false,
-            abort_on_skip: false,
-            after: vec!["lock".to_string()],
-            when: None,
-        },
-    );
-    queries.insert(
-        "never".to_string(),
-        QueryEntry {
-            op: BatchOp::Insert(InsertOp {
-                insert_into: TableRef::new("users"),
-                values: vec![mpack!({ "k": 99 })],
-                records_idmsgpack: Vec::new(),
-                select: None,
-
-                on_conflict: None,
-            }),
-            return_result: false,
-            abort_on_skip: false,
-            after: vec!["slow".to_string()],
-            when: None,
-        },
-    );
-    let req = BatchRequest {
-        id: QueryValue::Int(668),
-        name: None,
-        transactional: true,
-        isolation: Some(shamir_query_types::batch::IsolationLevel::Pessimistic),
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits {
+    let mut batch = Batch::new();
+    batch
+        .id(668)
+        .transactional()
+        .return_all()
+        .isolation(Isolation::Pessimistic)
+        .limits(BatchLimits {
             max_execution_time_secs: 1,
             ..BatchLimits::default()
-        },
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        });
+    let lock = batch.op_silent(
+        "lock",
+        write::update("users")
+            .scoped(scope.clone())
+            .set(doc().set("v", 10_i64).unwrap())
+            .where_(filter::eq(scope.as_ref(), "k", 1_i64).unwrap())
+            .build()
+            .unwrap(),
+    );
+    let slow_insert = batch.op_silent(
+        "slow",
+        insert("orders")
+            .row(doc().set("note", "blows_the_budget").unwrap())
+            .build(scope.as_ref())
+            .unwrap(),
+    );
+    let never = batch.op_silent(
+        "never",
+        insert("users")
+            .row(doc().set("k", 99_i64).unwrap())
+            .build(scope.as_ref())
+            .unwrap(),
+    );
+    batch.after(&slow_insert, &lock);
+    batch.after(&never, &slow_insert);
+    let req = {
+        batch.scopes([wire_scope.clone()]);
+        batch.build()
     };
 
     // (a) the batch errors with ExecutionTimedOut at the checkpoint before
@@ -882,37 +812,24 @@ async fn pessimistic_batch_timeout_releases_level3_locks_for_subsequent_tx() {
     // Bounded so a leaked lock FAILS loudly instead of hanging the suite —
     // under wound-wait this younger tx would otherwise wait forever on the
     // dead batch's Exclusive lock.
-    let mut probe_queries = new_map();
-    probe_queries.insert(
-        "upd".to_string(),
-        QueryEntry {
-            op: BatchOp::Update(
-                write::update("users")
-                    .set(doc().set("v", 99_i64).unwrap())
-                    .where_(filter::eq("k", 1_i64))
-                    .build()
-                    .unwrap(),
-            ),
-            return_result: true,
-            abort_on_skip: false,
-            after: Vec::new(),
-            when: None,
-        },
+    let mut probe_batch = Batch::new();
+    probe_batch.return_all();
+    probe_batch
+        .id(669)
+        .transactional()
+        .isolation(Isolation::Pessimistic);
+    probe_batch.op(
+        "upd",
+        write::update("users")
+            .scoped(scope.clone())
+            .set(doc().set("v", 99_i64).unwrap())
+            .where_(filter::eq(scope.as_ref(), "k", 1_i64).unwrap())
+            .build()
+            .unwrap(),
     );
-    let probe_req = BatchRequest {
-        id: QueryValue::Int(669),
-        name: None,
-        transactional: true,
-        isolation: Some(shamir_query_types::batch::IsolationLevel::Pessimistic),
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: probe_queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+    let probe_req = {
+        probe_batch.scopes([wire_scope.clone()]);
+        probe_batch.build()
     };
     let resp = tokio::time::timeout(
         Duration::from_secs(5),
@@ -929,9 +846,11 @@ async fn pessimistic_batch_timeout_releases_level3_locks_for_subsequent_tx() {
         .transaction
         .expect("transactional probe must carry TransactionInfo");
     assert_eq!(
-        tx_info.status, "committed",
+        tx_info.status,
+        TransactionStatus::Committed,
         "the probe tx must commit cleanly on the released lock, got {:?} \
          (reason: {:?})",
-        tx_info.status, tx_info.reason
+        tx_info.status,
+        tx_info.reason
     );
 }

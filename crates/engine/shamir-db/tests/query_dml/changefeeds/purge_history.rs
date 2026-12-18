@@ -21,6 +21,9 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::PurgeScope;
+use shamir_query_types::read::OpSlot;
+
+use crate::scope_util::{field_scope, RepoScope};
 
 /// Standard in-memory test fixture: a database `testdb` with a `main`
 /// repo (in-memory engine) and a single `users` table.
@@ -57,17 +60,26 @@ async fn get_mvcc(
     mvcc_arc
 }
 
+/// Resolver + wire scope for the `users` fields (FK1 numeric wire).
+async fn users_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(shamir, "testdb", "main", &["name", "age"]).await
+}
+
 /// Insert a single record into `(db, repo, table)` via an isolated batch.
 async fn insert_record(shamir: &ShamirDb, db: &str, table: &str, name: &str) {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "i",
         insert(table).rows([doc! {
             "name" => name,
             "age"  => 30_i64,
         }]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     shamir
         .execute(
             db,
@@ -81,14 +93,19 @@ async fn insert_record(shamir: &ShamirDb, db: &str, table: &str, name: &str) {
 async fn update_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, new_age: i64) {
     use shamir_query_builder::filter::eq;
     use shamir_query_builder::write::update;
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_update(
         "u",
-        update(table).where_(eq("name", name)).set(doc! {
-            "name" => name,
-            "age"  => new_age,
-        }),
+        update(table)
+            .scoped(scope.resolver.clone())
+            .where_(eq(scope.resolver.as_ref(), "name", name).unwrap())
+            .set(doc! {
+                "name" => name,
+                "age"  => new_age,
+            }),
     )
     .unwrap();
     shamir
@@ -168,7 +185,7 @@ async fn purge_older_than_age_removes_old_versions() {
         .unwrap();
 
     // Result shape: { "purge_history": "users", "repo": "main", "purged": N }
-    let rec = &resp.results["ph"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("purge_history"), Some("users"));
     assert_eq!(rec.get_value_str("repo"), Some("main"));
     let purged = rec.get_value_u64("purged").expect("purged is u64");
@@ -251,7 +268,7 @@ async fn purge_older_than_absolute_timestamp() {
         .await
         .unwrap();
 
-    let rec = &resp.results["ph"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("purge_history"), Some("users"));
     assert_eq!(rec.get_value_str("repo"), Some("main"));
     let purged = rec.get_value_u64("purged").expect("purged is u64");

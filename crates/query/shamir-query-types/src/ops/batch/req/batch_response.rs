@@ -1,11 +1,22 @@
 //! [`BatchResponse`] — the wire DTO returned after executing a batch.
+//!
+//! Numeric members (field-id-wire §7/§14): `0` id, `1` results, `2`
+//! execution_plan, `3` edge_provenance, `4` execution_time_us, `5`
+//! transaction. Member `6` former `interner_delta` is tombstoned: never
+//! emitted and refused on decode (no ambient interner names on ordinary
+//! success, §B). The echoed id and every slot key decode strictly from
+//! unsigned MessagePack integer markers only, and duplicate slots are
+//! refused instead of collapsing last-wins.
 
-use serde::{Deserialize, Serialize};
+use crate::read::{OpSlot, QueryResult};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use shamir_collections::TMap;
-use shamir_types::types::value::QueryValue;
+use std::collections::BTreeSet;
+use std::fmt;
 
-use crate::read::QueryResult;
-
+use crate::batch::batch_limits::BatchLimits;
 use crate::batch::edge_kind::EdgeKind;
 use crate::batch::interner_delta::InternerDelta;
 use crate::batch::transaction_info::TransactionInfo;
@@ -16,50 +27,249 @@ use crate::batch::transaction_info::TransactionInfo;
 ///
 /// ```text
 /// {
-///   "results": {
-///     "users": [...],
-///     "orders": [...]
-///   },
-///   "execution_plan": [["users", "products"], ["orders"], ["stats"]],
-///   "edge_provenance": { "orders": { "users": "data_flow", "products": "data_flow" } },
-///   "execution_time_us": 1234,
-///   "transaction": { "id": 1, "committed": true }
+///   0: id,
+///   1: { op_slot: [...], ... },
+///   2: [[1, 2], [3]],
+///   3: { 3: { 1: edge_kind, ... } },
+///   4: execution_time_us,
+///   5: transaction?
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Member `6` is the tombstoned `interner_delta`; the local field below is
+/// retained for API compatibility but is never emitted and refused on
+/// decode.
+#[derive(Debug, Clone, PartialEq)]
 pub struct BatchResponse {
     /// Echoed request ID from BatchRequest.
-    pub id: QueryValue,
+    pub id: u64,
 
-    /// Results by alias.
-    #[serde(default)]
-    pub results: TMap<String, QueryResult>,
+    /// Results by operation slot.
+    pub results: TMap<OpSlot, QueryResult>,
 
     /// Execution plan (for debugging).
     ///
-    /// Each inner array contains queries that run in parallel.
-    pub execution_plan: Vec<Vec<String>>,
+    /// Each inner array contains operation slots in the same stage.
+    pub execution_plan: Vec<Vec<OpSlot>>,
 
-    /// Dependency-edge provenance (for debugging): alias -> dep_alias ->
+    /// Dependency-edge provenance (for debugging): operation slot -> dependency slot ->
     /// whether the edge came from an explicit `after`, an auto-extracted
-    /// `$query` reference, or both. Lets the client tell ordering-only
+    /// query reference, or both. Lets the client tell ordering-only
     /// edges apart from real data-flow edges in `execution_plan`.
-    #[serde(default, skip_serializing_if = "TMap::is_empty")]
-    pub edge_provenance: TMap<String, TMap<String, EdgeKind>>,
+    pub edge_provenance: TMap<OpSlot, TMap<OpSlot, EdgeKind>>,
 
     /// Total execution time in microseconds.
     pub execution_time_us: u64,
 
     /// Transaction info (if transactional).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction: Option<TransactionInfo>,
 
-    /// Per-repo interner deltas for ambient cache sync (Stage 5-wire Part A).
-    ///
-    /// Keyed by repo name; present only for repos the client advertised an
-    /// epoch for in [`BatchRequest::interner_epochs`](super::BatchRequest::interner_epochs).
-    /// Backward-compatible: `#[serde(default, skip_serializing_if = "is_empty")]`
-    /// → old peers never see the field.
-    #[serde(default, skip_serializing_if = "TMap::is_empty")]
+    /// Tombstoned (§B): former per-repo interner deltas. Kept as a local
+    /// compatibility field only; never emitted on the wire and refused on
+    /// decode.
     pub interner_delta: TMap<String, InternerDelta>,
+}
+
+impl Serialize for BatchResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let optional_members =
+            (!self.edge_provenance.is_empty()) as usize + self.transaction.is_some() as usize;
+        let mut map = serializer.serialize_map(Some(4 + optional_members))?;
+        map.serialize_entry(&0u64, &self.id)?;
+        map.serialize_entry(&1u64, &self.results)?;
+        map.serialize_entry(&2u64, &self.execution_plan)?;
+        if !self.edge_provenance.is_empty() {
+            map.serialize_entry(&3u64, &self.edge_provenance)?;
+        }
+        map.serialize_entry(&4u64, &self.execution_time_us)?;
+        if let Some(transaction) = &self.transaction {
+            map.serialize_entry(&5u64, transaction)?;
+        }
+        // Member 6 `interner_delta` is a tombstone: never emitted.
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for BatchResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ResponseVisitor)
+    }
+}
+
+/// One unsigned MessagePack integer marker decoded into a `u64`. Signed,
+/// float, text, bool, nil, byte and sequence markers are refused — Serde's
+/// default unsigned callbacks would otherwise accept non-negative signed
+/// markers by coercion.
+#[derive(Debug, Clone, Copy)]
+struct StrictU64(u64);
+
+impl<'de> Deserialize<'de> for StrictU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UnsignedVisitor;
+
+        impl<'de> Visitor<'de> for UnsignedVisitor {
+            type Value = StrictU64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an unsigned MessagePack integer")
+            }
+
+            fn visit_u8<E: de::Error>(self, v: u8) -> Result<Self::Value, E> {
+                Ok(StrictU64(u64::from(v)))
+            }
+
+            fn visit_u16<E: de::Error>(self, v: u16) -> Result<Self::Value, E> {
+                Ok(StrictU64(u64::from(v)))
+            }
+
+            fn visit_u32<E: de::Error>(self, v: u32) -> Result<Self::Value, E> {
+                Ok(StrictU64(u64::from(v)))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictU64(v))
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(StrictU64)
+                    .map_err(|_| E::custom("integer out of the unsigned wire range"))
+            }
+        }
+
+        deserializer.deserialize_any(UnsignedVisitor)
+    }
+}
+
+/// One unsigned slot key decoded into an [`OpSlot`].
+#[derive(Debug, Clone, Copy)]
+struct StrictSlot(OpSlot);
+
+impl<'de> Deserialize<'de> for StrictSlot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        StrictU64::deserialize(deserializer).map(|StrictU64(slot)| StrictSlot(OpSlot(slot)))
+    }
+}
+
+/// A slot-keyed map decoded with duplicate-slot refusal: the second
+/// occurrence of a slot is an error before any value is returned, never a
+/// last-wins collapse.
+struct SlotMap<V>(TMap<OpSlot, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for SlotMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SlotMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for SlotMapVisitor<V> {
+            type Value = SlotMap<V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of unsigned operation slots to results")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let cap = BatchLimits::CEILING.max_queries;
+                // Preallocate from the size hint, clamped to the ceiling, so
+                // an attacker-declared map length cannot force an oversized
+                // allocation before any entry is decoded (§A.18).
+                let mut slots = TMap::default();
+                slots.reserve(map.size_hint().unwrap_or(0).min(cap));
+                while slots.len() < cap {
+                    let Some(StrictSlot(slot)) = map.next_key::<StrictSlot>()? else {
+                        return Ok(SlotMap(slots));
+                    };
+                    if slots.contains_key(&slot) {
+                        return Err(de::Error::custom(
+                            "duplicate operation slot in BatchResponse",
+                        ));
+                    }
+                    let value = map.next_value::<V>()?;
+                    slots.insert(slot, value);
+                }
+                // Ceiling reached: refuse the key of entry cap+1 before its
+                // value is decoded, so no untrusted bytes are materialized
+                // for it.
+                if map.next_key::<StrictSlot>()?.is_some() {
+                    return Err(de::Error::invalid_length(
+                        cap + 1,
+                        &"no more than BatchLimits::CEILING.max_queries slots",
+                    ));
+                }
+                Ok(SlotMap(slots))
+            }
+        }
+
+        deserializer.deserialize_map(SlotMapVisitor(std::marker::PhantomData))
+    }
+}
+
+struct ResponseVisitor;
+
+impl<'de> Visitor<'de> for ResponseVisitor {
+    type Value = BatchResponse;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a numeric-keyed BatchResponse map (ids 0..=5)")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut id: Option<u64> = None;
+        let mut results: Option<TMap<OpSlot, QueryResult>> = None;
+        let mut execution_plan: Option<Vec<Vec<OpSlot>>> = None;
+        let mut edge_provenance: Option<TMap<OpSlot, TMap<OpSlot, EdgeKind>>> = None;
+        let mut execution_time_us: Option<u64> = None;
+        let mut transaction: Option<Option<TransactionInfo>> = None;
+        let mut seen = BTreeSet::new();
+        while let Some(StrictU64(member)) = map.next_key::<StrictU64>()? {
+            if !seen.insert(member) {
+                return Err(de::Error::custom("duplicate BatchResponse member"));
+            }
+            match member {
+                0 => id = Some(map.next_value::<StrictU64>()?.0),
+                1 => results = Some(map.next_value::<SlotMap<QueryResult>>()?.0),
+                2 => {
+                    execution_plan = Some(
+                        map.next_value::<Vec<Vec<StrictSlot>>>()?
+                            .into_iter()
+                            .map(|stage| stage.into_iter().map(|StrictSlot(slot)| slot).collect())
+                            .collect(),
+                    )
+                }
+                3 => {
+                    edge_provenance = Some(
+                        map.next_value::<SlotMap<SlotMap<EdgeKind>>>()?
+                            .0
+                            .into_iter()
+                            .map(|(k, SlotMap(inner))| (k, inner))
+                            .collect(),
+                    )
+                }
+                4 => execution_time_us = Some(map.next_value::<StrictU64>()?.0),
+                5 => transaction = Some(map.next_value()?),
+                // Tombstoned member: refused, never treated as unknown
+                // extension or silently skipped.
+                6 => {
+                    return Err(de::Error::custom(
+                        "BatchResponse member 6 (interner_delta) is tombstoned and is not accepted on the wire",
+                    ));
+                }
+                _ => {
+                    return Err(de::Error::custom(format!(
+                        "unknown BatchResponse member {member}"
+                    )));
+                }
+            }
+        }
+        Ok(BatchResponse {
+            id: id.ok_or_else(|| de::Error::missing_field("id"))?,
+            results: results.unwrap_or_default(),
+            execution_plan: execution_plan
+                .ok_or_else(|| de::Error::missing_field("execution_plan"))?,
+            edge_provenance: edge_provenance.unwrap_or_default(),
+            execution_time_us: execution_time_us
+                .ok_or_else(|| de::Error::missing_field("execution_time_us"))?,
+            transaction: transaction.flatten(),
+            interner_delta: TMap::default(),
+        })
+    }
 }

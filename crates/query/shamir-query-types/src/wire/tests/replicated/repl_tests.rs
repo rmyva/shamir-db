@@ -219,18 +219,15 @@ fn repl_pull_response_roundtrip_without_gap() {
 fn repl_error_response_roundtrip() {
     let resp = DbResponse::Repl(ReplResponse::Error {
         leader_epoch: 3,
-        code: "unknown_repo".into(),
-        message: "repo 'ghost' not found".into(),
+        fault_code: crate::wire::WireFaultCode::Internal,
     });
     match roundtrip_db_response(&resp) {
         DbResponse::Repl(ReplResponse::Error {
             leader_epoch,
-            code,
-            message,
+            fault_code,
         }) => {
             assert_eq!(leader_epoch, 3);
-            assert_eq!(code, "unknown_repo");
-            assert_eq!(message, "repo 'ghost' not found");
+            assert_eq!(fault_code, crate::wire::WireFaultCode::Internal);
         }
         other => panic!("expected Repl(Error), got {other:?}"),
     }

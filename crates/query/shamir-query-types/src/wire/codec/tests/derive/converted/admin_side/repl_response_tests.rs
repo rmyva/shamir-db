@@ -31,8 +31,7 @@ enum ReplResponseTwin {
     },
     Error {
         leader_epoch: u64,
-        code: String,
-        message: String,
+        fault_code: crate::wire::WireFaultCode,
     },
 }
 
@@ -177,20 +176,17 @@ fn repl_response_has_exact_numeric_and_named_bytes() {
 
     let error = ReplResponse::Error {
         leader_epoch: 1,
-        code: "c".into(),
-        message: "m".into(),
+        fault_code: crate::wire::WireFaultCode::Internal,
     };
     let error_twin = ReplResponseTwin::Error {
         leader_epoch: 1,
-        code: "c".into(),
-        message: "m".into(),
+        fault_code: crate::wire::WireFaultCode::Internal,
     };
-    // Literal named map: {repl_kind: error, leader_epoch: 1, code: c, message: m}.
+    // Literal named map: `{repl_kind: error, leader_epoch: 1, fault_code: 10}`.
     const NAMED_ERROR: &[u8] = &[
-        0x84, 0xa9, b'r', b'e', b'p', b'l', b'_', b'k', b'i', b'n', b'd', 0xa5, b'e', b'r', b'r',
+        0x83, 0xa9, b'r', b'e', b'p', b'l', b'_', b'k', b'i', b'n', b'd', 0xa5, b'e', b'r', b'r',
         b'o', b'r', 0xac, b'l', b'e', b'a', b'd', b'e', b'r', b'_', b'e', b'p', b'o', b'c', b'h',
-        0x01, 0xa4, b'c', b'o', b'd', b'e', 0xa1, b'c', 0xa7, b'm', b'e', b's', b's', b'a', b'g',
-        b'e', 0xa1, b'm',
+        0x01, 0xaa, b'f', b'a', b'u', b'l', b't', b'_', b'c', b'o', b'd', b'e', 0x0a,
     ];
     let named = rmp_serde::to_vec_named(&error).unwrap();
     assert_eq!(named, NAMED_ERROR);
@@ -202,9 +198,7 @@ fn repl_response_has_exact_numeric_and_named_bytes() {
     assert_case(
         error,
         error_twin,
-        &[
-            0x81, 0x02, 0x83, 0x00, 0x01, 0x01, 0xa1, b'c', 0x02, 0xa1, b'm',
-        ],
+        &[0x81, 0x02, 0x82, 0x00, 0x01, 0x01, 0x0a],
     );
 }
 
@@ -240,8 +234,7 @@ fn repl_response_roundtrips_integer_boundaries() {
         });
         assert_numeric_roundtrip(ReplResponse::Error {
             leader_epoch: boundary,
-            code: "c".into(),
-            message: "m".into(),
+            fault_code: crate::wire::WireFaultCode::Internal,
         });
     }
 }
@@ -269,7 +262,7 @@ fn repl_response_has_manual_typed_error_cases() {
         (&[0x90], typed_error_contract::Expected::InvalidShape),
         (
             &[
-                0x82, 0x02, 0x83, 0x00, 0x01, 0x01, 0xa1, b'c', 0x02, 0xa1, b'm', 0x02, 0xc0,
+                0x82, 0x02, 0x82, 0x00, 0x01, 0x01, 0x0a, 0x01, 0x82, 0x00, 0x01, 0x01, 0x0a,
             ],
             typed_error_contract::Expected::MultipleEntries,
         ),
@@ -293,6 +286,17 @@ fn repl_response_has_manual_typed_error_cases() {
     }
 }
 
+#[test]
+fn repl_error_numeric_path_rejects_string_fields() {
+    let named_fields = [
+        0x81, 0x02, 0x82, 0x00, 0x01, 0x01, 0x81, 0xa9, b'f', b'a', b'u', b'l', b't', b'c', b'o',
+        b'd', b'e', 0x0a,
+    ];
+    assert!(matches!(
+        wire_decode::<ReplResponse>(&named_fields),
+        Err(StrictIdsError::Decode(_))
+    ));
+}
 #[test]
 fn repl_response_rejects_positional_struct_payloads() {
     let positional_error = [0x81, 0x02, 0x93, 0x01, 0xa1, b'c', 0xa1, b'm'];

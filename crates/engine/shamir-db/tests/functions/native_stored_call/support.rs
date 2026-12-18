@@ -88,7 +88,7 @@ pub(crate) async fn invoke_in_db_as(
 
 pub(crate) async fn setup_secrets_table(db: &ShamirDb, table_owner: Actor) {
     let mut create = Batch::new();
-    create.id("create-secrets");
+    create.id(0);
     create.create_repo(
         "repo",
         ddl::create_repo("main").engine("in_memory").tables([TABLE]),
@@ -114,14 +114,21 @@ pub(crate) async fn setup_secrets_table(db: &ShamirDb, table_owner: Actor) {
     .await
     .expect("open store ancestor");
 
+    let scope = crate::scope_util::field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut seed = Batch::new();
-    seed.id("seed-secret");
+    seed.id(1);
+    seed.scopes([scope.scope.clone()]);
     let secret_row = doc()
         .set("id", 1_i64)
         .expect("secret row id")
         .set("value", "secret")
         .expect("secret row value");
-    seed.insert("insert", insert(TABLE).row(secret_row));
+    seed.try_insert(
+        "insert",
+        insert(TABLE).row(secret_row),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         DB_NAME,
         &seed.to_request_via_msgpack().expect("seed request"),

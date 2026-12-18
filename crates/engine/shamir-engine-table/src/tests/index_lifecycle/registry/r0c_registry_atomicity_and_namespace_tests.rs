@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::TouchInd;
@@ -23,6 +24,11 @@ use shamir_index::kind::{FunctionalConfig, IndexKind};
 use shamir_index::persistence::PersistedIndexes;
 use shamir_index::state::IndexState;
 use shamir_index::{IndexExpr, MetaEnvelope};
+
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
 
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -233,9 +239,13 @@ async fn verify_detects_live_vs_persisted_drift() {
         .unwrap();
     let field_key = key_id(&mgr, "title").await;
 
-    mgr.create_index_v2(&functional_index_op("drift_idx", "docs", "title"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_index_op(
+        "drift_idx",
+        "docs",
+        id_path(field_key),
+    ))
+    .await
+    .unwrap();
     let live_id = mgr.index2_registry().all_backends().await[0]
         .descriptor()
         .id;
@@ -265,11 +275,11 @@ async fn verify_detects_live_vs_persisted_drift() {
 // Part 2 (#1010) — cross-family index name uniqueness at CREATE time.
 // ============================================================================
 
-fn functional_index_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_index_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -297,7 +307,11 @@ async fn create_index2_rejects_name_taken_by_regular() {
     mgr.create_index("shared_name", &["city"]).await.unwrap();
 
     let err = mgr
-        .create_index_v2(&functional_index_op("shared_name", "t", "city"))
+        .create_index_v2(&functional_index_op(
+            "shared_name",
+            "t",
+            id_path(key_id(&mgr, "city").await),
+        ))
         .await
         .expect_err(
             "#1010: CREATE for index2 must reject a name already used by the \
@@ -360,9 +374,13 @@ async fn create_regular_rejects_name_taken_by_index2() {
         .await
         .unwrap();
     let _ = key_id(&mgr, "city").await;
-    mgr.create_index_v2(&functional_index_op("shared_name", "t", "city"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_index_op(
+        "shared_name",
+        "t",
+        id_path(key_id(&mgr, "city").await),
+    ))
+    .await
+    .unwrap();
 
     let err = mgr.create_index("shared_name", &["city"]).await.expect_err(
         "#1010: CREATE INDEX (regular) must reject a name already used by the \
@@ -391,9 +409,13 @@ async fn create_with_distinct_names_across_families_all_succeed() {
     mgr.create_sorted_index("sorted_idx", &["score"])
         .await
         .unwrap();
-    mgr.create_index_v2(&functional_index_op("index2_idx", "t", "city"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_index_op(
+        "index2_idx",
+        "t",
+        id_path(key_id(&mgr, "city").await),
+    ))
+    .await
+    .unwrap();
 }
 
 // ============================================================================

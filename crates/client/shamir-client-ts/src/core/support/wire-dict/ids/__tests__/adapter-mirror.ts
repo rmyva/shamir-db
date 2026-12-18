@@ -88,6 +88,7 @@ export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
   BatchOp: 'batch-op',
   DeliverMode: 'deliver-mode',
   SubscribeOp: 'subscribe-op',
+  SubscriptionSource: 'subscription-source',
 };
 export const ADAPTER_ORACLE_SEEDS: ReadonlySet<string> = new Set(Object.keys(ADAPTER_MODULE_NAMES));
 export const C4L_ROOT_ENUM_ADAPTER_MIRROR: Readonly<Record<string, string>> = {
@@ -113,6 +114,7 @@ export const C4M_ADAPTER_IMPL_MIRROR: Readonly<Record<string, string>> = {
   BatchOp: 'hand_written',
   DeliverMode: 'derived',
   SubscribeOp: 'derived',
+  SubscriptionSource: 'hand_written',
 };
 export const C4M_ADAPTER_MODULES_MIRROR: Readonly<Record<string, string>> = {
   BatchRequest: 'batch-request',
@@ -122,6 +124,7 @@ export const C4M_ADAPTER_MODULES_MIRROR: Readonly<Record<string, string>> = {
   BatchOp: 'batch-op',
   DeliverMode: 'deliver-mode',
   SubscribeOp: 'subscribe-op',
+  SubscriptionSource: 'subscription-source',
 };
 export const ADAPTER_ORACLE_SEEDS_C4L: ReadonlySet<string> = new Set(Object.keys(C4L_ADAPTER_MODULES));
 export const ADAPTER_ORACLE_SEEDS_C4M: ReadonlySet<string> = new Set(Object.keys(C4M_ADAPTER_MODULES_MIRROR));
@@ -135,7 +138,7 @@ export const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set([
   // `ADAPTER_MEMBER_STRUCT_SEEDS` in `../nested-seeds.ts`; set_op_tests.rs
   // 17-19, update_op_tests.rs 15-82, execute_oracle_tests.rs 330-333).
   'SetOp', 'UpdateOp', 'InsertOp',
-  'DeleteOp', 'CallOp', 'SubscriptionSource', 'GroupBy', 'CreateRepoOp', 'AlterRepoOp',
+  'DeleteOp', 'CallOp', 'GroupBy', 'CreateRepoOp', 'AlterRepoOp', // SubscriptionSource: C4m adapter family
   // Round C4j2: the two structs riding the adapter-owned `QueryValue`/`FilterValue`
   // members (constraints_dto_wire_tests.rs 92-347, create_index_op_tests.rs 92-302).
   'ConstraintsDto', 'CreateIndexOp',
@@ -572,7 +575,7 @@ const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // `../nested-seeds.ts`; delete_op_tests.rs 21-24/106-244,
   // call_op_tests.rs 12-14/34-85, subscription_tests.rs 59-75/183-403,
   // group_by_tests.rs 16-29/42-96, repo_ops_tests.rs 36-81/94-301).
-  'DeleteOp', 'CallOp', 'SubscriptionSource', 'GroupBy', 'CreateRepoOp', 'AlterRepoOp',
+  'DeleteOp', 'CallOp', 'GroupBy', 'CreateRepoOp', 'AlterRepoOp', // SubscriptionSource: C4m adapter family
   // Round C4j: the struct closing over the C4F base58 addition
   // `SchemaMigrationTarget` (mirror of `../nested-seeds.ts`; the
   // STATUS_NUMERIC payload, schema_migration_admin_op_tests.rs 158-163,

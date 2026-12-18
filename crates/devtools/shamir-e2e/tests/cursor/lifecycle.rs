@@ -26,6 +26,7 @@
 //! idle window alone.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -34,6 +35,7 @@ use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
+use shamir_client::builder::dict::FieldResolver;
 use shamir_client::builder::doc;
 use shamir_client::builder::write::insert;
 use shamir_client::builder::Query;
@@ -141,10 +143,11 @@ async fn connect_client(addr: std::net::SocketAddr, password: &[u8]) -> Client {
 }
 
 /// Create `db`/`repo`/`table` and seed `n` rows (`{ sku: "kNNN", qty: NNN }`)
-/// via one batch upsert per row.
-async fn seed_rows(client: &Client, n: usize) {
+/// via one batch upsert per row. Returns the repo's field dictionary for
+/// building dictionary-scoped read queries.
+async fn seed_rows(client: &Client, n: usize) -> Rc<dyn FieldResolver> {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(0);
     mk_db.create_db("mk", ddl::create_db("prod"));
     client
         .execute("default", mk_db.build())
@@ -152,25 +155,30 @@ async fn seed_rows(client: &Client, n: usize) {
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(0);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
         .execute("prod", mk_table.build())
         .await
         .expect("create table");
+    let dict = crate::util::field_dict(client, "prod", "main", &["sku", "qty"]).await;
 
     let mut batch = Batch::new();
     for i in 0..n {
-        batch.insert(
-            format!("i{i}"),
-            insert("items").row(doc! { "sku" => format!("k{i:03}"), "qty" => i as i64 }),
-        );
+        batch
+            .try_insert(
+                format!("i{i}"),
+                insert("items").row(doc! { "sku" => format!("k{i:03}"), "qty" => i as i64 }),
+                &dict,
+            )
+            .unwrap();
     }
     client
         .execute("prod", batch.build())
         .await
         .expect("seed rows");
+    dict
 }
 
 // ---------------------------------------------------------------------------
@@ -193,10 +201,14 @@ async fn stream_cursor_idle_timeout_evicts_and_surfaces_cursor_expired() {
 
     // 10 rows / page_size 2 -> 5 pages; stop after the first page so the
     // cursor is still open (has_more) when we let it idle out.
-    seed_rows(&client, 10).await;
+    let dict = seed_rows(&client, 10).await;
 
-    let query = Query::from("items").order_by_asc("qty").build();
-    let mut stream = client.stream_cursor("prod", query, 2);
+    let query = Query::from("items")
+        .with_scope(dict.clone())
+        .order_by_asc("qty")
+        .build()
+        .expect("query build");
+    let mut stream = client.stream_cursor("prod", query, 2, Vec::new());
 
     let first = stream
         .next()
@@ -255,12 +267,19 @@ async fn stream_cursor_per_session_cap_rejects_third_cursor_but_not_other_sessio
     .await;
 
     seed_rows(&client, 10).await;
+    let dict = crate::util::field_dict(&client, "prod", "main", &["sku", "qty"]).await;
 
-    let query = || Query::from("items").order_by_asc("qty").build();
+    let query = || {
+        Query::from("items")
+            .with_scope(dict.clone())
+            .order_by_asc("qty")
+            .build()
+            .expect("query build")
+    };
 
     // Cursor 1: open + poll once, keep alive (do not drop/close) so it
     // stays counted against the session's cap.
-    let mut stream1 = client.stream_cursor("prod", query(), 2);
+    let mut stream1 = client.stream_cursor("prod", query(), 2, Vec::new());
     let item1 = stream1
         .next()
         .await
@@ -269,7 +288,7 @@ async fn stream_cursor_per_session_cap_rejects_third_cursor_but_not_other_sessio
     assert_eq!(item1.get_value_i64("qty"), Some(0));
 
     // Cursor 2: same.
-    let mut stream2 = client.stream_cursor("prod", query(), 2);
+    let mut stream2 = client.stream_cursor("prod", query(), 2, Vec::new());
     let item2 = stream2
         .next()
         .await
@@ -279,7 +298,7 @@ async fn stream_cursor_per_session_cap_rejects_third_cursor_but_not_other_sessio
 
     // Cursor 3: over the cap of 2 -> first polled item must be the
     // cursor_limit_exceeded error.
-    let mut stream3 = client.stream_cursor("prod", query(), 2);
+    let mut stream3 = client.stream_cursor("prod", query(), 2, Vec::new());
     let item3 = stream3
         .next()
         .await
@@ -297,7 +316,7 @@ async fn stream_cursor_per_session_cap_rejects_third_cursor_but_not_other_sessio
     // by the first session's cap — it can open its own cursor successfully.
     let addr = handle.first_tls_exporter_addr().expect("bound");
     let other_client = connect_client(addr, b"correct horse battery staple").await;
-    let mut other_stream = other_client.stream_cursor("prod", query(), 2);
+    let mut other_stream = other_client.stream_cursor("prod", query(), 2, Vec::new());
     let other_item = other_stream
         .next()
         .await
@@ -347,14 +366,20 @@ async fn close_mid_stream_releases_the_cursor_slot() {
 
     // 10 rows / page_size 2 -> 5 pages: the cursor is still open server-side
     // after the first row.
-    seed_rows(&client, 10).await;
-    let query = || Query::from("items").order_by_asc("qty").build();
+    let dict = seed_rows(&client, 10).await;
+    let query = || {
+        Query::from("items")
+            .with_scope(dict.clone())
+            .order_by_asc("qty")
+            .build()
+            .expect("query build")
+    };
 
-    let mut first = client.stream_cursor("prod", query(), 2);
+    let mut first = client.stream_cursor("prod", query(), 2, Vec::new());
     assert_eq!(first_item_code_or_qty(&mut first).await, Ok(0));
 
     // The slot is taken: a second cursor of the same session is rejected.
-    let mut rejected = client.stream_cursor("prod", query(), 2);
+    let mut rejected = client.stream_cursor("prod", query(), 2, Vec::new());
     assert_eq!(
         first_item_code_or_qty(&mut rejected).await,
         Err("cursor_limit_exceeded".to_string()),
@@ -365,7 +390,7 @@ async fn close_mid_stream_releases_the_cursor_slot() {
     first.close().await.expect("close must reach the server");
 
     // After close() the slot is free again.
-    let mut third = client.stream_cursor("prod", query(), 2);
+    let mut third = client.stream_cursor("prod", query(), 2, Vec::new());
     assert_eq!(
         first_item_code_or_qty(&mut third).await,
         Ok(0),
@@ -390,28 +415,39 @@ async fn mid_pagination_error_best_effort_cancels_the_cursor() {
     })
     .await;
 
-    seed_rows(&client, 10).await;
+    let dict = seed_rows(&client, 10).await;
 
     // A second, untouched table to probe the slot with afterwards.
     let mut mk_probe = Batch::new();
-    mk_probe.id("mk-probe");
+    mk_probe.id(0);
     mk_probe.create_table("tb", ddl::create_table("probe").repo("main"));
     client
         .execute("prod", mk_probe.build())
         .await
         .expect("create probe table");
     let mut seed_probe = Batch::new();
-    seed_probe.insert(
-        "p0",
-        insert("probe").row(doc! { "sku" => "p000", "qty" => 0_i64 }),
-    );
+    seed_probe
+        .try_insert(
+            "p0",
+            insert("probe").row(doc! { "sku" => "p000", "qty" => 0_i64 }),
+            &dict,
+        )
+        .unwrap();
     client
         .execute("prod", seed_probe.build())
         .await
         .expect("seed probe row");
 
-    let mut stream =
-        client.stream_cursor("prod", Query::from("items").order_by_asc("qty").build(), 2);
+    let mut stream = client.stream_cursor(
+        "prod",
+        Query::from("items")
+            .with_scope(dict.clone())
+            .order_by_asc("qty")
+            .build()
+            .expect("query build"),
+        2,
+        Vec::new(),
+    );
     assert_eq!(first_item_code_or_qty(&mut stream).await, Ok(0));
 
     // Drop the table out from under the still-open cursor. `drop_table` is a
@@ -456,8 +492,16 @@ async fn mid_pagination_error_best_effort_cancels_the_cursor() {
 
     // The best-effort cancel ran before the error was yielded, so the only
     // slot is free: a cursor over the intact table opens.
-    let mut probe =
-        client.stream_cursor("prod", Query::from("probe").order_by_asc("qty").build(), 2);
+    let mut probe = client.stream_cursor(
+        "prod",
+        Query::from("probe")
+            .with_scope(dict.clone())
+            .order_by_asc("qty")
+            .build()
+            .expect("query build"),
+        2,
+        Vec::new(),
+    );
     assert_eq!(
         first_item_code_or_qty(&mut probe).await,
         Ok(0),

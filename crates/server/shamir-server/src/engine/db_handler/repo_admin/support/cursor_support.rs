@@ -8,6 +8,7 @@
 
 use shamir_db::engine::repo::RepoInstance;
 use shamir_db::query::batch::BatchError;
+use shamir_query_types::read::ScopeTable;
 
 use super::operator_state::table_unavailable_error;
 
@@ -105,5 +106,49 @@ pub(super) async fn authorize_cursor_read(
     .await
     .map_err(|_| table_unavailable_error())?;
 
+    Ok(())
+}
+
+/// FK1 §B.6 — validate the mandatory scope fence of a single-repo root
+/// (`CreateCursor` / `GetRecord`): exactly one declared scope, naming THIS
+/// request's target repo, whose dictionary incarnation matches the live
+/// repo fence. Checked BEFORE execution, under the repo's lifecycle write
+/// admission (the same fence `execute` binds), so a stale `Inc` from a
+/// replaced/reseeded dictionary is refused up front.
+pub(super) async fn validate_scope_fence(
+    repo: &RepoInstance,
+    repo_name: &str,
+    scopes: &[ScopeTable],
+) -> Result<(), BatchError> {
+    let deny = |msg: String| BatchError::QueryError {
+        alias: String::new(),
+        message: msg,
+        code: Some("invalid_request".to_string()),
+    };
+    if scopes.len() != 1 {
+        return Err(deny(format!(
+            "scope fence must declare exactly the target repo '{repo_name}'"
+        )));
+    }
+    if scopes[0].repo != repo_name {
+        return Err(deny(format!(
+            "scope fence names repo '{}' but the request targets '{repo_name}'",
+            scopes[0].repo
+        )));
+    }
+    let permit = repo
+        .write_domain()
+        .admit()
+        .await
+        .map_err(|e| deny(format!("scope fence admission failed: {e}")))?;
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .map_err(|e| deny(format!("scope fence unavailable: {e}")))?;
+    if scopes[0].incarnation.as_slice() != fence.incarnation {
+        return Err(deny(
+            "scope fence incarnation does not match the live repository dictionary".to_string(),
+        ));
+    }
     Ok(())
 }

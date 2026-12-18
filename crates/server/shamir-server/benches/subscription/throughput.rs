@@ -36,8 +36,14 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 
+use std::rc::Rc;
+
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::batch::BatchRequest;
 use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot, ScopeTable};
+use shamir_query_types::subscription_wire::SubscriptionResultValue;
 use shamir_query_types::TableRef;
 
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
@@ -147,6 +153,8 @@ async fn drain_events_for(
 /// Fresh-per-iteration state: DB, handler, subscription, and drain receiver.
 struct IterState {
     handler: ShamirDbHandler,
+    resolver: Rc<dyn FieldResolver>,
+    scope: ScopeTable,
     session: Session,
     conn: ConnectionServices,
     rx: UnboundedReceiver<Vec<u8>>,
@@ -164,22 +172,26 @@ const N: usize = 1;
 async fn setup_iter() -> IterState {
     // Fresh DB + registry per iter so subscription IDs don't pile up.
     let shamir = make_db_one_repo("app", "main", "messages").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let s = fixture_session();
     let (push, rx) = capture();
     let registry = Arc::new(SubscriptionRegistry::new());
     let conn = conn_with(push, registry.clone());
 
-    // Subscribe with a value filter that matches every insert.
+    // Subscribe with a value filter that matches every insert. The filter's
+    // field target uses the live interner id for `thread_id`.
+    let (resolver, scope) = live_scope(&shamir, &["thread_id", "body", "_id"]).await;
+    let thread_id = resolver.field("thread_id").expect("thread_id resolves");
     let src = SourceBuilder::table(TableRef::with_repo("main", "messages"))
         .filter(Filter::Eq {
-            field: vec!["thread_id".into()],
+            field: FieldTarget::Source(IdPath::new(vec![thread_id]).expect("nonempty path")),
             value: FilterValue::Int(42),
         })
         .build();
     let sub_op = Subscribe::source(src).build();
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("m", sub_op);
     let resp = decode(
         &handler
@@ -187,25 +199,21 @@ async fn setup_iter() -> IterState {
             .await
             .unwrap(),
     );
-    let sub_id = {
-        use shamir_types::types::value::QueryValue;
-        match resp {
-            DbResponse::Batch { response } => {
-                let v = response
-                    .results
-                    .get("m")
-                    .and_then(|qr| qr.value.as_ref())
-                    .expect("subscribe result has no value");
-                match v {
-                    QueryValue::Map(m) => match m.get("sub") {
-                        Some(QueryValue::Int(id)) => *id as u64,
-                        other => panic!("sub field not Int: {:?}", other),
-                    },
-                    other => panic!("value not Map: {:?}", other),
+    let sub_id = match resp {
+        DbResponse::Batch { response } => {
+            let v = response
+                .results
+                .get(&OpSlot(0))
+                .and_then(|qr| qr.value.as_ref())
+                .expect("subscribe result has no value");
+            match v {
+                QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) => {
+                    grant.sub.expect("subscription not activated")
                 }
+                other => panic!("expected subscribe grant: {other:?}"),
             }
-            _ => panic!("expected Batch response"),
         }
+        _ => panic!("expected Batch response"),
     };
 
     // Let the bridge attach to the changefeed.
@@ -217,6 +225,8 @@ async fn setup_iter() -> IterState {
         conn,
         rx,
         sub_id,
+        resolver,
+        scope,
     }
 }
 
@@ -225,16 +235,18 @@ async fn run_iter(mut state: IterState) {
     for i in 0..N {
         let mut wb = Batch::new();
         wb.id((i as u64) + 100);
-        wb.insert(
-            "ins",
-            insert("messages").row(
+        wb.scopes([state.scope.clone()]);
+        let op = insert("messages")
+            .row(
                 doc! { "_id" => format!("k{i}") }
                     .set("thread_id", 42_i64)
                     .unwrap()
                     .set("body", format!("msg-{i}"))
                     .unwrap(),
-            ),
-        );
+            )
+            .build(state.resolver.as_ref())
+            .expect("insert builder");
+        wb.insert("ins", op);
         let _ = state
             .handler
             .handle(
@@ -260,4 +272,34 @@ fn main() {
     );
 
     h.run();
+}
+
+/// The live dictionary resolver and scope fence for `app/main`, built the
+/// public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`).
+async fn live_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

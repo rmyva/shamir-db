@@ -17,9 +17,11 @@ use shamir_query_types::TableRef;
 use shamir_server::db_handler::ShamirDbHandler;
 use shamir_server::subscriptions::SubscriptionRegistry;
 
+use shamir_query_types::read::OpSlot;
+
 use super::common::{
-    capture, conn_with, decode, encode, execute_built, make_db_one_repo, next_event_for, settle,
-    sub_id_of, unwrap_batch, user_session,
+    capture, conn_with, decode, encode, execute_built, field_target, make_db_one_repo,
+    next_event_for, repo_scope_dict, settle, sub_id_of, unwrap_batch, user_session,
 };
 
 // ============================================================================
@@ -32,6 +34,7 @@ use super::common::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_subscriptions_in_one_batch() {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (dict, scope) = repo_scope_dict(&shamir, "app", "main", &["_id", "thread_id"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session();
 
@@ -48,6 +51,7 @@ async fn two_subscriptions_in_one_batch() {
 
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("a", Subscribe::source(src_put).build());
     sb.subscribe("b", Subscribe::source(src_del).build());
     let request = execute_built("app", sb.build());
@@ -55,8 +59,8 @@ async fn two_subscriptions_in_one_batch() {
         &request,
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     ));
-    let sub_a = sub_id_of(&resp, "a");
-    let sub_b = sub_id_of(&resp, "b");
+    let sub_a = sub_id_of(&resp, OpSlot(0));
+    let sub_b = sub_id_of(&resp, OpSlot(1));
     assert_ne!(sub_a, sub_b);
     assert_eq!(registry.count(), 2);
 
@@ -65,10 +69,13 @@ async fn two_subscriptions_in_one_batch() {
     // INSERT → only the Put-mask sub fires.
     let mut wb = Batch::new();
     wb.id(2);
-    wb.insert(
+    wb.scopes([scope.clone()]);
+    wb.try_insert(
         "ins",
         insert("messages").row(doc! { "_id" => "x1", "thread_id" => 1 }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb.build())), &conn)
         .await
@@ -82,11 +89,12 @@ async fn two_subscriptions_in_one_batch() {
     // DELETE → only the Delete-mask sub fires.
     let mut db_op = Batch::new();
     db_op.id(3);
+    db_op.scopes([scope.clone()]);
     db_op
         .try_delete(
             "del",
             delete("messages").where_(Filter::Eq {
-                field: vec!["_id".into()],
+                field: field_target(&dict, "_id"),
                 value: FilterValue::String("x1".into()),
             }),
         )
@@ -109,6 +117,7 @@ async fn two_subscriptions_in_one_batch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsubscribe_stops_push() {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (dict, scope) = repo_scope_dict(&shamir, "app", "main", &["_id", "thread_id"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session();
 
@@ -119,23 +128,27 @@ async fn unsubscribe_stops_push() {
     let sub_op = Subscribe::table(TableRef::with_repo("main", "messages")).build();
     let mut sb = Batch::new();
     sb.id(1);
+    sb.scopes([scope.clone()]);
     sb.subscribe("m", sub_op);
     let request = execute_built("app", sb.build());
     let resp = unwrap_batch(decode(
         &request,
         &handler.handle(&s, &encode(&request), &conn).await.unwrap(),
     ));
-    let sub_id = sub_id_of(&resp, "m");
+    let sub_id = sub_id_of(&resp, OpSlot(0));
 
     settle().await;
 
     // First insert → one push.
     let mut wb = Batch::new();
     wb.id(2);
-    wb.insert(
+    wb.scopes([scope.clone()]);
+    wb.try_insert(
         "ins",
         insert("messages").row(doc! { "_id" => "first", "thread_id" => 1 }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb.build())), &conn)
         .await
@@ -149,6 +162,7 @@ async fn unsubscribe_stops_push() {
     // Issue Unsubscribe through the builder.
     let mut ub = Batch::new();
     ub.id(3);
+    ub.scopes([scope.clone()]);
     ub.unsubscribe("u", sub_id);
     let _ = handler
         .handle(&s, &encode(&execute_built("app", ub.build())), &conn)
@@ -171,10 +185,13 @@ async fn unsubscribe_stops_push() {
     // Second insert — must NOT yield any further Event for this sub.
     let mut wb2 = Batch::new();
     wb2.id(4);
-    wb2.insert(
+    wb2.scopes([scope.clone()]);
+    wb2.try_insert(
         "ins",
         insert("messages").row(doc! { "_id" => "second", "thread_id" => 1 }),
-    );
+        dict.as_ref(),
+    )
+    .unwrap();
     let _ = handler
         .handle(&s, &encode(&execute_built("app", wb2.build())), &conn)
         .await

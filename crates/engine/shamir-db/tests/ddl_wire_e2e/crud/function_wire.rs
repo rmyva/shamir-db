@@ -7,6 +7,7 @@ use shamir_types::access::{ResourceMeta, ResourcePath};
 use shamir_types::types::value::QueryValue;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // ── small local extraction helpers (index-based, no whole-record asserts) ──
 
@@ -40,7 +41,7 @@ async fn create_optimize_never_describes_never_and_fast_tier() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_never")
@@ -53,11 +54,11 @@ async fn create_optimize_never_describes_never_and_fast_tier() {
     db.execute("testdb", &create_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("df");
+    b.id(2);
     b.describe_function("op", ddl::describe_function("fn_never"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
 
     assert_eq!(expect_str(&rec, "optimize"), "never");
     assert_eq!(expect_str(&rec["tier"], "tier"), "fast");
@@ -73,7 +74,7 @@ async fn export_returns_uploaded_bytes_and_hash() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_export")
@@ -86,20 +87,20 @@ async fn export_returns_uploaded_bytes_and_hash() {
 
     // Describe first: capture the hash (never assert a hard-coded hex).
     let mut b = Batch::new();
-    b.id("df");
+    b.id(2);
     b.describe_function("op", ddl::describe_function("fn_export"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let described = resp.results["op"].records[0].as_value().into_owned();
+    let described = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let described_hash = expect_str(&described, "hash").to_string();
     assert!(!described_hash.is_empty());
 
     let mut b = Batch::new();
-    b.id("ef");
+    b.id(3);
     b.export_function("op", ddl::export_function("fn_export"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
 
     assert_eq!(expect_str(&rec, "wasm"), wasm_b64(&wasm));
     expect_null(&rec, "source");
@@ -117,12 +118,12 @@ async fn check_valid_module_reports_and_persists_nothing() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("ck");
+    b.id(4);
     b.try_check_function("op", ddl::check_function().wasm(wasm_b64(&wasm)))
         .expect("valid check function");
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
 
     assert!(matches!(rec["ok"], QueryValue::Bool(true)));
     assert!(expect_int(&rec, "size") > 0);
@@ -149,7 +150,7 @@ async fn check_simd_module_names_the_rejected_feature() {
 "#;
     let wasm = wat::parse_str(simd_wat).expect("WAT parse failed");
     let mut b = Batch::new();
-    b.id("ck");
+    b.id(4);
     b.try_check_function("op", ddl::check_function().wasm(wasm_b64(&wasm)))
         .expect("valid check function");
     let req = b.to_request_via_msgpack().expect("batch request encoding");
@@ -171,7 +172,7 @@ async fn alter_changes_described_mode() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_alter")
@@ -183,20 +184,20 @@ async fn alter_changes_described_mode() {
     db.execute("testdb", &create_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("af");
+    b.id(5);
     b.alter_function("op", ddl::alter_function("fn_alter", "now"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(expect_str(&rec, "altered_function"), "fn_alter");
     assert_eq!(expect_str(&rec, "optimize"), "now");
 
     let mut b = Batch::new();
-    b.id("df");
+    b.id(2);
     b.describe_function("op", ddl::describe_function("fn_alter"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(expect_str(&rec, "optimize"), "now");
     assert_eq!(expect_str(&rec["tier"], "mode"), "now");
 }
@@ -210,7 +211,7 @@ async fn create_lang_shamir_with_wasm_payload_is_rejected() {
     let db = setup_db().await;
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_shamir_wasm")
@@ -231,7 +232,7 @@ async fn create_lang_shamir_with_wasm_payload_is_rejected() {
 async fn create_lang_shamir_compiles_and_succeeds() {
     let db = setup_db().await;
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_shamir")
@@ -242,7 +243,7 @@ async fn create_lang_shamir_compiles_and_succeeds() {
     );
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(expect_str(&rec, "created_function"), "fn_shamir");
 }
 
@@ -252,7 +253,7 @@ async fn check_lang_shamir_source_reports_and_persists_nothing() {
     let before = db.list_functions().await.unwrap();
 
     let mut b = Batch::new();
-    b.id("ck");
+    b.id(4);
     b.try_check_function(
         "op",
         ddl::check_function()
@@ -262,7 +263,7 @@ async fn check_lang_shamir_source_reports_and_persists_nothing() {
     .expect("valid check function");
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
 
     assert!(matches!(rec["ok"], QueryValue::Bool(true)));
     assert!(expect_int(&rec, "size") > 0);
@@ -276,7 +277,7 @@ async fn create_lang_shamir_compile_error_is_a_positioned_code_string() {
     let before = db.list_functions().await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_broken")
@@ -298,7 +299,7 @@ async fn create_lang_shamir_procedure_with_database_calls_succeeds() {
     let db = setup_db().await;
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_procedure")
@@ -311,7 +312,7 @@ async fn create_lang_shamir_procedure_with_database_calls_succeeds() {
     );
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     // Derivation: procedures compile at the procedures stage the facade uses.
     assert_eq!(expect_str(&rec, "created_function"), "fn_procedure");
 }
@@ -322,7 +323,7 @@ async fn create_lang_shamir_scalar_with_database_calls_is_rejected_with_t007() {
     let before = db.list_functions().await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_scalar_db")
@@ -345,7 +346,7 @@ async fn create_lang_rust_with_wasm_payload_is_rejected() {
     let db = setup_db().await;
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_mismatch")
@@ -367,7 +368,7 @@ async fn create_unknown_lang_is_rejected() {
     let db = setup_db().await;
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_unknown_lang")
@@ -386,7 +387,7 @@ async fn create_unknown_optimize_is_rejected() {
     let db = setup_db().await;
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_unknown_opt")
@@ -416,7 +417,7 @@ async fn describe_export_alter_denied_for_non_privileged_actor() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("fn_guarded")
@@ -430,7 +431,7 @@ async fn describe_export_alter_denied_for_non_privileged_actor() {
     let user = shamir_types::access::Actor::User(42);
 
     let mut b = Batch::new();
-    b.id("df");
+    b.id(2);
     b.describe_function("op", ddl::describe_function("fn_guarded"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let err = db
@@ -448,7 +449,7 @@ async fn describe_export_alter_denied_for_non_privileged_actor() {
     );
 
     let mut b = Batch::new();
-    b.id("ef");
+    b.id(3);
     b.export_function("op", ddl::export_function("fn_guarded"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let err = db
@@ -462,7 +463,7 @@ async fn describe_export_alter_denied_for_non_privileged_actor() {
     );
 
     let mut b = Batch::new();
-    b.id("af");
+    b.id(5);
     b.alter_function("op", ddl::alter_function("fn_guarded", "now"));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let err = db.execute_as(user, "testdb", &req).await.unwrap_err();

@@ -250,7 +250,7 @@ fn token_database_read_table_unavailable() {
             Some(&secure.ca_path),
         );
         let run = run_token_shell(fixture, &token, args);
-        let value = refusal(&run, "data", "unknown_table", 5);
+        let value = refusal(&run, "data", "invalid_request", 5);
         assert_eq!(
             value["message"].as_str(),
             Some("table is unavailable"),

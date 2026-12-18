@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use shamir_query_builder::write::doc;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::{Repo, Store};
 use shamir_tx::changefeed::{
     clean_horizon_key, decode_clean_horizon, decode_gap_marker, encode_gap_marker, gap_marker_key,
 };
 use shamir_types::codecs::interned::query_value_to_inner;
+use shamir_types::types::common::new_map;
+use shamir_types::types::value::QueryValue;
 
 use crate::repo::{BoxRepo, RepoInstance};
 use crate::table::TableConfig;
@@ -27,8 +28,9 @@ fn open(backing: &Arc<InMemoryRepo>) -> RepoInstance {
 async fn commit(repo: &RepoInstance) -> u64 {
     let table = repo.get_table("items").await.unwrap();
     let interner = table.interner().get().await.unwrap();
-    let value =
-        query_value_to_inner(&doc().set("name", "value").unwrap().build(), interner).unwrap();
+    let mut m = new_map();
+    m.insert("name".to_string(), QueryValue::Str("value".to_string()));
+    let value = query_value_to_inner(&QueryValue::Map(m), interner).unwrap();
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     table.insert_tx(&value, Some(&mut tx)).await.unwrap();
     repo.commit_tx(tx).await.unwrap();

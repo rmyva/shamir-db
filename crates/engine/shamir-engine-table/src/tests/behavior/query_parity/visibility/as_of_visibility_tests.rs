@@ -4,7 +4,9 @@ use std::future::{poll_fn, Future};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::Query;
+use shamir_query_types::read::FieldId;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
@@ -42,10 +44,15 @@ async fn fixture() -> (TableManager, Arc<MvccStore>, Arc<RepoTxGate>, KvOp) {
 }
 
 async fn read(table: &TableManager, version: u64) -> DbResult<QueryResult> {
+    let interner = table.interner().get().await.unwrap();
+    let score = FieldId::new(interner.get_ind("score").unwrap().id()).unwrap();
+    let scope = std::rc::Rc::new(LocalFieldDictionary::from_pairs([("score", score)]).unwrap());
     let query = Query::from("t")
+        .with_scope(scope)
         .select(["score"])
         .as_of_version(version)
-        .build();
+        .build()
+        .unwrap();
     let interner = table.interner().get().await?;
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
@@ -186,7 +193,7 @@ async fn as_of_reopen_required_is_typed_error() {
 async fn as_of_budget_returns_structured_timeout_without_data() {
     let (table, _mvcc, gate, _op) = fixture().await;
     let lower = gate.assign_next_version_guarded();
-    let query = Query::from("t").as_of_version(1).build();
+    let query = Query::from("t").as_of_version(1).build().unwrap();
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs)
@@ -216,7 +223,7 @@ async fn as_of_budget_returns_structured_timeout_without_data() {
 async fn as_of_explicit_strict_wait_outlives_bounded_budget() {
     let (table, _mvcc, gate, _op) = fixture().await;
     let lower = gate.assign_next_version_guarded();
-    let query = Query::from("t").as_of_version(1).build();
+    let query = Query::from("t").as_of_version(1).build().unwrap();
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let bounded_ctx = FilterContext::new(interner, &refs).with_read_visibility_wait(

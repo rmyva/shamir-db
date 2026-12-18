@@ -34,6 +34,7 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
@@ -780,7 +781,7 @@ async fn access_tree_dispatch_admin_gate_denies_non_admin() {
     let tree_present = |res: &Result<BatchResponse, BatchError>| -> bool {
         matches!(res, Ok(r) if r
             .results
-            .get("tree")
+            .get(&OpSlot(0))
             .and_then(|q| q.records.first())
             .and_then(|rec| rec.get_value("access_tree"))
             .and_then(|t| t.get("resources"))

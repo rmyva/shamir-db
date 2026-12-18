@@ -1,4 +1,7 @@
-use crate::abi::{EXPORT_ALLOC, EXPORT_CALL, EXPORT_MEMORY, IMPORT_CALL_CHECKED};
+use crate::abi::{
+    EXPORT_ALLOC, EXPORT_CALL, EXPORT_MEMORY, IMPORT_CALL_CHECKED, IMPORT_DB_DICTIONARY,
+    IMPORT_DB_REFRESH, IMPORT_DB_TOUCH_FIELDS,
+};
 use crate::types::AdmissionError;
 use wasmparser::{ExternalKind, FuncType, ValType};
 
@@ -110,19 +113,78 @@ pub(crate) fn check_checked_call_import(
     type_index: u32,
     types: &[FuncType],
 ) -> Result<(), AdmissionError> {
+    let expected_params = [ValType::I32; 6];
+    let expected_results = [ValType::I64];
+    check_import_signature(
+        IMPORT_CALL_CHECKED,
+        type_index,
+        types,
+        &expected_params,
+        &expected_results,
+        "(i32, i32, i32, i32, i32, i32) -> i64",
+    )
+}
+
+fn check_import_signature(
+    name: &'static str,
+    type_index: u32,
+    types: &[FuncType],
+    expected_params: &[ValType],
+    expected_results: &[ValType],
+    expected: &'static str,
+) -> Result<(), AdmissionError> {
     let found = usize::try_from(type_index)
         .ok()
         .and_then(|index| types.get(index))
-        .ok_or_else(|| AdmissionError::Validation("call_checked has unknown type index".into()))?;
-    let expected_params = [ValType::I32; 6];
-    let expected_results = [ValType::I64];
+        .ok_or_else(|| AdmissionError::Validation(format!("`{name}` has unknown type index")))?;
     if found.params() != expected_params || found.results() != expected_results {
         return Err(AdmissionError::WrongImportType {
             module: "shamir_host",
-            name: IMPORT_CALL_CHECKED,
-            expected: "(i32, i32, i32, i32, i32, i32) -> i64",
+            name,
+            expected,
             found: render_signature(found),
         });
     }
     Ok(())
+}
+
+/// Verifies the exact memory-ABI signature of a dictionary import
+/// (design `field-id-wasm-guest.md` §2). Non-dictionary names pass.
+pub(crate) fn check_dictionary_import(
+    module: &str,
+    name: &str,
+    type_index: u32,
+    types: &[FuncType],
+) -> Result<(), AdmissionError> {
+    if module != "shamir_host" {
+        return Ok(());
+    }
+    let expected_results = [ValType::I64];
+    match name {
+        n if n == IMPORT_DB_DICTIONARY => check_import_signature(
+            IMPORT_DB_DICTIONARY,
+            type_index,
+            types,
+            &[ValType::I32, ValType::I32],
+            &expected_results,
+            "(i32, i32) -> i64",
+        ),
+        n if n == IMPORT_DB_TOUCH_FIELDS => check_import_signature(
+            IMPORT_DB_TOUCH_FIELDS,
+            type_index,
+            types,
+            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            &expected_results,
+            "(i32, i32, i32, i32) -> i64",
+        ),
+        n if n == IMPORT_DB_REFRESH => check_import_signature(
+            IMPORT_DB_REFRESH,
+            type_index,
+            types,
+            &[ValType::I64, ValType::I32, ValType::I32],
+            &expected_results,
+            "(i64, i32, i32) -> i64",
+        ),
+        _ => Ok(()),
+    }
 }

@@ -7,8 +7,8 @@
 
 use std::cmp::Ordering;
 
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_types::record_view::ScalarRef;
-use smallvec::SmallVec;
 
 use crate::validator::record_fields::RecordFields;
 
@@ -54,24 +54,25 @@ impl CompareOp {
     }
 }
 
-/// Cross-field comparison: `self.path  OP  other.path`.
+/// Cross-field comparison: `self.path  OP  other.path` (§11 rule `.16` —
+/// the comparison addresses the *other field of this record*).
 ///
-/// Both paths are resolved by name from the same `RecordFields`.  If either
-/// path is absent the check is silently skipped (a `required` rule on that
-/// field is the right way to catch absence; cross-field comparison is about
-/// the *relation* between two present values).
+/// Both paths are numeric [`IdPath`]s resolved from the same `RecordFields`.
+/// If either path is absent the check is silently skipped (a `required` rule
+/// on that field is the right way to catch absence; cross-field comparison is
+/// about the *relation* between two present values).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossFieldCompare {
     /// The other field path to compare against (the left operand is the
     /// rule's own `path`).
-    pub other: Vec<String>,
+    pub other: IdPath,
     /// The comparison operator.
     pub op: CompareOp,
 }
 
 impl CrossFieldCompare {
     /// Construct a cross-field rule: `self-path  op  other-path`.
-    pub fn new(other: Vec<String>, op: CompareOp) -> Self {
+    pub fn new(other: IdPath, op: CompareOp) -> Self {
         Self { other, op }
     }
 
@@ -80,14 +81,12 @@ impl CrossFieldCompare {
     /// if it is violated, and `None` if the check could not be evaluated
     /// (either path absent, or the values are not mutually orderable).  The
     /// caller decides how to surface a `None`.
-    pub fn check(&self, fields: &dyn RecordFields, self_path: &[&str]) -> CrossFieldResult {
-        let other_refs: SmallVec<[&str; 4]> = self.other.iter().map(String::as_str).collect();
-
+    pub fn check(&self, fields: &dyn RecordFields, self_path: &[FieldId]) -> CrossFieldResult {
         let lhs = match fields.scalar(self_path) {
             Some(s) => s,
             None => return CrossFieldResult::Skipped,
         };
-        let rhs = match fields.scalar(&other_refs) {
+        let rhs = match fields.scalar(self.other.segments()) {
             Some(s) => s,
             None => return CrossFieldResult::Skipped,
         };

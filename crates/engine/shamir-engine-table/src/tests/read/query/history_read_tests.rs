@@ -12,9 +12,10 @@
 //!   - `AsOf` returns the clear "not yet supported (T4-asof)" error;
 //!   - the `Latest` path is unchanged (regression).
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
 use shamir_query_types::read::{At, OrderDirection, ReadQuery, Temporal};
 use shamir_storage::error::DbError;
@@ -22,12 +23,11 @@ use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::RecordKey;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -97,18 +97,18 @@ async fn overwrite(mvcc: &MvccStore, id: RecordId, rec: &InnerValue) {
 }
 
 /// `WHERE name == "alice"` — matches our subject record.
-fn eq_name(name: &str) -> Filter {
+fn eq_name(interner: &Interner, name: &str) -> Filter {
     Filter::Eq {
-        field: FieldPath::from(vec!["name".to_string()]),
+        field: field_target(interner, "name"),
         value: FilterValue::String(name.to_string()),
     }
 }
 
 /// `SELECT n FROM t WHERE name = "alice"` with a temporal selector.
-fn history_query(name: &str, temporal: Temporal) -> ReadQuery {
+fn history_query(interner: &Interner, name: &str, temporal: Temporal) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["n"]))
-        .filter(eq_name(name));
+        .select(Select::fields([field_target(interner, "n")]))
+        .filter(eq_name(interner, name));
     q.temporal = temporal;
     q
 }
@@ -141,6 +141,7 @@ async fn history_returns_full_timeline_ascending() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -206,6 +207,7 @@ async fn history_from_version_filters_low_end() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: Some(At::Version(2)),
@@ -245,6 +247,7 @@ async fn history_limit_caps_whole_result() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -283,6 +286,7 @@ async fn history_order_desc_reverses() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -315,8 +319,8 @@ async fn asof_returns_ok_on_mvcc_table() {
     let ctx = FilterContext::new(interner, &refs);
 
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["n"]))
-        .filter(eq_name("alice"));
+        .select(Select::fields([field_target(interner, "n")]))
+        .filter(eq_name(interner, "alice"));
     q.temporal = Temporal::AsOf { at: At::Version(0) };
 
     // AsOf is implemented — must succeed, not error.
@@ -365,8 +369,8 @@ async fn latest_path_unchanged() {
 
     // Default temporal = Latest.
     let q = ReadQuery::new("t")
-        .select(Select::fields(["n"]))
-        .filter(eq_name("alice"));
+        .select(Select::fields([field_target(interner, "n")]))
+        .filter(eq_name(interner, "alice"));
     let result = tbl.read(&q, &ctx).await.unwrap();
 
     // Exactly one row — the current value.
@@ -441,6 +445,7 @@ async fn history_multiple_matched_records_none_dropped_or_duplicated() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "group",
         Temporal::History {
             from: None,
@@ -494,6 +499,7 @@ async fn history_requires_mvcc_table() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,

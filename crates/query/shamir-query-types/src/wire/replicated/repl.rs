@@ -144,10 +144,7 @@ pub enum ReplResponse {
     Error {
         /// Current leader epoch — followers fence on regressions.
         leader_epoch: u64,
-        /// Coarse classification (`bad_role`, `denied_repo`, `unknown_repo`,
-        /// `stale_epoch`, …).
-        code: String,
-        /// Human-readable detail.
-        message: String,
+        /// Stable numeric fault; no prose or repository detail is echoed.
+        fault_code: crate::wire::WireFaultCode,
     },
 }

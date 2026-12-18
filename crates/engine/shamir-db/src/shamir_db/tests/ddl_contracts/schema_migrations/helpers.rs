@@ -1,3 +1,4 @@
+use shamir_query_types::read::OpSlot;
 use std::time::Duration;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
@@ -12,19 +13,25 @@ use crate::ShamirDb;
 use futures::StreamExt;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::{
     application_schema_plan, application_schema_status, apply_application_schema_migration,
     SchemaMigration,
 };
 use shamir_query_builder::{filter, write};
+use shamir_query_types::admin::types::schema_migration::canonical::{
+    canonical_body_checksum_with, MigrationDictionaries, PinnedFieldDictionary,
+};
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationApplyRequest, SchemaMigrationBody,
+    SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationOp,
     SchemaMigrationPlanRequest, SchemaMigrationPredecessor, SchemaMigrationStatusRequest,
     SchemaMigrationSubmission, SchemaMigrationTarget,
 };
+use shamir_query_types::read::FieldId;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 use shamir_types::codecs::interned::query_value_to_inner;
 use shamir_types::types::record_id::RecordId;
+use std::rc::Rc;
 
 /// The database owner used by the persisted journal regressions: holds
 /// `Read` and `Manage` on the database and its store resource (the §5.2
@@ -55,8 +62,37 @@ pub(super) fn body(id: &str, ordinal: u64) -> SchemaMigrationBody {
         .expect("test migration body is valid")
 }
 
+/// Empty per-repo pins for every repo the body's DDL ops name: contract
+/// bodies carry no id-addressed field paths, so the canonical form only
+/// needs each dictionary-dependent op's repo to be PINNED.
+pub(super) fn dictionaries(body: &SchemaMigrationBody) -> MigrationDictionaries {
+    let mut dictionaries = MigrationDictionaries::new();
+    let mut repos: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for operation in &body.operations {
+        if let Some(repo) = migration_op_repo(operation) {
+            repos.insert(repo);
+        }
+    }
+    for repo in repos {
+        dictionaries.pin(repo, PinnedFieldDictionary::new());
+    }
+    dictionaries
+}
+
+fn migration_op_repo(operation: &SchemaMigrationOp) -> Option<&str> {
+    match operation {
+        SchemaMigrationOp::CreateTable(op) => Some(&op.repo),
+        SchemaMigrationOp::CreateIndex(op) => Some(&op.repo),
+        SchemaMigrationOp::SetTableSchema(op) => Some(&op.repo),
+        SchemaMigrationOp::AddSchemaRule(op) => Some(&op.repo),
+        SchemaMigrationOp::RemoveSchemaRule(op) => Some(&op.repo),
+        _ => None,
+    }
+}
+
 pub(super) fn checksum(body: &SchemaMigrationBody) -> [u8; 32] {
-    canonical_body_checksum(body).expect("test migration body canonicalizes")
+    canonical_body_checksum_with(body, &dictionaries(body))
+        .expect("test migration body canonicalizes")
 }
 
 pub(super) async fn rows(table: &TableManager) -> Vec<(RecordId, QueryValue)> {
@@ -139,8 +175,49 @@ where
 
 const JOURNAL_TABLE: &str = "schema_migration_events";
 
-fn journal_key_filter(record_key: &str) -> shamir_query_types::filter::Filter {
-    filter::eq("record_key", record_key)
+/// A resolver carrying `fields` (lowered through the journal table's interner)
+/// plus, when `patch` is a map, every patch key. Journal-seam builders must
+/// lower their textual keys through this dictionary — the numeric wire has no
+/// scope-free path.
+async fn journal_dict(
+    table: &TableManager,
+    fields: &[&str],
+    patch: Option<&QueryValue>,
+) -> Rc<LocalFieldDictionary> {
+    let interner = table
+        .interner_for_test()
+        .get()
+        .await
+        .expect("journal interner is loaded");
+    let mut dict = LocalFieldDictionary::new();
+    let mut keys: Vec<&str> = fields.to_vec();
+    if let Some(QueryValue::Map(map)) = patch {
+        for key in map.keys() {
+            // Only textual spellings not already in `fields` need touching.
+            if !fields.iter().any(|f| f == &key.as_str()) {
+                // SAFETY of the borrow: `map` outlives this function's Rc only
+                // through the touched ids, so re-borrow as &str locally.
+                let key_ref: &str = key.as_str();
+                keys.push(key_ref);
+            }
+        }
+    }
+    for key in &keys {
+        let interned = interner
+            .get_ind(key)
+            .unwrap_or_else(|| panic!("journal interner missing {key:?}"));
+        dict.touch(key, FieldId::new(interned.id()).expect("nonzero field id"))
+            .expect("journal dictionary touch");
+    }
+    Rc::new(dict)
+}
+
+async fn journal_key_filter(
+    table: &TableManager,
+    record_key: &str,
+) -> shamir_query_types::filter::Filter {
+    let dict = journal_dict(table, &["record_key"], None).await;
+    filter::eq(&*dict, "record_key", record_key.to_string()).expect("journal eq builds")
 }
 
 /// A journal row by record kind (`"control"` / `"event"`) and database
@@ -176,9 +253,25 @@ pub(super) async fn find_journal_row(
 /// (merge-patch onto the stored record). Asserts exactly one row changed.
 pub(super) async fn wal_patch_journal_row(db: &ShamirDb, record_key: &str, patch: QueryValue) {
     let table = journal_table(db).await;
+    let patch_doc = {
+        let mut doc = write::doc();
+        if let QueryValue::Map(map) = &patch {
+            for (key, value) in map {
+                doc = doc
+                    .set(key.clone(), value.clone())
+                    .expect("literal journal patch field");
+            }
+        } else {
+            panic!("journal patch must be a QueryValue::Map");
+        }
+        doc
+    };
+    let dict = journal_dict(&table, &["record_key"], Some(&patch)).await;
+    let filter = journal_key_filter(&table, record_key).await;
     let op = write::update(JOURNAL_TABLE)
-        .where_(journal_key_filter(record_key))
-        .set(patch)
+        .where_(filter)
+        .set(patch_doc)
+        .scoped(dict)
         .build()
         .expect("typed journal row update operation");
     let result = db
@@ -198,8 +291,9 @@ pub(super) async fn wal_patch_journal_row(db: &ShamirDb, record_key: &str, patch
 /// `SystemStore::delete_via_implicit_tx` / the `query_runner` Delete arm).
 pub(super) async fn wal_delete_journal_row(db: &ShamirDb, record_key: &str) {
     let table = journal_table(db).await;
+    let filter = journal_key_filter(&table, record_key).await;
     let op = write::delete(JOURNAL_TABLE)
-        .where_(journal_key_filter(record_key))
+        .where_(filter)
         .build()
         .expect("typed journal row delete operation");
     let repo = db.system_store().system_repo().expect("system repo");
@@ -211,7 +305,7 @@ pub(super) async fn wal_delete_journal_row(db: &ShamirDb, record_key: &str) {
                 let refs = shamir_types::types::common::new_map();
                 let ctx = table.info_store_read_view().filter_context(&refs).await?;
                 table
-                    .execute_delete_tx(&op, &ctx, tx, None, &Actor::System)
+                    .execute_delete_tx(&op, &ctx, tx, None, &Actor::System, 0u64)
                     .await
             })
         })
@@ -236,11 +330,29 @@ pub(super) async fn wal_replace_journal_row_without_key(
     row_without_key: QueryValue,
 ) {
     let table = journal_table(db).await;
+    let filter = journal_key_filter(&table, record_key).await;
     let delete = write::delete(JOURNAL_TABLE)
-        .where_(journal_key_filter(record_key))
+        .where_(filter)
         .build()
         .expect("typed journal row delete operation");
-    let insert = write::insert(JOURNAL_TABLE).row(row_without_key).build();
+    let row_doc = {
+        let mut doc = write::doc();
+        if let QueryValue::Map(map) = &row_without_key {
+            for (key, value) in map {
+                doc = doc
+                    .set(key.clone(), value.clone())
+                    .expect("literal journal replacement field");
+            }
+        } else {
+            panic!("journal replacement row must be a QueryValue::Map");
+        }
+        doc
+    };
+    let dict = journal_dict(&table, &[], Some(&row_without_key)).await;
+    let insert = write::insert(JOURNAL_TABLE)
+        .row(row_doc)
+        .build(&*dict)
+        .expect("typed journal row insert operation");
     let repo = db.system_store().system_repo().expect("system repo");
     let owned = (table.clone(), delete, insert);
     let result = repo
@@ -250,14 +362,14 @@ pub(super) async fn wal_replace_journal_row_without_key(
                 let refs = shamir_types::types::common::new_map();
                 let ctx = table.info_store_read_view().filter_context(&refs).await?;
                 let deleted = table
-                    .execute_delete_tx(&delete, &ctx, tx, None, &Actor::System)
+                    .execute_delete_tx(&delete, &ctx, tx, None, &Actor::System, 0u64)
                     .await?;
                 assert_eq!(
                     deleted.affected, 1,
                     "the unique-key delete leg must hit exactly one row"
                 );
                 let inserted = table
-                    .execute_insert_tx(&insert, tx, false, None, &Actor::System)
+                    .execute_insert_tx(&insert, tx, false, None, &Actor::System, 0u64)
                     .await?;
                 assert_eq!(
                     inserted.affected, 1,
@@ -422,7 +534,7 @@ pub(super) async fn run_status(
     );
     let request = b.to_request_via_msgpack().unwrap();
     let response = db.execute(database, &request).await?;
-    Ok(reply_value(&response.results["status"].records[0]))
+    Ok(reply_value(&response.results[&OpSlot(0)].records[0]))
 }
 
 pub(super) async fn run_plan(
@@ -444,7 +556,7 @@ pub(super) async fn run_plan(
     );
     let request = b.to_request_via_msgpack().unwrap();
     let response = db.execute(database, &request).await?;
-    Ok(reply_value(&response.results["plan"].records[0]))
+    Ok(reply_value(&response.results[&OpSlot(1)].records[0]))
 }
 
 pub(super) async fn run_apply(
@@ -468,7 +580,7 @@ pub(super) async fn run_apply(
     );
     let request = b.to_request_via_msgpack().unwrap();
     let response = db.execute_as(OWNER, database, &request).await?;
-    Ok(reply_value(&response.results["apply"].records[0]))
+    Ok(reply_value(&response.results[&OpSlot(2)].records[0]))
 }
 
 /// Run a single database-level admin op (create/rename/drop db) through the
@@ -484,7 +596,7 @@ pub(super) async fn run_admin_op(
     b.op(alias, op);
     let request = b.to_request_via_msgpack().unwrap();
     let response = db.execute(session, &request).await?;
-    Ok(reply_value(&response.results[alias].records[0]))
+    Ok(reply_value(&response.results[&OpSlot(0)].records[0]))
 }
 
 /// Project a reply record into its payload `QueryValue` view. Typed

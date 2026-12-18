@@ -22,6 +22,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::Insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Helpers
@@ -74,6 +75,7 @@ async fn exec_err(shamir: &ShamirDb, db_name: &str, req: &BatchRequest) -> Batch
 #[tokio::test]
 async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     let shamir = setup_shamir().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
 
     // Create a table `events` under testdb/main.
     let mut b = Batch::new();
@@ -91,8 +93,11 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     b.id(2);
     b.set_table_schema(
         "sc",
-        ddl::set_table_schema("events")
-            .rules(vec![ddl::field(["name"]).string().required().build()]),
+        ddl::set_table_schema("events").rules(vec![ddl::field(["name"])
+            .string()
+            .required()
+            .build(scope.resolver.as_ref())
+            .unwrap()]),
     );
     let _ = exec(
         &shamir,
@@ -105,9 +110,13 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     for name in ["Alice", "Bob", "Carol"] {
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "ins",
-            Insert::with_repo("main", "events").row(doc! { "name" => name }),
+            Insert::with_repo("main", "events")
+                .row(doc! { "name" => name })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let _ = exec(
             &shamir,
@@ -120,7 +129,14 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     // Build a secondary index on `name`.
     let mut b = Batch::new();
     b.id(4);
-    b.create_index("ix", ddl::create_index("idx_name", "events").field("name"));
+    b.scopes([scope.scope.clone()]);
+    b.create_index(
+        "ix",
+        ddl::create_index("idx_name", "events")
+            .field("name")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     let _ = exec(
         &shamir,
         "testdb",
@@ -139,11 +155,11 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     )
     .await;
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("renamed_db"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("renamed_db"),
         Some("testdb")
     );
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("to"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("to"),
         Some("production")
     );
 
@@ -158,16 +174,22 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     );
 
     // Query the table data under the new db name — all 3 rows intact.
+    let read_scope = crate::scope_util::field_scope(&shamir, "production", "main", &["name"]).await;
     let mut b = Batch::new();
     b.id(6);
-    b.query("all", Query::with_repo("main", "events"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::with_repo("main", "events").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = exec(
         &shamir,
         "production",
         &b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["all"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 3, "table data must survive db rename");
 
     // The schema survives the rename — get_table_schema under production
@@ -181,7 +203,7 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
         &b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let schema_qv = resp.results["gs"].records[0]
+    let schema_qv = resp.results[&OpSlot(0)].records[0]
         .as_value()
         .as_ref()
         .get("schema")
@@ -201,7 +223,7 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
         &b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let rec = resp.results["ixs"]
+    let rec = resp.results[&OpSlot(0)]
         .records
         .first()
         .expect("list_indexes must return a record")
@@ -264,9 +286,13 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     // Append a new row under the new db name — must be readable.
     let mut b = Batch::new();
     b.id(10);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
-        Insert::with_repo("main", "events").row(doc! { "name" => "Dave" }),
+        Insert::with_repo("main", "events")
+            .row(doc! { "name" => "Dave" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let _ = exec(
         &shamir,
@@ -277,14 +303,20 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
 
     let mut b = Batch::new();
     b.id(11);
-    b.query("final", Query::with_repo("main", "events"));
+    let read_scope = crate::scope_util::field_scope(&shamir, "production", "main", &["name"]).await;
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "final",
+        Query::with_repo("main", "events").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = exec(
         &shamir,
         "production",
         &b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["final"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 4, "table must have 4 rows after append");
     assert!(
         records
@@ -349,13 +381,18 @@ async fn rename_db_survives_durable_reopen() {
                 &b.to_request_via_msgpack().expect("batch request encoding"),
             )
             .await;
+        let scope = crate::scope_util::field_scope(&shamir, "olddb", "main", &["sku"]).await;
 
         // Insert a row.
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "ins",
-            Insert::with_repo("main", "items").row(doc! { "sku" => "A-1" }),
+            Insert::with_repo("main", "items")
+                .row(doc! { "sku" => "A-1" })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let _ = shamir
             .execute(
@@ -426,9 +463,15 @@ async fn rename_db_survives_durable_reopen() {
     );
 
     // Query the table data under the new db name — the row is intact.
+    let read_scope = crate::scope_util::field_scope(&shamir, "newdb", "main", &["sku"]).await;
     let mut b = Batch::new();
     b.id(10);
-    b.query("all", Query::with_repo("main", "items"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::with_repo("main", "items").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = shamir
         .execute(
             "newdb",
@@ -436,7 +479,7 @@ async fn rename_db_survives_durable_reopen() {
         )
         .await
         .unwrap();
-    let records = &resp.results["all"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
@@ -539,6 +582,7 @@ async fn rename_db_refuses_system_db() {
 #[tokio::test]
 async fn rename_db_preserves_table_data_on_same_handle() {
     let shamir = setup_shamir().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["id", "label"]).await;
 
     let mut b = Batch::new();
     b.id(1);
@@ -553,9 +597,13 @@ async fn rename_db_preserves_table_data_on_same_handle() {
     // Insert a row.
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
-        Insert::with_repo("main", "records").row(doc! { "id" => 42i64, "label" => "hello" }),
+        Insert::with_repo("main", "records")
+            .row(doc! { "id" => 42i64, "label" => "hello" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let _ = exec(
         &shamir,
@@ -576,16 +624,22 @@ async fn rename_db_preserves_table_data_on_same_handle() {
     .await;
 
     // Read under the new name.
+    let read_scope = crate::scope_util::field_scope(&shamir, "renamed", "main", &["label"]).await;
     let mut b = Batch::new();
     b.id(4);
-    b.query("q", Query::with_repo("main", "records"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::with_repo("main", "records").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = exec(
         &shamir,
         "renamed",
         &b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1, "row must be found under the new db name");
     assert_eq!(
         records[0].get_value_str("label"),

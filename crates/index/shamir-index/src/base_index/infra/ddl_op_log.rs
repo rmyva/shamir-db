@@ -75,8 +75,8 @@ const DDL_OP_LOG_VERSION: u8 = 0x02;
 const DDL_OP_LOG_VERSION_BINCODE: u8 = 0x01;
 
 /// Decode budget for one status record: `op_id` (16 B) plus the kind/state
-/// payload. A `DdlOpKind::Other` description is the only variable-size field;
-/// 64 KiB is far above any diagnostic string a DDL dispatch writes, and it
+/// payload. The index/table names in the kind are the variable-size fields;
+/// 64 KiB is far above any name a DDL dispatch writes, and it
 /// bounds the decode of a corrupt record before a byte is parsed.
 const MAX_OP_STATUS_BYTES: usize = 64 * 1024;
 

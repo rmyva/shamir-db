@@ -1,6 +1,7 @@
 //! Tests for Access tree, chmod / chown / chgrp, Group DDL, Auth users / roles,
 //! and `res` helpers.
 
+use shamir_query_types::admin::{GroupRef, ResourceRef};
 #[cfg(feature = "crypto")]
 use shamir_query_types::batch::BatchOp;
 #[cfg(feature = "crypto")]
@@ -10,7 +11,7 @@ use shamir_types::types::value::QueryValue;
 
 use crate::ddl;
 
-use crate::ddl::tests::helpers::roundtrip;
+use crate::ddl::tests::helpers::{expect_variant, roundtrip};
 
 // ============================================================================
 // Access tree
@@ -19,41 +20,29 @@ use crate::ddl::tests::helpers::roundtrip;
 #[test]
 fn access_tree_defaults() {
     let op = ddl::access_tree().build();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "access_tree": true
-        })
-    );
+    let t = expect_variant!(roundtrip(&op), AccessTree);
+    assert!(t.access_tree);
+    assert_eq!(t.depth, None);
+    assert_eq!(t.db, None);
     assert!(op.is_admin());
 }
 
 #[test]
 fn access_tree_with_depth() {
     let op = ddl::access_tree().depth(2).build();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "access_tree": true,
-            "depth": 2
-        })
-    );
+    let t = expect_variant!(roundtrip(&op), AccessTree);
+    assert!(t.access_tree);
+    assert_eq!(t.depth, Some(2));
+    assert_eq!(t.db, None);
 }
 
 #[test]
 fn access_tree_with_db() {
     let op = ddl::access_tree().db("mydb").depth(1).build();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "access_tree": true,
-            "depth": 1,
-            "db": "mydb"
-        })
-    );
+    let t = expect_variant!(roundtrip(&op), AccessTree);
+    assert!(t.access_tree);
+    assert_eq!(t.depth, Some(1));
+    assert_eq!(t.db.as_deref(), Some("mydb"));
 }
 
 // ============================================================================
@@ -66,17 +55,15 @@ fn chmod_table_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chmod);
     assert_eq!(
-        j,
-        mpack!({
-            "chmod": {
-                "table": ["mydb", "main", "users"]
-            },
-            "mode": 448,
-            "hmac": "abc"
-        })
+        c.chmod,
+        ResourceRef::Table {
+            table: ["mydb".into(), "main".into(), "users".into()],
+        }
     );
+    assert_eq!(c.mode, 448);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -86,17 +73,15 @@ fn chmod_with_hmac() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chmod);
     assert_eq!(
-        j,
-        mpack!({
-            "chmod": {
-                "table": ["mydb", "main", "users"]
-            },
-            "mode": 448,
-            "hmac": "abc"
-        })
+        c.chmod,
+        ResourceRef::Table {
+            table: ["mydb".into(), "main".into(), "users".into()],
+        }
     );
+    assert_eq!(c.mode, 448);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -105,17 +90,15 @@ fn chmod_function_namespace_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chmod);
     assert_eq!(
-        j,
-        mpack!({
-            "chmod": {
-                "function_namespace": true
-            },
-            "mode": 493,
-            "hmac": "abc"
-        })
+        c.chmod,
+        ResourceRef::FunctionNamespace {
+            function_namespace: true,
+        }
     );
+    assert_eq!(c.mode, 493);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -124,17 +107,15 @@ fn chown_database_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chown);
     assert_eq!(
-        j,
-        mpack!({
-            "chown": {
-                "database": "testdb"
-            },
-            "owner": 7,
-            "hmac": "abc"
-        })
+        c.chown,
+        ResourceRef::Database {
+            database: "testdb".into(),
+        }
     );
+    assert_eq!(c.owner, 7);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -144,17 +125,15 @@ fn chown_with_hmac() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chown);
     assert_eq!(
-        j,
-        mpack!({
-            "chown": {
-                "database": "testdb"
-            },
-            "owner": 7,
-            "hmac": "abc"
-        })
+        c.chown,
+        ResourceRef::Database {
+            database: "testdb".into(),
+        }
     );
+    assert_eq!(c.owner, 7);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -163,17 +142,15 @@ fn chown_function_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chown);
     assert_eq!(
-        j,
-        mpack!({
-            "chown": {
-                "function": "my_fn"
-            },
-            "owner": 10,
-            "hmac": "abc"
-        })
+        c.chown,
+        ResourceRef::Function {
+            function: "my_fn".into(),
+        }
     );
+    assert_eq!(c.owner, 10);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -182,17 +159,15 @@ fn chgrp_store_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chgrp);
     assert_eq!(
-        j,
-        mpack!({
-            "chgrp": {
-                "store": ["testdb", "main"]
-            },
-            "group": 3,
-            "hmac": "abc"
-        })
+        c.chgrp,
+        ResourceRef::Store {
+            store: ["testdb".into(), "main".into()],
+        }
     );
+    assert_eq!(c.group, Some(3));
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -201,17 +176,15 @@ fn chgrp_with_hmac() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chgrp);
     assert_eq!(
-        j,
-        mpack!({
-            "chgrp": {
-                "store": ["testdb", "main"]
-            },
-            "group": 3,
-            "hmac": "abc"
-        })
+        c.chgrp,
+        ResourceRef::Store {
+            store: ["testdb".into(), "main".into()],
+        }
     );
+    assert_eq!(c.group, Some(3));
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 // ============================================================================
@@ -225,17 +198,15 @@ fn chmod_function_folder_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chmod);
     assert_eq!(
-        j,
-        mpack!({
-            "chmod": {
-                "function_folder": ["reports", "daily"]
-            },
-            "mode": 493,
-            "hmac": "abc"
-        })
+        c.chmod,
+        ResourceRef::FunctionFolder {
+            function_folder: vec!["reports".into(), "daily".into()],
+        }
     );
+    assert_eq!(c.mode, 493);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -245,17 +216,15 @@ fn chown_function_folder_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chown);
     assert_eq!(
-        j,
-        mpack!({
-            "chown": {
-                "function_folder": ["reports"]
-            },
-            "owner": 7,
-            "hmac": "abc"
-        })
+        c.chown,
+        ResourceRef::FunctionFolder {
+            function_folder: vec!["reports".into()],
+        }
     );
+    assert_eq!(c.owner, 7);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -264,17 +233,15 @@ fn chgrp_null_group_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
+    let c = expect_variant!(roundtrip(&op), Chgrp);
     assert_eq!(
-        j,
-        mpack!({
-            "chgrp": {
-                "database": "testdb"
-            },
-            "group": null,
-            "hmac": "abc"
-        })
+        c.chgrp,
+        ResourceRef::Database {
+            database: "testdb".into(),
+        }
     );
+    assert_eq!(c.group, None);
+    assert_eq!(c.hmac.as_deref(), Some("abc"));
 }
 
 // ============================================================================
@@ -284,14 +251,9 @@ fn chgrp_null_group_wire() {
 #[test]
 fn create_group_wire() {
     let op = ddl::create_group("devs").hmac("abc").build().unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "create_group": "devs",
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), CreateGroup);
+    assert_eq!(g.create_group, "devs");
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -303,16 +265,15 @@ fn drop_group_by_name_wire() {
     .hmac("abc")
     .build()
     .unwrap();
-    let j = roundtrip(&op);
+    let g = expect_variant!(roundtrip(&op), DropGroup);
     assert_eq!(
-        j,
-        mpack!({
-            "drop_group": {
-                "name": "devs"
-            },
-            "hmac": "abc"
-        })
+        g.drop_group,
+        GroupRef::Name {
+            name: "devs".into(),
+        }
     );
+    assert!(!g.if_exists);
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -321,16 +282,10 @@ fn drop_group_by_id_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "drop_group": {
-                "id": 3
-            },
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), DropGroup);
+    assert_eq!(g.drop_group, GroupRef::Id { id: 3 });
+    assert!(!g.if_exists);
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -344,17 +299,15 @@ fn add_group_member_wire() {
     .hmac("abc")
     .build()
     .unwrap();
-    let j = roundtrip(&op);
+    let g = expect_variant!(roundtrip(&op), AddGroupMember);
     assert_eq!(
-        j,
-        mpack!({
-            "add_group_member": {
-                "name": "devs"
-            },
-            "user": 42,
-            "hmac": "abc"
-        })
+        g.add_group_member,
+        GroupRef::Name {
+            name: "devs".into(),
+        }
     );
+    assert_eq!(g.user, 42);
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -364,17 +317,10 @@ fn remove_group_member_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "remove_group_member": {
-                "id": 1
-            },
-            "user": 42,
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), RemoveGroupMember);
+    assert_eq!(g.remove_group_member, GroupRef::Id { id: 1 });
+    assert_eq!(g.user, 42);
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
 }
 
 // ============================================================================
@@ -396,10 +342,12 @@ fn create_user_minimal() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(j["create_user"], "alice");
-    assert_eq!(j["password"], "s3cret");
-    assert_eq!(j["roles"], mpack!([]));
+    let u = expect_variant!(roundtrip(&op), CreateUser);
+    assert_eq!(u.create_user, "alice");
+    assert_eq!(u.password.reveal(), "s3cret");
+    assert!(u.roles.is_empty());
+    assert_eq!(u.database, None);
+    assert_eq!(u.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -411,36 +359,28 @@ fn create_user_full() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(j["create_user"], "bob");
-    assert_eq!(j["roles"], mpack!(["admin", "viewer"]));
-    assert_eq!(j["database"], "testdb");
+    let u = expect_variant!(roundtrip(&op), CreateUser);
+    assert_eq!(u.create_user, "bob");
+    assert_eq!(u.password.reveal(), "hunter2");
+    assert_eq!(u.roles, vec!["admin".to_string(), "viewer".to_string()]);
+    assert_eq!(u.database.as_deref(), Some("testdb"));
 }
 
 #[test]
 fn drop_user_wire() {
     let op = ddl::drop_user("alice").hmac("abc").build().unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "drop_user": "alice",
-            "hmac": "abc"
-        })
-    );
+    let u = expect_variant!(roundtrip(&op), DropUser);
+    assert_eq!(u.drop_user, "alice");
+    assert!(!u.if_exists);
+    assert_eq!(u.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
 fn drop_user_with_hmac() {
     let op = ddl::drop_user("alice").hmac("abc").build().unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "drop_user": "alice",
-            "hmac": "abc"
-        })
-    );
+    let u = expect_variant!(roundtrip(&op), DropUser);
+    assert_eq!(u.drop_user, "alice");
+    assert_eq!(u.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -449,15 +389,10 @@ fn grant_role_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "grant_role": "admin",
-            "user": "alice",
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), GrantRole);
+    assert_eq!(g.grant_role, "admin");
+    assert_eq!(g.user, "alice");
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
     assert!(op.is_admin());
 }
 
@@ -467,15 +402,10 @@ fn grant_role_with_hmac() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "grant_role": "admin",
-            "user": "alice",
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), GrantRole);
+    assert_eq!(g.grant_role, "admin");
+    assert_eq!(g.user, "alice");
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -484,15 +414,10 @@ fn revoke_role_wire() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "revoke_role": "admin",
-            "user": "alice",
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), RevokeRole);
+    assert_eq!(g.revoke_role, "admin");
+    assert_eq!(g.user, "alice");
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
 }
 
 #[test]
@@ -501,15 +426,10 @@ fn revoke_role_with_hmac() {
         .hmac("abc")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "revoke_role": "admin",
-            "user": "alice",
-            "hmac": "abc"
-        })
-    );
+    let g = expect_variant!(roundtrip(&op), RevokeRole);
+    assert_eq!(g.revoke_role, "admin");
+    assert_eq!(g.user, "alice");
+    assert_eq!(g.hmac.as_deref(), Some("abc"));
 }
 
 // ============================================================================

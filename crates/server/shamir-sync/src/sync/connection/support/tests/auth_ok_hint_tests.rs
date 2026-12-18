@@ -355,6 +355,7 @@ fn fixture(
         resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
+        dictionaries: Vec::new(),
     };
     (handshake, view, identity)
 }

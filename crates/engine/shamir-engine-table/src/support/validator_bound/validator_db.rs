@@ -34,20 +34,19 @@
 //! the same transaction is caught at validation time, not deferred to
 //! commit-time `UniqueGuard` re-validation.
 
+use crate::TableManager;
+use crate::TableResolver;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use shamir_collections::THasher;
+use shamir_engine_validator::validator::ValidatorDbProbe;
+use shamir_query_types::TableRef;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_tx::staging_store::StagedKind;
 use shamir_types::record_view::{RecordRef, RecordView, ScalarRef};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
-
-use crate::TableManager;
-use crate::TableResolver;
-use shamir_engine_validator::validator::ValidatorDbProbe;
-use shamir_query_types::TableRef;
 
 /// Batch-scoped FK parent-membership cache (L4-RV-ENGINE-3C71057D).
 ///
@@ -126,9 +125,9 @@ impl BatchFkCache {
 
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
-    /// Test-only count of FULL parent-table scans in `exists_in_table`'s
-    /// fallback path — the observable for "N children referencing the same
-    /// parent perform exactly ONE parent scan per batch".
+    // Test-only count of FULL parent-table scans in `exists_in_table`'s
+    // fallback path — the observable for "N children referencing the same
+    // parent perform exactly ONE parent scan per batch".
     static FK_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -165,25 +164,13 @@ fn qv_scalar_to_inner(qv: &QueryValue) -> Option<InnerValue> {
     }
 }
 
-/// Check whether a decoded record's `field` matches `value` by name.
-///
-/// Uses `RecordView` scalar probing (zero-copy) when possible; falls back
-/// to `InnerValue` field traversal for non-map records.
-///
-/// Returns `Err(DbError::Codec)` when the record is genuinely corrupt (see
-/// [`record_field_matches_by_id`]).
-fn record_field_matches(
-    record_bytes: &[u8],
-    field: &str,
-    value: &QueryValue,
-    interner: &shamir_types::core::interner::Interner,
-) -> DbResult<bool> {
-    if let Some(field_id) = interner.get_ind(field) {
-        return record_field_matches_by_id(record_bytes, &field_id, value);
-    }
-    Ok(false)
-}
-
+// Check whether a decoded record's `field` matches `value` by name.
+//
+// Uses `RecordView` scalar probing (zero-copy) when possible; falls back
+// to `InnerValue` field traversal for non-map records.
+//
+// Returns `Err(DbError::Codec)` when the record is genuinely corrupt (see
+// `record_field_matches_by_id`).
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
     static STAGED_RECHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -204,7 +191,7 @@ pub fn staged_rechecks() -> u64 {
 /// Check whether a decoded record's field (by pre-resolved `InternerKey`)
 /// matches `value`.
 ///
-/// Factored out of [`record_field_matches`] so the staged-probe path can
+/// Factored out of the retired name-based matcher so the staged-probe path can
 /// resolve the field id through the tx-layered interner and reuse the same
 /// matching logic.
 ///
@@ -289,11 +276,13 @@ pub struct ValidatorDb<'a> {
 }
 
 /// Grouped optional context threaded into `run_validators_qv` /
-/// `run_validators_view` (keeps those signatures within clippy's
+/// `run_validators_views` (keeps those signatures within clippy's
 /// argument budget): the cross-table [`TableResolver`] and the
 /// batch-scoped [`BatchFkCache`].
 #[derive(Default)]
 pub struct ValidatorFkCtx<'a> {
+    /// Repo scope for typed validator faults.
+    pub repo: u64,
     /// Cross-table resolver for FK semi-joins. `None` when unavailable.
     pub resolver: Option<&'a dyn TableResolver>,
     /// Batch-scoped FK parent-membership cache; `None` for probe-per-call.
@@ -366,7 +355,7 @@ impl<'a> ValidatorDb<'a> {
     pub async fn exists_in(
         &self,
         table: &TableRef,
-        field: &str,
+        field: shamir_query_types::read::FieldId,
         value: &QueryValue,
     ) -> DbResult<bool> {
         let Some(resolver) = self.resolver else {
@@ -394,26 +383,20 @@ impl<'a> ValidatorDb<'a> {
     async fn exists_in_table(
         &self,
         target: &TableManager,
-        field: &str,
+        field: shamir_query_types::read::FieldId,
         value: &QueryValue,
     ) -> DbResult<bool> {
-        let interner = target.interner().get().await?;
         let target_token = target.table_token();
         let staging = self.tx.write_set.get(&target_token);
-        let layered = shamir_tx::LayeredInterner::Layered {
-            base: interner,
-            overlay: &self.tx.interner_overlay,
-            next_overlay_id: &self.tx.next_overlay_id,
-        };
-        let staged_field_id = layered
-            .get_id(field)
-            .await
-            .map(shamir_types::core::interner::InternerKey::new);
+        // Fields are compiled ids: the lens key is the same number wrapped —
+        // no dictionary lookup on the probe path at all (§C).
+        let field_key = shamir_types::core::interner::InternerKey::new(field.get());
+        let staged_field_id = Some(field_key.clone());
 
         // ── Batch-scoped cache lookup (committed-state verdict only) ──
         if let Some(cache) = self.fk_cache {
-            if let Some(field_id) = interner.get_ind(field) {
-                if let Some(hit) = cache.get(target_token, field_id.id(), value) {
+            {
+                if let Some(hit) = cache.get(target_token, field.get(), value) {
                     match hit {
                         FkCacheEntry::Proven(id) => {
                             // Re-validate the proving row against this tx's
@@ -428,7 +411,7 @@ impl<'a> ValidatorDb<'a> {
                             {
                                 Some(StagedKind::Removed) => true,
                                 Some(StagedKind::Set(bytes)) => {
-                                    !record_field_matches_by_id(bytes.as_ref(), &field_id, value)?
+                                    !record_field_matches_by_id(bytes.as_ref(), &field_key, value)?
                                 }
                                 None => false,
                             };
@@ -460,14 +443,12 @@ impl<'a> ValidatorDb<'a> {
             .committed_membership_probe(target, field, value)
             .await?;
         if let Some(cache) = self.fk_cache {
-            if let Some(field_id) = interner.get_ind(field) {
-                cache.store(
-                    target_token,
-                    field_id.id(),
-                    value,
-                    proven.map_or(FkCacheEntry::Absent, FkCacheEntry::Proven),
-                );
-            }
+            cache.store(
+                target_token,
+                field.get(),
+                value,
+                proven.map_or(FkCacheEntry::Absent, FkCacheEntry::Proven),
+            );
         }
         // A committed parent satisfies the FK on its own; the staged overlay
         // below only adds parents that exist solely in this tx's write set.
@@ -500,17 +481,18 @@ impl<'a> ValidatorDb<'a> {
     async fn committed_membership_probe(
         &self,
         target: &TableManager,
-        field: &str,
+        field: shamir_query_types::read::FieldId,
         value: &QueryValue,
     ) -> DbResult<Option<RecordId>> {
-        let interner = target.interner().get().await?;
         let target_token = target.table_token();
         let staging = self.tx.write_set.get(&target_token);
+        // Compiled-id probe path: no dictionary lookup at all (§C).
+        let field_key = shamir_types::core::interner::InternerKey::new(field.get());
 
         // Fast path: single-field index lookup.
         if let Some(inner_value) = qv_scalar_to_inner(value) {
-            if let Some(field_id) = interner.get_ind(field) {
-                let field_path = [field_id.id()];
+            {
+                let field_path = [field.get()];
                 if let Some(idx_name) = target.find_single_field_index(&field_path) {
                     // P0-3a (#1011): `None` = DROP in its drain→sweep window —
                     // index momentarily unusable; fall through to the full scan
@@ -525,8 +507,11 @@ impl<'a> ValidatorDb<'a> {
                             match staging.and_then(|s| s.staged_op(id.as_bytes())) {
                                 Some(StagedKind::Removed) => continue,
                                 Some(StagedKind::Set(bytes)) => {
-                                    if record_field_matches_by_id(bytes.as_ref(), &field_id, value)?
-                                    {
+                                    if record_field_matches_by_id(
+                                        bytes.as_ref(),
+                                        &field_key,
+                                        value,
+                                    )? {
                                         return Ok(Some(*id));
                                     }
                                 }
@@ -547,7 +532,12 @@ impl<'a> ValidatorDb<'a> {
                     // write batch instead of once per child row; without one
                     // it still runs per child row.
                     log::warn!(
-                        "ValidatorDb::exists_in_table: FK check on field {field:?}                          has no single-field index on the referenced table —                          falling back to a full table scan per child row                          (O(batch_size * parent_rows) for a multi-row write).                          Add a single-field index on {field:?} to avoid this."
+                        "ValidatorDb::exists_in_table: FK check on field id {} has no \
+                         single-field index on the referenced table — falling back to a \
+                         full table scan per child row (O(batch_size * parent_rows) for a \
+                         multi-row write). Add a single-field index on field id {} to avoid this.",
+                        field.get(),
+                        field.get()
                     );
                 }
             }
@@ -576,7 +566,7 @@ impl<'a> ValidatorDb<'a> {
                         })?
                     }
                 };
-                if record_field_matches(bytes.as_ref(), field, value, interner)? {
+                if record_field_matches_by_id(bytes.as_ref(), &field_key, value)? {
                     return Ok(Some(id));
                 }
             }
@@ -635,17 +625,17 @@ impl<'a> ValidatorDb<'a> {
     /// (and is not excluded by `exclude_rid`).
     pub async fn exists_in_self(
         &self,
-        field: &str,
+        field: shamir_query_types::read::FieldId,
         value: &QueryValue,
         exclude_rid: Option<&RecordId>,
     ) -> DbResult<bool> {
         let table = self.self_table;
-        let interner = table.interner().get().await?;
+        let field_key = shamir_types::core::interner::InternerKey::new(field.get());
 
         // --- 1. Committed state via index (fast path) ---
         if let Some(inner_value) = qv_scalar_to_inner(value) {
-            if let Some(field_id) = interner.get_ind(field) {
-                let field_path = [field_id.id()];
+            {
+                let field_path = [field.get()];
                 if let Some(idx_name) = table.find_single_field_index(&field_path) {
                     // P0-3a (#1011): `None` = DROP in its drain→sweep window —
                     // index momentarily unusable; fall through to the committed
@@ -684,7 +674,7 @@ impl<'a> ValidatorDb<'a> {
                         DbError::Codec(format!("ValidatorDb::exists_in_self owned serialize: {e}"))
                     })?,
                 };
-                if record_field_matches(bytes.as_ref(), field, value, interner)? {
+                if record_field_matches_by_id(bytes.as_ref(), &field_key, value)? {
                     return Ok(true);
                 }
             }
@@ -692,34 +682,20 @@ impl<'a> ValidatorDb<'a> {
 
         // --- 3. Staged writes in this tx (read-your-own-writes) ---
         //
-        // Staged record bytes encode field names with the TX-OVERLAY interner
-        // (a brand-new field name staged in the current tx is layered, not yet
-        // in base). We resolve `field` through the tx-layered interner so
-        // overlay-minted ids are found.
+        // Fields are compiled ids: the staged lens key is the same number
+        // wrapped, so overlay-minted staged rows match directly — no
+        // dictionary resolution at all (§C).
         let table_token = table.table_token();
         if let Some(staging) = self.tx.write_set.get(&table_token) {
-            // Resolve field through the layered interner: base first, then
-            // tx overlay. This finds both committed field names AND
-            // overlay-minted names from earlier statements in this tx.
-            let layered = shamir_tx::LayeredInterner::Layered {
-                base: interner,
-                overlay: &self.tx.interner_overlay,
-                next_overlay_id: &self.tx.next_overlay_id,
-            };
-            // get_id is async but only the Layered::overlay branch issues
-            // a single scc read — cheap and non-blocking.
-            if let Some(field_id_raw) = layered.get_id(field).await {
-                let field_key = shamir_types::core::interner::InternerKey::new(field_id_raw);
-                // Probe indexed staged candidates and retain the exact field recheck.
-                for (key, bytes) in staging.probe_field(&field_key, value) {
-                    if let Some(rid) = exclude_rid {
-                        if key.as_ref() == rid.as_bytes() {
-                            continue;
-                        }
+            // Probe indexed staged candidates and retain the exact field recheck.
+            for (key, bytes) in staging.probe_field(&field_key, value) {
+                if let Some(rid) = exclude_rid {
+                    if key.as_ref() == rid.as_bytes() {
+                        continue;
                     }
-                    if record_field_matches_by_id(bytes.as_ref(), &field_key, value)? {
-                        return Ok(true);
-                    }
+                }
+                if record_field_matches_by_id(bytes.as_ref(), &field_key, value)? {
+                    return Ok(true);
                 }
             }
         }
@@ -729,13 +705,18 @@ impl<'a> ValidatorDb<'a> {
 
 #[async_trait]
 impl ValidatorDbProbe for ValidatorDb<'_> {
-    async fn exists_in(&self, table: &TableRef, field: &str, value: &QueryValue) -> DbResult<bool> {
+    async fn exists_in(
+        &self,
+        table: &TableRef,
+        field: shamir_query_types::read::FieldId,
+        value: &QueryValue,
+    ) -> DbResult<bool> {
         ValidatorDb::exists_in(self, table, field, value).await
     }
 
     async fn exists_in_self(
         &self,
-        field: &str,
+        field: shamir_query_types::read::FieldId,
         value: &QueryValue,
         exclude_rid: Option<&RecordId>,
     ) -> DbResult<bool> {

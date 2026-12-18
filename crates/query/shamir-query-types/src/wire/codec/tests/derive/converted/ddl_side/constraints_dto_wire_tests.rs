@@ -1,7 +1,8 @@
-//! Standalone exact-byte oracles for `ConstraintsDto` (a plain serde struct,
-//! no `deny_unknown_fields`). Numeric goldens use `wire_encode`'s
-//! declaration-order ids; named goldens are the string-key form, checked
-//! against a same-attrs twin (`ConstraintsDtoTwin`).
+//! Standalone exact-byte oracles for `ConstraintsDto` (a plain serde struct
+//! with `deny_unknown_fields`). Numeric goldens use `wire_encode`'s
+//! declaration-order ids; named metadata/literal goldens use the string-key form,
+//! checked against a same-attrs twin (`ConstraintsDtoTwin`). Nested reference
+//! fields (`compare` and `foreign_key`) remain numeric-only.
 //!
 //! Field ids / keys (declaration order, verified against `schema_ops.rs`):
 //! required=0, nullable=1, unsigned=2, min=3, max=4, len=5, max_len=6,
@@ -14,16 +15,25 @@
 
 use crate::admin::{CompareDto, ConstraintsDto, FkAction, ForeignKeyDto, NumDto};
 use crate::filter::FilterValue;
+use crate::ops::write::DVal;
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 use serde::Serialize;
-use shamir_types::types::value::QueryValue;
+use shamir_types::mpack;
+
+fn id_path(value: u64) -> crate::read::IdPath {
+    crate::read::IdPath::new(vec![field_id(value)]).unwrap()
+}
+
+fn field_id(value: u64) -> crate::read::FieldId {
+    crate::read::FieldId::new(value).unwrap()
+}
 
 fn twin_is_false(value: &bool) -> bool {
     !*value
 }
 
 /// Named-mode twin: same field names, declaration order and serde skip
-/// attributes as `ConstraintsDto`, so `to_vec_named` bytes must be identical.
+/// attributes as `ConstraintsDto`, for metadata/literal-only named goldens.
 #[derive(Serialize)]
 struct ConstraintsDtoTwin {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,8 +52,12 @@ struct ConstraintsDtoTwin {
     max_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     min_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    one_of: Option<Vec<QueryValue>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::ops::write::operand::serialize_literal_dvals",
+        deserialize_with = "crate::ops::write::operand::deserialize_literal_dvals"
+    )]
+    one_of: Option<Vec<DVal>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<FilterValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,7 +126,7 @@ const REQUIRED_NAMED: &[u8] = &[
 fn foreign_key() -> ForeignKeyDto {
     ForeignKeyDto {
         ref_table: "t".to_string(),
-        ref_field: "c".to_string(),
+        ref_field: id_path(3),
         on_delete: FkAction::Restrict,
         on_update: FkAction::NoAction,
     }
@@ -120,11 +134,11 @@ fn foreign_key() -> ForeignKeyDto {
 
 /// Fully populated: every member `Some` / `true` (on_delete Restrict so the
 /// foreign-key member appears; on_update NoAction stays skipped).
-/// 71 bytes; recount: map16 header (3)
+/// 70 bytes; recount: map16 header (3)
 /// + [00+c3=2][01+c2=2][02+c3=2][03+81 00 05=4][04+81 00 09=4][05+03=2]
 /// + [06+07=2][07+01=2][08+92 01 a1"x"=5][09+81 02 2a=4][0a+a3"int"=5]
-/// + [0b+a1"s"=3][0c+a4"uuid"=6][0d+82 00 91 a1"b" 01 a1">"=9]
-/// + [0e+83 00 a1"t" 01 a1"c" 02 01=10][0f+c3=2][10+c3=2][11+c3=2].
+/// + [0b+a1"s"=3][0c+a4"uuid"=6][0d+82 00 91 02 01 a1">"=8]
+/// + [0e+83 00 a1"t" 01 91 03 02 01=10][0f+c3=2][10+c3=2][11+c3=2].
 const FULL_NUMERIC: &[u8] = &[
     0xde, 0x00, 0x12, //
     0x00, 0xc3, // required: true
@@ -140,8 +154,9 @@ const FULL_NUMERIC: &[u8] = &[
     0x0a, 0xa3, b'i', b'n', b't', // array_of: "int"
     0x0b, 0xa1, b's', // scalar: "s"
     0x0c, 0xa4, b'u', b'u', b'i', b'd', // format: "uuid"
-    0x0d, 0x82, 0x00, 0x91, 0xa1, b'b', 0x01, 0xa1, b'>', // compare
-    0x0e, 0x83, 0x00, 0xa1, b't', 0x01, 0xa1, b'c', 0x02, 0x01, // foreign_key (Restrict)
+    0x0d, 0x82, 0x00, 0x91, 0x02, 0x01, 0xa1, b'>', // compare other field id 2
+    0x0e, 0x83, 0x00, 0xa1, b't', 0x01, 0x91, 0x03, 0x02,
+    0x01, // foreign_key (one-segment ref path)
     0x0f, 0xc3, // unique: true
     0x10, 0xc3, // auto_now: true
     0x11, 0xc3, // auto_now_add: true
@@ -157,13 +172,14 @@ fn full_constraints() -> ConstraintsDto {
         value.len = Some(3);
         value.max_len = Some(7);
         value.min_len = Some(1);
-        value.one_of = Some(vec![QueryValue::Int(1), QueryValue::Str("x".to_string())]);
+        value.one_of = Some(vec![DVal::Int(1), DVal::String("x".to_owned())]);
         value.default = Some(FilterValue::Int(42));
         value.array_of = Some("int".to_string());
         value.scalar = Some("s".to_string());
         value.format = Some("uuid".to_string());
+        let other = id_path(2);
         value.compare = Some(CompareDto {
-            other: vec!["b".to_string()],
+            other,
             op: ">".to_string(),
         });
         value.foreign_key = Some(foreign_key());
@@ -216,7 +232,7 @@ fn single_member_cases() -> Vec<(ConstraintsDto, &'static [u8])> {
         ),
         // 8 one_of: 1 + [08 + 91 c0] = 4 bytes.
         (
-            constraints_with(|v| v.one_of = Some(vec![QueryValue::Null])),
+            constraints_with(|v| v.one_of = Some(vec![DVal::Null])),
             &[0x81, 0x08, 0x91, 0xc0],
         ),
         // 9 default: 1 + [09 + 81 02 2a] = 5 bytes.
@@ -239,22 +255,22 @@ fn single_member_cases() -> Vec<(ConstraintsDto, &'static [u8])> {
             constraints_with(|v| v.format = Some("uuid".to_string())),
             &[0x81, 0x0c, 0xa4, b'u', b'u', b'i', b'd'],
         ),
-        // 13 compare: 1 + [0d + 82 00 91 a1"b" 01 a1">"] = 10 bytes.
+        // 13 compare: 1 + [0d + 82 00 91 01 01 a1">"] = 9 bytes.
         (
             constraints_with(|v| {
                 v.compare = Some(CompareDto {
-                    other: vec!["b".to_string()],
+                    other: id_path(2),
                     op: ">".to_string(),
                 })
             }),
-            &[0x81, 0x0d, 0x82, 0x00, 0x91, 0xa1, b'b', 0x01, 0xa1, b'>'],
+            &[0x81, 0x0d, 0x82, 0x00, 0x91, 0x02, 0x01, 0xa1, b'>'],
         ),
-        // 14 foreign_key: 1 + [0e + 83 00 a1"t" 01 a1"c" 02 01] = 11 bytes
+        // 14 foreign_key: 1 + [0e + 83 00 a1"t" 01 91 03 02 01] = 11 bytes
         // (on_delete Restrict = index 1; on_update NoAction skipped).
         (
             constraints_with(|v| v.foreign_key = Some(foreign_key())),
             &[
-                0x81, 0x0e, 0x83, 0x00, 0xa1, b't', 0x01, 0xa1, b'c', 0x02, 0x01,
+                0x81, 0x0e, 0x83, 0x00, 0xa1, b't', 0x01, 0x91, 0x03, 0x02, 0x01,
             ],
         ),
         // 15 unique: 1 + 2 = 3 bytes.
@@ -310,6 +326,30 @@ fn constraints_dto_named_matches_twin_for_every_member_and_full() {
     );
 
     for (value, _) in single_member_cases() {
+        if value.compare.is_some() || value.foreign_key.is_some() || value.one_of.is_some() {
+            assert!(
+                rmp_serde::to_vec_named(&value).is_err(),
+                "numeric-only nested constraint fields must refuse named serialization: {value:?}"
+            );
+            let legacy_named = if value.compare.is_some() {
+                &[
+                    0x81, 0xa7, b'c', b'o', b'm', b'p', b'a', b'r', b'e', 0x82, 0xa5, b'o', b't',
+                    b'h', b'e', b'r', 0x91, 0xa1, b'x', 0xa2, b'o', b'p', 0xa1, b'>',
+                ][..]
+            } else {
+                &[
+                    0x81, 0xaa, b'f', b'o', b'r', b'e', b'i', b'g', b'n', b'_', b'k', b'e', b'y',
+                    0x83, 0xa9, b'r', b'e', b'f', b'_', b't', b'a', b'b', b'l', b'e', 0xa1, b't',
+                    0xa9, b'r', b'e', b'f', b'_', b'f', b'i', b'e', b'l', b'd', 0xa1, b'c', 0xa9,
+                    b'o', b'n', b'_', b'd', b'e', b'l', b'e', b't', b'e', 0x01,
+                ][..]
+            };
+            assert!(
+                rmp_serde::from_slice::<ConstraintsDto>(legacy_named).is_err(),
+                "named nested reference fields must refuse named deserialization: {value:?}"
+            );
+            continue;
+        }
         assert_eq!(
             rmp_serde::to_vec_named(&value).unwrap(),
             rmp_serde::to_vec_named(&ConstraintsDtoTwin::from(&value)).unwrap()
@@ -322,26 +362,68 @@ fn constraints_dto_named_matches_twin_for_every_member_and_full() {
     }
 
     let full = full_constraints();
-    assert_eq!(
-        rmp_serde::to_vec_named(&full).unwrap(),
-        rmp_serde::to_vec_named(&ConstraintsDtoTwin::from(&full)).unwrap()
+    assert_eq!(wire_encode(&full).unwrap(), FULL_NUMERIC);
+    assert!(
+        rmp_serde::to_vec_named(&full).is_err(),
+        "full constraints must refuse named serialization due to numeric-only nested fields"
     );
 }
 
 #[test]
-fn constraints_dto_accepts_unknown_member_and_rejects_positional_payload() {
-    // No `deny_unknown_fields`: an unknown member id 18 is IGNORED on decode
-    // (the struct decodes to the default), while the encoder never emits it.
-    // One written entry -> fixmap1 header.
+fn one_of_numeric_dval_map_has_exact_bin_key_and_named_mode_refuses() {
+    let field = crate::read::FieldId::new(300).unwrap();
+    let mut document = shamir_types::types::common::TMap::default();
+    document.insert(field, DVal::Int(42));
+    let value = constraints_with(|constraints| {
+        constraints.one_of = Some(vec![DVal::Int(1), DVal::Map(document.clone())]);
+    });
+    let bytes = wire_encode(&value).unwrap();
+    let golden = [0x81, 0x08, 0x92, 0x01, 0x81, 0xc4, 0x02, 0x2c, 0x01, 0x2a];
+    assert_eq!(bytes, golden);
+    assert_eq!(wire_decode::<ConstraintsDto>(&golden).unwrap(), value);
+    assert!(rmp_serde::to_vec_named(&value).is_err());
+    assert!(rmp_serde::to_vec_named(&ConstraintsDtoTwin::from(&value)).is_err());
+    let named_values = rmp_serde::to_vec_named(&shamir_types::mpack!({"one_of": [1]})).unwrap();
+    assert!(rmp_serde::from_slice::<ConstraintsDto>(&named_values).is_err());
+}
+
+#[test]
+fn one_of_numeric_decoder_rejects_nested_executable_and_reflective_values() {
+    let field = crate::read::FieldId::new(300).unwrap();
+    for extension in [
+        rmpv::Value::Ext(1, vec![0x81, 0x00, 0xc0]),
+        rmpv::Value::Ext(2, vec![0x92, 0x00, 0xcd, 0x01, 0x2c]),
+    ] {
+        let value = rmpv::Value::Map(vec![(
+            rmpv::Value::Integer(8.into()),
+            rmpv::Value::Array(vec![extension]),
+        )]);
+        let bytes = rmp_serde::to_vec(&value).unwrap();
+        assert!(
+            wire_decode::<ConstraintsDto>(&bytes).is_err(),
+            "field {field:?}"
+        );
+    }
+}
+
+#[test]
+fn constraints_dto_rejects_unknown_member_and_positional_payload() {
+    // `deny_unknown_fields`: an unknown member id 18 is REFUSED on decode
+    // (§A: all new DTOs are closed). One written entry -> fixmap1 header.
     let unknown = [0x81, 0x12, 0xc0];
-    assert_eq!(
-        wire_decode::<ConstraintsDto>(&unknown).unwrap(),
-        ConstraintsDto::default()
-    );
+    assert!(wire_decode::<ConstraintsDto>(&unknown).is_err());
     // Positional arrays are rejected by the strict-ids wrapper.
     let positional = [0x92, 0xc3, 0xc2];
     assert!(matches!(
         wire_decode::<ConstraintsDto>(&positional),
         Err(StrictIdsError::PositionalStruct)
     ));
+}
+
+#[test]
+fn constraints_dto_rejects_duplicate_known_member() {
+    // Duplicate known member (unique, id 15) — written twice with different
+    // values; the serde derive refuses the second occurrence.
+    let duplicate = [0x82, 0x0f, 0xc3, 0x0f, 0xc2];
+    assert!(wire_decode::<ConstraintsDto>(&duplicate).is_err());
 }

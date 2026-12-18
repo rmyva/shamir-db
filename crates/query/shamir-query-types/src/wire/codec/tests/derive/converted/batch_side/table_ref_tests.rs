@@ -114,9 +114,8 @@ fn table_ref_wire_rejects_maps_and_every_non_string_non_pair_shape() {
 }
 
 #[test]
-fn read_query_named_parent_bytes_remain_unchanged() {
-    assert_eq!(
-        rmp_serde::to_vec_named(&ReadQuery::new("users")).unwrap(),
-        READ_QUERY_NAMED
-    );
+fn read_query_named_parent_bytes_are_refused() {
+    let value = ReadQuery::new("users");
+    assert!(rmp_serde::to_vec_named(&value).is_err());
+    assert!(rmp_serde::from_slice::<ReadQuery>(READ_QUERY_NAMED).is_err());
 }

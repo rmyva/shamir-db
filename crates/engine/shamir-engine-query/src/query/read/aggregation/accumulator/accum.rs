@@ -8,10 +8,9 @@ use rust_decimal::prelude::ToPrimitive;
 use crate::query::filter::eval::compare_values;
 use crate::query::filter::numeric_cmp::cmp_i64_f64;
 use crate::query::read::{AggFunc, AggregateField};
+use shamir_query_types::read::IdPath;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_types::codecs::interned::{
-    inner_value_to_query_value, inner_value_to_query_value_with, query_value_to_inner,
-};
+use shamir_types::codecs::interned::{inner_value_to_query_value, query_value_to_inner};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::record_view::{RecordRef, ScalarRef};
 use shamir_types::types::common::new_map_wc;
@@ -31,10 +30,8 @@ use super::extreme::{OwnedExtreme, OwnedScalar};
 /// `Count{All}` is *not* represented here — it never touches records, so the
 /// caller short-circuits to a plain `group_len` counter.
 pub(in crate::query::read) struct AggAccum {
-    /// Pre-interned field path as `InternerKey` (`None` for `AggregateField::All`).
+    /// Numeric field path as lens keys (`None` for `AggregateField::All`).
     field_path: Option<Vec<InternerKey>>,
-    /// Overlay reverse snapshot used only when converting owned container extrema.
-    overlay: Option<std::sync::Arc<shamir_collections::TFxMap<u64, String>>>,
     /// `AggregateField::All` → step() uses the whole record as the value.
     all_field: bool,
     pub(in crate::query::read::aggregation) state: AggState,
@@ -84,27 +81,9 @@ pub(in crate::query::read) enum AggState {
 }
 
 impl AggAccum {
-    #[cfg(test)]
-    pub(in crate::query::read) fn new(
-        func: AggFunc,
-        field: &AggregateField,
-        interner: &Interner,
-    ) -> Self {
-        Self::new_with_snapshots(func, field, interner, None, None)
-    }
-
-    pub(in crate::query::read) fn new_with_snapshots(
-        func: AggFunc,
-        field: &AggregateField,
-        interner: &Interner,
-        overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
-        overlay: Option<std::sync::Arc<shamir_collections::TFxMap<u64, String>>>,
-    ) -> Self {
+    pub(in crate::query::read) fn new(func: AggFunc, field: &AggregateField) -> Self {
         let (field_path, all_field) = match field {
-            AggregateField::Field(p) => (
-                intern_field_path_keys_with_overlay(p, interner, overlay_ids),
-                false,
-            ),
+            AggregateField::Field(p) => (aggregate_field_keys(p), false),
             AggregateField::All => (None, true),
         };
         let state = match func {
@@ -122,7 +101,6 @@ impl AggAccum {
         Self {
             field_path,
             all_field,
-            overlay,
             state,
         }
     }
@@ -442,21 +420,9 @@ impl AggAccum {
                     OwnedExtreme::Scalar(s) => s.to_query(),
                     // Tree holds InnerValue (no interner needed in step).
                     // Convert at output boundary only (§5b boundary #3).
-                    OwnedExtreme::Tree(iv) => match &self.overlay {
-                        Some(overlay) => inner_value_to_query_value_with(&iv, &|id| {
-                            if id >= shamir_tx::OVERLAY_ID_BASE {
-                                overlay.get(&id).cloned()
-                            } else {
-                                interner
-                                    .get_str(&InternerKey::new(id))
-                                    .map(|name| name.to_string())
-                            }
-                        })
-                        .unwrap_or(QueryValue::Null),
-                        None => {
-                            inner_value_to_query_value(&iv, interner).unwrap_or(QueryValue::Null)
-                        }
-                    },
+                    OwnedExtreme::Tree(iv) => {
+                        inner_value_to_query_value(&iv, interner).unwrap_or(QueryValue::Null)
+                    }
                 })
                 .unwrap_or(QueryValue::Null),
         }
@@ -580,22 +546,18 @@ fn agg_leaf_exact(v: &InnerValue) -> Option<AggLeafExact> {
     }
 }
 
-/// Intern a `&[String]` path into `InternerKey`s; `None` on any un-internable segment.
-pub(in crate::query::read::aggregation) fn intern_field_path_keys_with_overlay(
-    field: &[String],
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
+/// Lens keys for an aggregate field path. ID-native: the published field ids
+/// map straight onto `InternerKey` lens keys (no interner, no overlay).
+pub(in crate::query::read::aggregation) fn aggregate_field_keys(
+    field: &IdPath,
 ) -> Option<Vec<InternerKey>> {
-    let mut keys = Vec::with_capacity(field.len());
-    for part in field {
-        let id = interner.get_ind(part).or_else(|| {
-            overlay_ids
-                .and_then(|ids| ids.get(part).copied())
-                .map(InternerKey::new)
-        })?;
-        keys.push(id);
-    }
-    Some(keys)
+    Some(
+        field
+            .segments()
+            .iter()
+            .map(|&id| InternerKey::new(id.get()))
+            .collect(),
+    )
 }
 
 // ============================================================================
@@ -653,14 +615,13 @@ pub(in crate::query::read::aggregation) fn step_aggregate_input(
         }
         AggState::Count { .. } => {}
     }
-    // RecordRef rejects empty paths: wrap the evaluated leaf in a one-field record.
-    // RU8: keep the typed quota error (wire code interner_quota_exceeded)
-    // instead of flattening it into a Validation string.
-    let key = interner
-        .touch_ind("agg_input")
-        .map_err(shamir_storage::error::DbError::from)?
-        .into_key();
-    acc.field_path = Some(vec![key.clone()]);
+    // RecordRef rejects empty paths: wrap the evaluated leaf in a one-field
+    // record keyed by a private synthetic key. The key never collides with a
+    // published field id inside this throwaway single-entry record, and the
+    // accumulator's own path is set to the same key — no interning involved.
+    const AGG_INPUT_SYNTHETIC_KEY: u64 = u64::MAX;
+    let key = InternerKey::new(AGG_INPUT_SYNTHETIC_KEY);
+    acc.field_path = Some(vec![InternerKey::new(AGG_INPUT_SYNTHETIC_KEY)]);
     acc.all_field = false;
     let mut record = new_map_wc(1);
     record.insert(key, leaf);

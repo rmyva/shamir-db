@@ -23,6 +23,7 @@
 //!    path does not skip a real validator). The insert branch is
 //!    already covered by `s_write_server_tests`.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,6 +31,8 @@ use smallvec::smallvec;
 
 use shamir_query_builder::filter;
 use shamir_query_builder::write::{self, doc, UpdateReturnMode};
+use shamir_query_types::read::FieldId;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::record_view::ScalarRef;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
@@ -37,6 +40,7 @@ use shamir_types::types::value::QueryValue;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::{
     insert_via_tx, set_via_tx, setup_empty_table, update_via_tx,
 };
+use crate::table::tests::write::support::dict_scope;
 use crate::validator::{
     RecordFields, RecordValidator, Validation, ValidatorBinding, ValidatorCtx, ValidatorRegistry,
     WriteOp,
@@ -48,8 +52,17 @@ use shamir_types::types::common::new_map;
 // ============================================================================
 
 /// Rejects any record whose `status` field is `"banned"`. Used for both
-/// the Update-path and Upsert-merge-path tests.
-struct RejectBannedStatus;
+/// the Update-path and Upsert-merge-path tests. The `status` field is
+/// addressed by its compiled wire [`FieldId`] (§C).
+struct RejectBannedStatus(FieldId);
+
+/// Resolve (or intern) `name` on `tbl`'s interner into a wire [`FieldId`].
+async fn field_id(tbl: &crate::table::TableManager, name: &str) -> FieldId {
+    let interner = tbl.interner().get().await.unwrap();
+    match interner.touch_ind(name).unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => FieldId::new(k.id()).unwrap(),
+    }
+}
 
 #[async_trait]
 impl RecordValidator for RejectBannedStatus {
@@ -60,10 +73,10 @@ impl RecordValidator for RejectBannedStatus {
         _ctx: &ValidatorCtx<'_>,
     ) -> Validation {
         let banned = new
-            .and_then(|f| f.scalar(&["status"]))
+            .and_then(|f| f.scalar(&[self.0]))
             .map(|s| matches!(s, ScalarRef::Str(s) if s == "banned"));
         if banned.unwrap_or(false) {
-            Validation::reject("status_banned")
+            Validation::reject()
         } else {
             Validation::accept()
         }
@@ -82,7 +95,7 @@ async fn bind_banned_validator(table: &mut crate::table::TableManager, op: Write
     reg.register(
         val_id,
         "reject_banned_status",
-        Arc::new(RejectBannedStatus) as Arc<dyn RecordValidator>,
+        Arc::new(RejectBannedStatus(field_id(table, "status").await)) as Arc<dyn RecordValidator>,
     )
     .unwrap();
     table.set_validator_registry(reg);
@@ -109,6 +122,7 @@ async fn update_validator_runs_when_bound() {
     let (mut table, repo) = setup_empty_table().await;
     bind_banned_validator(&mut table, WriteOp::Update).await;
 
+    let scope = dict_scope(&table, &["name", "status"]).await;
     // Seed a row.
     let op_ins = write::insert("users")
         .row(
@@ -118,14 +132,16 @@ async fn update_validator_runs_when_bound() {
                 .set("status", "active")
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &op_ins, false).await.unwrap();
 
     let refs = new_map();
 
     // Benign UPDATE — validator accepts.
     let op_ok = write::update("users")
-        .where_(filter::eq("name", "Alice"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "name", "Alice").unwrap())
         .set(doc().set("status", "premium").unwrap())
         .build()
         .unwrap();
@@ -138,7 +154,8 @@ async fn update_validator_runs_when_bound() {
 
     // Rejecting UPDATE — validator must block it.
     let op_bad = write::update("users")
-        .where_(filter::eq("name", "Alice"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "name", "Alice").unwrap())
         .set(doc().set("status", "banned").unwrap())
         .build()
         .unwrap();
@@ -162,6 +179,7 @@ async fn update_validator_runs_when_bound() {
 async fn update_returning_correct_without_validators() {
     let (table, repo) = setup_empty_table().await;
 
+    let scope = dict_scope(&table, &["name", "age", "status"]).await;
     // Seed two rows.
     let op_ins = write::insert("users")
         .row(
@@ -178,13 +196,15 @@ async fn update_returning_correct_without_validators() {
                 .set("age", 25_i64)
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &op_ins, false).await.unwrap();
 
     let refs = new_map();
 
     // Mass UPDATE with RETURNING All — no validators anywhere.
     let op = write::update("users")
+        .scoped(Rc::clone(&scope))
         .set(doc().set("status", "premium").unwrap())
         .returning(UpdateReturnMode::All)
         .build()
@@ -251,10 +271,12 @@ async fn set_merge_validator_runs_when_bound() {
     let (mut table, repo) = setup_empty_table().await;
     bind_banned_validator(&mut table, WriteOp::Upsert).await;
 
+    let scope = dict_scope(&table, &["name", "status"]).await;
     // First SET on key {name: "Alice"} → INSERT branch (validator accepts
     // status="active"). Establishes the row so the next SET merges.
     let op_ins = write::upsert("users")
-        .key(mpack_key("name", "Alice"))
+        .scoped(Rc::clone(&scope))
+        .key(doc().set("name", "Alice").unwrap())
         .value(
             doc()
                 .set("name", "Alice")
@@ -277,7 +299,8 @@ async fn set_merge_validator_runs_when_bound() {
     // Second SET on the same key → MERGE branch. status="banned" must be
     // rejected by the bound Upsert validator.
     let op_merge_bad = write::upsert("users")
-        .key(mpack_key("name", "Alice"))
+        .scoped(Rc::clone(&scope))
+        .key(doc().set("name", "Alice").unwrap())
         .value(
             doc()
                 .set("name", "Alice")
@@ -296,7 +319,8 @@ async fn set_merge_validator_runs_when_bound() {
     // Sanity: a benign MERGE on the same key still succeeds (validator
     // accepts status="premium") and reports _created=false (merge, not insert).
     let op_merge_ok = write::upsert("users")
-        .key(mpack_key("name", "Alice"))
+        .scoped(Rc::clone(&scope))
+        .key(doc().set("name", "Alice").unwrap())
         .value(
             doc()
                 .set("name", "Alice")
@@ -322,12 +346,4 @@ async fn set_merge_validator_runs_when_bound() {
         Some(QueryValue::Bool(false)),
         "second SET on same key must report _created=false (merge branch)"
     );
-}
-
-/// Build a single-field `{ <key>: <value> }` QueryValue map for the SET
-/// `key` argument (matches how the upsert builder expects a key document).
-fn mpack_key(key: &str, val: &str) -> QueryValue {
-    let mut m = new_map();
-    m.insert(key.to_string(), QueryValue::Str(val.into()));
-    QueryValue::Map(m)
 }

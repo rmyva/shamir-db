@@ -1,4 +1,4 @@
-use crate::filter::Filter;
+use crate::filter::{FieldId, Filter, IdPath};
 use crate::subscribe::{DeliverMode, EventMask, SubscribeOp, SubscriptionSource};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode};
@@ -6,13 +6,15 @@ use crate::TableRef;
 
 fn filter_eq() -> Filter {
     Filter::Eq {
-        field: vec!["status".into()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(2).unwrap()]).unwrap(),
+        ),
         value: crate::filter::FilterValue::String("active".into()),
     }
 }
 
 /// Numeric `SubscriptionSource {table: "users", events: All(0)}` — field ids
-/// 0 table, 1 filter (skip-None hole), 2 events (default, ALWAYS written).
+/// 0 table, 2 events, 4 filter; reserved members 1 and 3 are forbidden.
 /// 10 bytes; recount 1: 1 header + (1 + 6) + (1 + 1) = 10; recount 2:
 /// 82 (1) + [00 + a5"users" = 7] + [02 + 00 = 2] = 10 entries.
 const SOURCE_ALL: &[u8] = &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x00];
@@ -22,15 +24,12 @@ const SOURCE_ALL: &[u8] = &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02
 const SOURCE_PUT: &[u8] = &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x01];
 const SOURCE_DELETE: &[u8] = &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x02];
 
-/// The `filter` hole filled: {0 table, 1 filter: the byte-for-byte copy of the 22-byte
-/// Filter Eq golden (`read_side/filter/filter_tests.rs`, also pinned inside
-/// execute FRAME B of `roots_side/execute_oracle_tests.rs`), 2 events}.
-/// 33 bytes; recount 1: 1 header + (1 + 6) + (1 + 22) + 2 = 33; recount 2:
-/// 83 + [00 + a5"users" = 7] + [01 + that golden = 23] + [02 + 00 = 2].
+/// The optional `filter` at member 4: {0 table, 2 events, 4 filter: a numeric
+/// Filter Eq golden with Source path [FieldId(2)].
+/// 27 bytes; recount 1: 1 header + 7 (id0) + 2 (id2) + 17 (id4 + golden) = 27.
 const SOURCE_FILTER: &[u8] = &[
-    0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x01, 0x81, 0x00, 0x82, 0x00, 0x91, 0xa6, b's',
-    b't', b'a', b't', b'u', b's', 0x01, 0x81, 0x05, 0xa6, b'a', b'c', b't', b'i', b'v', b'e', 0x02,
-    0x00,
+    0x83, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x00, 0x04, 0x81, 0x00, 0x82, 0x00, 0x91,
+    0x02, 0x01, 0x81, 0x05, 0xa6, b'a', b'c', b't', b'i', b'v', b'e',
 ];
 
 fn source() -> SubscriptionSource {
@@ -122,13 +121,13 @@ fn subscribe_op_exact_numeric_bytes_cover_defaults_and_holes() {
         source_events_delete()
     );
 
-    // The filter hole filled at the source member: 33-byte source.
+    // The filter at member 4: 33-byte source.
     let filtered = SubscriptionSource {
         filter: Some(filter_eq()),
         ..source()
     };
     assert_eq!(wire_encode(&filtered).unwrap(), SOURCE_FILTER);
-    assert_eq!(SOURCE_FILTER.len(), 33);
+    assert_eq!(SOURCE_FILTER.len(), 27);
     assert_eq!(
         wire_decode::<SubscriptionSource>(SOURCE_FILTER).unwrap(),
         filtered

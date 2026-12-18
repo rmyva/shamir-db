@@ -9,7 +9,12 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use shamir_collections::TFxMap;
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_query_types::write::{ByteBuf, DVal};
 use shamir_types::access::Actor;
+use shamir_types::codecs::interned::query_value_to_storage_bytes;
+use shamir_types::codecs::CodecError;
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
@@ -139,20 +144,153 @@ impl DurabilityTailRendezvous {
     }
 }
 
-/// Build a `QueryValue::Map` with a single string-keyed entry (for simple
-/// primary-key records).
-pub(super) fn qv_map1(k1: &str, v1: QueryValue) -> QueryValue {
+/// Mint-and-intern the field names of `docs` into `table`'s dictionary
+/// under ONE write-domain admission (FK1 §A: system-store writers are
+/// trusted server code and mint BEFORE the id-keyed encoding). The
+/// dictionary delta is persisted by the caller's `persist_table_interner`.
+async fn intern_docs_admitted(
+    store: &SystemStore,
+    table: &TableManager,
+    docs: &[&QueryValue],
+) -> DbResult<()> {
+    let permit = store
+        .system_repo()?
+        .write_domain()
+        .admit()
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+    for doc in docs {
+        table.intern_query_value_admitted(&permit, doc).await?;
+    }
+    Ok(())
+}
+
+/// One bare field name as an internable document (a map key is interned
+/// recursively by `intern_query_value_admitted`).
+fn name_doc(name: &str) -> QueryValue {
     let mut m = new_map();
-    m.insert(k1.to_string(), v1);
+    m.insert(name.to_string(), QueryValue::Null);
     QueryValue::Map(m)
 }
 
-/// Build a `QueryValue::Map` with two string-keyed entries.
-pub(super) fn qv_map2(k1: &str, v1: QueryValue, k2: &str, v2: QueryValue) -> QueryValue {
-    let mut m = new_map();
-    m.insert(k1.to_string(), v1);
-    m.insert(k2.to_string(), v2);
-    QueryValue::Map(m)
+/// Lookup-only `FieldId` for one fixed system-table field spelling (FK1 §A).
+/// Callers mint names first via `intern_docs_admitted`, so an un-interned
+/// name is an internal error.
+fn system_field_id(interner: &Interner, name: &str) -> DbResult<FieldId> {
+    let key = interner
+        .get_ind(name)
+        .ok_or_else(|| DbError::Internal(format!("system field {name:?} is not interned")))?;
+    FieldId::new(key.id())
+        .ok_or_else(|| DbError::Internal(format!("interned id for {name:?} is zero")))
+}
+
+/// Id-keyed `DVal` document from a name-keyed `QueryValue` record, against
+/// the table's published dictionary (names must be interned already).
+fn dval_in(interner: &Interner, v: &QueryValue) -> DbResult<DVal> {
+    Ok(match v {
+        QueryValue::Null => DVal::Null,
+        QueryValue::Bool(b) => DVal::Bool(*b),
+        QueryValue::Int(i) => DVal::Int(*i),
+        QueryValue::F64(f) => DVal::Float(*f),
+        QueryValue::Str(s) => DVal::String(s.clone()),
+        QueryValue::Bin(b) => DVal::Binary(b.clone()),
+        QueryValue::List(items) => DVal::Array(
+            items
+                .iter()
+                .map(|item| dval_in(interner, item))
+                .collect::<DbResult<Vec<_>>>()?,
+        ),
+        QueryValue::Map(m) => {
+            let mut out: shamir_collections::TMap<FieldId, DVal> =
+                shamir_collections::TMap::default();
+            for (k, val) in m {
+                out.insert(system_field_id(interner, k)?, dval_in(interner, val)?);
+            }
+            DVal::Map(out)
+        }
+        QueryValue::Big(big) => {
+            if let Ok(v) = i64::try_from(big.clone()) {
+                DVal::Int(v)
+            } else if let Ok(v) = u64::try_from(big.clone()) {
+                DVal::Uint(v)
+            } else {
+                return Err(DbError::Internal(format!(
+                    "system-store integer {big} exceeds the canonical u64 range"
+                )));
+            }
+        }
+        QueryValue::Set(_) | QueryValue::Dec(_) => {
+            return Err(DbError::Internal(
+                "set/decimal values have no id-keyed DVal form".to_string(),
+            ))
+        }
+    })
+}
+
+/// Id-keyed `DVal` document for a system-table write, from a name-keyed
+/// `QueryValue` record. Interns the record's field names (including key
+/// name) under admission BEFORE the id-keyed encoding.
+pub(crate) async fn dval_from_qv(
+    store: &SystemStore,
+    table: &TableManager,
+    v: &QueryValue,
+) -> DbResult<DVal> {
+    intern_docs_admitted(store, table, &[v]).await?;
+    let interner = table.interner().get().await?;
+    dval_in(interner, v)
+}
+
+/// Id-keyed single-entry `DVal` key document (system-table primary keys).
+/// Interns the key name and value names under admission first.
+pub(crate) async fn dval_map1(
+    store: &SystemStore,
+    table: &TableManager,
+    k1: &str,
+    v1: QueryValue,
+) -> DbResult<DVal> {
+    intern_docs_admitted(store, table, &[&name_doc(k1), &v1]).await?;
+    let interner = table.interner().get().await?;
+    let mut m = shamir_collections::TMap::default();
+    m.insert(system_field_id(interner, k1)?, dval_in(interner, &v1)?);
+    Ok(DVal::Map(m))
+}
+
+/// Id-keyed two-entry `DVal` key document (composite system-table keys).
+/// Interns the key names and value names under admission first.
+pub(crate) async fn dval_map2(
+    store: &SystemStore,
+    table: &TableManager,
+    k1: &str,
+    v1: QueryValue,
+    k2: &str,
+    v2: QueryValue,
+) -> DbResult<DVal> {
+    intern_docs_admitted(store, table, &[&name_doc(k1), &v1, &name_doc(k2), &v2]).await?;
+    let interner = table.interner().get().await?;
+    let mut m = shamir_collections::TMap::default();
+    m.insert(system_field_id(interner, k1)?, dval_in(interner, &v1)?);
+    m.insert(system_field_id(interner, k2)?, dval_in(interner, &v2)?);
+    Ok(DVal::Map(m))
+}
+
+/// One record's id-keyed storage MessagePack BIN (`InsertOp::
+/// records_idmsgpack`, FK1 §8). Interns the record's field names under
+/// admission first; the encoding stays lookup-only.
+pub(crate) async fn record_idmsgpack(
+    store: &SystemStore,
+    table: &TableManager,
+    record: &QueryValue,
+) -> DbResult<ByteBuf> {
+    intern_docs_admitted(store, table, &[record]).await?;
+    let interner = table.interner().get().await?;
+    let intern_key = |name: &str| {
+        interner
+            .get_ind(name)
+            .ok_or_else(|| CodecError::Encode(format!("system field {name:?} is not interned")))
+    };
+    query_value_to_storage_bytes(record, &intern_key)
+        .map(ByteBuf::from)
+        .map_err(|e| DbError::Codec(e.to_string()))
 }
 
 impl SystemStore {
@@ -325,7 +463,6 @@ impl SystemStore {
     pub async fn init(config: SystemStoreConfig) -> DbResult<Self> {
         Self::init_with_durability(config, DurabilityPolicy::default()).await
     }
-
     /// Open the metadata repository with the same policy as user repositories.
     pub(crate) async fn init_with_durability(
         config: SystemStoreConfig,
@@ -401,6 +538,7 @@ impl SystemStore {
             #[cfg(test)]
             folder_path_lookups: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
+        store.mint_fixed_system_fields().await?;
         store.rebuild_group_names().await;
         Ok(store)
     }
@@ -620,6 +758,41 @@ impl SystemStore {
         self.db.get_table(SYSTEM_REPO, name).await
     }
 
+    /// Interned `FieldTarget` for one system-table field spelling (FK1 §A).
+    /// Lookup-only against the published dictionary; an un-interned name is
+    /// an internal error — like the gateway, this never mints an id.
+    pub(super) async fn field_target(
+        table: &TableManager,
+        field: &str,
+    ) -> DbResult<shamir_query_types::read::FieldTarget> {
+        let id = table
+            .info_store_read_view()
+            .interned_field_id(field)
+            .await?
+            .ok_or_else(|| DbError::Internal(format!("system field {field:?} is not interned")))?;
+        let id = FieldId::new(id)
+            .ok_or_else(|| DbError::Internal(format!("interned id for {field:?} is zero")))?;
+        IdPath::new(vec![id])
+            .map(shamir_query_types::read::FieldTarget::Source)
+            .ok_or_else(|| DbError::Internal(format!("empty field path for {field:?}")))
+    }
+
+    /// Absent-tolerant `field_target`: an un-interned spelling (no row was
+    /// ever written) reads as ABSENT (`None`), not an internal error.
+    pub(super) async fn field_target_opt(
+        table: &TableManager,
+        field: &str,
+    ) -> DbResult<Option<shamir_query_types::read::FieldTarget>> {
+        match table
+            .info_store_read_view()
+            .interned_field_id(field)
+            .await?
+        {
+            None => Ok(None),
+            Some(_) => Ok(Some(Self::field_target(table, field).await?)),
+        }
+    }
+
     /// Reference durable DDL tail for one system-catalogue table: fsync the
     /// SYSTEM repo's file WAL first, THEN flush the table's data store. Every
     /// DDL acknowledgement routes through this so the "Durable DDL" intent
@@ -745,7 +918,7 @@ impl SystemStore {
                     .filter_context(&refs)
                     .await?;
                 owned_table
-                    .execute_delete_tx(&owned_op, &ctx, tx, None, &Actor::System)
+                    .execute_delete_tx(&owned_op, &ctx, tx, None, &Actor::System, 0)
                     .await
             })
         })
@@ -767,7 +940,7 @@ impl SystemStore {
         repo.run_implicit_batch_tx(Actor::System, "", move |tx| {
             Box::pin(async move {
                 owned_table
-                    .execute_set_tx(&owned_op, tx, None, &Actor::System)
+                    .execute_set_tx(&owned_op, tx, None, &Actor::System, 0)
                     .await
             })
         })
@@ -815,7 +988,7 @@ impl SystemStore {
                     .filter_context(&refs)
                     .await?;
                 owned_table
-                    .execute_update_tx(&owned_op, &ctx, tx, None, &Actor::System)
+                    .execute_update_tx(&owned_op, &ctx, tx, None, &Actor::System, 0)
                     .await
             })
         })

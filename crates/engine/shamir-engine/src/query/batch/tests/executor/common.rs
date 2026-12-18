@@ -8,8 +8,39 @@ use crate::repo::RepoConfig;
 use crate::table::{TableConfig, TableManager};
 use shamir_funclib::registry::{FnEntry, ScalarResult};
 use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
+use shamir_query_types::read::ScopeTable;
 use shamir_storage::error::DbResult;
 use shamir_types::types::value::QueryValue;
+
+/// Wire scope entry for the route the fixtures' ops reference
+/// (`TableRef::new` defaults to repo `"main"`): the incarnation is sourced
+/// from the in-memory repo the resolver maps that route onto, through the
+/// public write-domain path (`admit` → `dictionary_incarnation_admitted`).
+pub(in crate::query::batch) async fn test_repo_scope(
+    repo: &crate::repo::RepoInstance,
+    wire_repo: &str,
+) -> ScopeTable {
+    let permit = repo
+        .write_domain()
+        .admit()
+        .await
+        .expect("fixture write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("fixture dictionary fence");
+    ScopeTable {
+        repo: wire_repo.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
+}
+
+/// `test_repo_scope` over a `DbInstance` whose in-memory repo is `"default"`
+/// (the fixture default): the ops still reference the wire route `"main"`.
+pub(in crate::query::batch) async fn default_repo_scope(db: &DbInstance) -> ScopeTable {
+    let repo = db.get_repo("default").expect("fixture repo 'default'");
+    test_repo_scope(&repo, "main").await
+}
 
 use crate::repo::instance::support::metrics::{EngineMetrics, QueryMetrics};
 use std::sync::Arc;

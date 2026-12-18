@@ -41,8 +41,10 @@ use std::sync::Arc;
 include!("bench_allocator.rs");
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+
+#[path = "engine_perf/scope_util.rs"]
+mod scope_util;
+use shamir_query_builder::dict::FieldResolver;
 
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -66,23 +68,30 @@ async fn fresh_db_redb(path: &std::path::Path) -> Arc<ShamirDb> {
 }
 
 /// Deterministic record generator — fixed shape, content seeded by `i`.
-fn gen_row(i: usize) -> QueryValue {
-    mpack!({
-        "id":    @(QueryValue::from(format!("u{:08}", i))),
-        "name":  @(QueryValue::from(format!("User-{}", i))),
-        "email": @(QueryValue::from(format!("user{}@example.com", i))),
-        "age":   @(QueryValue::from(18 + ((i * 37) % 60) as i64)),
-        "score": @(QueryValue::from(((i * 7919) % 1000) as i64)),
-    })
+fn gen_row(i: usize) -> shamir_query_builder::write::Doc {
+    shamir_query_builder::doc! {
+        "id" => format!("u{:08}", i),
+        "name" => format!("User-{}", i),
+        "email" => format!("user{}@example.com", i),
+        "age" => 18 + ((i * 37) % 60) as i64,
+        "score" => ((i * 7919) % 1000) as i64,
+    }
 }
 
 /// Build a single batch carrying `n` rows under the given durability level.
-fn req_insert(n: usize, level: Durability) -> BatchRequest {
-    let rows: Vec<QueryValue> = (0..n).map(gen_row).collect();
+fn req_insert(
+    n: usize,
+    level: Durability,
+    resolver: &dyn FieldResolver,
+    scope: &shamir_query_types::read::ScopeTable,
+) -> BatchRequest {
+    let rows: Vec<shamir_query_builder::write::Doc> = (0..n).map(gen_row).collect();
     let mut b = Batch::new();
-    b.id("dur")
+    b.id(1)
         .durability(level)
-        .insert("ins", write::insert("users").rows(rows));
+        .try_insert("ins", write::insert("users").rows(rows), resolver)
+        .expect("durability insert build");
+    b.scopes([scope.clone()]);
     b.build()
 }
 
@@ -109,8 +118,19 @@ fn main() {
                 },
                 // routine — ONLY the commit itself is timed.
                 move |(shamir, tempdir)| {
-                    let req = req_insert(n, level);
                     async move {
+                        // Resolver drops inside the block, before the
+                        // await: the routine future stays Send.
+                        let req = {
+                            let (resolver, scope) = scope_util::acquire(
+                                &shamir,
+                                "bench",
+                                "main",
+                                &["id", "name", "email", "age", "score"],
+                            )
+                            .await;
+                            req_insert(n, level, resolver.as_ref(), &scope)
+                        };
                         let resp = shamir.execute("bench", &req).await.unwrap();
                         black_box(resp);
                         drop(shamir);

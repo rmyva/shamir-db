@@ -1,5 +1,3 @@
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
 use shamir_engine_query::query::write::{InsertedRecord, SetOp, WriteResult};
 use shamir_storage::error::DbResult;
 use shamir_types::codecs::interned::{
@@ -7,9 +5,8 @@ use shamir_types::codecs::interned::{
     record_view_to_query_value,
 };
 use shamir_types::record_view::RecordView;
-use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue, Value};
-use shamir_wasm_host::builtin_scalars;
+use std::time::Instant;
 
 use crate::validator_bound::ValidatorFkCtx;
 use shamir_engine_validator::validator::WriteOp;
@@ -17,8 +14,7 @@ use shamir_types::access::Actor;
 
 use crate::table_manager::TableManager;
 use crate::write::write_helpers::{
-    apply_transforms, intern_via_layered, make_layered_interner, resolve_computed_record,
-    validator_failure_to_db_error,
+    intern_via_layered, make_layered_interner, validator_failure_to_db_error,
 };
 use crate::TableResolver;
 impl TableManager {
@@ -51,46 +47,44 @@ impl TableManager {
         tx: &mut shamir_tx::TxContext,
         resolver: Option<&dyn TableResolver>,
         actor: &Actor,
+        repo: u64,
     ) -> DbResult<WriteResult> {
         let start = Instant::now();
         let batch_size = 1000;
         let interner = self.interner().get().await?;
 
-        // Resolve inline `$fn` computed fields in the value first (fail-closed).
-        let mut resolved_value = resolve_computed_record(&op.value, interner)
-            .map_err(shamir_storage::error::DbError::Codec)?;
-
+        // Decode the ID-keyed `DVal` value into the name-keyed overlay shape
+        // (local adapter — ids must already be registered; unregistered ids
+        // are a validation error, never minted). Inline executable operands
+        // are refused here (scoped evaluation lane, see write_helpers).
+        let mut resolved_value: std::borrow::Cow<'_, QueryValue> = std::borrow::Cow::Owned(
+            crate::write::write_helpers::dval_to_query_value_named(&op.value, interner)
+                .map_err(shamir_storage::error::DbError::Validation)?,
+        );
         // Derive the scalar key fields from `op.key` and run the existing-record
-        // lookup BEFORE applying transforms. `key_fields` depends only on
-        // `op.key` (never on the transformed value), so the lookup can run
-        // earlier without missing information. The MERGE-vs-INSERT decision it
-        // returns then drives `is_insert` for `apply_transforms` below — this is
+        // lookup FIRST. `key_fields` depends only on `op.key` (never on the
+        // transformed value). The MERGE-vs-INSERT decision it returns then
+        // drives `is_insert` for `apply_transforms` below — this is
         // load-bearing because `AutoNowAdd` (created_at) and `ComputedDefault`
         // are INSERT-only: running them with is_insert=true on a MERGE would
         // stamp a fresh created_at into the merge overlay whenever the caller
         // omits it, silently overwriting the existing row's real creation time.
-        let key_fields: Vec<(Vec<u64>, InnerValue)> = {
-            let layered = make_layered_interner(interner, tx);
-            let intern_fn = intern_via_layered(&layered);
-            match &op.key {
-                Value::Map(map) => {
-                    let mut fields = Vec::with_capacity(map.len());
-                    for (k, v) in map {
-                        // RU8: propagate the typed quota error.
-                        let key_id = layered
-                            .try_touch_sync(k.as_str())
-                            .map_err(shamir_storage::error::DbError::from)?;
-                        let inner_v = query_value_to_inner_with(v, &intern_fn)
-                            .map_err(shamir_storage::error::DbError::from)?;
-                        fields.push((vec![key_id], inner_v));
-                    }
-                    fields
+        // The key is an ID-keyed `DVal` document (FK1 §9): every entry is one
+        // target field id with a literal scalar value — never interned here.
+        let key_fields: Vec<(Vec<u64>, InnerValue)> = match &op.key {
+            shamir_query_types::write::DVal::Map(map) => {
+                let mut fields = Vec::with_capacity(map.len());
+                for (id, v) in map {
+                    let inner_v = crate::write::write_helpers::dval_scalar_to_inner(v)
+                        .map_err(shamir_storage::error::DbError::Validation)?;
+                    fields.push((vec![id.get()], inner_v));
                 }
-                _ => {
-                    return Err(shamir_storage::error::DbError::Validation(
-                        "SET key must be a map object".to_string(),
-                    ))
-                }
+                fields
+            }
+            _ => {
+                return Err(shamir_storage::error::DbError::Validation(
+                    "SET key must be a map object".to_string(),
+                ))
             }
         };
 
@@ -98,19 +92,37 @@ impl TableManager {
             .lookup_existing_for_set(&key_fields, batch_size)
             .await?;
 
-        let transforms = self.schema_transforms();
-        if !transforms.is_empty() {
-            let now_ns: u64 = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            apply_transforms(
-                resolved_value.to_mut(),
-                &transforms,
-                builtin_scalars(),
-                now_ns,
-                found.is_none(),
-            );
+        // Phase ②.4c / ③.2b — literal defaults and declarative transforms
+        // apply AFTER the key lookup: the MERGE-vs-INSERT decision (`found`)
+        // drives the transform `is_insert` gate (AutoNowAdd/ComputedDefault
+        // are INSERT-only — running them on a MERGE would stamp a fresh
+        // created_at into the merge overlay). Defaults keep their original
+        // unconditional stamping on the SET value. Stamped on the name-keyed
+        // adapter view by registered spellings (ids resolved, never minted).
+        {
+            let defaults = self.schema_defaults();
+            if !defaults.is_empty() {
+                crate::write::write_helpers::apply_defaults(
+                    resolved_value.to_mut(),
+                    interner,
+                    &defaults,
+                );
+            }
+            let transforms = self.schema_transforms();
+            if !transforms.is_empty() {
+                let now_ns: u64 = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                crate::write::write_helpers::apply_transforms(
+                    resolved_value.to_mut(),
+                    interner,
+                    &transforms,
+                    shamir_wasm_host::builtin_scalars(),
+                    now_ns,
+                    found.is_none(),
+                );
+            }
         }
 
         // Intern the (now correctly transformed) value's field names through
@@ -122,6 +134,10 @@ impl TableManager {
         //   * `new_bytes_fresh` — INSERT-branch bytes: the resolved value
         //     encoded directly via the tree-free storage encoder (same call
         //     `execute_insert_tx` makes).
+        // NOTE: `resolved_value` is the name-keyed adapter view of the
+        // ID-keyed `DVal` operand; every spelling was resolved FROM a
+        // registered id, so the layered-interner re-encode below never
+        // mints a new key.
         let (set_map, new_bytes_fresh, new_inner) = {
             let layered = make_layered_interner(interner, tx);
             let intern_fn = intern_via_layered(&layered);
@@ -142,6 +158,7 @@ impl TableManager {
 
             (set_map, new_bytes_fresh, new_inner)
         };
+
         // #1205: `new_inner` (built above, `layered`'s borrow of `tx` now
         // ended) is byte-identical to what `new_bytes_fresh` encodes AND is
         // the source `set_map` was cloned from — capturing its ids ONCE
@@ -208,47 +225,34 @@ impl TableManager {
             // equality is safe for this "patched from old" shape.
             let changed = new_bytes.as_ref() != old_bytes.as_ref();
 
-            // Track the validator-built `old_qv` so the result-record
-            // construction below can REUSE it instead of de-interning
-            // `old_bytes` a second time. Only populated when validators ran
-            // (which implies `has_upsert_validators && changed`).
-            let mut reuse_old_qv: Option<QueryValue> = None;
-
             if changed {
                 if has_upsert_validators {
-                    // S3: run validators before staging (the W3c keystone pattern).
-                    //
-                    // Build old/new QueryValues WITHOUT decoding an InnerValue tree:
-                    // - old_qv: de-intern the committed bytes via RecordView (base
-                    //   interner — all keys are committed).
-                    // - new_qv: overlay the string-keyed resolved value on top of
-                    //   old_qv (no overlay-minted interned ids to resolve — the
-                    //   overlay keys are already strings in resolved_value).
-                    let old_view = RecordView::new(&old_bytes).map_err(|e| {
+                    // S3: run validators before staging — ID-BACKED, over the
+                    // EXACT merged bytes that will be staged. `ViewFields`
+                    // maps FieldIds straight to storage keys (no spelling), so
+                    // tx-overlay-staged ids in previously staged old bytes
+                    // resolve fine; the base-only interner is touched only by
+                    // the WASM materialisation path (`to_query_value`), which
+                    // fails closed (typed invocation fault) on overlay-only
+                    // ids instead of misreading them.
+                    let old_view = RecordView::new(old_bytes.as_ref()).map_err(|e| {
                         shamir_storage::error::DbError::Codec(format!(
                             "execute_set_tx: RecordView for validator old: {e}"
                         ))
                     })?;
-                    let old_qv = record_view_to_query_value(&old_view, interner)?;
-                    let new_qv = {
-                        let mut m = match old_qv.clone() {
-                            Value::Map(m) => m,
-                            _ => shamir_types::types::common::new_map(),
-                        };
-                        if let Value::Map(overlay) = resolved_value.as_ref() {
-                            for (k, v) in overlay {
-                                m.insert(k.clone(), v.clone());
-                            }
-                        }
-                        Value::Map(m)
-                    };
-                    self.run_validators_qv(
+                    let new_view = RecordView::new(new_bytes.as_ref()).map_err(|e| {
+                        shamir_storage::error::DbError::Codec(format!(
+                            "execute_set_tx: RecordView for validator new: {e}"
+                        ))
+                    })?;
+                    self.run_validators_views(
                         WriteOp::Upsert,
-                        Some(&new_qv),
-                        Some(&old_qv),
+                        Some(&new_view),
+                        Some(&old_view),
                         actor,
-                        Some(tx),
+                        tx,
                         ValidatorFkCtx {
+                            repo,
                             resolver,
                             // SET (upsert) handles one record per call — no
                             // batch-scoped FK membership cache to share.
@@ -257,10 +261,6 @@ impl TableManager {
                     )
                     .await
                     .map_err(validator_failure_to_db_error)?;
-
-                    // Make the validator-built old_qv available for result
-                    // reuse (avoid re-de-interning the same bytes below).
-                    reuse_old_qv = Some(old_qv);
                 }
 
                 // Stage the merged bytes + index ops through the zero-copy
@@ -276,20 +276,16 @@ impl TableManager {
             // Decoding new_bytes via the base interner would fail when op.value
             // introduces brand-new field names interned only into the tx overlay.
             //
-            // REUSE the validator-built `old_qv` when validators ran (avoid a
-            // second `RecordView::new` + de-intern of the SAME `old_bytes`).
-            // Only de-intern here when the validator path was skipped (no
-            // Upsert validators bound, or the row did not change).
-            let base_qv = match reuse_old_qv.take() {
-                Some(qv) => qv,
-                None => {
-                    let old_view = RecordView::new(&old_bytes).map_err(|e| {
-                        shamir_storage::error::DbError::Codec(format!(
-                            "execute_set_tx: RecordView for result: {e}"
-                        ))
-                    })?;
-                    record_view_to_query_value(&old_view, interner)?
-                }
+            // The validator path no longer builds a reusable QueryValue (it is
+            // view-backed now), so old bytes are de-interned here once for the
+            // result row (committed keys — always safe).
+            let base_qv = {
+                let old_view = RecordView::new(old_bytes.as_ref()).map_err(|e| {
+                    shamir_storage::error::DbError::Codec(format!(
+                        "execute_set_tx: RecordView for result: {e}"
+                    ))
+                })?;
+                record_view_to_query_value(&old_view, interner)?
             };
             let mut m = match base_qv {
                 Value::Map(m) => m,
@@ -308,23 +304,31 @@ impl TableManager {
         } else {
             // ----- INSERT branch (tree-free, mirrors execute_insert_tx) -----
             //
-            // Validators via the QueryValue entry (no InnerValue round-trip);
-            // the resolved value IS the new record.
-            self.run_validators_qv(
-                WriteOp::Upsert,
-                Some(resolved_value.as_ref()),
-                None,
-                actor,
-                Some(tx),
-                ValidatorFkCtx {
-                    resolver,
-                    // SET (upsert) handles one record per call — no batch-scoped
-                    // FK membership cache to share.
-                    fk_cache: None,
-                },
-            )
-            .await
-            .map_err(validator_failure_to_db_error)?;
+            // Validators run ID-BACKED over the exact staged bytes
+            // (`new_bytes_fresh` — already encoded above).
+            {
+                let new_view = RecordView::new(new_bytes_fresh.as_ref()).map_err(|e| {
+                    shamir_storage::error::DbError::Codec(format!(
+                        "execute_set_tx: RecordView for validator new: {e}"
+                    ))
+                })?;
+                self.run_validators_views(
+                    WriteOp::Upsert,
+                    Some(&new_view),
+                    None,
+                    actor,
+                    tx,
+                    ValidatorFkCtx {
+                        repo,
+                        resolver,
+                        // SET (upsert) handles one record per call — no
+                        // batch-scoped FK membership cache to share.
+                        fk_cache: None,
+                    },
+                )
+                .await
+                .map_err(validator_failure_to_db_error)?;
+            }
 
             // Stage the pre-encoded bytes through the lens-driven batch insert
             // (single-element slice). No InnerValue record tree is built.
@@ -365,47 +369,31 @@ impl TableManager {
     }
 }
 
-/// Build the `Vec<InsertedRecord>` result for an INSERT response.
-///
-/// Returns `Direct` variants — no per-row map allocation needed.
-/// The serialiser emits the same msgpack map shape as the old legacy path.
-pub(crate) fn build_insert_result_records(
-    resolved_values: &[std::borrow::Cow<'_, QueryValue>],
-    ids: &[RecordId],
-) -> Vec<InsertedRecord> {
-    resolved_values
-        .iter()
-        .zip(ids.iter())
-        .map(|(value, id)| InsertedRecord {
-            id: Some(*id),
-            fields: (**value).clone(),
-        })
-        .collect()
-}
-
-/// Apply an optional field projection to a `QueryValue::Map`.
-///
-/// When `fields` is `None` or the value is not a map, `value` is returned
-/// unchanged. When `fields` is `Some(names)`, a new map is built containing
-/// only the entries whose key is in `names`, preserving the projection's
-/// order (callers typically ask for a stable, predictable wire shape). Keys
-/// absent from the input map are silently dropped — RETURNING a missing
-/// field is not an error, it is just absent from the row.
-///
-/// Used by INSERT / DELETE RETURNING to honour `InsertSelect.fields` /
-/// `DeleteSelect.fields`.
-pub(crate) fn project_query_value(value: QueryValue, fields: Option<&[String]>) -> QueryValue {
-    let Some(names) = fields else {
-        return value;
-    };
+/// Apply an optional field projection to a de-interned `QueryValue::Map`,
+/// selecting the rows' map keys by resolving each requested one-segment
+/// field target's `FieldId` through the repo interner (`get_str` — a
+/// no-mint read). This is a LOCAL result adapter: the decoded row map is
+/// keyed by spellings, so the projection must spell the requested ids to
+/// match; unresolved ids select nothing (never a synthesized key).
+pub(crate) fn project_query_value_by_ids(
+    value: QueryValue,
+    interner: &shamir_types::core::interner::Interner,
+    ids: &[u64],
+) -> QueryValue {
     let Value::Map(src) = value else {
         return value;
     };
     let mut out: shamir_types::types::common::TMap<String, Value<String>> =
         shamir_types::types::common::new_map();
-    for name in names {
-        if let Some(v) = src.get(name) {
-            out.insert(name.clone(), v.clone());
+    for id in ids {
+        let Some(key) = interner
+            .get_str(&shamir_types::core::interner::InternerKey::new(*id))
+            .map(|arc| arc.to_string())
+        else {
+            continue;
+        };
+        if let Some(v) = src.get(&key) {
+            out.insert(key, v.clone());
         }
     }
     QueryValue::Map(out)

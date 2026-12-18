@@ -8,6 +8,7 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationPredecessor,
     SchemaMigrationSubmission, SchemaMigrationTarget,
 };
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
 use super::super::helpers::{checksum, rows};
@@ -162,7 +163,7 @@ pub(super) async fn run_apply_as(
     let request = b.to_request_via_msgpack().unwrap();
     let response = db.execute_as(actor, "testdb", &request).await?;
     Ok(super::super::helpers::reply_value(
-        &response.results["apply"].records[0],
+        &response.results[&OpSlot(0)].records[0],
     ))
 }
 

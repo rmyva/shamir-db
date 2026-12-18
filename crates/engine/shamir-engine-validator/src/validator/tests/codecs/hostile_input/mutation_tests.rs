@@ -16,6 +16,7 @@
 //! kind into every semantic value slot of the ABI) also lives in this
 //! file, in the second half, below the byte-mutation tests.
 use shamir_collections::new_set;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::value::QueryValue;
 
 use crate::validator::{
@@ -23,8 +24,10 @@ use crate::validator::{
 };
 
 use super::harness::{
-    check_bytes, check_tree_stable, guard_case, CaseCtx, CheckOutcome, RejectClass, XorShift,
+    check_bytes, check_tree_stable, guard_case, hpath, resolve_hostile, spell_hostile, CaseCtx,
+    CheckOutcome, RejectClass, XorShift, HOSTILE_REPO,
 };
+use crate::validator::encode::RULE_FAULT;
 
 use ExpectedErr as E;
 
@@ -35,12 +38,12 @@ use ExpectedErr as E;
 fn seeds() -> Vec<(&'static str, Validation)> {
     let pass = Validation::accept();
     let mut one_error = Validation::accept();
-    one_error.error("bad_code");
+    one_error.error(WireFaultCode::Validation);
     let mut nested_path = Validation::accept();
-    nested_path.field_error(vec!["a".into(), "b".into()], "bad_code");
+    nested_path.field_error(HOSTILE_REPO, &hpath(&["a", "b"]), RULE_FAULT);
     let mut multi_stop = Validation::accept();
-    multi_stop.field_error(vec!["address".into()], "invalid_zip");
-    multi_stop.error("missing_name");
+    multi_stop.field_error(HOSTILE_REPO, &hpath(&["address"]), RULE_FAULT);
+    multi_stop.error(WireFaultCode::Validation);
     multi_stop.stop();
     vec![
         ("pass", pass),
@@ -51,7 +54,8 @@ fn seeds() -> Vec<(&'static str, Validation)> {
 }
 
 fn encoded(seed: &Validation) -> Vec<u8> {
-    validation_to_query_value(seed)
+    validation_to_query_value(seed, HOSTILE_REPO, &spell_hostile)
+        .expect("encode")
         .to_bytes()
         .expect("encode")
         .to_vec()
@@ -86,6 +90,8 @@ fn assert_documented_mutation_outcome(outcome: CheckOutcome) -> Result<(), Strin
             RejectClass::NonStringCode => Ok(()),
             RejectClass::BadFieldType => Ok(()),
             RejectClass::BadStopType => Ok(()),
+            RejectClass::UnresolvedField => Ok(()),
+            RejectClass::UnrepresentableFault => Ok(()),
         },
     }
 }
@@ -242,9 +248,14 @@ fn tree_bytes(tree: &QueryValue) -> Vec<u8> {
 
 /// Shared check: exactly one decoded error with code "x".
 fn require_one_x_error(out: &crate::validator::ValidationOutcome) -> Result<(), String> {
-    if out.errors.len() != 1 || out.errors[0].code != "x" {
+    // A bare-string guest item is a record-level refusal: exactly one
+    // error, no path, the fixed Validation code.
+    if out.errors.len() != 1
+        || out.errors[0].0.path.is_some()
+        || out.errors[0].0.code != WireFaultCode::Validation
+    {
         return Err(format!(
-            "expected one error with code \"x\", got {} error(s)",
+            "expected one record-level Validation fault, got {} error(s)",
             out.errors.len()
         ));
     }
@@ -261,7 +272,7 @@ where
 {
     let ctx = CaseCtx::new(name, &tree_bytes(&tree));
     guard_case(ctx, move || {
-        let outcome = match decode_validation_result(&tree) {
+        let outcome = match decode_validation_result(&tree, HOSTILE_REPO, &resolve_hostile) {
             Ok(outcome) => outcome,
             Err(e) => return Err(format!("expected acceptance, got typed error: {e}")),
         };
@@ -279,23 +290,25 @@ where
 /// variant match, never a `Display`-message comparison.
 fn expect_err(name: &str, tree: QueryValue, expected: ExpectedErr) {
     let ctx = CaseCtx::new(name, &tree_bytes(&tree));
-    guard_case(ctx, move || match decode_validation_result(&tree) {
-        Ok(_) => Err(format!("expected {expected:?}, got acceptance")),
-        Err(e) => {
-            if matches!(
-                (&e, &expected),
-                (
-                    ValidatorDecodeError::UnexpectedRootType,
-                    E::UnexpectedRootType
-                ) | (ValidatorDecodeError::BadItemType, E::BadItemType)
-                    | (ValidatorDecodeError::MissingCode, E::MissingCode)
-                    | (ValidatorDecodeError::NonStringCode, E::NonStringCode)
-                    | (ValidatorDecodeError::BadFieldType, E::BadFieldType)
-                    | (ValidatorDecodeError::BadStopType, E::BadStopType)
-            ) {
-                Ok(())
-            } else {
-                Err(format!("expected {expected:?}, got {e:?}"))
+    guard_case(ctx, move || {
+        match decode_validation_result(&tree, HOSTILE_REPO, &resolve_hostile) {
+            Ok(_) => Err(format!("expected {expected:?}, got acceptance")),
+            Err(e) => {
+                if matches!(
+                    (&e, &expected),
+                    (
+                        ValidatorDecodeError::UnexpectedRootType,
+                        E::UnexpectedRootType
+                    ) | (ValidatorDecodeError::BadItemType, E::BadItemType)
+                        | (ValidatorDecodeError::MissingCode, E::MissingCode)
+                        | (ValidatorDecodeError::NonStringCode, E::NonStringCode)
+                        | (ValidatorDecodeError::BadFieldType, E::BadFieldType)
+                        | (ValidatorDecodeError::BadStopType, E::BadStopType)
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!("expected {expected:?}, got {e:?}"))
+                }
             }
         }
     });
@@ -352,10 +365,8 @@ fn wrong_kind_error_item_matrix() {
         let name = format!("error_item_{kind}");
         match kind {
             "Str" => expect_ok(&name, tree, |out| {
-                if out.errors[0].code != "s" || out.errors[0].field.is_some() {
-                    return Err(
-                        "expected record-level error with code \"s\" and no field".to_string()
-                    );
+                if out.errors[0].0.path.is_some() {
+                    return Err("expected record-level error with no field".to_string());
                 }
                 Ok(())
             }),
@@ -375,8 +386,8 @@ fn wrong_kind_code_slot_matrix() {
         let name = format!("code_slot_{kind}");
         if kind == "Str" {
             expect_ok(&name, tree, |out| {
-                if out.errors[0].code != "s" || out.errors[0].field.is_some() {
-                    return Err("expected error with code \"s\" and no field".to_string());
+                if out.errors[0].0.path.is_some() {
+                    return Err("expected error with no field".to_string());
                 }
                 Ok(())
             });
@@ -396,13 +407,13 @@ fn wrong_kind_field_slot_matrix() {
         let name = format!("field_slot_{kind}");
         match kind {
             "Null" => expect_ok(&name, tree, |out| {
-                if out.errors[0].field.is_some() {
-                    return Err("null field must decode to None".to_string());
+                if out.errors[0].0.path.is_some() {
+                    return Err("null field must decode to no path".to_string());
                 }
                 Ok(())
             }),
             "List" => expect_ok(&name, tree, |out| {
-                if out.errors[0].field != Some(vec!["x".to_string()]) {
+                if out.errors[0].0.path.as_ref() != Some(&hpath(&["x"])) {
                     return Err("expected field [\"x\"]".to_string());
                 }
                 Ok(())
@@ -428,12 +439,8 @@ fn wrong_kind_field_segment_matrix() {
         let name = format!("field_segment_{kind}");
         if kind == "Str" {
             expect_ok(&name, tree, |out| {
-                let want = Some(vec![
-                    "first".to_string(),
-                    "s".to_string(),
-                    "last".to_string(),
-                ]);
-                if out.errors[0].field != want {
+                let want = Some(hpath(&["first", "s", "last"]));
+                if out.errors[0].0.path != want {
                     return Err("expected preserved three-segment path".to_string());
                 }
                 Ok(())
@@ -472,12 +479,13 @@ fn wrong_kind_stop_matrix() {
 #[test]
 fn wrong_kind_matrix_producer_control() {
     let mut seed = Validation::accept();
-    seed.field_error(vec!["a".into(), "b".into()], "bad_code");
+    seed.field_error(HOSTILE_REPO, &hpath(&["a", "b"]), RULE_FAULT);
     seed.stop();
-    let tree = validation_to_query_value(&seed);
+    let tree = validation_to_query_value(&seed, HOSTILE_REPO, &spell_hostile)
+        .expect("producer encode of seed");
     let ctx = CaseCtx::new("matrix_producer_control", &tree_bytes(&tree));
     guard_case(ctx, move || {
-        let out = decode_validation_result(&tree)
+        let out = decode_validation_result(&tree, HOSTILE_REPO, &resolve_hostile)
             .map_err(|e| format!("producer form must decode, got {e}"))?;
         if out.errors != seed.errors {
             return Err("producer control: decoded errors mismatch the seed".to_string());
@@ -506,14 +514,16 @@ fn partial_error_list_is_rejected_not_partially_accepted() {
         "partial_error_list_is_rejected_not_partially_accepted",
         &bytes,
     );
-    guard_case(ctx, move || match decode_validation_result(&tree) {
-        Ok(outcome) => Err(format!(
-            "expected BadItemType for [Str(\"good\"), Bool(true)], got partial \
+    guard_case(ctx, move || {
+        match decode_validation_result(&tree, HOSTILE_REPO, &resolve_hostile) {
+            Ok(outcome) => Err(format!(
+                "expected BadItemType for [Str(\"good\"), Bool(true)], got partial \
              acceptance with {} error(s)",
-            outcome.errors.len()
-        )),
-        Err(ValidatorDecodeError::BadItemType) => Ok(()),
-        Err(e) => Err(format!("expected BadItemType, got {e:?}")),
+                outcome.errors.len()
+            )),
+            Err(ValidatorDecodeError::BadItemType) => Ok(()),
+            Err(e) => Err(format!("expected BadItemType, got {e:?}")),
+        }
     });
 }
 

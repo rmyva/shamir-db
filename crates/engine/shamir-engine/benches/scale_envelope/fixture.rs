@@ -33,6 +33,7 @@
 //! `gc_overlay_phase` times ONLY the GC loop itself); it is never part of
 //! the default cold-state path.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
@@ -42,6 +43,7 @@ use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::repo::{BoxRepoFactory, RepoInstance};
 use shamir_engine::table::record_cow::RecordCow;
 use shamir_engine::table::{TableConfig, TableManager};
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::query::Query;
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc};
@@ -180,7 +182,13 @@ pub async fn readiness_read(mgr: &TableManager) -> Result<usize, String> {
         .map_err(|e| format!("interner read failed: {e}"))?;
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let q = Query::from(TABLE).limit(1).build();
+    // FK1: explicit (empty) dictionary scope — the readiness query is
+    // SELECT * LIMIT 1 and references no field spellings.
+    let q = Query::from(TABLE)
+        .with_scope(Rc::new(LocalFieldDictionary::new()))
+        .limit(1)
+        .build()
+        .map_err(|e| format!("readiness query build failed: {e}"))?;
     let result = mgr
         .read(&q, &ctx)
         .await

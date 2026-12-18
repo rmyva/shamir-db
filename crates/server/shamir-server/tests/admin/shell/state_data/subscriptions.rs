@@ -44,7 +44,6 @@ fn seed_subscription(fixture: &ShellFixture) {
         .expect("subscription seed verified TLS connect");
         let scope = ddl::repl_scope(DB_NAME).repo(REPO_NAME).build();
         let mut batch = Batch::new();
-        batch.id("state_data_subscription_seed");
         batch.op(
             "publication",
             ddl::publication("state_data_pub")
@@ -72,18 +71,14 @@ fn seed_subscription(fixture: &ShellFixture) {
             .await
             .expect("subscription seed hang bound")
             .expect("subscription seed batch executes");
-        for alias in ["publication", "profile", "sub"] {
-            assert!(
-                !response.results.contains_key("__error"),
-                "subscription seed batch failed: __error present"
-            );
+        for slot in 0..3u64 {
             let result = response
                 .results
-                .get(alias)
-                .unwrap_or_else(|| panic!("subscription seed lost alias {alias}"));
+                .get(&shamir_query_types::read::OpSlot(slot))
+                .unwrap_or_else(|| panic!("subscription seed lost slot {slot}"));
             assert!(
                 !result.skipped,
-                "subscription seed op `{alias}` was skipped"
+                "subscription seed op slot {slot} was skipped"
             );
         }
         // Bounded teardown: `close` awaits a write lock and the transport
@@ -229,7 +224,6 @@ fn seed_fallback_subscription(fixture: &ShellFixture) {
         .expect("fallback seed verified TLS connect");
         let scope = ddl::repl_scope(DB_NAME).repo(REPO_NAME).build();
         let mut batch = Batch::new();
-        batch.id("state_data_fallback_seed");
         batch.op(
             "publication",
             ddl::publication("fallback_pub")
@@ -260,7 +254,7 @@ fn seed_fallback_subscription(fixture: &ShellFixture) {
         for alias in ["publication", "profile", "sub"] {
             let result = response
                 .results
-                .get(alias)
+                .get(&shamir_query_types::read::OpSlot(0))
                 .unwrap_or_else(|| panic!("fallback seed lost alias {alias}"));
             assert!(!result.skipped, "fallback seed op `{alias}` was skipped");
         }
@@ -278,7 +272,6 @@ fn seed_fallback_subscription(fixture: &ShellFixture) {
             .expect("canonical form of the drop-profile op");
         let tag = canon::compute_tag_hex(&key, &canonical);
         let mut drop_batch = Batch::new();
-        drop_batch.id("state_data_fallback_profile_drop");
         drop_batch.op(
             "drop_profile",
             ddl::drop_replication_profile("fallback_prof")
@@ -292,7 +285,7 @@ fn seed_fallback_subscription(fixture: &ShellFixture) {
             .expect("profile drop executes");
         let drop_result = dropped
             .results
-            .get("drop_profile")
+            .get(&shamir_query_types::read::OpSlot(0))
             .unwrap_or_else(|| panic!("profile drop lost alias"));
         assert!(!drop_result.skipped, "profile drop was skipped");
         timeout(BOUND, async move { client.close().await })

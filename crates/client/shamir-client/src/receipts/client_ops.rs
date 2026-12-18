@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use shamir_query_types::admin::ChangesSinceResponse;
 use shamir_query_types::batch::{BatchRequest, BatchResponse, VisibilityState, VisibilityWait};
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
@@ -18,6 +18,8 @@ use crate::error::client_batch_error;
 use crate::interner_cache::InternerCacheRegistry;
 use crate::{client::should_advertise_interner_epochs, Client, ClientError};
 
+/// Presentation alias (diagnostics only — never travels, never keys results;
+/// results are keyed by the builder-assigned numeric [`OpSlot`]).
 const CHANGES_SINCE_ALIAS: &str = "changes_since";
 
 impl Client {
@@ -156,9 +158,10 @@ where
         None => op,
     };
     let mut batch = crate::builder::batch::Batch::new();
-    batch
-        .id(CHANGES_SINCE_ALIAS)
-        .changes_since(CHANGES_SINCE_ALIAS, op);
+    let handle = batch.changes_since(CHANGES_SINCE_ALIAS, op);
+    // FK1 row 7: aliases never travel; results are keyed by the builder's
+    // numeric slot, so carry the exact slot through send and decode.
+    let slot = OpSlot(handle.slot());
     let (response, codec) = send(DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: db.to_string(),
@@ -166,7 +169,7 @@ where
     })
     .await?;
     match response {
-        DbResponse::Batch { response } => decode_changes_since(&response, codec),
+        DbResponse::Batch { response } => decode_changes_since(&response, slot, codec),
         other => Err(ClientError::Protocol(format!(
             "expected Batch, got {other:?}"
         ))),
@@ -196,21 +199,28 @@ where
     crate::visibility::observe_once(version, send(request)).await
 }
 
-/// Decode the admin payload out of the response's single result record.
+/// Decode the admin payload out of the response's single result record,
+/// located by the exact builder-assigned [`OpSlot`] (the alias is kept only
+/// for diagnostic display — it never keys the wire response).
 pub(crate) fn decode_changes_since(
     response: &BatchResponse,
+    slot: OpSlot,
     codec: BodyCodec,
 ) -> Result<ChangesSinceResponse, ClientError> {
-    let result = response.results.get(CHANGES_SINCE_ALIAS).ok_or_else(|| {
-        ClientError::Protocol("changes_since result missing from batch response".into())
+    let result = response.results.get(&slot).ok_or_else(|| {
+        ClientError::Protocol(format!(
+            "changes_since result missing from batch response at slot {slot:?} (alias {CHANGES_SINCE_ALIAS:?})"
+        ))
     })?;
     let [record] = result.records.as_slice() else {
         return Err(ClientError::Protocol(
             "changes_since result carries no payload record".into(),
         ));
     };
-    if let QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(value)) = record {
-        return Ok(value.clone());
+    if let QueryRecord::TypedReply(reply) = record {
+        if let TypedReplyDto::ChangesSinceResponse(value) = &**reply {
+            return Ok(value.clone());
+        }
     }
     if codec == BodyCodec::Numeric {
         return Err(ClientError::Protocol(

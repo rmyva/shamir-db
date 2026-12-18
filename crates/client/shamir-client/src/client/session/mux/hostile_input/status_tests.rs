@@ -17,6 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use bytes::Bytes;
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbResponse;
 
 use crate::client::transport::token::{map_login_failure, map_reply, TokenReply};
@@ -89,15 +90,16 @@ fn assert_db(case: &str, input: &[u8], outcome: ClientError, code: &str, message
 
 /// Same-crate producer seeds (the seeded body families used by every case).
 fn db_error_seed() -> Vec<u8> {
-    rmp_serde::to_vec_named(&DbResponse::Error {
-        code: "bad_request".to_owned(),
-        message: "invalid request".to_owned(),
+    wire_encode(&DbResponse::Error {
+        fault: Box::new(shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::Validation,
+        )),
     })
     .unwrap()
 }
 
 fn pong_seed() -> Vec<u8> {
-    rmp_serde::to_vec_named(&DbResponse::Pong).unwrap()
+    wire_encode(&DbResponse::Pong).unwrap()
 }
 
 fn login_error_seed(error: &str) -> Vec<u8> {
@@ -307,13 +309,7 @@ fn error_status_bodies_map_precisely_via_map_reply() {
     let outcome = watched("db-error/control", &seed, move || {
         map_reply(reply(400, control_body)).unwrap_err()
     });
-    assert_db(
-        "db-error/control",
-        &seed,
-        outcome,
-        "bad_request",
-        "invalid request",
-    );
+    assert_db("db-error/control", &seed, outcome, "validation", "");
 
     // Truncated producer seeds: decode fails, plain Http fallback, no code.
     for end in 0..seed.len() {
@@ -331,35 +327,19 @@ fn error_status_bodies_map_precisely_via_map_reply() {
         );
     }
 
-    // Over-long code (>64 chars): still a typed Db variant, code preserved.
-    let long_code = "a".repeat(65);
-    let over_long = rmp_serde::to_vec_named(&DbResponse::Error {
-        code: long_code.clone(),
-        message: "invalid request".to_owned(),
+    // A second distinct fault code renders a distinct stable code.
+    let denied = wire_encode(&DbResponse::Error {
+        fault: Box::new(shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::AccessDenied,
+        )),
     })
     .unwrap();
-    let over_long_body = over_long.clone();
-    let over_long_reply = reply(400, over_long_body);
-    let outcome = watched("db-error/long-code", &over_long, move || {
-        map_reply(over_long_reply).unwrap_err()
+    let denied_body = denied.clone();
+    let denied_reply = reply(400, denied_body);
+    let outcome = watched("db-error/denied", &denied, move || {
+        map_reply(denied_reply).unwrap_err()
     });
-    assert_db(
-        "db-error/long-code",
-        &over_long,
-        outcome,
-        &long_code,
-        "invalid request",
-    );
-
-    // Invalid UTF-8 in the `message` field of the typed producer DTO body:
-    // framing stays valid, plain Http fallback, no panic.
-    let invalid = corrupt_named_str_field(&db_error_seed(), "message").unwrap();
-    let invalid_body = invalid.clone();
-    let invalid_reply = reply(400, invalid_body);
-    let outcome = watched("db-error/invalid-utf8", &invalid, move || {
-        map_reply(invalid_reply).unwrap_err()
-    });
-    assert_http("db-error/invalid-utf8", &invalid, outcome, 400, None);
+    assert_db("db-error/denied", &denied, outcome, "access_denied", "");
 
     // Wrong value type in the error body: plain Http fallback.
     let wrong_type = pong_seed();

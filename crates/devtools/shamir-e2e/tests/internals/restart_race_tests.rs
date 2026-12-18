@@ -116,7 +116,7 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationPredecessor,
 };
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -133,7 +133,6 @@ const R2_ID: &str = "restart-create-audit";
 const R3_ID: &str = "restart-create-metrics";
 const RACE_ID: &str = "race-create-events";
 const DRIFT_TABLE: &str = "items_tampered";
-const APPLY_ALIAS: &str = "apply_application_schema_migration";
 const ADMIN_PASSWORD: &[u8] = b"correct horse battery staple";
 const TEST_TIMEOUT: Duration = Duration::from_secs(360);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -271,14 +270,14 @@ async fn connect_client(addr: std::net::SocketAddr) -> Client {
 /// Fixture: db + a PERSISTENT Fjall repo (explicit durable engine).
 async fn create_db_and_repo(client: &Client) {
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute("default", mk.build()))
         .await
         .expect("create db deadline")
         .expect("create db");
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo("mr", ddl::create_repo("main").engine(RepoEngine::Fjall));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await
@@ -590,8 +589,11 @@ async fn send_raw_apply(
     request: SchemaMigrationApplyRequest,
 ) -> Result<BatchResponse, ClientError> {
     let mut batch = RawBatch::new();
-    batch.id("raw-race-apply");
-    batch.op(APPLY_ALIAS, apply_application_schema_migration(request));
+    batch.id(1);
+    batch.op(
+        "apply_application_schema_migration",
+        apply_application_schema_migration(request),
+    );
     let built = batch.try_build().expect("the raw apply batch builds");
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, built))
         .await
@@ -602,14 +604,17 @@ async fn send_raw_apply(
 fn raw_apply_result(response: &BatchResponse) -> &SchemaMigrationApplyResult {
     let result = response
         .results
-        .get(APPLY_ALIAS)
-        .expect("the apply result is present under the operation alias");
+        .get(&OpSlot(0))
+        .expect("the apply result is present");
     let record = result
         .records
         .first()
         .expect("the apply result carries a payload record");
     match record {
-        QueryRecord::TypedReply(TypedReplyDto::SchemaMigrationApplyResult(payload)) => payload,
+        QueryRecord::TypedReply(payload) => match payload.as_ref() {
+            TypedReplyDto::SchemaMigrationApplyResult(payload) => payload,
+            other => panic!("the apply payload is the typed result, got {other:?}"),
+        },
         other => panic!("the apply payload is the typed result, got {other:?}"),
     }
 }
@@ -734,14 +739,17 @@ async fn assert_race_durable_state(
     // table answers a typed builder query (a query against a missing
     // table errors) — not only the journal projection.
     let mut read_events = Batch::new();
-    read_events.id("read-raced-table");
-    read_events.query("sel-events", Query::from("events"));
+    read_events.id(1);
+    read_events.query(
+        "sel-events",
+        Query::from("events").build().expect("query build"),
+    );
     let events = tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, read_events.build()))
         .await
         .expect("table read deadline")
         .expect("the migrated table must be queryable");
     assert!(
-        events.results.contains_key("sel-events"),
+        events.results.contains_key(&OpSlot(0)),
         "the raced migration physically created the `events` table"
     );
 

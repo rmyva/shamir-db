@@ -66,6 +66,7 @@ async fn journal_prefix(
             0,
             metadata.clone(),
             migration.clone(),
+            checksum(migration),
             false,
             &context,
         ),

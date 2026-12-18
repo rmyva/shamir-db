@@ -1,8 +1,8 @@
-use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
 use crate::batch::BatchOp;
 use crate::subscribe::{SubscribeOp, SubscriptionSource, UnsubscribeOp};
+use crate::wire::codec::{wire_decode, wire_encode};
 use crate::TableRef;
 
 fn to_qv<T: serde::Serialize>(v: &T) -> QueryValue {
@@ -41,24 +41,50 @@ fn unsubscribe_op_round_trip() {
     assert_eq!(back, op);
 }
 
+/// Wire-form discriminator test: `BatchOp::Subscribe` rides as the
+/// one-entry numeric map `{68: SubscribeOp}` — 68 is Subscribe's position
+/// in the frozen `BatchOp` ops array (`wire-dictionary.json`;
+/// `batch_op_tests.rs` pins `&numeric[..2] == &[0x81, index]`). Inner
+/// `SubscribeOp` members are 0 subscribe, 1 deliver, 2 initial,
+/// 3 from_version; all four present (`from_version` is `Some(42)`), so the
+/// member map header is `84`. 21 bytes = `81 44` (2) + `84 00 91` (3) +
+/// source `82 00 a5"users" 02 00` (10) + `01 00 02 c3 03 2a` (6).
 #[test]
 fn batch_op_subscribe_discriminator() {
-    let v = mpack!({
-        "subscribe": [
-            {
-                "table": "users"
-            }
-        ]
+    let op = BatchOp::Subscribe(SubscribeOp {
+        subscribe: vec![SubscriptionSource {
+            table: TableRef::new("users"),
+            filter: None,
+            events: Default::default(),
+        }],
+        deliver: Default::default(),
+        initial: true,
+        from_version: Some(42),
     });
-    let op: BatchOp = from_qv(v);
-    assert!(matches!(op, BatchOp::Subscribe(_)));
+    let bytes = wire_encode(&op).unwrap();
+    assert_eq!(
+        bytes,
+        [
+            &[0x81u8, 0x44, 0x84, 0x00, 0x91][..],
+            &[0x82, 0x00, 0xa5, b'u', b's', b'e', b'r', b's', 0x02, 0x00],
+            &[0x01, 0x00, 0x02, 0xc3, 0x03, 0x2a],
+        ]
+        .concat()
+    );
+    assert_eq!(bytes.len(), 21);
+    let back: BatchOp = wire_decode(&bytes).unwrap();
+    assert!(matches!(back, BatchOp::Subscribe(_)));
+    assert_eq!(back, op);
 }
 
 #[test]
 fn batch_op_unsubscribe_discriminator() {
-    let v = mpack!({"unsubscribe": 99_i64});
-    let op: BatchOp = from_qv(v);
-    assert!(matches!(op, BatchOp::Unsubscribe(_)));
+    // Typed request DTO; numeric round-trip (the named surface is removed).
+    let op = BatchOp::Unsubscribe(UnsubscribeOp { unsubscribe: 99 });
+    let bytes = wire_encode(&op).unwrap();
+    let back: BatchOp = wire_decode(&bytes).unwrap();
+    assert!(matches!(back, BatchOp::Unsubscribe(_)));
+    assert_eq!(back, op);
 }
 
 #[test]

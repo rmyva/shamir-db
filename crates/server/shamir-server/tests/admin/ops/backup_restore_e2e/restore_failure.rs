@@ -275,7 +275,10 @@ async fn restore_failure_at_pre_swap_invalidation_leaves_data_dir_untouched() {
     let res = roundtrip(&read_req("crb7_items"), sid, 1, &mut w, &mut r).await;
     match res {
         DbResponse::Batch { response } => {
-            let rd = response.results.get("rd").expect("rd alias must exist");
+            let rd = response
+                .results
+                .get(&shamir_query_types::read::OpSlot(0))
+                .expect("rd alias must exist");
             assert_eq!(rd.records.len(), 1, "original data must still be intact");
             assert_eq!(rd.records[0].get_value_str("sku"), Some("ORIG"));
         }

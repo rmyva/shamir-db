@@ -35,14 +35,26 @@ impl std::fmt::Display for ValidatorFailure {
         match self {
             Self::Failed(errors) => {
                 write!(f, "validator rejected: ")?;
+                // Numeric rendering only — fault codes and id paths, never a
+                // de-interned field spelling (§15: the SDK renders prose
+                // locally).
                 for (i, e) in errors.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    if let Some(ref field) = e.field {
-                        write!(f, "{}: {}", field.join("."), e.code)?;
-                    } else {
-                        write!(f, "{}", e.code)?;
+                    write!(f, "code {}", e.0.code as u64)?;
+                    if let Some(path) = &e.0.path {
+                        write!(f, " path [")?;
+                        for (j, seg) in path.segments().iter().enumerate() {
+                            if j > 0 {
+                                write!(f, ",")?;
+                            }
+                            write!(f, "{}", seg.get())?;
+                        }
+                        write!(f, "]")?;
+                    }
+                    if let Some(repo) = e.0.repo {
+                        write!(f, " repo {}", repo)?;
                     }
                 }
                 Ok(())

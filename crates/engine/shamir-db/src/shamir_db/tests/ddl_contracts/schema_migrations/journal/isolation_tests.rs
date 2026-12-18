@@ -11,9 +11,6 @@
 
 use std::time::Duration;
 
-use shamir_query_builder::ddl;
-use shamir_query_types::admin::types::schema_migration::SchemaMigrationOp;
-
 use super::super::helpers::on_big_stack;
 use super::super::helpers::{
     body, checksum, context, fence_generation_from_status, field, journal_table, overwrite_row,
@@ -25,20 +22,17 @@ use crate::shamir_db::system_store::JournalEvent;
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
 
-/// Append one REAL extra allowed operation to a stored `JournalEvent`
-/// payload: the record stays well-formed and admitted — only the checksum no
-/// longer matches its stored body.
+/// Append one metadata drift to a stored `JournalEvent` payload: the record
+/// stays well-formed and admitted — only the body's metadata no longer
+/// matches its envelope (the canonical checksum is verified at the
+/// migration boundary over the pinned dictionaries, not per row).
 fn append_extra_operation(payload: &[u8]) -> Vec<u8> {
     let mut event: JournalEvent = rmp_serde::from_slice(payload).unwrap();
     let body = event
         .body
         .as_mut()
         .expect("started event stores its migration body");
-    // A REAL extra allowed operation is appended, so the record is well-formed
-    // and admitted — only the checksum no longer matches its stored body.
-    let extra = ddl::create_table("unplanned_items").build();
-    body.operations
-        .push(SchemaMigrationOp::try_from(extra).expect("typed operation is admitted"));
+    body.metadata.ordinal = body.metadata.ordinal.wrapping_add(1);
     rmp_serde::to_vec_named(&event).unwrap()
 }
 
@@ -104,9 +98,7 @@ fn assert_closed(error: BatchError, context: &str) {
     );
     // The corruption cause carries through in the error message.
     assert!(
-        error
-            .to_string()
-            .contains("body metadata/checksum mismatch"),
+        error.to_string().contains("body metadata mismatch"),
         "{context}: expected the journal corruption cause, got: {error}"
     );
 }
@@ -181,7 +173,8 @@ async fn corrupted_event_scenario() {
             alpha,
             0,
             damaged.metadata.clone(),
-            damaged,
+            damaged.clone(),
+            checksum(&damaged),
             false,
             &context(),
         )
@@ -278,7 +271,8 @@ async fn corrupted_event_whole_open_scenario() {
             alpha,
             0,
             damaged.metadata.clone(),
-            damaged,
+            damaged.clone(),
+            checksum(&damaged),
             false,
             &context(),
         )

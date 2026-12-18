@@ -27,7 +27,7 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationStatusResult, SchemaMigrationTarget,
 };
 use shamir_query_types::batch::{BatchOp, BatchResponse};
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_query_types::wire::preflight::BodyCodec;
 
 use crate::error::ClientError;
@@ -76,11 +76,11 @@ pub(super) async fn query_status_raw(
         protocol_version: PROTOCOL_VERSION,
         target,
     };
-    let (response, codec) =
+    let (response, codec, slot) =
         execute_admin(client, db, STATUS_ALIAS, application_schema_status(request))
             .await
             .map_err(MigrationError::from_read)?;
-    let decoded = decode_status(&response, codec).map_err(MigrationError::from_read)?;
+    let decoded = decode_status(&response, slot, codec).map_err(MigrationError::from_read)?;
     // Fail closed on a shape this client does not understand: an
     // unexpected protocol version, or a target echo that is neither the
     // requested identity nor a documented mismatch (the mismatch path
@@ -146,10 +146,13 @@ pub(super) struct DecodedStatus {
 }
 
 /// The payload map of the status record, when it is a direct map value.
-fn status_payload(response: &BatchResponse) -> Option<&shamir_types::types::value::QueryValue> {
+fn status_payload(
+    response: &BatchResponse,
+    slot: OpSlot,
+) -> Option<&shamir_types::types::value::QueryValue> {
     response
         .results
-        .get(STATUS_ALIAS)
+        .get(&slot)
         .and_then(|result| result.records.first())
         .and_then(|record| match record {
             QueryRecord::Direct(value) => Some(value),
@@ -157,8 +160,23 @@ fn status_payload(response: &BatchResponse) -> Option<&shamir_types::types::valu
         })
 }
 
+/// Local prose rendering of a typed `in_doubt_reason` fault: the wire DTO's
+/// additive step-3a field became a typed `WireFault`; the client-facing
+/// `InFlightMigration` keeps the legacy `Option<String>` shape, so the
+/// structured fault is rendered here through the shared FK1 §15 prose
+/// renderer (stable code + structured detail, no persisted server text).
+fn fault_text(fault: &shamir_query_types::wire::WireFault) -> String {
+    let (code, detail) = crate::error::render_fault(fault);
+    if detail.is_empty() {
+        code
+    } else {
+        format!("{code}:{detail}")
+    }
+}
+
 pub(super) fn decode_status(
     response: &BatchResponse,
+    slot: OpSlot,
     codec: BodyCodec,
 ) -> Result<DecodedStatus, ClientError> {
     // Numeric typed slot first: a numeric request gets the typed reply id 7,
@@ -166,9 +184,12 @@ pub(super) fn decode_status(
     // (never silently read as generic data).
     let record = response
         .results
-        .get(STATUS_ALIAS)
+        .get(&slot)
         .ok_or_else(|| {
-            ClientError::Protocol(format!("{STATUS_ALIAS} result missing from batch response"))
+            ClientError::Protocol(format!(
+                "result for op slot {} ({STATUS_ALIAS}) missing from batch response",
+                slot.0
+            ))
         })?
         .records
         .first()
@@ -176,7 +197,12 @@ pub(super) fn decode_status(
             ClientError::Protocol(format!("{STATUS_ALIAS} result carries no payload record"))
         })?;
     match record {
-        QueryRecord::TypedReply(TypedReplyDto::SchemaMigrationStatusResult(raw)) => {
+        QueryRecord::TypedReply(reply)
+            if matches!(**reply, TypedReplyDto::SchemaMigrationStatusResult(_)) =>
+        {
+            let TypedReplyDto::SchemaMigrationStatusResult(raw) = &**reply else {
+                unreachable!("guarded by matches! above");
+            };
             // A typed numeric reply always carries the additive step-3a
             // fields in the DTO itself: the evidence key moved into
             // `in_flight.in_doubt_reason` (O2), and presence probing on the
@@ -185,7 +211,7 @@ pub(super) fn decode_status(
                 in_doubt_reason: raw
                     .in_flight
                     .as_ref()
-                    .and_then(|flight| flight.in_doubt_reason.clone()),
+                    .and_then(|flight| flight.in_doubt_reason.as_ref().map(fault_text)),
                 legacy_wire: false,
                 raw: raw.clone(),
             });
@@ -202,8 +228,8 @@ pub(super) fn decode_status(
             "status numeric payload is not the expected typed reply record".into(),
         ));
     }
-    let raw: SchemaMigrationStatusResult = admin_record(response, STATUS_ALIAS, codec)?;
-    let payload = status_payload(response);
+    let raw: SchemaMigrationStatusResult = admin_record(response, STATUS_ALIAS, slot, codec)?;
+    let payload = status_payload(response, slot);
     let in_doubt_reason = payload
         .and_then(|value| value.get("in_flight"))
         .and_then(|flight| flight.get("in_doubt_reason"))
@@ -236,17 +262,22 @@ pub(super) async fn execute_admin(
     db: &str,
     alias: &str,
     op: BatchOp,
-) -> Result<(BatchResponse, BodyCodec), ClientError> {
+) -> Result<(BatchResponse, BodyCodec, OpSlot), ClientError> {
     let mut batch = Batch::new();
-    batch.op(alias, op);
-    client
+    let handle = batch.op(alias, op);
+    // FK1 row 7: the assigned numeric op slot is the ONLY result key the
+    // server may answer under; the alias never travels. The slot is carried
+    // to every decode site so a result at ANY other slot is refused.
+    let slot = OpSlot(handle.slot());
+    let (response, codec) = client
         .execute_with_codec(
             db,
             batch
                 .try_build()
                 .map_err(crate::error::client_batch_error)?,
         )
-        .await
+        .await?;
+    Ok((response, codec, slot))
 }
 
 pub(super) trait AdminTypedReply: DeserializeOwned + Sized {
@@ -297,34 +328,43 @@ impl AdminTypedReply for SchemaMigrationStatusResult {
 pub(super) fn admin_record<T: AdminTypedReply>(
     response: &BatchResponse,
     alias: &str,
+    slot: OpSlot,
     codec: BodyCodec,
 ) -> Result<T, ClientError> {
-    let result = response.results.get(alias).ok_or_else(|| {
-        ClientError::Protocol(format!("{alias} result missing from batch response"))
+    // `execute_admin` always sends a SINGLE-op batch and carries the
+    // builder-assigned `OpSlot` of that one entry here; results are keyed
+    // by numeric op slot (FK1 row 7: aliases never travel). A result at
+    // ANY other slot is refused — never accepted by position.
+    let result = response.results.get(&slot).ok_or_else(|| {
+        ClientError::Protocol(format!(
+            "result for op slot {} ({alias}) missing from batch response",
+            slot.0
+        ))
     })?;
+    let label = format!("op slot {} ({alias})", slot.0);
     let record = result.records.first().ok_or_else(|| {
-        ClientError::Protocol(format!("{alias} result carries no payload record"))
+        ClientError::Protocol(format!("{label} result carries no payload record"))
     })?;
     if let QueryRecord::TypedReply(reply) = record {
         if codec == BodyCodec::Numeric {
             return T::from_typed_reply(reply).ok_or_else(|| {
                 ClientError::Protocol(format!(
-                    "{alias} numeric payload is not the expected typed reply record"
+                    "{label} numeric payload is not the expected typed reply record"
                 ))
             });
         }
         return Err(ClientError::Protocol(format!(
-            "{alias} named payload is not a direct record"
+            "{label} named payload is not a direct record"
         )));
     }
     if codec == BodyCodec::Numeric {
         return Err(ClientError::Protocol(format!(
-            "{alias} numeric payload is not the expected typed reply record"
+            "{label} numeric payload is not the expected typed reply record"
         )));
     }
     let QueryRecord::Direct(payload) = record else {
         return Err(ClientError::Protocol(format!(
-            "{alias} payload is not a direct record"
+            "{label} payload is not a direct record"
         )));
     };
     let bytes = rmp_serde::to_vec_named(payload)

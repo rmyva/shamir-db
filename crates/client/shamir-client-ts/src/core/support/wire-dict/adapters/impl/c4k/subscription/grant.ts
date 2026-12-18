@@ -55,12 +55,122 @@ function readU64Field(reader: StrictReader, what: string): bigint {
   return value;
 }
 
+/** One flat numeric `WireFault` (`wire/scalars/wire_fault.rs`): the code
+ * (0..=26) plus optional context members; ids 1 and nested member-10
+ * faults inside `faults` are forbidden. */
+export interface GrantWireFault {
+  readonly code: number;
+  readonly repo?: bigint;
+  readonly path?: bigint[];
+  readonly opTrace?: bigint[];
+  readonly rowIndex?: bigint;
+  readonly column?: bigint;
+  readonly iterationIndex?: bigint;
+  readonly grammarMember?: bigint;
+  readonly numericLimit?: bigint;
+  readonly faults?: GrantWireFault[];
+}
+
+const MAX_WIRE_FAULT_CODE = 26;
+const MAX_FAULT_DEPTH = 1;
+
+/** Decode one numeric `WireFault` map (`0 code`, `2 repo`, `3 path`,
+ * `4 op_trace`, `5 row_index`, `6 column`, `7 iteration_index`,
+ * `8 grammar_member`, `9 numeric_limit`, `10 faults`; id 1 is skipped
+ * by the Rust serializer and refused here). */
+export function readWireFault(reader: StrictReader, depth: number): GrantWireFault {
+  const count = reader.readMapHeader();
+  const seen = new Map<number, unknown>();
+  for (let i = 0; i < count; i += 1) {
+    const id = reader.readIdentifier('WireFault field id');
+    if (typeof id !== 'number' || id < 0 || id > 10 || id === 1) {
+      throw decodeError(`WireFault has no field id ${id}`);
+    }
+    if (seen.has(id)) throw decodeError(`duplicate WireFault field id ${id}`);
+    if (id === 0) {
+      const code = readU64Field(reader, 'WireFault code');
+      if (code > BigInt(MAX_WIRE_FAULT_CODE)) {
+        throw decodeError(`${code} is not a fault code 0..=${MAX_WIRE_FAULT_CODE}`);
+      }
+      seen.set(id, Number(code));
+    } else if (id === 2 || id === 5 || id === 6 || id === 7 || id === 8 || id === 9) {
+      seen.set(id, readU64Field(reader, `WireFault field ${id}`));
+    } else if (id === 3 || id === 4) {
+      const length = reader.readArrayHeader();
+      const items: bigint[] = [];
+      for (let e = 0; e < length; e += 1) items.push(readU64Field(reader, `WireFault field ${id}`));
+      seen.set(id, items);
+    } else {
+      if (depth >= MAX_FAULT_DEPTH) throw decodeError('WireFault nesting exceeds one level');
+      const length = reader.readArrayHeader();
+      if (length === 0) throw decodeError('leaf WireFault list must not be empty');
+      const leaves: GrantWireFault[] = [];
+      for (let e = 0; e < length; e += 1) leaves.push(readWireFault(reader, depth + 1));
+      seen.set(id, leaves);
+    }
+  }
+  if (!seen.has(0)) throw decodeError('WireFault requires field 0 (code)');
+  return {
+    code: seen.get(0) as number,
+    ...(seen.has(2) ? { repo: seen.get(2) as bigint } : {}),
+    ...(seen.has(3) ? { path: seen.get(3) as bigint[] } : {}),
+    ...(seen.has(4) ? { opTrace: seen.get(4) as bigint[] } : {}),
+    ...(seen.has(5) ? { rowIndex: seen.get(5) as bigint } : {}),
+    ...(seen.has(6) ? { column: seen.get(6) as bigint } : {}),
+    ...(seen.has(7) ? { iterationIndex: seen.get(7) as bigint } : {}),
+    ...(seen.has(8) ? { grammarMember: seen.get(8) as bigint } : {}),
+    ...(seen.has(9) ? { numericLimit: seen.get(9) as bigint } : {}),
+    ...(seen.has(10) ? { faults: seen.get(10) as GrantWireFault[] } : {}),
+  };
+}
+
+/** Encode one numeric `WireFault` map (canonical order, absent members skipped). */
+export function writeWireFault(writer: WireWriter, fault: GrantWireFault, depth: number): void {
+  if (typeof fault !== 'object' || fault === null || typeof fault.code !== 'number'
+    || !Number.isInteger(fault.code) || fault.code < 0 || fault.code > MAX_WIRE_FAULT_CODE) {
+    throw new TypeError('GrantWireFault requires a numeric code 0..=26');
+  }
+  const members: { id: number; write: () => void }[] = [];
+  members.push({ id: 0, write: () => writer.writeUnsigned(BigInt(fault.code)) });
+  if (fault.repo !== undefined) members.push({ id: 2, write: () => writer.writeUnsigned(fault.repo) });
+  if (fault.path !== undefined) {
+    members.push({ id: 3, write: () => {
+      writer.writeArrayHeader(fault.path!.length);
+      for (const item of fault.path!) writer.writeUnsigned(item);
+    } });
+  }
+  if (fault.opTrace !== undefined) {
+    members.push({ id: 4, write: () => {
+      writer.writeArrayHeader(fault.opTrace!.length);
+      for (const item of fault.opTrace!) writer.writeUnsigned(item);
+    } });
+  }
+  if (fault.rowIndex !== undefined) members.push({ id: 5, write: () => writer.writeUnsigned(fault.rowIndex!) });
+  if (fault.column !== undefined) members.push({ id: 6, write: () => writer.writeUnsigned(fault.column!) });
+  if (fault.iterationIndex !== undefined) members.push({ id: 7, write: () => writer.writeUnsigned(fault.iterationIndex!) });
+  if (fault.grammarMember !== undefined) members.push({ id: 8, write: () => writer.writeUnsigned(fault.grammarMember!) });
+  if (fault.numericLimit !== undefined) members.push({ id: 9, write: () => writer.writeUnsigned(fault.numericLimit!) });
+  if (fault.faults !== undefined) {
+    if (depth >= MAX_FAULT_DEPTH) throw new TypeError('WireFault nesting exceeds one level');
+    if (!Array.isArray(fault.faults) || fault.faults.length === 0) throw new TypeError('leaf WireFault list must not be empty');
+    members.push({ id: 10, write: () => {
+      writer.writeArrayHeader(fault.faults!.length);
+      for (const leaf of fault.faults!) writeWireFault(writer, leaf, depth + 1);
+    } });
+  }
+  writer.writeMapHeader(members.length);
+  for (const member of members) {
+    writer.writeUnsigned(member.id);
+    member.write();
+  }
+}
+
 /** Typed subscribe grant: marker true, sources count, optional id, optional refusal. */
 export interface SubscribeGrant {
   readonly subscriptionGrant: true;
   readonly sourcesCount: bigint;
   readonly sub?: SubId;
-  readonly error?: string;
+  readonly error?: GrantWireFault;
 }
 
 /** Typed unsubscribe grant: marker true plus the ORIGINAL unsigned id. */
@@ -130,7 +240,7 @@ export function decodeGrantReader(reader: StrictReader): SubscriptionResultValue
       if (id === GRANT_MARKER) return reader.readBool();
       if (id === GRANT_SOURCES_COUNT) return readU64Field(reader, 'sources_count');
       if (id === GRANT_SUB) return readU64Field(reader, 'sub');
-      return reader.readStr();
+      return readWireFault(reader, 0);
     }, GRANT_ERROR, 'SubscribeGrant');
     if (!fields.has(GRANT_MARKER)) throw decodeError('SubscribeGrant requires field 0 (marker)');
     if (fields.has(GRANT_SUB) && fields.has(GRANT_ERROR)) {
@@ -144,7 +254,7 @@ export function decodeGrantReader(reader: StrictReader): SubscriptionResultValue
     }
     const sourcesCount = fields.get(GRANT_SOURCES_COUNT) as bigint;
     const rawSub = fields.get(GRANT_SUB);
-    const error = fields.get(GRANT_ERROR) as string | undefined;
+    const error = fields.get(GRANT_ERROR) as GrantWireFault | undefined;
     const sub = rawSub !== undefined ? normalizeU64(rawSub as bigint) : undefined;
     return {
       tag,
@@ -188,7 +298,7 @@ export function encodeGrant(value: SubscriptionResultValue): Uint8Array {
     }
     if (g.error !== undefined) {
       writer.writeUnsigned(GRANT_ERROR);
-      writer.writeStr(g.error);
+      writeWireFault(writer, g.error, 0);
     }
   } else {
     writer.writeMapHeader(1);
@@ -216,7 +326,7 @@ export function encodeGrant(value: SubscriptionResultValue): Uint8Array {
  * rounded `Number`.
  */
 export function namedGrantFromValue(value: unknown):
-  | { grant: 'subscribe'; sourcesCount: SubId; sub?: SubId; error?: string }
+  | { grant: 'subscribe'; sourcesCount: SubId; sub?: SubId; error?: GrantWireFault }
   | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Uint8Array) {
     return undefined;
@@ -241,10 +351,10 @@ export function namedGrantFromValue(value: unknown):
       return undefined;
     }
   }
-  let error: string | undefined;
+  let error: GrantWireFault | undefined;
   if ('error' in record) {
-    if (typeof record['error'] !== 'string') return undefined;
-    error = record['error'];
+    if (typeof record['error'] !== 'object' || record['error'] === null) return undefined;
+    error = record['error'] as GrantWireFault;
   }
   return { grant: 'subscribe', sourcesCount: sources, ...(sub !== undefined ? { sub } : {}), ...(error !== undefined ? { error } : {}) };
 }

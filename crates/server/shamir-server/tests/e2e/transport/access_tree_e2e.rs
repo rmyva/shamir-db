@@ -13,6 +13,7 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use shamir_client::{Client, ConnectOptions};
+use shamir_query_types::read::OpSlot;
 use shamir_server::access_tree::{fetch_tree, render, AccessTreeArgs};
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -108,7 +109,7 @@ async fn access_tree_over_the_wire_as_admin() {
         .execute("default", tree_batch.build())
         .await
         .expect("execute");
-    let qr = resp.results.get("tree").expect("tree result present");
+    let qr = resp.results.get(&OpSlot(0)).expect("tree result present");
     let rec = qr.records.first().expect("one record");
     let rec_val = rec.as_value();
     let tree = rec_val

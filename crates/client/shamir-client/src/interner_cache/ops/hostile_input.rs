@@ -1,8 +1,9 @@
 //! Hostile-input tests for the id-keyed row de-interner `try_deintern_map`
 //! (`interner_cache/ops.rs`) — the pure decoder half (no client, no I/O).
 //!
-//! Every seed is PRODUCER-encoded through the crate-local
-//! `encode_record_idmsgpack` closure over a seeded [`FieldMap`]; hostile
+//! Every seed is PRODUCER-encoded through the current raw storage contract
+//! (`shamir_types::codecs::interned::query_value_to_storage_bytes` over a
+//! seeded [`FieldMap`]); hostile
 //! cases are deterministic prefix truncations, a deterministic byte
 //! replacement matrix and one deep-nesting probe against the decoder's
 //! depth-128 / exact-consumption / completeness guards. Oracles: the
@@ -21,12 +22,29 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use shamir_types::codecs::interned::query_value_to_storage_bytes;
+use shamir_types::core::interner::InternerKey;
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
-use super::{encode_record_idmsgpack, try_deintern_map};
+use super::try_deintern_map;
 use crate::error::ClientError;
 use crate::interner_cache::FieldMap;
+
+/// Producer-side raw storage encoding of `value` with map keys interned
+/// through `fields` — the same contract the smart write path uses
+/// (`InsertOp.records_idmsgpack`), replacing the retired crate-local
+/// `encode_record_idmsgpack` helper.
+fn encode_seed(value: &QueryValue, fields: &FieldMap) -> Vec<u8> {
+    query_value_to_storage_bytes(value, &|name| {
+        fields
+            .id_of(name)
+            .map(InternerKey::new)
+            .ok_or_else(|| shamir_types::codecs::CodecError::Encode("unexpected key".into()))
+    })
+    .expect("producer encode")
+    .to_vec()
+}
 
 fn hex(bytes: &[u8]) -> String {
     let mut text = String::new();
@@ -66,7 +84,7 @@ fn seed() -> (Arc<FieldMap>, QueryValue, Vec<u8>) {
     fields.insert_entry("beta", 2);
     fields.insert_entry("gamma", 3);
     let value = mpack!({ "alpha": 1, "beta": { "gamma": 2 } });
-    let bytes = encode_record_idmsgpack(&value, &fields).expect("producer encode");
+    let bytes = encode_seed(&value, &fields);
     (fields, value, bytes)
 }
 
@@ -260,7 +278,7 @@ fn nesting_beyond_decoder_depth_limit_is_typed_refusal() {
     for _ in 0..139 {
         value = mpack!({ "leaf": @value });
     }
-    let bytes = encode_record_idmsgpack(&value, &fields).expect("deep producer encode");
+    let bytes = encode_seed(&value, &fields);
     let owned_fields = Arc::clone(&fields);
     let closure_bytes = bytes.clone();
     let result = watched("depth_140", &bytes, move || {
@@ -281,7 +299,7 @@ fn nested_seed_within_depth_limit_still_decodes() {
     for _ in 0..100 {
         value = mpack!({ "leaf": @value });
     }
-    let bytes = encode_record_idmsgpack(&value, &fields).expect("nested producer encode");
+    let bytes = encode_seed(&value, &fields);
     let owned_fields = Arc::clone(&fields);
     let closure_bytes = bytes.clone();
     let result = watched("depth_100", &bytes, move || {

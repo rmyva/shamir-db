@@ -4,5 +4,7 @@
 
 pub(crate) mod context;
 pub(crate) mod db;
+#[cfg(feature = "query-builder")]
+pub(crate) mod dictionary;
 pub(crate) mod http;
 pub(crate) mod value;

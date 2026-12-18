@@ -10,7 +10,7 @@
 
 use sha2::{Digest, Sha256};
 
-use super::{ddl, function};
+use super::{ddl, dictionary::MigrationDictionaries, function};
 use crate::admin::types::schema_migration::{SchemaMigrationBody, SchemaMigrationOp};
 
 pub(crate) const DOMAIN_SEPARATOR: &[u8] = b"shamir-db schema migration\0";
@@ -100,15 +100,34 @@ impl Encoder {
         Ok(())
     }
 
-    pub(crate) fn strings(
+    pub(crate) fn optional_u64(
         &mut self,
-        values: &[String],
+        value: Option<&u64>,
     ) -> Result<(), SchemaMigrationCanonicalError> {
-        self.count(values.len())?;
-        for value in values {
-            self.str(value)?;
-        }
-        Ok(())
+        self.optional(value, |e, v| {
+            e.u64(*v);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn optional_u32(
+        &mut self,
+        value: Option<&u32>,
+    ) -> Result<(), SchemaMigrationCanonicalError> {
+        self.optional(value, |e, v| {
+            e.u32(*v);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn optional_bool(
+        &mut self,
+        value: Option<&bool>,
+    ) -> Result<(), SchemaMigrationCanonicalError> {
+        self.optional(value, |e, v| {
+            e.bool(*v);
+            Ok(())
+        })
     }
 
     pub(crate) fn count(&mut self, count: usize) -> Result<(), SchemaMigrationCanonicalError> {
@@ -119,6 +138,15 @@ impl Encoder {
 
 pub fn canonical_body(
     body: &SchemaMigrationBody,
+) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
+    canonical_body_with(body, &MigrationDictionaries::new())
+}
+
+/// Canonical body bytes with each operation's pinned repository dictionary;
+/// id-addressed DDL field paths resolve back to their semantic spellings.
+pub fn canonical_body_with(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
     if body.metadata.canonical_version != 1 {
         return Err(SchemaMigrationCanonicalError::UnknownVersion(
@@ -145,7 +173,7 @@ pub fn canonical_body(
     }
     encoder.count(body.operations.len())?;
     for operation in &body.operations {
-        encoder.bytes(&operation_bytes(operation)?)?;
+        encoder.bytes(&operation_bytes(operation, dictionaries)?)?;
     }
     Ok(encoder.bytes)
 }
@@ -153,7 +181,15 @@ pub fn canonical_body(
 pub fn canonical_body_checksum(
     body: &SchemaMigrationBody,
 ) -> Result<[u8; 32], SchemaMigrationCanonicalError> {
-    let bytes = canonical_body(body)?;
+    canonical_body_checksum_with(body, &MigrationDictionaries::new())
+}
+
+/// SHA-256 checksum with each operation's pinned repository dictionary.
+pub fn canonical_body_checksum_with(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
+) -> Result<[u8; 32], SchemaMigrationCanonicalError> {
+    let bytes = canonical_body_with(body, dictionaries)?;
     let mut digest = Sha256::new();
     digest.update(DOMAIN_SEPARATOR);
     digest.update(body.metadata.canonical_version.to_be_bytes());
@@ -163,6 +199,7 @@ pub fn canonical_body_checksum(
 
 fn operation_bytes(
     operation: &SchemaMigrationOp,
+    dictionaries: &MigrationDictionaries,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
     match operation {
         SchemaMigrationOp::DropTable(value) => {
@@ -179,13 +216,15 @@ fn operation_bytes(
         SchemaMigrationOp::DropValidator(value) => {
             function::existing_encoding(crate::batch::BatchOp::DropValidator((**value).clone()))
         }
-        SchemaMigrationOp::CreateTable(value) => ddl::encode_create_table(value),
+        SchemaMigrationOp::CreateTable(value) => ddl::encode_create_table(value, dictionaries),
         SchemaMigrationOp::RenameTable(value) => ddl::encode_rename_table(value),
-        SchemaMigrationOp::CreateIndex(value) => ddl::encode_create_index(value),
+        SchemaMigrationOp::CreateIndex(value) => ddl::encode_create_index(value, dictionaries),
         SchemaMigrationOp::RenameIndex(value) => ddl::encode_rename_index(value),
-        SchemaMigrationOp::SetTableSchema(value) => ddl::encode_set_schema(value),
-        SchemaMigrationOp::AddSchemaRule(value) => ddl::encode_add_schema_rule(value),
-        SchemaMigrationOp::RemoveSchemaRule(value) => ddl::encode_remove_schema_rule(value),
+        SchemaMigrationOp::SetTableSchema(value) => ddl::encode_set_schema(value, dictionaries),
+        SchemaMigrationOp::AddSchemaRule(value) => ddl::encode_add_schema_rule(value, dictionaries),
+        SchemaMigrationOp::RemoveSchemaRule(value) => {
+            ddl::encode_remove_schema_rule(value, dictionaries)
+        }
         SchemaMigrationOp::RenameFunction(value) => ddl::encode_rename_function(value),
         SchemaMigrationOp::CheckFunction(value) => ddl::encode_check_function(value),
         SchemaMigrationOp::AlterFunction(value) => ddl::encode_alter_function(value),

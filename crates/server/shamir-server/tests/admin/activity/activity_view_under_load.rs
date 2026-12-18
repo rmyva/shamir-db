@@ -200,7 +200,12 @@ async fn run(guard: FlakeGuard) {
             // Unique staged value per session — no shared-row contention.
             let staged = 1_000 + (u * SESSIONS_PER_USER + i) as i64;
             assert!(matches!(
-                call(&handler, &session, &tx_insert_req(tx_handle, staged)).await,
+                call(
+                    &handler,
+                    &session,
+                    &tx_insert_req(handler.db(), tx_handle, staged).await
+                )
+                .await,
                 DbResponse::TxBatch { .. }
             ));
             let cursor_id = match call(&handler, &session, &create_cursor_req()).await {
@@ -290,7 +295,7 @@ async fn run(guard: FlakeGuard) {
     )
     .await;
     assert!(
-        matches!(zero, DbResponse::Error { ref code, .. } if code == "invalid_request"),
+        matches!(zero, DbResponse::Error { ref fault } if shamir_server::db_handler::db_fault_label(fault) == "invalid_request"),
         "limit 0 must be invalid_request: {zero:?}"
     );
     // A limit above the 256 cap is CLAMPED, not rejected (D4): the whole

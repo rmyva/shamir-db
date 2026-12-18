@@ -9,7 +9,7 @@ enum DdlOpStateTwin {
     InProgress,
     Succeeded { completed_at: u64 },
     SucceededViaCrashRecovery { completed_at_restart: u64 },
-    Failed { detail: String },
+    Failed { fault: crate::wire::WireFault },
     Unknown,
 }
 
@@ -158,13 +158,13 @@ fn ddl_op_state_variants_and_u64_boundaries_have_exact_numeric_and_named_oracles
     );
     assert_oracle(DdlOpState::Unknown, DdlOpStateTwin::Unknown, UNKNOWN);
     // 9 bytes; recount 1: four-byte map/id prefix + str4 marker/data = 9; recount 2: outer pair(2) + payload pair(2) + string(5) = 9.
-    const FAILED: &[u8] = &[0x81, 0x03, 0x81, 0x00, 0xa4, b'b', b'o', b'o', b'm'];
+    const FAILED: &[u8] = &[0x81, 0x03, 0x81, 0x00, 0x81, 0x00, 0x0a];
     assert_oracle(
         DdlOpState::Failed {
-            detail: "boom".to_string(),
+            fault: crate::wire::WireFault::code(crate::wire::WireFaultCode::Internal),
         },
         DdlOpStateTwin::Failed {
-            detail: "boom".to_string(),
+            fault: crate::wire::WireFault::code(crate::wire::WireFaultCode::Internal),
         },
         FAILED,
     );

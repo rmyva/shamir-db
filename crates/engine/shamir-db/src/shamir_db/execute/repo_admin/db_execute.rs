@@ -12,7 +12,6 @@ use crate::shamir_db::ports::RepoAdminObserver;
 
 use super::super::shamir_db::ShamirDb;
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::ambient_interner::attach_interner_delta;
 use super::db_tx::tx_read_quarantine_refusal_for_request;
 use super::function_invoker::ShamirFunctionInvoker;
 use super::quarantine_cache::QuarantineSnapshot;
@@ -145,22 +144,6 @@ impl ShamirDb {
             .await?
             .with_policy(options.policy)
             .with_cancel_handle(options.cancel);
-        let ambient_actor = auth.actor().clone();
-        let mut authorized_interner_repos = Vec::new();
-        for repo_name in request.interner_epochs.keys() {
-            // Boxed: keeps this rarely-taken await out of the batch future's inline state.
-            if Box::pin(self.authorize_access(
-                &ambient_actor,
-                &crate::access::ResourcePath::store(db_name, repo_name),
-                crate::access::Action::Read,
-            ))
-            .await
-            .is_ok()
-            {
-                authorized_interner_repos.push(repo_name.clone());
-            }
-        }
-
         // S5c-X PR8b: ordinary READS of a quarantined (`resync_required`)
         // repo fail closed. Fast path is one `Relaxed` load (empty cache ⇒
         // no ops are touched, no allocation). Writes and admin ops are NOT
@@ -213,7 +196,7 @@ impl ShamirDb {
             shamir: self.clone(),
             db_name: db_name.to_string(),
         };
-        let mut response = match options.admin_codec {
+        let response = match options.admin_codec {
             crate::AdminReplyCodec::Named => {
                 execute_batch(auth, &resolver, Some(&admin), Some(&invoker)).await?
             }
@@ -225,18 +208,6 @@ impl ShamirDb {
                 execute_batch(auth, &resolver, Some(&wrapped), Some(&invoker)).await?
             }
         };
-
-        // Interner access has already been pre-authorized; deltas attach only
-        // after execution, so a denied repository cannot cause batch side effects.
-        if !request.interner_epochs.is_empty() {
-            Box::pin(attach_interner_delta(
-                &mut response,
-                &authorized_interner_repos,
-                request,
-                &db,
-            ))
-            .await;
-        }
 
         Ok(response)
     }
@@ -264,7 +235,7 @@ pub(crate) fn quarantined_read_hit(
             .get(db_name)
             .and_then(|repos| repos.get(repo))
         {
-            return Some((visit.alias.to_string(), repo.clone(), reason.to_string()));
+            return Some((visit.op.0.to_string(), repo.clone(), reason.to_string()));
         }
     }
     None

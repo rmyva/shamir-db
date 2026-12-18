@@ -1,7 +1,26 @@
 //! BatchOp numeric/named wire oracles, table driven from the snapshot `ops` array.
 
+use crate::admin::types::schema_migration::{
+    SchemaMigrationAdminOp, SchemaMigrationStatusRequest, SchemaMigrationTarget,
+};
+use crate::admin::{
+    AddSchemaRuleOp, ConstraintsDto, CreateIndexOp, FieldRuleDto, InternerDumpOp, InternerTouchOp,
+    RemoveSchemaRuleOp, RequestExecId,
+};
+
+/// Opaque 16-byte dictionary incarnation used by the numeric samples.
+const SAMPLE_INC: [u8; 16] = [0u8; 16];
+use crate::batch::BatchOp as B;
+use crate::batch::{BatchOp, BatchRequest, ForEachOp, SubBatchOp};
+use crate::filter::{Filter, FilterValue};
+use crate::ops::write::types::{DeleteOp, SetOp, UpdateOp};
+use crate::ops::write::{DVal, InsertOp};
+use crate::read::{BindingSlot, FieldId, FieldTarget, IdPath, ReadQuery};
 use crate::wire::codec::{is_wire_mode, wire_decode, wire_encode, StrictIdsError};
+use crate::wire::CursorId;
+use crate::TableRef;
 use serde::Deserialize;
+use shamir_collections::TMap;
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -42,7 +61,8 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
         "Read",
         r#"{"from":"x","select":{"items":[{"type":"all"}],"distinct":false}}"#,
     ),
-    ("Insert", r#"{"insert_into":"x","values":[]}"#),
+    // Insert uses a typed sample below; named-form decode is intentionally refused.
+    ("Insert", ""),
     ("Update", r#"{"update":"x","set":1}"#),
     ("Set", r#"{"set":"x","key":1,"value":1}"#),
     (
@@ -167,8 +187,8 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
         "RenameFunctionFolder",
         r#"{"rename_function_folder":[],"to":[]}"#,
     ),
-    ("InternerDump", r#"{"interner_dump":"main"}"#),
-    ("InternerTouch", r#"{"interner_touch":"main","names":[]}"#),
+    ("InternerDump", ""),
+    ("InternerTouch", ""),
     (
         "PurgeHistory",
         r#"{"purge_history":"x","repo":"main","scope":{"older_than":{"timestamp":1}}}"#,
@@ -181,11 +201,11 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
     ("Call", r#"{"call":"x","repo":"main"}"#),
     (
         "Batch",
-        r#"{"batch":{"id":1,"transactional":false,"queries":{"a":{"from":"users","select":{"items":[{"type":"all"}],"distinct":false},"return_result":true}},"return_all":true,"limits":{"max_queries":50,"max_dependency_depth":10,"max_execution_time_secs":30,"max_result_size":10485760,"max_nesting_depth":4,"max_iterations":1000,"max_total_queries":10000,"max_total_work":1000000,"max_page_size":100000,"max_offset":1000000},"result_encoding":"name"}}"#,
+        r#"{"batch":{"id":1,"transactional":false,"queries":{"a":{"from":"users","select":{"items":[{"type":"all"}],"distinct":false},"return_result":true}},"return_all":true,"limits":{"max_queries":50,"max_dependency_depth":10,"max_execution_time_secs":30,"max_result_size":10485760,"max_nesting_depth":4,"max_iterations":1000,"max_total_queries":10000,"max_total_work":1000000,"max_page_size":100000,"max_offset":1000000}}}"#,
     ),
     (
         "ForEach",
-        r#"{"over":1,"bind_row":"x","for_each":{"id":1,"transactional":false,"queries":{"a":{"from":"users","select":{"items":[{"type":"all"}],"distinct":false},"return_result":true}},"return_all":true,"limits":{"max_queries":50,"max_dependency_depth":10,"max_execution_time_secs":30,"max_result_size":10485760,"max_nesting_depth":4,"max_iterations":1000,"max_total_queries":10000,"max_total_work":1000000,"max_page_size":100000,"max_offset":1000000},"result_encoding":"name"}}"#,
+        r#"{"over":1,"bind_row":0,"for_each":{"id":1,"transactional":false,"queries":{"a":{"from":"users","select":{"items":[{"type":"all"}],"distinct":false},"return_result":true}},"return_all":true,"limits":{"max_queries":50,"max_dependency_depth":10,"max_execution_time_secs":30,"max_result_size":10485760,"max_nesting_depth":4,"max_iterations":1000,"max_total_queries":10000,"max_total_work":1000000,"max_page_size":100000,"max_offset":1000000}}}"#,
     ),
     (
         "Subscribe",
@@ -284,18 +304,277 @@ fn blocked_type(variant: &str) -> Option<&'static str> {
         .map(|(_, pending)| *pending)
 }
 
-fn samples() -> Vec<(&'static str, crate::batch::BatchOp)> {
+/// Nonempty source path [17] used by the converted typed samples.
+fn path17() -> IdPath {
+    IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap()
+}
+
+/// Minimal current-typed BatchRequest: no name, no retired members.
+fn sample_request() -> BatchRequest {
+    BatchRequest {
+        id: 1,
+        name: None,
+        transactional: false,
+        isolation: None,
+        durability: None,
+        index_visibility: None,
+        visibility_wait: None,
+        queries: TMap::default(),
+        return_all: true,
+        return_only: None,
+        limits: Default::default(),
+        interner_epochs: TMap::default(),
+        // Nested batch: scopes are inherited from the enclosing batch (§B.6),
+        // so the sample DTO carries an empty table (member 13 is never
+        // re-declared by a nested batch).
+        scopes: Vec::new(),
+    }
+}
+
+/// Typed construction for variants whose named JSON form is retired; the
+/// sample list below keeps the untouched JSON-only variants.
+fn typed_sample(variant: &str) -> Option<BatchOp> {
+    Some(match variant {
+        "Read" => BatchOp::Read(ReadQuery::new("x")),
+        "Update" => BatchOp::Update(UpdateOp {
+            update: TableRef::new("x"),
+            where_clause: None,
+            set: DVal::Int(1),
+            select: None,
+            expected_version: None,
+        }),
+        "Set" => BatchOp::Set(SetOp {
+            set: TableRef::new("x"),
+            key: DVal::Int(1),
+            value: DVal::Int(1),
+        }),
+        "Delete" => BatchOp::Delete(DeleteOp {
+            delete_from: TableRef::new("x"),
+            where_clause: Filter::Eq {
+                field: FieldTarget::Source(path17()),
+                value: FilterValue::Int(1),
+            },
+            select: None,
+            expected_version: None,
+        }),
+        "CreateIndex" => BatchOp::CreateIndex(CreateIndexOp {
+            create_index: "x".into(),
+            table: "x".into(),
+            fields: vec![path17()],
+            unique: false,
+            sorted: false,
+            repo: "main".into(),
+            index_type: None,
+            fts_tokenizer: None,
+            fts_language: None,
+            functional_op: None,
+            functional_args: None,
+            vector_dim: None,
+            vector_metric: None,
+            vector_quantization: None,
+            include: Vec::new(),
+            if_not_exists: false,
+        }),
+        "AddSchemaRule" => BatchOp::AddSchemaRule(AddSchemaRuleOp {
+            add_schema_rule: "x".into(),
+            repo: "main".into(),
+            rule: FieldRuleDto {
+                path: path17(),
+                r#type: "string".into(),
+                constraints: ConstraintsDto::default(),
+                keyset_safe: false,
+            },
+        }),
+        "RemoveSchemaRule" => BatchOp::RemoveSchemaRule(RemoveSchemaRuleOp {
+            remove_schema_rule: "x".into(),
+            repo: "main".into(),
+            path: path17(),
+        }),
+        "Batch" => BatchOp::Batch(SubBatchOp {
+            batch: sample_request(),
+            bind: TMap::default(),
+        }),
+        "ForEach" => BatchOp::ForEach(ForEachOp {
+            over: FilterValue::Int(1),
+            bind_row: BindingSlot(0),
+            batch: sample_request(),
+        }),
+        "InternerDump" => BatchOp::InternerDump(InternerDumpOp {
+            interner_dump: "main".into(),
+            since: None,
+            incarnation: Some(SAMPLE_INC),
+        }),
+        "InternerTouch" => BatchOp::InternerTouch(InternerTouchOp {
+            interner_touch: "main".into(),
+            names: vec!["age".into(), "name".into()],
+            incarnation: SAMPLE_INC,
+        }),
+        _ => return None,
+    })
+}
+
+/// The legacy named JSON samples are payload-shaped (the old flattened
+/// `BatchOp` surface). The `BatchOp` named surface itself is removed
+/// (field-id-wire §§3/§14: `named_form` refuses statically), so the samples
+/// decode each payload struct directly with its own named serde form and
+/// wrap it in the numeric dispatch enum. Numeric-only payloads (nested
+/// `IdPath`/`FilterValue`/`Select` DTOs) are built by [`typed_sample`];
+/// `Insert` keeps its dedicated typed construction.
+fn payload_sample(variant: &str, json: &str) -> Result<BatchOp, String> {
+    fn parse<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, String> {
+        serde_json::from_str(json).map_err(|error| error.to_string())
+    }
+    Ok(match variant {
+        "CreateDb" => BatchOp::CreateDb(parse(json)?),
+        "DropDb" => BatchOp::DropDb(parse(json)?),
+        "CreateRepo" => BatchOp::CreateRepo(parse(json)?),
+        "DropRepo" => BatchOp::DropRepo(parse(json)?),
+        "RenameRepo" => BatchOp::RenameRepo(parse(json)?),
+        "AlterRepo" => BatchOp::AlterRepo(parse(json)?),
+        "RenameDb" => BatchOp::RenameDb(parse(json)?),
+        "CreateTable" => BatchOp::CreateTable(parse(json)?),
+        "DropTable" => BatchOp::DropTable(parse(json)?),
+        "RenameTable" => BatchOp::RenameTable(parse(json)?),
+        "DropIndex" => BatchOp::DropIndex(parse(json)?),
+        "RenameIndex" => BatchOp::RenameIndex(parse(json)?),
+        "SetBufferConfig" => BatchOp::SetBufferConfig(parse(json)?),
+        "GetBufferConfig" => BatchOp::GetBufferConfig(parse(json)?),
+        "AlterBufferConfig" => BatchOp::AlterBufferConfig(parse(json)?),
+        "List" => BatchOp::List(parse(json)?),
+        "StartMigration" => BatchOp::StartMigration(parse(json)?),
+        "CommitMigration" => BatchOp::CommitMigration(parse(json)?),
+        "RollbackMigration" => BatchOp::RollbackMigration(parse(json)?),
+        "MigrationStatus" => BatchOp::MigrationStatus(parse(json)?),
+        "CreateUser" => BatchOp::CreateUser(parse(json)?),
+        "DropUser" => BatchOp::DropUser(parse(json)?),
+        "GrantRole" => BatchOp::GrantRole(parse(json)?),
+        "RevokeRole" => BatchOp::RevokeRole(parse(json)?),
+        "Chmod" => BatchOp::Chmod(parse(json)?),
+        "Chown" => BatchOp::Chown(parse(json)?),
+        "Chgrp" => BatchOp::Chgrp(parse(json)?),
+        "CreateGroup" => BatchOp::CreateGroup(parse(json)?),
+        "DropGroup" => BatchOp::DropGroup(parse(json)?),
+        "RenameGroup" => BatchOp::RenameGroup(parse(json)?),
+        "AddGroupMember" => BatchOp::AddGroupMember(parse(json)?),
+        "RemoveGroupMember" => BatchOp::RemoveGroupMember(parse(json)?),
+        "AccessTree" => BatchOp::AccessTree(parse(json)?),
+        "CreateFunction" => BatchOp::CreateFunction(parse(json)?),
+        "DropFunction" => BatchOp::DropFunction(parse(json)?),
+        "RenameFunction" => BatchOp::RenameFunction(parse(json)?),
+        "DescribeFunction" => BatchOp::DescribeFunction(parse(json)?),
+        "ExportFunction" => BatchOp::ExportFunction(parse(json)?),
+        "CheckFunction" => BatchOp::CheckFunction(parse(json)?),
+        "AlterFunction" => BatchOp::AlterFunction(parse(json)?),
+        "CreateValidator" => BatchOp::CreateValidator(parse(json)?),
+        "DropValidator" => BatchOp::DropValidator(parse(json)?),
+        "RenameValidator" => BatchOp::RenameValidator(parse(json)?),
+        "BindValidator" => BatchOp::BindValidator(parse(json)?),
+        "UnbindValidator" => BatchOp::UnbindValidator(parse(json)?),
+        "ListValidators" => BatchOp::ListValidators(parse(json)?),
+        "SetTableSchema" => BatchOp::SetTableSchema(parse(json)?),
+        "GetTableSchema" => BatchOp::GetTableSchema(parse(json)?),
+        "DescribeTable" => BatchOp::DescribeTable(parse(json)?),
+        "DescribeRepo" => BatchOp::DescribeRepo(parse(json)?),
+        "CreateFunctionFolder" => BatchOp::CreateFunctionFolder(parse(json)?),
+        "RenameFunctionFolder" => BatchOp::RenameFunctionFolder(parse(json)?),
+        "PurgeHistory" => BatchOp::PurgeHistory(parse(json)?),
+        "SetRetention" => BatchOp::SetRetention(parse(json)?),
+        "ChangesSince" => BatchOp::ChangesSince(parse(json)?),
+        "Call" => BatchOp::Call(parse(json)?),
+        "Subscribe" => BatchOp::Subscribe(parse(json)?),
+        "Unsubscribe" => BatchOp::Unsubscribe(parse(json)?),
+        "CreateReplicationProfile" => BatchOp::CreateReplicationProfile(parse(json)?),
+        "DropReplicationProfile" => BatchOp::DropReplicationProfile(parse(json)?),
+        "CreatePublication" => BatchOp::CreatePublication(parse(json)?),
+        "DropPublication" => BatchOp::DropPublication(parse(json)?),
+        "CreateSubscription" => BatchOp::CreateSubscription(parse(json)?),
+        "DropSubscription" => BatchOp::DropSubscription(parse(json)?),
+        "AlterSubscription" => BatchOp::AlterSubscription(parse(json)?),
+        "ListPublications" => BatchOp::ListPublications(parse(json)?),
+        "ListSubscriptions" => BatchOp::ListSubscriptions(parse(json)?),
+        "ReplicationStatus" => BatchOp::ReplicationStatus(parse(json)?),
+        "ApplicationSchema" => {
+            // The legacy JSON carries an extra variant-level
+            // `{"application_schema": true}` marker that the numeric-only
+            // inner DTO never admits; build it typed.
+            BatchOp::ApplicationSchema(SchemaMigrationAdminOp::ApplicationSchemaStatus(
+                SchemaMigrationStatusRequest {
+                    protocol_version: 1,
+                    target: SchemaMigrationTarget {
+                        database_identity: "8DfbjXLth7APvt3qQPgtf"
+                            .parse()
+                            .expect("valid record id"),
+                    },
+                },
+            ))
+        }
+        "StartBackup" => BatchOp::StartBackup(parse(json)?),
+        "BackupStatus" => BatchOp::BackupStatus(parse(json)?),
+        "CancelBackup" => BatchOp::CancelBackup(parse(json)?),
+        "StartExport" => BatchOp::StartExport(parse(json)?),
+        "ExportStatus" => BatchOp::ExportStatus(parse(json)?),
+        "CancelExport" => BatchOp::CancelExport(parse(json)?),
+        "CancelRequest" => {
+            let value: serde_json::Value = parse(json)?;
+            let id = value
+                .as_object()
+                .and_then(|map| map.values().next())
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "CancelRequest: expected a single numeric field".to_string())?;
+            BatchOp::CancelRequest(RequestExecId(id))
+        }
+        "CancelTx" => {
+            let value: serde_json::Value = parse(json)?;
+            let id = value
+                .as_object()
+                .and_then(|map| map.values().next())
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "CancelTx: expected a single numeric field".to_string())?;
+            BatchOp::CancelTx(id)
+        }
+        "CancelCursorAdmin" => {
+            let value: serde_json::Value = parse(json)?;
+            let id = value
+                .as_object()
+                .and_then(|map| map.values().next())
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "CancelCursorAdmin: expected a single numeric field".to_string())?;
+            BatchOp::CancelCursorAdmin(CursorId(id))
+        }
+        "ListActivity" => BatchOp::ListActivity(parse(json)?),
+        "ListShapeStats" => BatchOp::ListShapeStats(parse(json)?),
+        "ResetShapeStats" => BatchOp::ResetShapeStats(parse(json)?),
+        other => return Err(format!("{other}: no payload sample constructor")),
+    })
+}
+
+fn samples() -> Vec<(&'static str, BatchOp)> {
     let mut decoded = Vec::new();
     let mut failures = Vec::new();
     for (variant, json) in SAMPLE_JSON {
-        match serde_json::from_str::<crate::batch::BatchOp>(json) {
-            Ok(value) => decoded.push((*variant, value)),
-            Err(error) => failures.push(format!("{variant}: {error}")),
-        }
+        let value = if let Some(value) = typed_sample(variant) {
+            value
+        } else if *variant == "Insert" {
+            BatchOp::Insert(InsertOp {
+                insert_into: TableRef::new("x"),
+                records_idmsgpack: vec![],
+                select: None,
+                on_conflict: None,
+            })
+        } else {
+            match payload_sample(variant, json) {
+                Ok(value) => value,
+                Err(error) => {
+                    failures.push(error);
+                    continue;
+                }
+            }
+        };
+        decoded.push((*variant, value));
     }
     assert!(
         failures.is_empty(),
-        "samples that must decode on the named path:
+        "samples that must decode on the named payload path:
 {}",
         failures.join(
             "
@@ -306,8 +585,7 @@ fn samples() -> Vec<(&'static str, crate::batch::BatchOp)> {
 }
 
 /// Exhaustive over `BatchOp`: a new variant must fail to compile here.
-fn exhaustive(value: &crate::batch::BatchOp) {
-    use crate::batch::BatchOp as B;
+fn exhaustive(value: &BatchOp) {
     match value {
         B::Read(_)
         | B::Insert(_)
@@ -412,7 +690,9 @@ fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
     assert_eq!(ids.len(), 93);
     assert_eq!(cases.len(), 93);
     assert_eq!(BLOCKED.len(), BLOCKED_COUNT);
-    for (index, ((variant, value), snapshot_variant)) in cases.iter().zip(ids.iter()).enumerate() {
+    let mut cases = cases.iter();
+    for (index, snapshot_variant) in ids.iter().enumerate() {
+        let (variant, value) = cases.next().expect("sample for snapshot variant");
         assert_eq!(
             variant, snapshot_variant,
             "table order must follow the snapshot ops array"
@@ -424,16 +704,20 @@ fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
             &[0x81, index as u8],
             "{variant}: numeric form must start with the map marker and declaration id"
         );
-        let named = rmp_serde::to_vec_named(value).unwrap();
-        assert_eq!(
-            rmp_serde::from_slice::<crate::batch::BatchOp>(&named).unwrap(),
-            *value,
-            "{variant}: named bytes must keep decoding"
+        // The BatchOp named surface is removed entirely (§§3/§14): both
+        // named directions refuse statically for EVERY variant, so there is
+        // no named round-trip anywhere on this dispatch enum. The dedicated
+        // refusal oracle below covers every retired variant with real
+        // legacy named frames built from the SAMPLE_JSON strings, so a
+        // serializer error here can never silently drop coverage.
+        assert!(
+            rmp_serde::to_vec_named(value).is_err(),
+            "{variant}: named encode of BatchOp must be refused"
         );
         match blocked_type(variant) {
-            // Blocked variant: only the id prefix and the named bytes above are
-            // asserted; its payload still reaches a pending type, so no numeric
-            // roundtrip is claimed.
+            // Blocked payload type: the member assertions above already pin
+            // this variant's numeric frame; the blocked-type oracle lives in
+            // the typed-error contract tests.
             Some(_pending) => {}
             None => {
                 assert_eq!(
@@ -445,6 +729,66 @@ fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
         }
     }
     assert!(!is_wire_mode());
+}
+
+/// The retired variants whose named forms the numeric decoder must refuse.
+const RETIRED_NAMED: &[&str] = &[
+    "Read",
+    "Insert",
+    "Update",
+    "Set",
+    "Delete",
+    "CreateIndex",
+    "AddSchemaRule",
+    "RemoveSchemaRule",
+    "Batch",
+    "ForEach",
+];
+
+#[test]
+fn batch_op_numeric_refuses_each_retired_named_variant_frame() {
+    // `BatchOp`'s named surface is removed statically (`named_form` refuses
+    // in both directions), so `to_vec_named` can never produce a legacy
+    // frame. The real refusal stimulus is each variant's LEGACY named
+    // payload body, preserved verbatim in `SAMPLE_JSON`; it is transcoded
+    // JSON value -> MessagePack (text keys) exactly as the old flattened
+    // named serializer emitted it. Insert keeps its hand-built legacy frame
+    // because its named serializer was already refused pre-conversion.
+    const INSERT_NAMED: &[u8] = &[
+        0x82, 0xab, b'i', b'n', b's', b'e', b'r', b't', b'_', b'i', b'n', b't', b'o', 0xa5, b'u',
+        b's', b'e', b'r', b's', 0xad, b'r', b'e', b't', b'u', b'r', b'n', b'_', b'r', b'e', b's',
+        b'u', b'l', b't', 0xc3,
+    ];
+    assert_eq!(INSERT_NAMED.len(), 34);
+    assert_eq!(RETIRED_NAMED.len(), 10);
+    for name in RETIRED_NAMED {
+        let frame = if *name == "Insert" {
+            INSERT_NAMED.to_vec()
+        } else {
+            let json = SAMPLE_JSON
+                .iter()
+                .find(|(variant, _)| variant == name)
+                .unwrap_or_else(|| panic!("{name}: sample source must cover every retired variant"))
+                .1;
+            let legacy: serde_json::Value =
+                serde_json::from_str(json).expect("legacy named sample JSON");
+            rmp_serde::to_vec_named(&legacy)
+                .unwrap_or_else(|error| panic!("{name}: legacy named frame generation: {error}"))
+        };
+        assert!(
+            frame.iter().any(|byte| *byte >= 0xa0 && *byte <= 0xbf),
+            "{name}: legacy named frame must carry text keys"
+        );
+        let error = wire_decode::<crate::batch::BatchOp>(&frame).unwrap_err();
+        assert!(
+            matches!(error, StrictIdsError::InvalidIdentifier),
+            "{name}: legacy named frame must be refused as an invalid (text) field key, got {error:?}"
+        );
+        assert!(
+            !is_wire_mode(),
+            "wire mode must be restored after every refusal"
+        );
+    }
 }
 
 #[test]
@@ -485,25 +829,23 @@ fn batch_op_hand_derived_numeric_bytes_pin_the_simple_payloads() {
         wire_encode(by_name("CancelCursorAdmin")).unwrap(),
         &[0x81, 0x5a, 0x07]
     );
-    // Their named bytes stay the hand-written one-key maps.
-    assert_eq!(
-        rmp_serde::to_vec_named(by_name("CancelRequest")).unwrap(),
-        &[
-            0x81, 0xae, b'c', b'a', b'n', b'c', b'e', b'l', b'_', b'r', b'e', b'q', b'u', b'e',
-            b's', b't', 0x07
-        ]
-    );
-    assert_eq!(
-        rmp_serde::to_vec_named(by_name("CancelTx")).unwrap(),
-        &[0x81, 0xa9, b'c', b'a', b'n', b'c', b'e', b'l', b'_', b't', b'x', 0x07]
-    );
-    assert_eq!(
-        rmp_serde::to_vec_named(by_name("CancelCursorAdmin")).unwrap(),
-        &[
-            0x81, 0xb3, b'c', b'a', b'n', b'c', b'e', b'l', b'_', b'c', b'u', b'r', b's', b'o',
-            b'r', b'_', b'a', b'd', b'm', b'i', b'n', 0x07
-        ]
-    );
+    // InternerDump {repo:"main", since:5, Inc:BIN16 zeros}: id 60.
+    {
+        let mut expected = vec![
+            0x81, 0x3c, 0x83, 0x00, 0xa4, b'm', b'a', b'i', b'n', 0x01, 0x05, 0x02, 0xc4, 0x10,
+        ];
+        expected.extend_from_slice(&SAMPLE_INC);
+        assert_eq!(wire_encode(by_name("InternerDump")).unwrap(), expected);
+    }
+    // InternerTouch {repo:"main", names:["age","name"], Inc}: id 61.
+    {
+        let mut expected = vec![
+            0x81, 0x3d, 0x83, 0x00, 0xa4, b'm', b'a', b'i', b'n', 0x01, 0x92, 0xa3, b'a', b'g',
+            b'e', 0xa4, b'n', b'a', b'm', b'e', 0x02, 0xc4, 0x10,
+        ];
+        expected.extend_from_slice(&SAMPLE_INC);
+        assert_eq!(wire_encode(by_name("InternerTouch")).unwrap(), expected);
+    }
 }
 
 #[test]

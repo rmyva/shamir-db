@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use shamir_client::{Client, ConnectOptions};
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
+use shamir_query_types::read::OpSlot;
 use shamir_sync::format_stamp::{inspect_gate, EpochPolicy};
 use shamir_types::types::value::QueryValue;
 
@@ -239,7 +240,7 @@ async fn fetch_online(args: &AccessTreeArgs, addr: &str) -> anyhow::Result<Query
 
     let qr = resp
         .results
-        .get("tree")
+        .get(&OpSlot(0))
         .ok_or_else(|| anyhow!("server returned no 'tree' result"))?;
     let rec = qr
         .records

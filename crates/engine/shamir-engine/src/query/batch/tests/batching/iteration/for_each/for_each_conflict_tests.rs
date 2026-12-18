@@ -1,13 +1,15 @@
 use futures::StreamExt;
-use shamir_query_builder::batch::Batch;
-use shamir_query_builder::write::{self, doc};
-use shamir_query_types::batch::{BatchError, BatchRequest, ForEachOp};
+use shamir_collections::new_map;
+use shamir_query_builder::dict::FieldResolver;
+use shamir_query_types::batch::{BatchOp, IsolationLevel, TransactionStatus};
 use shamir_query_types::filter::FilterValue;
 use shamir_types::access::Actor;
 
-#[cfg(feature = "fjall")]
-use super::super::support::insert_order_body;
-use super::super::support::{wrap_for_each, TxTestResolver};
+use super::super::support::{
+    batch_req, entry, entry_after, entry_silent, f_eq, for_each_op, insert_order_body,
+    insert_row_op, nav_field, nav_index, order_ids_repo, qref, read_all, read_where, wrap_for_each,
+    RowVal, TxTestResolver,
+};
 use crate::query::batch::execute_batch_unchecked as execute_batch;
 use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
@@ -15,6 +17,7 @@ use crate::repo::RepoInstance;
 use crate::table::TableConfig;
 #[cfg(feature = "fjall")]
 use crate::tx::tests::drain::truncation::truncation_tests::reopen_disk_repo;
+use shamir_query_types::write::{DVal, UpdateOp};
 
 /// Resolver: on the EXECUTION-phase resolve of `gate` it runs `writer` (a real
 /// transactional batch), committing a concurrent update between the body's
@@ -25,7 +28,7 @@ struct CommitConflictResolver {
     repo: RepoInstance,
     gate_resolves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     writer_resolve_index: usize,
-    writer: BatchRequest,
+    writer: shamir_query_types::batch::BatchRequest,
 }
 
 #[async_trait::async_trait]
@@ -53,7 +56,11 @@ impl crate::query::batch::TableResolver for CommitConflictResolver {
                 .await
                 .expect("the concurrent writer batch must execute");
                 let info = resp.transaction.expect("writer batch carries tx metadata");
-                assert_eq!(info.status, "committed", "writer must commit, got {info:?}");
+                assert_eq!(
+                    info.status,
+                    TransactionStatus::Committed,
+                    "writer must commit, got {info:?}"
+                );
             }
         }
         self.repo.get_table(&table_ref.table).await
@@ -70,6 +77,55 @@ impl crate::query::batch::BatchResolver for CommitConflictResolver {
     }
 }
 
+/// The concurrent writer: a transactional update that flips the seeded
+/// `users` row's `uid` field to `"rewritten"`.
+fn writer_for(users: &super::super::support::UserIds) -> shamir_query_types::batch::BatchRequest {
+    let mut set = new_map();
+    set.insert(users.uid, DVal::String("rewritten".into()));
+    batch_req(
+        1,
+        true,
+        vec![(
+            0,
+            entry_silent(BatchOp::Update(UpdateOp {
+                update: TableRef::new("users"),
+                where_clause: Some(f_eq(users.name, FilterValue::String("alice".into()))),
+                set: DVal::Map(set),
+                select: None,
+                expected_version: None,
+            })),
+        )],
+    )
+}
+
+fn seed_alice(users: &super::super::support::UserIds) -> shamir_query_types::batch::BatchRequest {
+    batch_req(
+        0,
+        false,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[
+                    (users.name, RowVal::Str("alice".to_string())),
+                    (users.uid, RowVal::Str("initial".to_string())),
+                ],
+            ))),
+        )],
+    )
+}
+
+fn gate_probe_read(
+    probe: shamir_query_types::read::FieldId,
+    users_name: shamir_query_types::read::FieldId,
+    user_slot: u64,
+) -> shamir_query_types::filter::Filter {
+    f_eq(
+        probe,
+        qref(user_slot, vec![nav_index(0), nav_field(users_name)]),
+    )
+}
+
 #[tokio::test]
 async fn transactional_body_commit_conflict_fails_the_iteration_with_tx_conflict() {
     let factory = BoxRepoFactory::in_memory();
@@ -81,71 +137,55 @@ async fn transactional_body_commit_conflict_fails_the_iteration_with_tx_conflict
     .await
     .unwrap();
     let tx_resolver = TxTestResolver { repo: repo.clone() };
+    let users = super::super::support::user_ids_repo(&repo).await;
+    let mut gate_dict = super::super::support::empty_scope();
+    super::super::support::intern_ids_repo(&repo, "gate", &["probe"], &mut gate_dict).await;
+    let probe = gate_dict.field("probe").unwrap();
 
     // Seed one visible row so the body's SELECT records a real version.
-    let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
-        "seed",
-        write::insert("users").row(
-            doc()
-                .set("name", "alice")
-                .unwrap()
-                .set("val", "initial")
-                .unwrap(),
-        ),
-    );
-    let seed_req = seed.build();
-    execute_batch(&seed_req, &tx_resolver, None, None, Actor::System, "test")
+    let seed = seed_alice(&users);
+    execute_batch(&seed, &tx_resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
-    // Concurrent writer: a transactional update that bumps the seeded row's
-    // version while the body's tx is still open.
-    let mut wb = Batch::new();
-    wb.id("writer");
-    wb.transactional();
-    wb.try_update(
-        "w",
-        write::update("users")
-            .where_(shamir_query_builder::filter::eq("name", "alice"))
-            .set(doc().set("val", "rewritten").unwrap()),
-    )
-    .unwrap();
-    let writer_req = wb.build();
+    let writer = writer_for(&users);
 
     // Body (transactional, Serializable): SELECT the seeded row, then a gate
     // read in a later stage that runs the writer; the commit must detect it.
-    let mut bb = Batch::new();
-    bb.id("body");
-    bb.transactional();
-    bb.isolation(shamir_query_builder::batch::Isolation::Serializable);
-    let r = bb.query("r", shamir_query_builder::query::Query::from("users"));
-    bb.query(
-        "g",
-        shamir_query_builder::query::Query::from("gate").where_eq("probe", r.first().field("name")),
+    let mut body = batch_req(
+        2,
+        true,
+        vec![
+            (0, entry(BatchOp::Read(read_all("users")))),
+            (
+                1,
+                entry_after(
+                    BatchOp::Read(read_where("gate", gate_probe_read(probe, users.name, 0))),
+                    &[0],
+                ),
+            ),
+        ],
     );
-    let body = bb.build();
+    body.isolation = Some(IsolationLevel::Serializable);
 
-    let fe = ForEachOp {
-        over: FilterValue::Array(vec![FilterValue::Int(1)]),
-        bind_row: "uid".to_string(),
-        batch: body,
-    };
+    let fe = for_each_op(FilterValue::Array(vec![FilterValue::Int(1)]), body);
     let req = wrap_for_each(fe);
     let resolver = CommitConflictResolver {
         repo: repo.clone(),
         gate_resolves: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         writer_resolve_index: 1,
-        writer: writer_req,
+        writer,
     };
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .expect_err("a commit-time conflict must fail the iteration, not yield an empty value");
+    // Numeric contract: the abort's stable classification travels as the
+    // numeric `abort_code` (10 = `WireFaultCode::Internal`, the tx-conflict
+    // mapping), not a legacy string label.
     assert_eq!(
         err.code(),
-        Some("tx_conflict"),
+        Some("10"),
         "the commit-time classification must reach the iteration's code, got: {err:?}"
     );
 }
@@ -166,61 +206,46 @@ async fn transactional_body_commit_conflict_after_committed_prefix_keeps_prefix_
     .await
     .unwrap();
     let tx_resolver = TxTestResolver { repo: repo.clone() };
+    let users = super::super::support::user_ids_repo(&repo).await;
+    let orders = order_ids_repo(&repo).await;
+    let mut gate_dict = super::super::support::empty_scope();
+    super::super::support::intern_ids_repo(&repo, "gate", &["probe"], &mut gate_dict).await;
+    let probe = gate_dict.field("probe").unwrap();
 
-    let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
-        "seed",
-        write::insert("users").row(
-            doc()
-                .set("name", "alice")
-                .unwrap()
-                .set("val", "initial")
-                .unwrap(),
-        ),
-    );
-    execute_batch(
-        &seed.build(),
-        &tx_resolver,
-        None,
-        None,
-        Actor::System,
-        "test",
-    )
-    .await
-    .unwrap();
+    let seed = seed_alice(&users);
+    execute_batch(&seed, &tx_resolver, None, None, Actor::System, "test")
+        .await
+        .unwrap();
 
-    let mut wb = Batch::new();
-    wb.id("writer");
-    wb.transactional();
-    wb.try_update(
-        "w",
-        write::update("users")
-            .where_(shamir_query_builder::filter::eq("name", "alice"))
-            .set(doc().set("val", "rewritten").unwrap()),
-    )
-    .unwrap();
-    let writer_req = wb.build();
+    let writer = writer_for(&users);
 
-    let mut bb = Batch::new();
-    bb.id("body");
-    bb.transactional();
-    bb.isolation(shamir_query_builder::batch::Isolation::Serializable);
-    bb.insert(
-        "ins",
-        write::insert("orders").row(doc().set("user_id", 1_i64).unwrap()),
+    let mut body = batch_req(
+        2,
+        true,
+        vec![
+            (
+                0,
+                entry_silent(BatchOp::Insert(insert_row_op(
+                    "orders",
+                    &[(orders.user_id, super::super::support::RowVal::Int(1))],
+                ))),
+            ),
+            (1, entry(BatchOp::Read(read_all("users")))),
+            (
+                2,
+                entry_after(
+                    BatchOp::Read(read_where("gate", gate_probe_read(probe, users.name, 1))),
+                    &[1],
+                ),
+            ),
+        ],
     );
-    let r = bb.query("r", shamir_query_builder::query::Query::from("users"));
-    bb.query(
-        "g",
-        shamir_query_builder::query::Query::from("gate").where_eq("probe", r.first().field("name")),
+    body.isolation = Some(IsolationLevel::Serializable);
+
+    let fe = for_each_op(
+        FilterValue::Array(vec![FilterValue::Int(1), FilterValue::Int(2)]),
+        body,
     );
-    let body = bb.build();
-    let fe = ForEachOp {
-        over: FilterValue::Array(vec![FilterValue::Int(1), FilterValue::Int(2)]),
-        bind_row: "uid".to_string(),
-        batch: body,
-    };
     let req = wrap_for_each(fe);
     let gate_resolves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let resolver = CommitConflictResolver {
@@ -229,7 +254,7 @@ async fn transactional_body_commit_conflict_after_committed_prefix_keeps_prefix_
         // Resolve 0 is validate_tables; execution resolves are 1 (iteration 0)
         // and 2 (iteration 1), so only the latter injects the writer.
         writer_resolve_index: 2,
-        writer: writer_req,
+        writer,
     };
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
@@ -238,10 +263,11 @@ async fn transactional_body_commit_conflict_after_committed_prefix_keeps_prefix_
     // A retryable `tx_conflict` must not classify the request: replaying the
     // outer batch would repeat the committed prefix. The cause stays in the text.
     match &err {
-        BatchError::QueryError { code, message, .. } => {
+        crate::query::batch::BatchError::QueryError { code, message, .. } => {
             assert_eq!(code.as_deref(), Some("transaction_aborted"), "got: {err:?}");
             assert!(
-                message.contains("abort code tx_conflict"),
+                // The abort's numeric classification (10) stays in the text.
+                message.contains("abort code 10"),
                 "the abort cause must stay in the message, got: {message}"
             );
             assert!(
@@ -295,24 +321,22 @@ async fn transactional_body_indeterminate_commit_stops_the_loop_with_wal_require
     )
     .await;
     let resolver = TxTestResolver { repo: repo.clone() };
+    let orders = order_ids_repo(&repo).await;
 
-    let mut baseline = Batch::new();
-    baseline.id("indeterminate-baseline");
-    baseline.transactional();
-    baseline.insert(
-        "ins",
-        write::insert("orders").row(doc().set("user_id", 0_i64).unwrap()),
+    let baseline = batch_req(
+        0,
+        true,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "orders",
+                &[(orders.user_id, super::super::support::RowVal::Int(0))],
+            ))),
+        )],
     );
-    let baseline_response = execute_batch(
-        &baseline.build(),
-        &resolver,
-        None,
-        None,
-        Actor::System,
-        "test",
-    )
-    .await
-    .expect("baseline transaction must commit");
+    let baseline_response = execute_batch(&baseline, &resolver, None, None, Actor::System, "test")
+        .await
+        .expect("baseline transaction must commit");
     let v0 = baseline_response
         .transaction
         .expect("baseline response must include transaction info")
@@ -326,13 +350,9 @@ async fn transactional_body_indeterminate_commit_stops_the_loop_with_wal_require
     let over: Vec<FilterValue> = (0..49)
         .map(|i| FilterValue::String(format!("{big}-{i:04}")))
         .collect();
-    let mut body = insert_order_body("uid");
+    let mut body = insert_order_body(&orders);
     body.transactional = true;
-    let fe = ForEachOp {
-        over: FilterValue::Array(over),
-        bind_row: "uid".to_string(),
-        batch: body,
-    };
+    let fe = for_each_op(FilterValue::Array(over), body);
     let req = wrap_for_each(fe);
 
     let wal = repo.wal_group().await.unwrap();
@@ -351,7 +371,7 @@ async fn transactional_body_indeterminate_commit_stops_the_loop_with_wal_require
         "the indeterminate outcome must map to the reopen disposition, got: {err:?}"
     );
     match err {
-        BatchError::WalOutcomeUnknown { commit_version, .. } => {
+        crate::query::batch::BatchError::WalOutcomeUnknown { commit_version, .. } => {
             assert_eq!(
                 commit_version,
                 v0 + 1,

@@ -1,12 +1,46 @@
-use crate::batch::Batch;
-use crate::batch::IntoBatchOp;
-use crate::query::Query;
-use crate::val::*;
-use crate::wire::ToWire;
+use std::rc::Rc;
+
 use shamir_query_types::batch::{BatchOp, BatchPlanner};
 use shamir_query_types::call::CallOp;
 use shamir_query_types::filter::FilterValue;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::{FieldId, FieldTarget, OpSlot};
+
+use crate::batch::{Batch, IntoBatchOp};
+use crate::dict::{DictError, FieldResolver};
+use crate::query::Query;
+use crate::val::*;
+
+// ── dictionary scope ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
+
+fn q(table: &str) -> Query {
+    Query::from(table).with_scope(scope())
+}
+
+fn key(name: &str) -> NavStepInput {
+    NavStepInput::Key(name.to_string())
+}
 
 #[test]
 fn constructors_and_batch_calls_have_identical_msgpack_bytes() {
@@ -15,7 +49,7 @@ fn constructors_and_batch_calls_have_identical_msgpack_bytes() {
     let mut batch = Batch::new();
     batch.call("f", "f", default_values.clone());
     let built = batch.build();
-    let BatchOp::Call(actual) = built.queries["f"].op.clone() else {
+    let BatchOp::Call(actual) = built.queries[&OpSlot(0)].op.clone() else {
         panic!("expected call operation");
     };
     assert_eq!(actual, expected);
@@ -28,7 +62,7 @@ fn constructors_and_batch_calls_have_identical_msgpack_bytes() {
     let mut batch = Batch::new();
     batch.call_in_repo("f", "f", "archive", default_values);
     let built = batch.build();
-    let BatchOp::Call(actual) = built.queries["f"].op.clone() else {
+    let BatchOp::Call(actual) = built.queries[&OpSlot(0)].op.clone() else {
         panic!("expected repo-qualified call operation");
     };
     assert_eq!(actual, explicit);
@@ -48,7 +82,8 @@ fn call_missing_reference_matches_planner() {
     batch.call(
         "call",
         "proc",
-        [FilterValue::Array(vec![qref_all("missing")])],
+        // Out-of-range op slot: planner and try_build must both refuse it.
+        [FilterValue::Array(vec![qref_all(9)])],
     );
     let request = batch.build();
     assert!(BatchPlanner::plan(&request.queries, &request.limits).is_err());
@@ -60,19 +95,14 @@ fn call_builds_call_op_with_params() {
     let mut b = Batch::new();
     b.call("p", "my_proc", [lit(1), lit("x")]);
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
 
-    let entry = &qv["queries"]["p"];
-    assert_eq!(entry["return_result"], true);
-    assert_eq!(entry["call"], "my_proc");
-
-    let params = match &entry["params"] {
-        QueryValue::List(l) => l,
-        other => panic!("expected List, got {other:?}"),
+    let entry = &req.queries[&OpSlot(0)];
+    assert!(entry.return_result);
+    let BatchOp::Call(call) = &entry.op else {
+        panic!("expected call operation");
     };
-    assert_eq!(params.len(), 2);
-    assert_eq!(params[0], shamir_types::mpack!(1));
-    assert_eq!(params[1], shamir_types::mpack!("x"));
+    assert_eq!(call.call, "my_proc");
+    assert_eq!(call.params, vec![lit(1), lit("x")]);
 }
 
 #[test]
@@ -80,8 +110,10 @@ fn call_default_repo_is_main() {
     let mut b = Batch::new();
     b.call("p", "proc", Vec::<FilterValue>::new());
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
-    assert_eq!(qv["queries"]["p"]["repo"], "main");
+    let BatchOp::Call(call) = &req.queries[&OpSlot(0)].op else {
+        panic!("expected call operation");
+    };
+    assert_eq!(call.repo, "main");
 }
 
 // ============================================================================
@@ -93,9 +125,11 @@ fn call_in_repo_sets_custom_repo() {
     let mut b = Batch::new();
     b.call_in_repo("p", "proc", "analytics", [lit(42)]);
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
-    assert_eq!(qv["queries"]["p"]["repo"], "analytics");
-    assert_eq!(qv["queries"]["p"]["call"], "proc");
+    let BatchOp::Call(call) = &req.queries[&OpSlot(0)].op else {
+        panic!("expected call operation");
+    };
+    assert_eq!(call.repo, "analytics");
+    assert_eq!(call.call, "proc");
 }
 
 // ============================================================================
@@ -106,24 +140,21 @@ fn call_in_repo_sets_custom_repo() {
 fn call_wire_snapshot() {
     let mut b = Batch::new();
     b.call("p", "proc", [lit(1), lit("v")]);
-    let qv = b.build().to_query_value().unwrap();
-    let entry = qv
-        .get("queries")
-        .and_then(|q| q.get("p"))
-        .expect("entry 'p'");
 
-    assert_eq!(entry.get("call").and_then(|v| v.as_str()), Some("proc"));
-    assert_eq!(entry.get("repo").and_then(|v| v.as_str()), Some("main"));
-
-    // Verify params: [1, "v"]
-    let params = entry.get("params").expect("params key");
-    let list = match params {
-        QueryValue::List(l) => l,
-        other => panic!("expected List, got {other:?}"),
+    // Wire snapshot via the canonical numeric codec round-trip.
+    let bytes = shamir_query_types::wire::codec::wire_encode(&b.build()).unwrap();
+    let back: shamir_query_types::batch::BatchRequest =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    let BatchOp::Call(call) = &back.queries[&OpSlot(0)].op else {
+        panic!("expected call operation");
     };
-    assert_eq!(list.len(), 2);
-    assert_eq!(list[0].as_i64(), Some(1));
-    assert_eq!(list[1].as_str(), Some("v"));
+
+    assert_eq!(call.call, "proc");
+    assert_eq!(call.repo, "main");
+    // Verify params survive the wire round-trip: [1, "v"].
+    assert_eq!(call.params.len(), 2);
+    assert_eq!(call.params[0], FilterValue::Int(1));
+    assert_eq!(call.params[1], FilterValue::String("v".to_string()));
 }
 
 // ============================================================================
@@ -148,30 +179,84 @@ fn call_round_trips_via_msgpack() {
 fn call_handle_produces_query_ref() {
     let mut b = Batch::new();
     let p = b.call("p", "get_ids", [lit(1)]);
-    b.query("q", Query::from("t").where_eq("id", p.first().field("id")));
+    b.try_query(
+        "q",
+        q("t").where_eq(
+            "id",
+            p.first()
+                .field(scope().as_ref(), [key("id")])
+                .expect("field resolved"),
+        ),
+    )
+    .unwrap();
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
 
-    let where_clause = &qv["queries"]["q"]["where"];
-    assert_eq!(where_clause["op"], "eq");
-    assert_eq!(where_clause["value"]["$query"], "@p");
-    assert_eq!(where_clause["value"]["path"], "[0].id");
+    let BatchOp::Read(rq) = &req.queries[&OpSlot(1)].op else {
+        panic!("expected read operation");
+    };
+    let shamir_query_types::filter::Filter::Eq { field, value } =
+        rq.r#where.as_ref().expect("where clause")
+    else {
+        panic!("expected Eq filter");
+    };
+    assert_eq!(
+        field,
+        &FieldTarget::Source(crate::dict::id_path(scope().as_ref(), "id").expect("path"))
+    );
+    let shamir_query_types::filter::FilterValue::QueryRef { reference } = value else {
+        panic!("expected QueryRef value, got {value:?}");
+    };
+    // Numeric slot ref into the call op, with [0].id navigation.
+    assert_eq!(reference.op, OpSlot(p.slot()));
+    assert_eq!(
+        reference.steps,
+        vec![
+            shamir_query_types::read::NavStep::Index(0),
+            shamir_query_types::read::NavStep::Field(fid("id")),
+        ],
+    );
 }
 
 #[test]
 fn call_handle_column_ref() {
     let mut b = Batch::new();
     let p = b.call("p", "proc", [lit(1)]);
-    b.query("q", Query::from("t").where_in("uid", [p.column("user_id")]));
+    b.try_query(
+        "q",
+        q("t").where_in(
+            "uid",
+            [p.column(scope().as_ref(), [key("user_id")])
+                .expect("field resolved")],
+        ),
+    )
+    .unwrap();
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
 
-    let vals = match &qv["queries"]["q"]["where"]["values"] {
-        QueryValue::List(l) => l,
-        other => panic!("expected List, got {other:?}"),
+    let BatchOp::Read(rq) = &req.queries[&OpSlot(1)].op else {
+        panic!("expected read operation");
     };
-    assert_eq!(vals[0]["$query"], "@p");
-    assert_eq!(vals[0]["path"], "[].user_id");
+    let shamir_query_types::filter::Filter::In { field, values } =
+        rq.r#where.as_ref().expect("where clause")
+    else {
+        panic!("expected In filter");
+    };
+    assert_eq!(
+        field,
+        &FieldTarget::Source(crate::dict::id_path(scope().as_ref(), "uid").expect("path"))
+    );
+    assert_eq!(values.len(), 1);
+    let shamir_query_types::filter::FilterValue::QueryRef { reference } = &values[0] else {
+        panic!("expected QueryRef value, got {:?}", values[0]);
+    };
+    // Numeric slot ref into the call op, with [].user_id navigation.
+    assert_eq!(reference.op, OpSlot(p.slot()));
+    assert_eq!(
+        reference.steps,
+        vec![
+            shamir_query_types::read::NavStep::All,
+            shamir_query_types::read::NavStep::Field(fid("user_id")),
+        ],
+    );
 }
 
 // ============================================================================
@@ -200,7 +285,16 @@ fn into_batch_op_call_op() {
 fn try_build_validates_call_ref_happy() {
     let mut b = Batch::new();
     let p = b.call("p", "proc", [lit(1)]);
-    b.query("q", Query::from("t").where_eq("x", p.first().field("id")));
+    b.try_query(
+        "q",
+        q("t").where_eq(
+            "x",
+            p.first()
+                .field(scope().as_ref(), [key("id")])
+                .expect("field resolved"),
+        ),
+    )
+    .unwrap();
     assert!(b.try_build().is_ok());
 }
 
@@ -213,13 +307,16 @@ fn call_no_params() {
     let mut b = Batch::new();
     b.call("p", "ping", Vec::<FilterValue>::new());
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
-    assert_eq!(qv["queries"]["p"]["call"], "ping");
+    let BatchOp::Call(call) = &req.queries[&OpSlot(0)].op else {
+        panic!("expected call operation");
+    };
+    assert_eq!(call.call, "ping");
     // params omitted or empty list
-    let params_qv = &qv["queries"]["p"]["params"];
-    let is_empty =
-        params_qv == &QueryValue::Null || matches!(params_qv, QueryValue::List(l) if l.is_empty());
-    assert!(is_empty, "expected null or empty list, got {params_qv:?}");
+    assert!(
+        call.params.is_empty(),
+        "expected empty params, got {:?}",
+        call.params
+    );
 }
 
 // ============================================================================
@@ -236,6 +333,8 @@ fn call_via_op_escape_hatch() {
     };
     b.op("c", op);
     let req = b.build();
-    let qv = req.to_query_value().unwrap();
-    assert_eq!(qv["queries"]["c"]["call"], "my_fn");
+    let BatchOp::Call(call) = &req.queries[&OpSlot(0)].op else {
+        panic!("expected call operation");
+    };
+    assert_eq!(call.call, "my_fn");
 }

@@ -27,8 +27,8 @@ async fn two_insert_on_conflict_writers_same_key_settle_to_one_row() {
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
     let reqs = vec![
-        insert_on_conflict("users", "name", "k"),
-        insert_on_conflict("users", "name", "k"),
+        insert_on_conflict(&repo, "users", "name", "k").await,
+        insert_on_conflict(&repo, "users", "name", "k").await,
     ];
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
@@ -47,9 +47,10 @@ async fn eight_insert_on_conflict_writers_same_key_settle_to_one_row() {
     );
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
-    let reqs = (0..8)
-        .map(|_| insert_on_conflict("users", "name", "k"))
-        .collect::<Vec<_>>();
+    let mut reqs = Vec::new();
+    for _ in 0..8 {
+        reqs.push(insert_on_conflict(&repo, "users", "name", "k").await);
+    }
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
     assert_inserted_ids_strict(&outs, "8-writer insert race");
@@ -69,8 +70,8 @@ async fn insert_on_conflict_different_keys_commit_independently() {
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
     let reqs = vec![
-        insert_on_conflict("users", "name", "a"),
-        insert_on_conflict("users", "name", "b"),
+        insert_on_conflict(&repo, "users", "name", "a").await,
+        insert_on_conflict(&repo, "users", "name", "b").await,
     ];
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
@@ -94,8 +95,8 @@ async fn repeated_two_writer_same_key_races_settle_every_round() {
         let key = format!("k{round}");
         guard.mark(format!("round-{round}-start"));
         let reqs = vec![
-            insert_on_conflict("users", "name", &key),
-            insert_on_conflict("users", "name", &key),
+            insert_on_conflict(&repo, "users", "name", &key).await,
+            insert_on_conflict(&repo, "users", "name", &key).await,
         ];
         let outs = race(repo.clone(), reqs).await;
         guard.mark(format!("round-{round}-settled"));

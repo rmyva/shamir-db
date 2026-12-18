@@ -1,6 +1,6 @@
 //! Basic interner lifecycle, state initialisation, and edge-case tests.
 
-use crate::core::interner::{Interner, InternerKey, UserKey};
+use crate::core::interner::{Interner, InternerError, InternerKey, TouchInd, UserKey};
 use std::sync::Arc;
 use std::thread;
 
@@ -93,11 +93,20 @@ fn test_interned_key_equality_by_id() {
 fn test_edge_cases_empty_and_unicode() {
     let interner = Interner::new();
 
-    // Empty string
-    let id1 = interner.touch_ind("").unwrap();
-    assert_eq!(id1.key().id(), 1);
-    assert_eq!(interner.get_ind(""), Some(InternerKey::new(1)));
-    assert_eq!(interner.get_str(&InternerKey::new(1)), Some(arc_str("")));
+    // Empty and NUL-containing names are refused by the numeric field-id
+    // contract (`validate_registration_name`); `*` is reserved.
+    assert_eq!(
+        interner.touch_ind("") as Result<TouchInd, InternerError>,
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(
+        interner.touch_ind("a\0b").map(|t| t.key().id()),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(
+        interner.touch_ind("*").map(|t| t.key().id()),
+        Err(InternerError::ReservedName)
+    );
 
     // Unicode strings
     let unicode_keys = vec!["привет", "🚀🎉🔥", "مرحبا", "مرحبا2", "😀😃😄😁"];

@@ -9,7 +9,9 @@ mod slot_scan;
 mod tests;
 
 pub use grant_reader::CheckedSlot;
-pub(crate) use grant_reader::{check_reply_slots, expected_slots, ExpectedSlot};
+pub(crate) use grant_reader::{
+    batch_results_span, check_reply_slots, expected_slots, ExpectedSlot,
+};
 pub(crate) use grant_splice::splice_named_grant_values;
 pub(crate) use handle::CLIENT_SUB_CHANNEL_CAP;
 pub use handle::{PushReceiver, PushSender, SubscriptionHandle};
@@ -23,4 +25,7 @@ pub(crate) use registry::{EARLY_BUFFER_CAP, EARLY_BUFFER_TOTAL_CAP};
 pub use shamir_query_types::subscription_wire::{
     decode_subscription_data, CheckedGrant, SubscriptionData, SubscriptionDataOp,
     SubscriptionWireError,
+};
+pub(crate) use slot_scan::{
+    classify_root, map_member, skip_value, MemberKey, RootClass, SlotScanError,
 };

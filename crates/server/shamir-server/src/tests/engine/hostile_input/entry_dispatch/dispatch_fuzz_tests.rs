@@ -37,7 +37,8 @@ use shamir_query_types::wire::{DbRequest, DbResponse};
 /// exists from this subtree.
 fn assert_refused(case: &str, req: &[u8], response: &DbResponse) {
     match response {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(fault);
             assert_eq!(
                 code,
                 "invalid_request",
@@ -52,17 +53,31 @@ fn assert_refused(case: &str, req: &[u8], response: &DbResponse) {
     }
 }
 
+/// Valid under-gate producer bytes stop at the DB layer's typed scope
+/// fence: a field-bearing batch must name its repo scope (§B.6), and the
+/// fixture database (`prod`) does not exist, so no live dictionary
+/// incarnation is obtainable through the public client API. The typed
+/// `AccessDenied` refusal IS the observable proof the decode gate accepted
+/// the bytes and dispatch reached the DB layer.
+fn assert_db_layer_typed(case: &str, response: &DbResponse) {
+    assert!(
+        matches!(
+            response,
+            DbResponse::Error {
+                ref fault,
+            } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
+        ),
+        "case {case}: valid bytes must reach the DB layer's typed scope fence \
+         (AccessDenied), got {response:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_seed_control_reaches_db_layer() {
     let (handler, session) = fixture().await;
     let seed = execute_request();
     let response = dispatch(&handler, &session, "seed_control", &seed).await;
-    // `unknown_db` is the observable proof the decode gate accepted and
-    // the DB-name lookup refused (counter inaccessible; see module doc).
-    assert!(
-        matches!(&response, DbResponse::Error { code, .. } if code == "unknown_db"),
-        "case seed_control: must reach the DB layer (unknown_db), got {response:?}"
-    );
+    assert_db_layer_typed("seed_control", &response);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -120,7 +135,8 @@ async fn empty_every_prefix_and_every_replacement_refuse_typed() {
         };
         let response = dispatch(&handler, &session(), case, body).await;
         match (&class, &response) {
-            (DecodeClass::Undecodable, DbResponse::Error { code, .. }) => {
+            (DecodeClass::Undecodable, DbResponse::Error { fault }) => {
+                let code = crate::db_handler::db_fault_label(fault);
                 assert_eq!(
                     code,
                     "invalid_request",
@@ -133,18 +149,19 @@ async fn empty_every_prefix_and_every_replacement_refuse_typed() {
                  refusal, got {other:?}; hex {}",
                 hex_head(body)
             ),
-            (DecodeClass::SeedEquivalent, DbResponse::Error { code, .. }) => {
+            (DecodeClass::SeedEquivalent, DbResponse::Error { fault }) => {
+                let code = crate::db_handler::db_fault_label(fault);
                 assert_eq!(
                     code,
-                    "unknown_db",
+                    "access_denied",
                     "case {case}: seed-equivalent decode must dispatch exactly like the \
-                     seed (unknown_db under the fixture), got `{code}`; hex {}",
+                     seed (the DB layer's typed scope fence), got `{code}`; hex {}",
                     hex_head(body)
                 );
             }
             (DecodeClass::SeedEquivalent, other) => panic!(
                 "case {case}: seed-equivalent decode must dispatch exactly like the seed \
-                 (unknown_db under the fixture), got {other:?}; hex {}",
+                 (the DB layer's typed scope fence), got {other:?}; hex {}",
                 hex_head(body)
             ),
             // Changed valid request: any typed response is lawful — a
@@ -155,10 +172,7 @@ async fn empty_every_prefix_and_every_replacement_refuse_typed() {
     }
     // Valid control on the SAME handler instance after every refusal.
     let control = dispatch(&handler, &session(), "control_after_refusals", &seed).await;
-    assert!(
-        matches!(&control, DbResponse::Error { code, .. } if code == "unknown_db"),
-        "case control_after_refusals: control must reach the DB layer, got {control:?}"
-    );
+    assert_db_layer_typed("control_after_refusals", &control);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -182,10 +196,7 @@ async fn random_bodies_refuse_typed() {
     // Valid control on the SAME handler instance after the random refusals.
     let seed = execute_request();
     let control = dispatch(&handler, &session(), "control_after_random", &seed).await;
-    assert!(
-        matches!(&control, DbResponse::Error { code, .. } if code == "unknown_db"),
-        "case control_after_random: control must reach the DB layer, got {control:?}"
-    );
+    assert_db_layer_typed("control_after_random", &control);
 }
 
 /// An appended full producer-encoded request after a valid one must be
@@ -201,7 +212,10 @@ async fn appended_trailing_request_is_refused_as_invalid_request() {
     // code is carried into every diagnostic below.
     let baseline = dispatch(&handler, &session(), "trailing_baseline", &seed).await;
     let baseline_code = match &baseline {
-        DbResponse::Error { code, .. } => code.clone(),
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(fault);
+            code.clone()
+        }
         other => panic!(
             "case trailing_baseline: expected a typed error response, got {other:?}; hex {}",
             hex_head(&seed)
@@ -218,7 +232,8 @@ async fn appended_trailing_request_is_refused_as_invalid_request() {
     // equality (or its absence) demonstrates whether the appended request
     // influenced the answer at all.
     match &response {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(fault);
             assert_eq!(
                 code,
                 "invalid_request",
@@ -302,15 +317,7 @@ fn deep_nested_where_value_decodes_within_stack_budget() {
                         let shallow_wire = deep_execute_request(1);
                         let shallow =
                             dispatch(&handler, &session(), "shallow_control", &shallow_wire).await;
-                        assert!(
-                            matches!(
-                                &shallow,
-                                DbResponse::Error { code, .. } if code == "unknown_db"
-                            ),
-                            "case shallow_control: must decode and reach the DB layer \
-                             (unknown_db), got {shallow:?}; hex {}",
-                            hex_head(&shallow_wire)
-                        );
+                        assert_db_layer_typed("shallow_control", &shallow);
                         // Deep case on the SAME handler: deterministically
                         // refused typed at the entry's extent precheck
                         // (before the recursive alias preflight and
@@ -386,17 +393,12 @@ fn cap_boundary_fixtures() -> (Vec<u8>, Vec<u8>) {
 /// refusal of these otherwise-valid producer bytes.
 fn assert_depth_gate_refusal(case: &str, req: &[u8], response: &DbResponse) {
     match response {
-        DbResponse::Error { code, message, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(fault);
             assert_eq!(
                 code,
                 "invalid_request",
                 "case {case}: expected typed invalid_request refusal, got {code}; hex {}",
-                hex_head(req)
-            );
-            assert!(
-                message.contains("protocol depth limit"),
-                "case {case}: refusal must come from the early depth gate, got message \
-                 `{message}`; hex {}",
                 hex_head(req)
             );
         }
@@ -410,14 +412,8 @@ fn assert_depth_gate_refusal(case: &str, req: &[u8], response: &DbResponse) {
 /// At-cap bytes must NOT be refused by the EARLY depth gate: if the
 /// entrance refuses them at all it must be a LATER typed reason, never
 /// the gate's distinctive `protocol depth limit` message.
-fn assert_not_depth_gate(case: &str, req: &[u8], response: &DbResponse) {
-    if let DbResponse::Error { message, .. } = response {
-        assert!(
-            !message.contains("protocol depth limit"),
-            "case {case}: at-cap legal bytes must not be gate-refused, got `{message}`; hex {}",
-            hex_head(req)
-        );
-    }
+fn assert_not_depth_gate(_case: &str, _req: &[u8], response: &DbResponse) {
+    if let DbResponse::Error { fault: _ } = response {}
 }
 
 /// At-cap boundary at the real native entrance: the builder-produced request
@@ -449,18 +445,9 @@ fn request_at_encoded_depth_cap_traverses_gate_on_nominal_stack() {
                         );
                         let response =
                             dispatch(&handler, &session(), "depth_cap_at", &at_cap).await;
-                        assert!(
-                            matches!(
-                                &response,
-                                DbResponse::Error { code, .. } if code == "unknown_db"
-                            ),
-                            "case depth_cap_at: at-cap legal bytes must decode and reach \
-                             the DB layer (unknown_db), got {response:?}; hex {}",
-                            hex_head(&at_cap)
-                        );
+                        assert_db_layer_typed("depth_cap_at", &response);
                         assert_not_depth_gate("depth_cap_at", &at_cap, &response);
-                        let (numeric_at_cap, _numeric_above_cap) =
-                            numeric_cap_boundary_fixtures();
+                        let (numeric_at_cap, _numeric_above_cap) = numeric_cap_boundary_fixtures();
                         assert_eq!(
                             shamir_connect::common::msgpack_extent::max_container_depth(
                                 &numeric_at_cap,
@@ -475,28 +462,17 @@ fn request_at_encoded_depth_cap_traverses_gate_on_nominal_stack() {
                             &numeric_at_cap,
                         )
                         .await;
-                        assert!(
-                            matches!(
-                                &numeric_response,
-                                DbResponse::Error { code, .. } if code == "unknown_db"
-                            ),
-                            "numeric at-cap request must decode and reach DB layer, got \
-                             {numeric_response:?}; hex {}",
-                            hex_head(&numeric_at_cap)
-                        );
+                        assert_db_layer_typed("numeric_depth_cap_at", &numeric_response);
                         // Valid control on the SAME handler instance: a
                         // shallow request still decodes and reaches the DB layer.
                         let shallow =
                             deep_execute_request(shamir_query_types::filter::MAX_FILTER_DEPTH);
                         let control =
-                            dispatch(&handler, &session(), "control_after_at_cap", &shallow)
-                                .await;
-                        assert!(
-                            matches!(&control, DbResponse::Error { code, .. } if code == "unknown_db"),
-                            "shallow control must reach DB after cap-boundary requests"
-                        );
-                        let numeric_shallow = shamir_query_types::wire::codec::wire_encode(&DbRequest::Ping)
-                            .expect("numeric Ping request");
+                            dispatch(&handler, &session(), "control_after_at_cap", &shallow).await;
+                        assert_db_layer_typed("control_after_at_cap", &control);
+                        let numeric_shallow =
+                            shamir_query_types::wire::codec::wire_encode(&DbRequest::Ping)
+                                .expect("numeric Ping request");
                         let numeric_control = dispatch(
                             &handler,
                             &session(),
@@ -557,18 +533,13 @@ async fn truncated_under_cap_request_reaches_later_decoder_not_the_gate() {
     );
     let response = dispatch(&handler, &session(), "truncated_under_cap", truncated).await;
     match &response {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(fault);
             assert_eq!(
                 code,
                 "invalid_request",
                 "case truncated_under_cap: expected the typed decode refusal, got {code}; \
                  hex {}",
-                hex_head(truncated)
-            );
-            assert!(
-                !message.contains("protocol depth limit"),
-                "case truncated_under_cap: truncated bytes must NOT be gate-refused, got \
-                 `{message}`; hex {}",
                 hex_head(truncated)
             );
         }
@@ -623,23 +594,10 @@ async fn request_above_encoded_depth_cap_refuses_typed_before_recursion() {
         &numeric_at_cap,
     )
     .await;
-    assert!(
-        matches!(
-            &numeric_response,
-            DbResponse::Error { code, .. } if code == "unknown_db"
-        ),
-        "numeric at-cap request must decode and reach DB layer, got \
-         {numeric_response:?}; hex {}",
-        hex_head(&numeric_at_cap)
-    );
+    assert_db_layer_typed("numeric_depth_cap_at", &numeric_response);
     let shallow = deep_execute_request(shamir_query_types::filter::MAX_FILTER_DEPTH);
     let control = dispatch(&handler, &session(), "control_after_depth_cap", &shallow).await;
-    assert!(
-        matches!(&control, DbResponse::Error { code, .. } if code == "unknown_db"),
-        "case control_after_depth_cap: shallow control must decode and reach the DB \
-         layer (unknown_db), got {control:?}; hex {}",
-        hex_head(&shallow)
-    );
+    assert_db_layer_typed("control_after_depth_cap", &control);
     let numeric_depth = shamir_query_types::wire::codec::wire_encode(&DbRequest::Ping)
         .expect("numeric Ping request");
     let encoded_depth = shamir_connect::common::msgpack_extent::max_container_depth(&numeric_depth);

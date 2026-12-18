@@ -23,6 +23,9 @@
 #[path = "admin_ddl/admin_table_index.rs"]
 mod admin_table_index;
 
+#[path = "admin_ddl/admin_index_ops.rs"]
+mod admin_index_ops;
+
 #[path = "admin_ddl/admin_users_roles.rs"]
 mod admin_users_roles;
 
@@ -106,9 +109,6 @@ mod table_resolver;
 #[path = "core/function_invoker.rs"]
 mod function_invoker;
 
-#[path = "core/ambient_interner.rs"]
-mod ambient_interner;
-
 // ── repo_admin/ — repo durability, db execute, quarantine ──────────────────
 
 #[path = "repo_admin/admin_repo_durability.rs"]
@@ -130,6 +130,8 @@ pub(crate) mod replication_seed;
 #[cfg(test)]
 #[path = "core/tests/mod.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::dict_scope;
 
 #[cfg(test)]
 pub(crate) use quarantine_cache::SKIP_READ_QUARANTINE_FOR_TEST;

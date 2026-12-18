@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{access_tree, list_users};
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::{OpSlot, QueryRecord, QueryResult};
 use shamir_types::types::value::QueryValue;
 
 use self::mutate::Mutation;
@@ -212,11 +212,11 @@ impl AccessCommand {
 /// Send the one-op `user list` batch on `db`.
 async fn run_users(client: &SessionClient, db: &str) -> Result<QueryResult, ShellError> {
     let mut batch = Batch::new();
-    batch.op(USER_ALIAS, list_users());
+    let handle = batch.op(USER_ALIAS, list_users());
     // Client-side validation failure is a local usage problem.
     let request = batch.try_build().map_err(|_| ShellError::Usage)?;
     let response = client.execute(db, request).await.map_err(request_error)?;
-    take_result(response, USER_ALIAS)
+    take_result(response, handle.slot())
 }
 
 /// Send the one-op `AccessTree` batch on `db`, restricted to `filter` when
@@ -231,18 +231,18 @@ async fn run_tree(
         op = op.db(database.to_string());
     }
     let mut batch = Batch::new();
-    batch.op(TREE_ALIAS, op);
+    let handle = batch.op(TREE_ALIAS, op);
     let request = batch.try_build().map_err(|_| ShellError::Usage)?;
     let response = client.execute(db, request).await.map_err(request_error)?;
-    take_result(response, TREE_ALIAS)
+    take_result(response, handle.slot())
 }
 
-/// Extract the one-alias batch result as an owned, unprojected
-/// [`QueryResult`]. A missing or skipped alias is a protocol mismatch,
+/// Extract the one-op batch result as an owned, unprojected
+/// [`QueryResult`]. A missing or skipped op slot is a protocol mismatch,
 /// reported as `Server` without echoing peer-supplied detail.
-fn take_result(response: BatchResponse, alias: &str) -> Result<QueryResult, ShellError> {
+fn take_result(response: BatchResponse, slot: u64) -> Result<QueryResult, ShellError> {
     let mut results = response.results;
-    let result = results.get_mut(alias).ok_or(ShellError::Server)?;
+    let result = results.get_mut(&OpSlot(slot)).ok_or(ShellError::Server)?;
     if result.skipped {
         return Err(ShellError::Server);
     }

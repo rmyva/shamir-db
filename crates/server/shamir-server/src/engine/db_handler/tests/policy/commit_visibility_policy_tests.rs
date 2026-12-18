@@ -1,5 +1,6 @@
 //! VIS-3 real-handler regressions; queries are builder-produced, envelopes are wire framing.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -11,14 +12,16 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::val::lit;
 use shamir_query_builder::visibility::wait_for_visibility;
 use shamir_query_builder::write::{doc, Insert};
 use shamir_query_types::batch::{
     BatchRequest, VisibilityPendingReason, VisibilityState, VisibilityWait,
 };
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
 use crate::config::TransactionsConfig;
 use crate::db_handler::ShamirDbHandler;
@@ -69,7 +72,49 @@ async fn send(handler: &ShamirDbHandler, session: &Session, request: DbRequest) 
     wire_decode(&response).unwrap()
 }
 
-fn writes(wait: Option<VisibilityWait>, transactional: bool) -> BatchRequest {
+/// Resolver + wire scope fence for `app/main`, built the public way (see
+/// `cursor/get_record_tests.rs::repo_scope_named`); every field-bearing
+/// batch in this file stamps it.
+async fn repo_scope(handler: &ShamirDbHandler) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let instance = handler
+        .db()
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner
+        .touch_ind("name")
+        .expect("interner touch")
+        .into_key();
+    let id = FieldId::new(key.id()).expect("interner issued a zero id");
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("name", id).expect("dictionary touch");
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}
+
+async fn writes(
+    handler: &ShamirDbHandler,
+    wait: Option<VisibilityWait>,
+    transactional: bool,
+) -> BatchRequest {
+    let (resolver, scope) = repo_scope(handler).await;
     let mut batch = Batch::new();
     if transactional {
         batch.transactional();
@@ -77,16 +122,20 @@ fn writes(wait: Option<VisibilityWait>, transactional: bool) -> BatchRequest {
     if let Some(wait) = wait {
         batch.visibility_wait(wait);
     }
+    batch.scopes([scope]);
     batch.insert(
         "written",
-        Insert::with_repo("main", "items").row(doc().set("name", "receipt").unwrap()),
+        Insert::with_repo("main", "items")
+            .row(doc().set("name", "receipt").unwrap())
+            .build(resolver.as_ref())
+            .expect("insert builds"),
     );
     batch.build()
 }
 
 fn execute(batch: BatchRequest) -> DbRequest {
     DbRequest::Execute {
-        query_version: 4,
+        query_version: 5,
         db: "app".into(),
         batch,
     }
@@ -94,7 +143,7 @@ fn execute(batch: BatchRequest) -> DbRequest {
 
 fn commit(handle: u64, wait: Option<VisibilityWait>) -> DbRequest {
     DbRequest::TxCommit {
-        query_version: 4,
+        query_version: 5,
         db: "app".into(),
         tx_handle: handle,
         visibility_wait: wait,
@@ -102,7 +151,10 @@ fn commit(handle: u64, wait: Option<VisibilityWait>) -> DbRequest {
 }
 
 async fn begin(handler: &ShamirDbHandler, session: &Session) -> u64 {
-    match handler.tx_begin(session, 4, "app", "main", None).await {
+    match handler
+        .tx_begin(session, CURRENT_QUERY_LANG_VERSION, "app", "main", None)
+        .await
+    {
         DbResponse::TxOpened { tx_handle, .. } => tx_handle,
         other => panic!("begin failed: {other:?}"),
     }
@@ -110,7 +162,7 @@ async fn begin(handler: &ShamirDbHandler, session: &Session) -> u64 {
 
 fn invalid(response: DbResponse) {
     assert!(
-        matches!(&response, DbResponse::Error { code, .. } if code == "visibility_wait_invalid"),
+        matches!(&response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::Validation),
         "{response:?}"
     );
 }
@@ -130,7 +182,13 @@ async fn pending_commit_consumes_handle_releases_snapshot_and_reconciles_over_wi
     let handle = begin(&handler, &session).await;
     assert!(!gate.active_snapshots_empty());
     let staged = handler
-        .tx_execute(&session, 4, "app", handle, writes(None, false))
+        .tx_execute(
+            &session,
+            CURRENT_QUERY_LANG_VERSION,
+            "app",
+            handle,
+            writes(&handler, None, false).await,
+        )
         .await;
     assert!(matches!(&staged, DbResponse::TxBatch { .. }), "{staged:?}");
     let owned = handler.clone();
@@ -157,7 +215,7 @@ async fn pending_commit_consumes_handle_releases_snapshot_and_reconciles_over_wi
     assert_eq!(gate.visible_floor(), 0);
     assert!(
         matches!(send(&handler, &session, commit(handle, Some(STATUS))).await,
-        DbResponse::Error { code, .. } if code == "tx_not_found")
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
     );
     lower.commit();
     assert!(matches!(
@@ -188,13 +246,11 @@ async fn zero_bounded_transactional_execute_returns_pending_receipt_over_wire() 
     let lower = gate.assign_next_version_guarded();
     let owned = handler.clone();
     let caller = session.clone();
-    let task =
-        tokio::spawn(
-            async move { send(&owned, &caller, execute(writes(Some(STATUS), true))).await },
-        );
+    let request = execute(writes(&handler, Some(STATUS), true).await);
+    let task = tokio::spawn(async move { send(&owned, &caller, request).await });
     let info = match task.await.unwrap() {
         DbResponse::Batch { response } => {
-            assert!(response.results.contains_key("written"));
+            assert!(response.results.contains_key(&OpSlot(0)));
             response.transaction.unwrap()
         }
         other => panic!("transactional Execute failed: {other:?}"),
@@ -242,20 +298,37 @@ async fn execute_validates_all_overrides_before_writes_and_default_strict_is_not
         VisibilityWait::Strict,
         VisibilityWait::Bounded { timeout_ms: 1 },
     ] {
-        invalid(send(&handler, &session, execute(writes(Some(wait), true))).await);
+        invalid(
+            send(
+                &handler,
+                &session,
+                execute(writes(&handler, Some(wait), true).await),
+            )
+            .await,
+        );
         assert_eq!(gate.version_allocation_high_water_mark(), 0);
     }
     // Permission gates explicit Strict only; omission is the configured default.
-    let response = send(&handler, &session, execute(writes(None, true))).await;
+    let response = send(
+        &handler,
+        &session,
+        execute(writes(&handler, None, true).await),
+    )
+    .await;
     match response {
         DbResponse::Batch { response } => {
-            assert!(response.results.contains_key("written"));
+            assert!(response.results.contains_key(&OpSlot(0)));
             assert!(response.transaction.unwrap().is_visible());
         }
         other => panic!("default Strict rejected: {other:?}"),
     }
     assert_eq!(gate.version_allocation_high_water_mark(), 1);
-    let response = send(&handler, &session, execute(writes(Some(STATUS), true))).await;
+    let response = send(
+        &handler,
+        &session,
+        execute(writes(&handler, Some(STATUS), true).await),
+    )
+    .await;
     match response {
         DbResponse::Batch { response } => assert!(response.transaction.unwrap().is_visible()),
         other => panic!("zero bounded transactional request rejected: {other:?}"),
@@ -278,18 +351,23 @@ async fn recursive_body_invalid_overrides_fail_closed_before_writes() {
         VisibilityWait::Bounded { timeout_ms: 1 },
     ] {
         for body_transactional in [false, true] {
+            let (resolver, scope) = repo_scope(&handler).await;
             let mut middle = Batch::new();
             middle.for_each(
                 "loop",
                 vec![lit(1)],
-                "row",
-                writes(Some(wait), body_transactional),
+                0,
+                writes(&handler, Some(wait), body_transactional).await,
             );
             let mut outer = Batch::new();
             // A write preceding the invalid subtree must never execute.
+            outer.scopes([scope]);
             outer.insert(
                 "first",
-                Insert::with_repo("main", "items").row(doc().set("name", "first").unwrap()),
+                Insert::with_repo("main", "items")
+                    .row(doc().set("name", "first").unwrap())
+                    .build(resolver.as_ref())
+                    .expect("insert builds"),
             );
             outer.sub_batch_no_bind("nested", middle.build());
             invalid(send(&handler, &session, execute(outer.build())).await);
@@ -315,7 +393,13 @@ async fn invalid_commit_policy_consumes_owned_handle_but_version_and_owner_gates
     ] {
         let handle = begin(&handler, &session).await;
         let staged = handler
-            .tx_execute(&session, 4, "app", handle, writes(None, false))
+            .tx_execute(
+                &session,
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                handle,
+                writes(&handler, None, false).await,
+            )
             .await;
         assert!(matches!(staged, DbResponse::TxBatch { .. }));
         let mut legacy = commit(handle, Some(wait));
@@ -323,7 +407,7 @@ async fn invalid_commit_policy_consumes_owned_handle_but_version_and_owner_gates
             *query_version = 2;
         }
         assert!(matches!(send(&handler, &session, legacy).await,
-            DbResponse::Error { code, .. } if code == "unsupported_query_version"));
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest));
         assert!(!gate.active_snapshots_empty());
         // Session::new leaves session_id zeroed; ownership is keyed by it.
         let mut stranger = Session::new(
@@ -338,7 +422,7 @@ async fn invalid_commit_policy_consumes_owned_handle_but_version_and_owner_gates
         stranger.session_id = [84; 32];
         assert!(
             matches!(send(&handler, &stranger, commit(handle, Some(wait))).await,
-            DbResponse::Error { code, .. } if code == "tx_forbidden")
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
         );
         assert!(!handler.tx_registry().is_empty());
         invalid(send(&handler, &session, commit(handle, Some(wait))).await);
@@ -368,23 +452,25 @@ async fn tx_execute_still_rejects_commit_only_options_without_consuming_handle()
     for nested in [false, true] {
         let batch = if nested {
             let mut outer = Batch::new();
-            outer.sub_batch_no_bind("nested", writes(Some(STATUS), false));
+            outer.sub_batch_no_bind("nested", writes(&handler, Some(STATUS), false).await);
             outer.build()
         } else {
-            writes(Some(STATUS), false)
+            writes(&handler, Some(STATUS), false).await
         };
         let response = send(
             &handler,
             &session,
             DbRequest::TxExecute {
-                query_version: 4,
+                query_version: 5,
                 db: "app".into(),
                 tx_handle: handle,
                 batch,
             },
         )
         .await;
-        assert!(matches!(response, DbResponse::Error { code, .. } if code == "validation"));
+        assert!(
+            matches!(response, DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "validation")
+        );
         assert!(!handler.tx_registry().is_empty());
         assert_eq!(gate.version_allocation_high_water_mark(), 0);
     }

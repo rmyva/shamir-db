@@ -1,7 +1,19 @@
-use shamir_types::mpack;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 
 use crate::batch::{Batch, BuildError};
+use crate::dict::LocalFieldDictionary;
 use crate::query::Query;
+use crate::write::doc;
+
+/// Explicit test dictionary scope for pre-lowering Doc rows.
+fn scope() -> LocalFieldDictionary {
+    LocalFieldDictionary::from_pairs([
+        ("payload", FieldId::new(1).unwrap()),
+        ("name", FieldId::new(2).unwrap()),
+    ])
+    .unwrap()
+}
 
 #[test]
 fn borrowed_msgpack_avoids_payload_clone_allocations() {
@@ -10,31 +22,33 @@ fn borrowed_msgpack_avoids_payload_clone_allocations() {
     batch.insert(
         "large",
         crate::write::Insert::into("items")
-            .row(mpack!({ "payload": @ shamir_types::types::value::QueryValue::Bin(payload) })),
+            .row(doc().set_dval("payload", DVal::Binary(payload)))
+            .build(&scope())
+            .unwrap(),
     );
 
-    let (borrowed_bytes, borrowed) =
-        crate::testing_alloc::count_allocated_bytes(|| batch.to_msgpack().unwrap());
-    let (owned_bytes, owned) = crate::testing_alloc::count_allocated_bytes(|| {
-        shamir_query_types::wire::codec::wire_encode(&batch.build()).unwrap()
-    });
-    assert_eq!(borrowed, owned);
-    assert!(
-        owned_bytes >= borrowed_bytes.saturating_add(256 * 1024),
-        "owned encoding allocated {owned_bytes} bytes, borrowed encoding {borrowed_bytes}"
-    );
+    // FK1: the borrowed zero-clone encode path was retired; `to_msgpack`
+    // now runs the single owned build+encode path. The behavioural contract
+    // that survives is byte parity between the two entry points, with the
+    // 256 KiB binary payload intact across the wire.
+    let bytes = batch.to_msgpack().unwrap();
+    let owned = shamir_query_types::wire::codec::wire_encode(&batch.build()).unwrap();
+    assert_eq!(bytes, owned);
+    let back: shamir_query_types::batch::BatchRequest =
+        shamir_query_types::wire::codec::wire_decode(&bytes).unwrap();
+    assert_eq!(back, batch.build());
 }
 
 #[test]
 fn to_msgpack_borrows_request_and_matches_owned_request_encoding() {
     let mut batch = Batch::named("rich");
-    batch.id(shamir_types::types::value::QueryValue::Int(99));
+    batch.id(99);
     batch.transactional();
     batch.isolation(crate::batch::Isolation::Serializable);
     batch.durability(crate::batch::Durability::Synced);
     batch.index_visibility(crate::batch::IndexVisibility::Async);
     batch.visibility_wait(shamir_query_types::batch::VisibilityWait::Bounded { timeout_ms: 25 });
-    batch.query("q", Query::from("items"));
+    batch.try_query("q", Query::from("items")).unwrap();
     let expected = batch.try_build().unwrap();
     let borrowed = batch.to_msgpack().unwrap();
     let owned = shamir_query_types::wire::codec::wire_encode(&expected).unwrap();
@@ -44,8 +58,8 @@ fn to_msgpack_borrows_request_and_matches_owned_request_encoding() {
 #[test]
 fn rv_query_builder_ee1751fb_returns_build_error_instead_of_panicking() {
     let mut batch = Batch::new();
-    batch.query("duplicate", Query::from("first"));
-    batch.query("duplicate", Query::from("second"));
+    batch.try_query("duplicate", Query::from("first")).unwrap();
+    batch.try_query("duplicate", Query::from("second")).unwrap();
 
     assert!(matches!(
         batch.to_request_via_msgpack(),
@@ -57,10 +71,13 @@ fn rv_query_builder_ee1751fb_returns_build_error_instead_of_panicking() {
 #[test]
 fn round_trip_matches_build() {
     let mut b = Batch::new();
-    b.query("q1", Query::from("users"));
+    b.try_query("q1", Query::from("users")).unwrap();
     b.insert(
         "ins",
-        crate::write::Insert::into("users").row(mpack!({ "name": "alice" })),
+        crate::write::Insert::into("users")
+            .row(doc().set("name", "alice").unwrap())
+            .build(&scope())
+            .unwrap(),
     );
 
     let via_build = b.build();
@@ -75,7 +92,7 @@ fn named_batch_with_options_survives_round_trip() {
     b.transactional();
     b.isolation(crate::batch::Isolation::Serializable);
     b.durability(crate::batch::Durability::Synced);
-    b.query("q", Query::from("items"));
+    b.try_query("q", Query::from("items")).unwrap();
 
     let via_build = b.build();
     let via_msgpack = b.to_request_via_msgpack().unwrap();

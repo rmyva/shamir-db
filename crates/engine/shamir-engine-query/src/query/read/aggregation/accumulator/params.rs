@@ -55,6 +55,7 @@ pub(in crate::query::read::aggregation) fn resolve_aggregate_param(
     }
     let fresh = FilterContext::new(ctx.interner, ctx.resolved_refs)
         .with_params(ctx.params)
+        .with_producer_interner(ctx.producer_interner)
         .with_scalars(ctx.scalars.clone());
     resolve_filter_query(fv, &InnerValue::Null, &fresh)
         .ok_or_else(|| DbError::Validation("agg_param_unresolved".into()))

@@ -3,7 +3,32 @@
 use serde::{Deserialize, Serialize};
 
 use crate::admin::types::db_ops::is_false;
+use crate::wire::codec::is_wire_mode;
 
+fn serialize_artifact_refusal<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if is_wire_mode() && value.is_some() {
+        return Err(serde::ser::Error::custom(
+            "validator source and module artifacts are not admitted on the network",
+        ));
+    }
+    value.serialize(serializer)
+}
+
+fn deserialize_artifact_refusal<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if is_wire_mode() && value.is_some() {
+        return Err(serde::de::Error::custom(
+            "validator source and module artifacts are not admitted on the network",
+        ));
+    }
+    Ok(value)
+}
 fn default_repo() -> String {
     "main".to_string()
 }
@@ -18,9 +43,19 @@ fn default_repo() -> String {
 #[serde(deny_unknown_fields)]
 pub struct CreateValidatorOp {
     pub create_validator: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_artifact_refusal",
+        deserialize_with = "deserialize_artifact_refusal"
+    )]
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_artifact_refusal",
+        deserialize_with = "deserialize_artifact_refusal"
+    )]
     pub wasm: Option<String>,
     #[serde(default)]
     pub replace: bool,

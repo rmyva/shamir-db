@@ -23,6 +23,20 @@ use shamir_query_builder::doc;
 use shamir_query_builder::val::{col, func, lit};
 use shamir_query_builder::write::insert;
 use shamir_query_builder::{select, Query};
+use shamir_query_types::read::OpSlot;
+
+use crate::scope_util::{field_scope, RepoScope};
+
+/// The dictionary resolver and wire scope of the seeded `users` table.
+async fn users_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(
+        shamir,
+        "testdb",
+        "main",
+        &["name", "city", "age", "email", "email_norm"],
+    )
+    .await
+}
 
 /// In-memory ShamirDb with db "testdb", repo "main", table "users".
 async fn setup() -> ShamirDb {
@@ -30,7 +44,7 @@ async fn setup() -> ShamirDb {
     shamir.create_db("testdb").await.expect("create_db");
 
     let mut b = Batch::new();
-    b.id("setup");
+    b.id(0);
     b.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -48,46 +62,64 @@ async fn setup() -> ShamirDb {
 }
 
 /// Insert four users, each with a computed `email_norm = strings/lower(email)`.
-async fn seed_users(shamir: &ShamirDb) {
+async fn seed_users(shamir: &ShamirDb) -> RepoScope {
+    let scope = users_scope(shamir).await;
     let mut batch = Batch::named("seed");
-    batch.id("seed");
-    batch.insert(
-        "ins",
-        insert("users").rows([
-            doc! {
-                "name" => "alice",
-                "city" => "NYC",
-                "age" => 30,
-                "email" => "A@X.COM",
-                "email_norm" => func("strings/lower", [col("email")]),
-            },
-            doc! {
-                "name" => "bob",
-                "city" => "LA",
-                "age" => 25,
-                "email" => "B@X.COM",
-                "email_norm" => func("strings/lower", [col("email")]),
-            },
-            doc! {
-                "name" => "carol",
-                "city" => "NYC",
-                "age" => 35,
-                "email" => "C@X.COM",
-                "email_norm" => func("strings/lower", [col("email")]),
-            },
-            doc! {
-                "name" => "dave",
-                "city" => "LA",
-                "age" => 25,
-                "email" => "D@X.COM",
-                "email_norm" => func("strings/lower", [col("email")]),
-            },
-        ]),
-    );
+    batch.id(1);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "ins",
+            insert("users").rows([
+                doc! {
+                    "name" => "alice",
+                    "city" => "NYC",
+                    "age" => 30,
+                    "email" => "A@X.COM",
+                    "email_norm" => func(
+                        "strings/lower",
+                        [col(scope.resolver.as_ref(), "email").unwrap()],
+                    ),
+                },
+                doc! {
+                    "name" => "bob",
+                    "city" => "LA",
+                    "age" => 25,
+                    "email" => "B@X.COM",
+                    "email_norm" => func(
+                        "strings/lower",
+                        [col(scope.resolver.as_ref(), "email").unwrap()],
+                    ),
+                },
+                doc! {
+                    "name" => "carol",
+                    "city" => "NYC",
+                    "age" => 35,
+                    "email" => "C@X.COM",
+                    "email_norm" => func(
+                        "strings/lower",
+                        [col(scope.resolver.as_ref(), "email").unwrap()],
+                    ),
+                },
+                doc! {
+                    "name" => "dave",
+                    "city" => "LA",
+                    "age" => 25,
+                    "email" => "D@X.COM",
+                    "email_norm" => func(
+                        "strings/lower",
+                        [col(scope.resolver.as_ref(), "email").unwrap()],
+                    ),
+                },
+            ]),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     let insert_batch = batch
         .to_request_via_msgpack()
         .expect("batch request encoding");
     shamir.execute("testdb", &insert_batch).await.unwrap();
+    scope
 }
 
 /// 1. Computed value on write — the persisted `email_norm` is the lowercased
@@ -95,17 +127,25 @@ async fn seed_users(shamir: &ShamirDb) {
 #[tokio::test]
 async fn e2e_computed_value_persisted_on_insert() {
     let shamir = setup().await;
-    seed_users(&shamir).await;
+    let scope = seed_users(&shamir).await;
 
     let mut batch = Batch::new();
-    batch.id("r");
-    batch.query("all", Query::from("users").where_eq("name", "alice"));
+    batch.id(2);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "all",
+            Query::from("users")
+                .with_scope(scope.resolver.clone())
+                .where_eq("name", "alice"),
+        )
+        .unwrap();
     let read = batch
         .to_request_via_msgpack()
         .expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &read).await.unwrap();
-    let recs = &resp.results["all"].records;
+    let recs = &resp.results[&OpSlot(0)].records;
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].get_value_str("email"), Some("A@X.COM"));
     assert_eq!(recs[0].get_value_str("email_norm"), Some("a@x.com"));
@@ -116,20 +156,25 @@ async fn e2e_computed_value_persisted_on_insert() {
 #[tokio::test]
 async fn e2e_filter_with_fn_call() {
     let shamir = setup().await;
-    seed_users(&shamir).await;
+    let scope = seed_users(&shamir).await;
 
     let mut batch = Batch::new();
-    batch.id("r");
-    batch.query(
-        "match",
-        Query::from("users").where_eq("name", func("strings/lower", [lit("ALICE")])),
-    );
+    batch.id(3);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "match",
+            Query::from("users")
+                .with_scope(scope.resolver.clone())
+                .where_eq("name", func("strings/lower", [lit("ALICE")])),
+        )
+        .unwrap();
     let read = batch
         .to_request_via_msgpack()
         .expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &read).await.unwrap();
-    let recs = &resp.results["match"].records;
+    let recs = &resp.results[&OpSlot(0)].records;
     assert_eq!(recs.len(), 1, "only alice matches lower(\"ALICE\")");
     assert_eq!(recs[0].get_value_str("name"), Some("alice"));
 }
@@ -139,25 +184,29 @@ async fn e2e_filter_with_fn_call() {
 #[tokio::test]
 async fn e2e_group_by_library_aggregate() {
     let shamir = setup().await;
-    seed_users(&shamir).await;
+    let scope = seed_users(&shamir).await;
 
     let mut batch = Batch::new();
-    batch.id("r");
-    batch.query(
-        "byCity",
-        Query::from("users")
-            .select([
-                select::field("city"),
-                select::agg_fn("median", "age", "med_age"),
-            ])
-            .group_by("city"),
-    );
+    batch.id(4);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "byCity",
+            Query::from("users")
+                .with_scope(scope.resolver.clone())
+                .select([
+                    select::field(scope.resolver.as_ref(), "city").unwrap(),
+                    select::agg_fn(scope.resolver.as_ref(), "median", "age", 1).unwrap(),
+                ])
+                .group_by("city"),
+        )
+        .unwrap();
     let read = batch
         .to_request_via_msgpack()
         .expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &read).await.unwrap();
-    let groups = &resp.results["byCity"].records;
+    let groups = &resp.results[&OpSlot(0)].records;
     assert_eq!(groups.len(), 2);
 
     // Groups are emitted in alphabetical key order: LA, then NYC.
@@ -172,25 +221,33 @@ async fn e2e_group_by_library_aggregate() {
 #[tokio::test]
 async fn e2e_select_scalar_function() {
     let shamir = setup().await;
-    seed_users(&shamir).await;
+    let scope = seed_users(&shamir).await;
 
     let mut batch = Batch::new();
-    batch.id("r");
-    batch.query(
-        "rows",
-        Query::from("users")
-            .select([
-                select::field("name"),
-                select::func("up", "strings/upper", [col("name")]),
-            ])
-            .where_eq("name", "alice"),
-    );
+    batch.id(5);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "rows",
+            Query::from("users")
+                .with_scope(scope.resolver.clone())
+                .select([
+                    select::field(scope.resolver.as_ref(), "name").unwrap(),
+                    select::func(
+                        "strings/upper",
+                        [col(scope.resolver.as_ref(), "name").unwrap()],
+                        1,
+                    ),
+                ])
+                .where_eq("name", "alice"),
+        )
+        .unwrap();
     let read = batch
         .to_request_via_msgpack()
         .expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &read).await.unwrap();
-    let recs = &resp.results["rows"].records;
+    let recs = &resp.results[&OpSlot(0)].records;
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].get_value_str("name"), Some("alice"));
     assert_eq!(recs[0].get_value_str("up"), Some("ALICE"));

@@ -1,11 +1,11 @@
 use shamir_collections::{new_map, TMap};
-use shamir_types::types::value::QueryValue;
 
 use super::planner_tests::read_entry;
 use crate::batch::planner::BatchPlanner;
 use crate::batch::{BatchError, BatchLimits, BatchOp, QueryEntry};
-use crate::filter::{Cond, Filter, FilterValue};
-use crate::write::{InsertOp, UpdateOp};
+use crate::filter::{Cond, FieldId, Filter, FilterValue, IdPath};
+use crate::read::OpSlot;
+use crate::write::{DVal, InsertOp, UpdateOp};
 
 // -------------------------------------------------------------------------
 // #663 — close the remaining gaps in the #651/#641 field-based-comparison
@@ -33,15 +33,15 @@ fn gated_entry_when(when_filter: Filter) -> QueryEntry {
 }
 
 fn assert_when_rejected(when_filter: Filter, label: &str) {
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert("probe".to_string(), gated_entry_when(when_filter));
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(1), gated_entry_when(when_filter));
 
     let limits = BatchLimits::default();
     let err = BatchPlanner::plan(&queries, &limits).expect_err(&format!(
         "{label}: field-based comparison inside `when` must be rejected"
     ));
     assert!(
-        matches!(&err, BatchError::InvalidWhenFilter { alias, .. } if alias == "probe"),
+        matches!(&err, BatchError::InvalidWhenFilter { alias, .. } if *alias == OpSlot(1)),
         "{label}: expected InvalidWhenFilter, got {:?}",
         err
     );
@@ -51,7 +51,8 @@ fn assert_when_rejected(when_filter: Filter, label: &str) {
 
 #[test]
 fn when_gap1_newly_covered_field_based_variants_are_rejected() {
-    let field = vec!["status".to_string()];
+    let field =
+        crate::read::FieldTarget::Source(IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap());
 
     let cases: Vec<(&str, Filter)> = vec![
         (
@@ -158,7 +159,8 @@ fn when_gap1_newly_covered_field_based_variants_are_rejected() {
 
 #[test]
 fn when_gap1_presence_guards_still_accepted() {
-    let field = vec!["status".to_string()];
+    let field =
+        crate::read::FieldTarget::Source(IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap());
 
     let cases: Vec<(&str, Filter)> = vec![
         (
@@ -188,8 +190,8 @@ fn when_gap1_presence_guards_still_accepted() {
     ];
 
     for (label, filter) in cases {
-        let mut queries: TMap<String, QueryEntry> = new_map();
-        queries.insert("probe".to_string(), gated_entry_when(filter));
+        let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+        queries.insert(OpSlot(1), gated_entry_when(filter));
 
         let limits = BatchLimits::default();
         let result = BatchPlanner::plan(&queries, &limits);
@@ -212,7 +214,9 @@ fn when_gap2_nested_cond_inside_value_compare_operand_is_rejected() {
     let nested_cond = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Like {
-                field: vec!["status".to_string()],
+                field: crate::read::FieldTarget::Source(
+                    IdPath::new(vec![FieldId::new(2).unwrap()]).unwrap(),
+                ),
                 pattern: "%x%".to_string(),
             },
             FilterValue::Int(1),
@@ -236,7 +240,9 @@ fn when_gap2_nested_cond_inside_in_values_operand_is_rejected() {
     let nested_cond = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Like {
-                field: vec!["status".to_string()],
+                field: crate::read::FieldTarget::Source(
+                    IdPath::new(vec![FieldId::new(2).unwrap()]).unwrap(),
+                ),
                 pattern: "%x%".to_string(),
             },
             FilterValue::Int(1),
@@ -245,7 +251,9 @@ fn when_gap2_nested_cond_inside_in_values_operand_is_rejected() {
     };
 
     let when_filter = Filter::In {
-        field: vec!["tag".to_string()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(3).unwrap()]).unwrap(),
+        ),
         values: vec![nested_cond],
     };
 
@@ -277,8 +285,8 @@ fn when_gap2_nested_cond_with_value_compare_condition_is_accepted() {
         right: FilterValue::Int(1),
     };
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert("probe".to_string(), gated_entry_when(when_filter));
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(1), gated_entry_when(when_filter));
 
     let limits = BatchLimits::default();
     let result = BatchPlanner::plan(&queries, &limits);
@@ -288,31 +296,6 @@ fn when_gap2_nested_cond_with_value_compare_condition_is_accepted() {
          must be accepted, got {:?}",
         result
     );
-}
-
-// -- Gap 3: write-value $cond marker with a field-based condition ----------
-
-/// Build an `InsertOp` targeting `table` whose single row's `field` value is
-/// the msgpack round-trip of `fv` (mirrors exactly how the wire encodes a
-/// `FilterValue::Cond`/`Expr`/`FnCall`/`QueryRef` marker map — the same
-/// round-trip `extract_deps_from_value` decodes at plan time and
-/// `param_subst.rs` decodes at execution time).
-fn insert_op_with_marker_field(table: &str, field: &str, fv: &FilterValue) -> InsertOp {
-    let bytes = rmp_serde::to_vec_named(fv).expect("serialize FilterValue marker");
-    let marker_qv: QueryValue =
-        rmp_serde::from_slice(&bytes).expect("deserialize marker as QueryValue");
-
-    let mut row = shamir_collections::new_map();
-    row.insert(field.to_string(), marker_qv);
-
-    InsertOp {
-        insert_into: crate::TableRef::new(table),
-        values: vec![QueryValue::Map(row)],
-        records_idmsgpack: Vec::new(),
-        select: None,
-
-        on_conflict: None,
-    }
 }
 
 fn insert_entry(op: InsertOp) -> QueryEntry {
@@ -325,64 +308,22 @@ fn insert_entry(op: InsertOp) -> QueryEntry {
     }
 }
 
+// Nonempty valid storage BIN payload remains opaque to planner dependency extraction.
 #[test]
-fn planner_dependency_matches_buffered_marker_decode() {
-    let marker = FilterValue::query_ref("source");
-    let op = insert_op_with_marker_field("orders", "user_id", &marker);
-    let value = op.values[0].get("user_id").unwrap();
-    assert_eq!(
-        FilterValue::try_from_query_value_ref(value).unwrap(),
-        marker
-    );
-    let mut queries = new_map();
-    queries.insert("source".to_owned(), read_entry("users"));
-    queries.insert("write".to_owned(), insert_entry(op));
-    let plan = BatchPlanner::plan(&queries, &BatchLimits::default()).unwrap();
-    assert!(plan.dependencies["write"].contains("source"));
-    assert_eq!(
-        plan.edge_provenance["write"]["source"],
-        crate::batch::EdgeKind::DataFlow
-    );
-}
-
-#[test]
-fn insert_write_value_cond_with_field_based_condition_is_rejected_at_plan_time() {
-    let field_based_cond = FilterValue::Cond {
-        cond: Box::new(Cond::new(
-            Filter::Like {
-                field: vec!["status".to_string()],
-                pattern: "%x%".to_string(),
-            },
-            FilterValue::Int(1),
-            FilterValue::Int(0),
-        )),
+fn planner_does_not_infer_dependencies_from_opaque_insert_record_bytes() {
+    let op = InsertOp {
+        insert_into: crate::TableRef::new("orders"),
+        records_idmsgpack: vec![serde_bytes::ByteBuf::from(vec![
+            0x81, 0xc4, 0x01, 0x01, 0x07,
+        ])],
+        select: None,
+        on_conflict: None,
     };
-
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert(
-        "make_row".to_string(),
-        insert_entry(insert_op_with_marker_field(
-            "orders",
-            "user_id",
-            &field_based_cond,
-        )),
-    );
-
-    let limits = BatchLimits::default();
-    let err = BatchPlanner::plan(&queries, &limits).expect_err(
-        "an Insert write value whose $cond condition is field-based must be \
-         rejected at plan time, not silently folded",
-    );
-    match err {
-        BatchError::InvalidCondCondition { alias, message } => {
-            assert_eq!(alias, "make_row");
-            assert!(
-                message.contains("ValueCompare"),
-                "error message must name the fix (Filter::ValueCompare): {message}"
-            );
-        }
-        other => panic!("expected BatchError::InvalidCondCondition, got: {other:?}"),
-    }
+    let mut queries = new_map();
+    queries.insert(OpSlot(2), read_entry("users"));
+    queries.insert(OpSlot(3), insert_entry(op));
+    let plan = BatchPlanner::plan(&queries, &BatchLimits::default()).unwrap();
+    assert!(!plan.dependencies[&OpSlot(3)].contains(&OpSlot(2)));
 }
 
 #[test]
@@ -390,30 +331,29 @@ fn update_set_value_cond_with_field_based_condition_is_rejected_at_plan_time() {
     let field_based_cond = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Like {
-                field: vec!["status".to_string()],
+                field: crate::read::FieldTarget::Source(
+                    IdPath::new(vec![FieldId::new(2).unwrap()]).unwrap(),
+                ),
                 pattern: "%x%".to_string(),
             },
             FilterValue::Int(1),
             FilterValue::Int(0),
         )),
     };
-    let bytes = rmp_serde::to_vec_named(&field_based_cond).expect("serialize marker");
-    let marker_qv: QueryValue = rmp_serde::from_slice(&bytes).expect("deserialize marker");
-
-    let mut row = shamir_collections::new_map();
-    row.insert("user_id".to_string(), marker_qv);
+    let mut set = shamir_collections::new_map();
+    set.insert(FieldId::new(1).unwrap(), DVal::Executable(field_based_cond));
 
     let update_op = UpdateOp {
         update: crate::TableRef::new("orders"),
         where_clause: None,
-        set: QueryValue::Map(row),
+        set: DVal::Map(set),
         select: None,
         expected_version: None,
     };
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "update_row".to_string(),
+        OpSlot(5),
         QueryEntry {
             op: BatchOp::Update(update_op),
             return_result: true,
@@ -429,41 +369,9 @@ fn update_set_value_cond_with_field_based_condition_is_rejected_at_plan_time() {
          rejected at plan time",
     );
     assert!(
-        matches!(&err, BatchError::InvalidCondCondition { alias, .. } if alias == "update_row"),
+        matches!(&err, BatchError::InvalidCondCondition { alias, .. } if *alias == OpSlot(5)),
         "expected InvalidCondCondition, got {:?}",
         err
-    );
-}
-
-// -- Gap 3 regression: a legitimate write-value $cond (record-free) passes --
-
-#[test]
-fn insert_write_value_cond_with_value_compare_condition_passes_plan_time_validation() {
-    let legit_cond = FilterValue::Cond {
-        cond: Box::new(Cond::new(
-            Filter::ValueCompare {
-                left: FilterValue::Int(100),
-                cmp: crate::filter::ValueCompareOp::Gte,
-                right: FilterValue::Int(50),
-            },
-            FilterValue::String("high".to_string()),
-            FilterValue::String("low".to_string()),
-        )),
-    };
-
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert(
-        "make_row".to_string(),
-        insert_entry(insert_op_with_marker_field("orders", "band", &legit_cond)),
-    );
-
-    let limits = BatchLimits::default();
-    let result = BatchPlanner::plan(&queries, &limits);
-    assert!(
-        result.is_ok(),
-        "an Insert write value whose $cond condition is record-free \
-         (ValueCompare) must pass plan-time validation, got {:?}",
-        result
     );
 }
 
@@ -471,7 +379,8 @@ fn insert_write_value_cond_with_value_compare_condition_passes_plan_time_validat
 
 #[test]
 fn when_gap1_original_651_variants_still_rejected() {
-    let field = vec!["balance".to_string()];
+    let field =
+        crate::read::FieldTarget::Source(IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap());
 
     let cases: Vec<(&str, Filter)> = vec![
         (

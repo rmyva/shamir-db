@@ -13,17 +13,20 @@
 //! lands in ②.2b.
 
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::FieldId;
 
 /// A forward-only foreign-key reference.
 ///
-/// `ref_table` and `ref_field` use flat (de-interned) names — the same
-/// representation as the rest of the declarative schema wire format.
+/// The parent table keeps its string name (§11: table names are not fields);
+/// the parent field is a repository-published [`FieldId`]. Per §11 the FK
+/// model is same-repo with a flat parent field — one segment, no cross-repo
+/// reference and no child-field indexing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForeignKeyRef {
     /// The parent table name (flat, same repo).
     pub ref_table: String,
-    /// The field in the parent table that must contain the referenced value.
-    pub ref_field: String,
+    /// The field id in the parent table that must contain the referenced value.
+    pub ref_field: FieldId,
     /// Referential action on parent delete (Phase D).
     ///
     /// Default is [`FkAction::NoAction`] — legacy schemas constructed via
@@ -45,10 +48,10 @@ impl ForeignKeyRef {
     /// Phase D / ②.2a. Use [`with_on_delete`](Self::with_on_delete) /
     /// [`with_on_update`](Self::with_on_update) /
     /// [`with_actions`](Self::with_actions) to specify non-default actions.
-    pub fn new(ref_table: impl Into<String>, ref_field: impl Into<String>) -> Self {
+    pub fn new(ref_table: impl Into<String>, ref_field: FieldId) -> Self {
         Self {
             ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
+            ref_field,
             on_delete: FkAction::NoAction,
             on_update: FkAction::NoAction,
         }
@@ -58,12 +61,12 @@ impl ForeignKeyRef {
     /// and `on_update = NoAction`.
     pub fn with_on_delete(
         ref_table: impl Into<String>,
-        ref_field: impl Into<String>,
+        ref_field: FieldId,
         on_delete: FkAction,
     ) -> Self {
         Self {
             ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
+            ref_field,
             on_delete,
             on_update: FkAction::NoAction,
         }
@@ -75,12 +78,12 @@ impl ForeignKeyRef {
     /// Phase ②.2a — surface mirror of [`with_on_delete`](Self::with_on_delete).
     pub fn with_on_update(
         ref_table: impl Into<String>,
-        ref_field: impl Into<String>,
+        ref_field: FieldId,
         on_update: FkAction,
     ) -> Self {
         Self {
             ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
+            ref_field,
             on_delete: FkAction::NoAction,
             on_update,
         }
@@ -92,13 +95,13 @@ impl ForeignKeyRef {
     /// and `on_update` actions.
     pub fn with_actions(
         ref_table: impl Into<String>,
-        ref_field: impl Into<String>,
+        ref_field: FieldId,
         on_delete: FkAction,
         on_update: FkAction,
     ) -> Self {
         Self {
             ref_table: ref_table.into(),
-            ref_field: ref_field.into(),
+            ref_field,
             on_delete,
             on_update,
         }

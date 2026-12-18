@@ -15,6 +15,7 @@
 //!
 //! Every case in this file is hostile and runs under the 2-second /
 //! 32 MiB-stack watchdog with full case context on failure.
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::value::QueryValue;
 
 use crate::validator::{
@@ -22,8 +23,10 @@ use crate::validator::{
 };
 
 use super::harness::{
-    guard_case, hex_prefix, measure_peak_allocation, prealloc_ceiling_bytes, CaseCtx,
+    guard_case, hex_prefix, hpath, measure_peak_allocation, prealloc_ceiling_bytes,
+    resolve_hostile, spell_hostile, CaseCtx, HOSTILE_REPO,
 };
+use crate::validator::encode::RULE_FAULT;
 
 // ---- checked MessagePack header/span parser -------------------------------
 //
@@ -273,14 +276,15 @@ fn bump_fix_count(marker: u8, delta: i32) -> Option<u8> {
 
 fn seed() -> Validation {
     let mut v = Validation::accept();
-    v.field_error(vec!["address".into()], "invalid_zip");
-    v.error("missing_name");
+    v.field_error(HOSTILE_REPO, &hpath(&["address"]), RULE_FAULT);
+    v.error(WireFaultCode::Validation);
     v.stop();
     v
 }
 
 fn canonical() -> Vec<u8> {
-    validation_to_query_value(&seed())
+    validation_to_query_value(&seed(), HOSTILE_REPO, &spell_hostile)
+        .expect("encode")
         .to_bytes()
         .expect("encode")
         .to_vec()
@@ -580,13 +584,13 @@ fn duplicate_root_member_is_refused() {
             Err(_) => return Ok(()), // duplicate refused at the msgpack layer
             Ok(qv) => qv,
         };
-        let dup = match decode_validation_result(&dup_qv) {
+        let dup = match decode_validation_result(&dup_qv, HOSTILE_REPO, &resolve_hostile) {
             Err(_) => return Ok(()), // duplicate refused at the validator layer
             Ok(outcome) => outcome,
         };
         let canon_qv = QueryValue::from_bytes(&canonical_bytes)
             .map_err(|e| format!("canonical bytes failed to decode: {e}"))?;
-        let canon = decode_validation_result(&canon_qv)
+        let canon = decode_validation_result(&canon_qv, HOSTILE_REPO, &resolve_hostile)
             .map_err(|e| format!("canonical value failed to decode: {e}"))?;
         if dup.errors == canon.errors && dup.stop == canon.stop {
             Err(
@@ -634,7 +638,7 @@ fn dropped_root_member_leaves_errors_and_default_stop() {
         move || {
             let qv = QueryValue::from_bytes(&m)
                 .map_err(|e| format!("dropped-member input must stay valid msgpack: {e}"))?;
-            let out = decode_validation_result(&qv)
+            let out = decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile)
                 .map_err(|e| format!("dropped-member value must decode: {e}"))?;
             if out.stop {
                 return Err("dropped stop must default to false".to_string());
@@ -682,7 +686,7 @@ fn unknown_root_member_is_ignored() {
         move || {
             let qv = QueryValue::from_bytes(&m)
                 .map_err(|e| format!("renamed key must stay valid msgpack: {e}"))?;
-            let out = decode_validation_result(&qv)
+            let out = decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile)
                 .map_err(|e| format!("renamed-key value must decode: {e}"))?;
             if out.stop {
                 return Err("renamed stop must default to false".to_string());
@@ -720,7 +724,7 @@ fn stop_type_substitutions_are_rejected() {
                 Ok(qv) => qv,
                 Err(e) => return Err(format!("{what} substitution broke msgpack: {e}")),
             };
-            match decode_validation_result(&qv) {
+            match decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile) {
                 Err(ValidatorDecodeError::BadStopType) => Ok(()),
                 Err(e) => Err(format!(
                     "{what} stop substitution: expected BadStopType, got {e}"
@@ -762,7 +766,7 @@ fn errors_type_substitutions_are_rejected() {
                 Ok(qv) => qv,
                 Err(e) => return Err(format!("{what} substitution broke msgpack: {e}")),
             };
-            match decode_validation_result(&qv) {
+            match decode_validation_result(&qv, HOSTILE_REPO, &resolve_hostile) {
                 Err(ValidatorDecodeError::UnexpectedRootType) => Ok(()),
                 Err(e) => Err(format!(
                     "{what} errors substitution: expected UnexpectedRootType, got {e}"

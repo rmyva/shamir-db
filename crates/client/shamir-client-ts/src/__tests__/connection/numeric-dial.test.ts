@@ -517,14 +517,15 @@ describe('numeric request discriminator rule (Rust BatchOp::deserialize)', () =>
       [...adapterSource.matchAll(/\['([a-z_]+)',\s*(?:'[A-Za-z0-9_]+'|undefined)\]/g)]
         .map((match) => match[1] as string),
     )].sort();
-    // The Rust discriminator list (op_kind! macro, op_kind.rs).
-    const rustSource = readFileSync(new URL(
-      '../../../../../query/shamir-query-types/src/ops/batch/ops/op_kind.rs',
+    // The Rust discriminator list: the `wire` key of every BatchOp variant
+    // in the shared snapshot (`wire-dictionary.json`, generated from the
+    // BatchOp source — the named `op_kind.rs` list was deleted with the
+    // named surface).
+    const snapshot = JSON.parse(readFileSync(new URL(
+      '../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json',
       import.meta.url,
-    ), 'utf8');
-    const rustKeys = [...new Set(
-      [...rustSource.matchAll(/=>\s*"([a-z_]+)"/g)].map((match) => match[1] as string),
-    )].sort();
+    ), 'utf8')) as { types: { BatchOp: { variants: readonly { wire: string }[] } } };
+    const rustKeys = [...new Set(snapshot.types.BatchOp.variants.map((variant) => variant.wire))].sort();
     const dialKeys = [...BATCH_OP_DISCRIMINATOR_KEYS].sort();
     // Both comparisons print actual and expected arrays on failure.
     expect(dialKeys).toEqual(adapterKeys);

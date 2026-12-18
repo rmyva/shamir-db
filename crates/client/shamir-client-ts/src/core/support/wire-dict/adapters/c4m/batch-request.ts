@@ -9,21 +9,23 @@
  * goldens: `INNER_BATCH_NUMERIC`, `TX_EXECUTE_NESTED_NUMERIC`).
  *
  * Numeric wire rule — a member-id keyed map over the declaration order
- * `0=id, 1=name, 2=transactional, 3=isolation, 4=durability,
- * 5=index_visibility, 6=visibility_wait, 7=queries, 8=return_all,
- * 9=return_only, 10=limits, 11=interner_epochs, 12=result_encoding`
- * (`deny_unknown_fields`): ids 0, 2, 7, 8, 10, 12 are ALWAYS written (no
- * skip attribute), 1/3/4/5/6/9 skip a `None` and 11 skips an empty map;
+ * `0=id, 2=transactional, 3=isolation, 4=durability, 5=index_visibility,
+ * 6=visibility_wait, 7=queries, 8=return_all, 9=return_only, 10=limits,
+ * 13=scopes` (`deny_unknown_fields`): ids 0, 2, 7, 8, 10 are ALWAYS written
+ * (no skip attribute), 3/4/5/6/9 skip a `None` and 13 skips an empty table;
  * `queries` is the string-alias map of `QueryEntry` values (`capped_string_map`
- * is bytes-neutral) and `result_encoding` is the bare unit-enum id (`name`=0).
- * An absent member decodes through its pinned Rust `default` (transactional
- * false, return_all true, limits `BatchLimits::default()`, interner_epochs
- * `{}`, result_encoding `name`, the options `null`); `id` and `queries` have
- * NO default — a missing member is the `decode` class.
+ * is bytes-neutral). Members 1 (`name`), 11 (`interner_epochs`) and 12
+ * (`result_encoding`) are RETIRED tombstones: never emitted, refused on
+ * decode. Member 13 is the repo scope table, an array of `[repo, Inc]`
+ * two-element tuples with a strict 16-byte BIN incarnation and unique repo
+ * names (`batch_request.rs` ScopesWire/ScopeWire). An absent member decodes
+ * through its pinned Rust `default` (transactional false, return_all true,
+ * limits `BatchLimits::default()`, scopes `[]`, the options `null`); `id`
+ * and `queries` have NO default — a missing member is the `decode` class.
  *
- * Named-form TS value: `{ id, name, transactional, isolation, durability,
+ * Named-form TS value: `{ id, transactional, isolation, durability,
  * index_visibility, visibility_wait, queries, return_all, return_only,
- * limits, interner_epochs, result_encoding }`. The cycle
+ * limits, scopes }`. The cycle
  * `BatchRequest → QueryEntry → BatchOp → SubBatchOp/ForEachOp → BatchRequest`
  * is bounded by the shared slice depth budget, decremented at the
  * `batch` back edge (`SubBatchOp` / `ForEachOp` adapters); this adapter
@@ -33,11 +35,8 @@
 import { WireStrictError } from '../../primitives/errors.js';
 import { type StrictReader } from '../../primitives/reader.js';
 import { type WireWriter } from '../../primitives/writer.js';
-import { normalizeInt } from '../../root/common.js';
 import { sliceCodec } from '../slice-codec.js';
 import type { WireDictAdapter } from '../adapter.js';
-
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 /** The pinned `BatchLimits::default()` named form (the ten default fns of
  * `batch_limits.rs`, pinned byte for byte by `LIMITS_NUMERIC` 41 B /
@@ -56,10 +55,13 @@ const DEFAULT_LIMITS: Readonly<Record<string, number>> = Object.freeze({
 });
 
 const FIELDS = [
-  'id', 'name', 'transactional', 'isolation', 'durability', 'index_visibility',
+  'id', 'transactional', 'isolation', 'durability', 'index_visibility',
   'visibility_wait', 'queries', 'return_all', 'return_only', 'limits',
-  'interner_epochs', 'result_encoding',
+  'scopes',
 ] as const;
+
+/** The retired tombstone member ids: never emitted, refused on decode. */
+const RETIRED_MEMBERS: ReadonlySet<number> = new Set([1, 11, 12]);
 
 function decodeError(message: string): WireStrictError {
   return new WireStrictError('decode', `BatchRequest: ${message}`);
@@ -89,53 +91,72 @@ function readOptionEnum(reader: StrictReader, type: string, budget: number): unk
   return sliceCodec().read(reader, type, budget);
 }
 
-function readStringMap(reader: StrictReader, readValue: (entry: StrictReader) => unknown): Record<string, unknown> {
+/** `TMap<OpSlot, QueryEntry>`: the wire keys are NUMERIC OpSlot u64s
+ * (`field_path.rs` OpSlot, `visit_u64` only); the TS named side carries the
+ * slot as its decimal string. */
+function readSlotMap(reader: StrictReader, readValue: (entry: StrictReader) => unknown): Record<string, unknown> {
   const count = reader.readMapHeader();
   const out: Record<string, unknown> = {};
   for (let i = 0; i < count; i += 1) {
-    out[reader.readStr()] = readValue(reader);
+    const slot = reader.readU64();
+    const key = String(slot);
+    if (key in out) throw decodeError(`duplicate operation slot ${key}`);
+    out[key] = readValue(reader);
   }
   return out;
 }
 
-function writeStringMap(writer: WireWriter, value: unknown, what: string, writeValue: (valueWriter: WireWriter, item: unknown) => void): void {
+function writeSlotMap(writer: WireWriter, value: unknown, what: string, writeValue: (valueWriter: WireWriter, item: unknown) => void): void {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`BatchRequest ${what} requires an object map`);
+    throw new TypeError(`BatchRequest ${what} requires an object map keyed by decimal operation slots`);
   }
   const record = value as Record<string, unknown>;
   writer.writeMapHeader(Object.keys(record).length);
   for (const key of Object.keys(record)) {
-    writer.writeStr(key);
+    if (!/^\d+$/.test(key)) {
+      throw new TypeError(`BatchRequest ${what} keys must be decimal operation slots, got "${key}"`);
+    }
+    writer.writeUnsigned(BigInt(key));
     writeValue(writer, record[key]);
   }
 }
 
-/** A plain `Option<Vec<String>>` member: nil = None, else a string array. */
-function readOptionStringArray(reader: StrictReader): string[] | null {
+/** `return_only`: `Option<Vec<OpSlot>>` (nil = None); the TS named side
+ * carries each slot as its decimal string. */
+function readOptionSlotArray(reader: StrictReader): string[] | null {
   if (reader.peekByte() === 0xc0) {
     reader.readNil();
     return null;
   }
   const count = reader.readArrayHeader();
   const items: string[] = [];
-  for (let i = 0; i < count; i += 1) items.push(reader.readStr());
+  for (let i = 0; i < count; i += 1) items.push(String(reader.readU64()));
   return items;
 }
 
-function checkU64(raw: unknown, name: string): number | bigint {
-  if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw) || raw < 0) {
-      throw new TypeError(`BatchRequest ${name} requires a non-negative safe integer or bigint`);
-    }
-    return BigInt(raw);
+/** One decimal OpSlot entry of `return_only` (the bridge's lowered form). */
+function returnOnlyEntry(item: unknown): bigint {
+  const raw = typeof item === 'number' ? String(item) : item;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+    throw new TypeError('BatchRequest return_only requires decimal operation-slot entries');
   }
-  if (typeof raw === 'bigint') {
-    if (raw < 0n || raw > U64_MAX) {
-      throw new TypeError(`BatchRequest ${name} must fit an unsigned 64-bit integer`);
-    }
-    return raw;
+  return BigInt(raw);
+}
+
+function readScopes(reader: StrictReader): [string, Uint8Array][] {
+  const count = reader.readArrayHeader();
+  const out: [string, Uint8Array][] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < count; i += 1) {
+    if (reader.readArrayHeader() !== 2) throw decodeError('scope entry must be a [repo, Inc] pair');
+    const repo = reader.readStr();
+    if (seen.has(repo)) throw decodeError(`duplicate repo name in scopes: ${repo}`);
+    seen.add(repo);
+    const incarnation = reader.readBin();
+    if (incarnation.length !== 16) throw decodeError('scope incarnation must be exactly 16 bytes');
+    out.push([repo, incarnation]);
   }
-  throw new TypeError(`BatchRequest ${name} requires a number or bigint`);
+  return out;
 }
 
 export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
@@ -148,9 +169,12 @@ export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
     const values = new Map<number, unknown>();
     for (let entry = 0; entry < count; entry += 1) {
       const id = reader.readIdentifier('BatchRequest member id');
-      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id >= 13) {
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id > 13) {
         // `deny_unknown_fields`: an unknown member id is the `decode` class.
         throw decodeError(`denies the unknown member index ${String(id)}`);
+      }
+      if (RETIRED_MEMBERS.has(id)) {
+        throw decodeError(`retired tombstone member id ${id} is refused`);
       }
       if (seen.has(id)) throw decodeError(`duplicate member index ${id}`);
       seen.add(id);
@@ -177,26 +201,19 @@ export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
           values.set(id, readOptionEnum(reader, 'VisibilityWait', budget));
           break;
         case 7:
-          values.set(id, readStringMap(reader, (entryReader) => sliceCodec().read(entryReader, 'QueryEntry', budget)));
+          values.set(id, readSlotMap(reader, (entryReader) => sliceCodec().read(entryReader, 'QueryEntry', budget)));
           break;
         case 8:
           values.set(id, reader.readBool());
           break;
         case 9:
-          values.set(id, readOptionStringArray(reader));
+          values.set(id, readOptionSlotArray(reader));
           break;
         case 10:
           values.set(id, sliceCodec().read(reader, 'BatchLimits', budget));
           break;
-        case 11:
-          values.set(id, readStringMap(reader, (entryReader) => {
-            const value = reader.readU64();
-            if (value < 0n || value > U64_MAX) throw decodeError(`interner_epochs value ${value} out of range for u64`);
-            return normalizeInt(value);
-          }));
-          break;
         default:
-          values.set(id, sliceCodec().read(reader, 'ResultEncoding', budget));
+          values.set(id, readScopes(reader));
           break;
       }
     }
@@ -216,8 +233,7 @@ export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
       return_all: values.get(8) ?? true,
       return_only: values.get(9) ?? null,
       limits: values.get(10) ?? { ...DEFAULT_LIMITS },
-      interner_epochs: values.get(11) ?? {},
-      result_encoding: values.get(12) ?? 'name',
+      scopes: values.get(13) ?? [],
     };
   },
 
@@ -236,7 +252,6 @@ export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
     if (record['queries'] === undefined) throw new TypeError('BatchRequest named-form value requires "queries"');
     const entries: { index: number; write: () => void }[] = [];
     entries.push({ index: 0, write: () => sliceCodec().write(writer, 'QueryValue', record['id'], budget) });
-    if (!isNone(record['name'])) entries.push({ index: 1, write: () => writer.writeStr(record['name'] as string) });
     entries.push({ index: 2, write: () => writer.writeBool(record['transactional'] === true) });
     if (!isNone(record['isolation'])) {
       entries.push({ index: 3, write: () => sliceCodec().write(writer, 'IsolationLevel', record['isolation'], budget) });
@@ -252,34 +267,48 @@ export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
     }
     entries.push({
       index: 7,
-      write: () => writeStringMap(writer, record['queries'], 'queries', (valueWriter, item) =>
+      write: () => writeSlotMap(writer, record['queries'], 'queries', (valueWriter, item) =>
         sliceCodec().write(valueWriter, 'QueryEntry', item, budget)),
     });
     entries.push({ index: 8, write: () => writer.writeBool(record['return_all'] === true) });
     if (!isNone(record['return_only'])) {
       const only = record['return_only'];
-      if (!Array.isArray(only) || only.some((item) => typeof item !== 'string')) {
-        throw new TypeError('BatchRequest return_only requires an array of strings or null');
+      if (!Array.isArray(only)) {
+        throw new TypeError('BatchRequest return_only requires an array of decimal operation slots or null');
       }
       entries.push({
         index: 9,
         write: () => {
-          writer.writeArrayHeader((only as string[]).length);
-          for (const item of only as string[]) writer.writeStr(item);
+          writer.writeArrayHeader((only as unknown[]).length);
+          for (const item of only as unknown[]) writer.writeUnsigned(returnOnlyEntry(item));
         },
       });
     }
     const limits = record['limits'] ?? { ...DEFAULT_LIMITS };
     entries.push({ index: 10, write: () => sliceCodec().write(writer, 'BatchLimits', limits, budget) });
-    const epochs = record['interner_epochs'] ?? {};
-    if (typeof epochs === 'object' && epochs !== null && Object.keys(epochs).length > 0) {
+    const scopes = record['scopes'] ?? [];
+    if (!Array.isArray(scopes)) throw new TypeError('BatchRequest scopes requires an array of [repo, Inc] pairs or null');
+    if (scopes.length > 0) {
+      const seenRepos = new Set<string>();
+      for (const entry of scopes as unknown[]) {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || !(entry[1] instanceof Uint8Array) || entry[1].length !== 16) {
+          throw new TypeError('BatchRequest scope entry requires a [repo: string, Inc: 16-byte Uint8Array] pair');
+        }
+        if (seenRepos.has(entry[0])) throw new TypeError(`duplicate repo name in BatchRequest.scopes: ${entry[0]}`);
+        seenRepos.add(entry[0]);
+      }
       entries.push({
-        index: 11,
-        write: () => writeStringMap(writer, epochs, 'interner_epochs', (valueWriter, item) =>
-          valueWriter.writeUnsigned(checkU64(item, 'interner_epochs'))),
+        index: 13,
+        write: () => {
+          writer.writeArrayHeader(scopes.length);
+          for (const [repo, incarnation] of scopes as [string, Uint8Array][]) {
+            writer.writeArrayHeader(2);
+            writer.writeStr(repo);
+            writer.writeBin(incarnation);
+          }
+        },
       });
     }
-    entries.push({ index: 12, write: () => sliceCodec().write(writer, 'ResultEncoding', record['result_encoding'] ?? 'name', budget) });
     writer.writeMapHeader(entries.length);
     for (const { index, write } of entries) {
       writer.writeUnsigned(index);

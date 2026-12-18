@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_query_types::write::InsertedRecord;
 use shamir_test_diag::FlakeGuard;
 use shamir_types::access::Actor;
@@ -23,7 +23,7 @@ use crate::tx::commit::{PreVisibilityPublishHook, TEST_PRE_VISIBILITY_PUBLISH_HO
 use super::fixtures::{
     assert_all_ok, assert_inserted_ids_strict, assert_present_ids_equal,
     assert_upsert_new_key_results, assert_upsert_update_results, insert_on_conflict, make_repo,
-    race, row_count, upsert,
+    race, row_count, table_scope, upsert,
 };
 
 /// Two concurrent upserts of the same NEW key: both take the insert branch
@@ -37,13 +37,14 @@ async fn two_upsert_writers_same_new_key_settle_to_one_row() {
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
     let reqs = vec![
-        upsert("users", "name", "k", 1),
-        upsert("users", "name", "k", 2),
+        upsert(&repo, "users", "name", "k", 1).await,
+        upsert(&repo, "users", "name", "k", 2).await,
     ];
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
     assert_present_ids_equal(&outs, "upsert new-key race");
-    assert_upsert_new_key_results(&outs, "upsert new-key race", "name", "k", &[1, 2]);
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    assert_upsert_new_key_results(&outs, "upsert new-key race", "name", "k", &scope, &[1, 2]);
     let count = row_count(&repo, "users").await;
     guard.note("row-count", format!("{count}"));
     assert_eq!(count, 1);
@@ -68,9 +69,10 @@ async fn stale_snapshot_retry_waits_for_committed_target_then_merges() {
         .is_ok());
 
     let loser_resolver = TxTestResolver { repo: repo.clone() };
+    let loser_req = upsert(&repo, "users", "name", "k", 2).await;
     let loser = tokio::spawn(async move {
         execute_batch(
-            &upsert("users", "name", "k", 2),
+            &loser_req,
             &loser_resolver,
             None,
             None,
@@ -82,9 +84,10 @@ async fn stale_snapshot_retry_waits_for_committed_target_then_merges() {
     begin_hook.reached.notified().await;
 
     let winner_resolver = TxTestResolver { repo: repo.clone() };
+    let winner_req = upsert(&repo, "users", "name", "k", 1).await;
     let winner = tokio::spawn(async move {
         execute_batch(
-            &upsert("users", "name", "k", 1),
+            &winner_req,
             &winner_resolver,
             None,
             None,
@@ -125,7 +128,8 @@ async fn stale_snapshot_retry_waits_for_committed_target_then_merges() {
     publish_hook.resume.notify_one();
     winner.await.unwrap().unwrap();
     let loser_out = loser.await.unwrap().unwrap();
-    assert_upsert_update_results(&[Ok(loser_out)], "stale-snapshot retry merge", &[2]);
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    assert_upsert_update_results(&[Ok(loser_out)], "stale-snapshot retry merge", &scope, &[2]);
     // 2 initial writer begins + exactly ONE retry begin = 3: the retry
     // ran once after visibility, it did not loop further.
     assert_eq!(
@@ -143,14 +147,16 @@ async fn eight_upsert_writers_same_new_key_settle_to_one_row() {
     );
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
-    let reqs = (0..8)
-        .map(|i| upsert("users", "name", "k", i))
-        .collect::<Vec<_>>();
+    let mut reqs = Vec::with_capacity(8);
+    for i in 0..8 {
+        reqs.push(upsert(&repo, "users", "name", "k", i).await);
+    }
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
     assert_present_ids_equal(&outs, "8-writer upsert race");
     let allowed: Vec<i64> = (0..8).collect();
-    assert_upsert_new_key_results(&outs, "8-writer upsert race", "name", "k", &allowed);
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    assert_upsert_new_key_results(&outs, "8-writer upsert race", "name", "k", &scope, &allowed);
     let count = row_count(&repo, "users").await;
     guard.note("row-count", format!("{count}"));
     assert_eq!(count, 1);
@@ -166,8 +172,8 @@ async fn upsert_different_keys_commit_independently() {
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
     let reqs = vec![
-        upsert("users", "name", "a", 1),
-        upsert("users", "name", "b", 2),
+        upsert(&repo, "users", "name", "a", 1).await,
+        upsert(&repo, "users", "name", "b", 2).await,
     ];
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
@@ -186,7 +192,7 @@ async fn upsert_existing_key_race_preserves_single_row() {
         Duration::from_secs(30),
     );
     let repo = make_repo("users", &["name"]).await;
-    let seed = upsert("users", "name", "k", 0);
+    let seed = upsert(&repo, "users", "name", "k", 0).await;
     execute_batch(
         &seed,
         &TxTestResolver { repo: repo.clone() },
@@ -199,12 +205,13 @@ async fn upsert_existing_key_race_preserves_single_row() {
     .unwrap();
     guard.mark("seed-committed");
     let reqs = vec![
-        upsert("users", "name", "k", 1),
-        upsert("users", "name", "k", 2),
+        upsert(&repo, "users", "name", "k", 1).await,
+        upsert(&repo, "users", "name", "k", 2).await,
     ];
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
-    assert_upsert_update_results(&outs, "upsert existing-key race", &[1, 2]);
+    let scope = table_scope(&repo, "users", &["name", "score"]).await;
+    assert_upsert_update_results(&outs, "upsert existing-key race", &scope, &[1, 2]);
     let count = row_count(&repo, "users").await;
     guard.note("row-count", format!("{count}"));
     assert_eq!(count, 1);
@@ -226,8 +233,8 @@ async fn insert_on_conflict_and_upsert_same_key_race_settle_to_one_row() {
     let repo = make_repo("users", &["name"]).await;
     guard.mark("repo-ready");
     let reqs = vec![
-        insert_on_conflict("users", "name", "k"),
-        upsert("users", "name", "k", 1),
+        insert_on_conflict(&repo, "users", "name", "k").await,
+        upsert(&repo, "users", "name", "k", 1).await,
     ];
     let outs = race(repo.clone(), reqs).await;
     guard.mark("race-settled");
@@ -245,8 +252,8 @@ async fn insert_on_conflict_and_upsert_same_key_race_settle_to_one_row() {
         .unwrap_or_else(|err| panic!("mixed race: the upsert writer failed: {err:?}"));
     let recs = &upsert_resp
         .results
-        .get("w")
-        .unwrap_or_else(|| panic!("mixed race: the upsert writer must return alias 'w'"))
+        .get(&OpSlot(0))
+        .unwrap_or_else(|| panic!("mixed race: the upsert writer must return slot 0 ('w')"))
         .records;
     assert_eq!(
         recs.len(),

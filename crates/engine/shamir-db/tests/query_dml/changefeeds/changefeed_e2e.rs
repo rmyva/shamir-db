@@ -25,13 +25,20 @@ use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{delete, insert, update};
 
+use crate::scope_util::{field_scope, RepoScope};
+
+/// Resolver + wire scope for the `users` fields (FK1 numeric wire).
+async fn users_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(shamir, "testdb", "main", &["name", "age"]).await
+}
+
 /// In-memory ShamirDb with db "testdb", repo "main", table "users".
 async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
     shamir.create_db("testdb").await.expect("create_db");
 
     let mut b = Batch::new();
-    b.id("setup");
+    b.id(1);
     b.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -49,16 +56,21 @@ async fn setup() -> ShamirDb {
 }
 
 async fn insert_alice(shamir: &ShamirDb) {
+    let scope = users_scope(shamir).await;
     let mut batch = Batch::named("ins");
-    batch.id("ins");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("users").rows([doc! {
-            "name" => "alice",
-            "age" => 30,
-        }]),
-    );
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "i",
+            insert("users").rows([doc! {
+                "name" => "alice",
+                "age" => 30,
+            }]),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     shamir
         .execute(
             "testdb",
@@ -73,16 +85,21 @@ async fn insert_alice(shamir: &ShamirDb) {
 /// Insert a single named user inside a transactional batch (each call is
 /// its own commit → one changefeed event).
 async fn insert_user(shamir: &ShamirDb, name: &str) {
+    let scope = users_scope(shamir).await;
     let mut batch = Batch::named("ins");
-    batch.id("ins");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("users").rows([doc! {
-            "name" => name,
-            "age" => 20,
-        }]),
-    );
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "i",
+            insert("users").rows([doc! {
+                "name" => name,
+                "age" => 20,
+            }]),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     shamir
         .execute(
             "testdb",
@@ -128,15 +145,20 @@ async fn live_insert_update_delete_emit_expected_events() {
     let insert_version = ev.commit_version;
 
     // ── UPDATE → Put with the updated value ──────────────────────────
+    let scope = users_scope(&shamir).await;
     let mut ubatch = Batch::named("upd");
-    ubatch.id("upd");
+    ubatch.id(2);
     ubatch.transactional();
+    ubatch.scopes([scope.scope.clone()]);
     ubatch
         .try_update(
             "u",
-            update("users").where_(eq("name", "alice")).set(doc! {
-                "age" => 31,
-            }),
+            update("users")
+                .scoped(scope.resolver.clone())
+                .where_(eq(scope.resolver.as_ref(), "name", "alice").unwrap())
+                .set(doc! {
+                    "age" => 31,
+                }),
         )
         .unwrap();
     shamir
@@ -163,11 +185,16 @@ async fn live_insert_update_delete_emit_expected_events() {
     let update_version = ev.commit_version;
 
     // ── DELETE → Delete with no value ────────────────────────────────
+    let scope = users_scope(&shamir).await;
     let mut dbatch = Batch::named("del");
-    dbatch.id("del");
+    dbatch.id(3);
     dbatch.transactional();
+    dbatch.scopes([scope.scope.clone()]);
     dbatch
-        .try_delete("d", delete("users").where_(eq("name", "alice")))
+        .try_delete(
+            "d",
+            delete("users").where_(eq(scope.resolver.as_ref(), "name", "alice").unwrap()),
+        )
         .unwrap();
     shamir
         .execute(
@@ -346,15 +373,20 @@ async fn late_subscriber_catches_past_via_journal_then_live() {
 
 /// Insert one user via a NON-transactional batch (no `.transactional()`).
 async fn nontx_insert_user(shamir: &ShamirDb, name: &str, age: i64) {
+    let scope = users_scope(shamir).await;
     let mut batch = Batch::named("ins");
-    batch.id("ins");
-    batch.insert(
-        "i",
-        insert("users").rows([doc! {
-            "name" => name,
-            "age" => age,
-        }]),
-    );
+    batch.id(1);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "i",
+            insert("users").rows([doc! {
+                "name" => name,
+                "age" => age,
+            }]),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     shamir
         .execute(
             "testdb",
@@ -392,14 +424,19 @@ async fn nontx_insert_update_delete_emit_expected_events() {
     let insert_version = ev.commit_version;
 
     // ── NON-TX UPDATE → Put with the updated value ───────────────────
+    let scope = users_scope(&shamir).await;
     let mut ubatch = Batch::named("upd");
-    ubatch.id("upd");
+    ubatch.id(2);
+    ubatch.scopes([scope.scope.clone()]);
     ubatch
         .try_update(
             "u",
-            update("users").where_(eq("name", "alice")).set(doc! {
-                "age" => 31,
-            }),
+            update("users")
+                .scoped(scope.resolver.clone())
+                .where_(eq(scope.resolver.as_ref(), "name", "alice").unwrap())
+                .set(doc! {
+                    "age" => 31,
+                }),
         )
         .unwrap();
     shamir
@@ -426,10 +463,15 @@ async fn nontx_insert_update_delete_emit_expected_events() {
     let update_version = ev.commit_version;
 
     // ── NON-TX DELETE → Delete with no value ─────────────────────────
+    let scope = users_scope(&shamir).await;
     let mut dbatch = Batch::named("del");
-    dbatch.id("del");
+    dbatch.id(3);
+    dbatch.scopes([scope.scope.clone()]);
     dbatch
-        .try_delete("d", delete("users").where_(eq("name", "alice")))
+        .try_delete(
+            "d",
+            delete("users").where_(eq(scope.resolver.as_ref(), "name", "alice").unwrap()),
+        )
         .unwrap();
     shamir
         .execute(
@@ -600,13 +642,18 @@ async fn nontx_update_batch_version_is_max_of_per_record_writes() {
     let v_seed = recv_event(&mut rx).await.commit_version; // bob insert
 
     // Update BOTH rows in one non-tx batch (matches WHERE age > 0).
+    let scope = users_scope(&shamir).await;
     let mut ubatch = Batch::named("upd");
-    ubatch.id("upd");
+    ubatch.id(2);
+    ubatch.scopes([scope.scope.clone()]);
     ubatch
         .try_update(
             "u",
             update("users")
-                .where_(shamir_query_builder::filter::gt("age", 0))
+                .scoped(scope.resolver.clone())
+                .where_(
+                    shamir_query_builder::filter::gt(scope.resolver.as_ref(), "age", 0).unwrap(),
+                )
                 .set(doc! { "age" => 99 }),
         )
         .unwrap();

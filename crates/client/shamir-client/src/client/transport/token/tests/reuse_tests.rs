@@ -1,6 +1,7 @@
 use shamir_query_types::wire::preflight::BodyCodec;
 use std::time::Duration;
 
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbResponse;
 use tokio::net::TcpListener;
 
@@ -64,7 +65,7 @@ async fn connection_close_forces_a_fresh_connection() {
 
 #[tokio::test]
 async fn chunked_response_is_assembled() {
-    let full = rmp_serde::encode::to_vec_named(&DbResponse::Pong).unwrap();
+    let full = wire_encode(&DbResponse::Pong).unwrap();
     let (first, second) = full.split_at(full.len() / 2);
     let server =
         FakeServer::start(vec![Scripted::chunked(200, &[MSGPACK], &[first, second])]).await;

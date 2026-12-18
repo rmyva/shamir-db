@@ -11,6 +11,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{
     repl_scope, replication_profile, replication_status, subscription,
 };
+use shamir_query_builder::response::BatchResponseExt;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
 use tokio_util::sync::CancellationToken;
@@ -224,7 +225,7 @@ async fn supervisor_persists_identity_reason_despite_stale_leader_epoch() {
         subscription("sub_order", "tcp://leader:9000", "pub", "prof_order"),
     );
     let created = follower.execute("app", &batch.build()).await.unwrap();
-    assert!(!created.results.contains_key("__error"), "{created:?}");
+    assert!(!created.results.is_empty(), "{created:?}");
     let shared = source.clone();
     let factory: ReplSourceFactory = Arc::new(move |_| shared.clone());
     let supervisor = SubscriptionSupervisor::new(follower.clone(), factory, "probe")
@@ -233,9 +234,13 @@ async fn supervisor_persists_identity_reason_despite_stale_leader_epoch() {
     supervisor.reconcile().await;
     supervisor.wait_for_subscription("sub_order").await;
     let mut batch = Batch::new();
-    batch.op("status", replication_status());
+    let status_handle = batch.op("status", replication_status());
     let status = follower.execute("app", &batch.build()).await.unwrap();
-    let value = status.results["status"].records[0].as_value();
+    let value = status
+        .result(&status_handle)
+        .expect("status result")
+        .records[0]
+        .as_value();
     let QueryValue::List(entries) = &value["subscriptions"] else {
         panic!("expected subscription list: {value:?}");
     };

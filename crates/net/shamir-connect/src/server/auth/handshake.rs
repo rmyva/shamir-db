@@ -25,7 +25,7 @@ use crate::common::scram::{build_server_signature, verify_client_proof, ClientPr
 use crate::common::time::{ns, UnixNanos};
 use crate::common::types::{limits, BindingMode, ProtocolVersion, TransportKind};
 use crate::common::username::NormalizedUsername;
-use crate::common::wire::ChallengeRotationPayload;
+use crate::common::wire::{ChallengeRotationPayload, RepoDictionarySnapshot};
 use crate::server::config::{ListenerPolicy, ServerSecrets};
 use crate::server::rotation::RotationInProgressPayload;
 use crate::server::user_record::UserRecord;
@@ -140,6 +140,11 @@ pub struct AuthOkView {
     /// Optional flag: set to `true` to ask the client to run `changePassword`
     /// soon to upgrade their stored Argon2id parameters (spec §13).
     pub kdf_upgrade_required: Option<bool>,
+    /// Per-repo dictionary snapshots at the authorization instant
+    /// (field-id-dictionary-delivery §1): every repo of every database the
+    /// authenticated principal may access. Empty until the session layer
+    /// attaches them via [`AuthOkView::with_dictionaries`].
+    pub dictionaries: Vec<RepoDictionarySnapshot>,
 }
 
 /// Outcome of [`ServerHandshake::verify_proof`].
@@ -330,6 +335,7 @@ impl<'a> ServerHandshake<'a> {
                 resumption_expires_at_ns: None,
                 rotation_in_progress: None,
                 kdf_upgrade_required: None,
+                dictionaries: Vec::new(),
             })))
         } else {
             Ok(ProofOutcome::Rejected)
@@ -479,6 +485,15 @@ impl AuthOkView {
     /// [`needs_kdf_upgrade`] to decide.
     pub fn with_kdf_upgrade_required(mut self) -> Self {
         self.kdf_upgrade_required = Some(true);
+        self
+    }
+
+    /// Attach the authorization-time dictionary snapshots (owner decision:
+    /// dictionary at EVERY authorization). The session layer enumerates the
+    /// principal's authorized repos after SCRAM acceptance and applies the
+    /// frame-budget `complete=false` split of the delivery design §1.
+    pub fn with_dictionaries(mut self, dictionaries: Vec<RepoDictionarySnapshot>) -> Self {
+        self.dictionaries = dictionaries;
         self
     }
 }

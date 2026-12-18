@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -370,7 +370,7 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
 
     // --- Step A: create `prod` db ---
     let mut mk_batch = shamir_query_builder::batch::Batch::new();
-    mk_batch.id("mk-db");
+    mk_batch.id(1);
     mk_batch.create_db("mk", shamir_query_builder::ddl::create_db("prod"));
     let req_a = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -380,14 +380,14 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     let resp_a = roundtrip(&req_a, session_id, &mut next_rid, &mut w, &mut r).await;
     match resp_a {
         DbResponse::Batch { response } => {
-            assert!(response.results.contains_key("mk"), "create_db ok");
+            assert!(response.results.contains_key(&OpSlot(0)), "create_db ok");
         }
         other => panic!("step A expected Batch, got {:?}", other),
     }
 
     // --- Step B: create repo+table, set, then read ---
     let mut work_batch = shamir_query_builder::batch::Batch::new();
-    work_batch.id("work");
+    work_batch.id(2);
     work_batch.create_repo("mr", shamir_query_builder::ddl::create_repo("main"));
     work_batch.create_table("tb", shamir_query_builder::ddl::create_table("items"));
     let req_b = DbRequest::Execute {
@@ -398,24 +398,29 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     let resp_b = roundtrip(&req_b, session_id, &mut next_rid, &mut w, &mut r).await;
     match resp_b {
         DbResponse::Batch { response } => {
-            assert!(response.results.contains_key("mr"), "create_repo ok");
-            assert!(response.results.contains_key("tb"), "create_table ok");
+            assert!(response.results.contains_key(&OpSlot(0)), "create_repo ok");
+            assert!(response.results.contains_key(&OpSlot(1)), "create_table ok");
         }
         other => panic!("step B expected Batch, got {:?}", other),
     }
 
     // --- Step C: write a record, read it back ---
     let mut rw_batch = shamir_query_builder::batch::Batch::new();
-    rw_batch.id("rw");
+    rw_batch.id(3);
     rw_batch
         .try_upsert(
             "ins",
             shamir_query_builder::write::upsert("items")
-                .key(mpack!({"sku": "X1"}))
+                .key(shamir_query_builder::doc! { "sku" => "X1" })
                 .value(shamir_query_builder::doc! { "sku" => "X1", "qty" => 42 }),
         )
         .unwrap();
-    rw_batch.query("rd", shamir_query_builder::Query::from("items"));
+    rw_batch.query(
+        "rd",
+        shamir_query_builder::Query::from("items")
+            .build()
+            .expect("query build"),
+    );
     let req_c = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "prod".into(),
@@ -424,7 +429,7 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     let resp_c = roundtrip(&req_c, session_id, &mut next_rid, &mut w, &mut r).await;
     match resp_c {
         DbResponse::Batch { response } => {
-            let rd = response.results.get("rd").expect("rd alias");
+            let rd = response.results.get(&OpSlot(1)).expect("rd alias");
             assert_eq!(rd.records.len(), 1, "one record present");
             assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
             assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));

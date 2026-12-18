@@ -14,6 +14,8 @@ use crate::query::filter::{
 };
 use crate::types::common::{new_map, TMap};
 use crate::types::value::QueryValue;
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 use shamir_types::core::interner::{Interner, InternerKey};
 
@@ -59,24 +61,20 @@ fn serialise_one_rule_catalogue(
 ) -> Result<QueryValue, DbError> {
     let mut m = new_map();
 
-    // path: List[Int] (interned ids).
+    // path: List[Int] — the numeric DTO already carries published field ids.
     let path_ids: Vec<QueryValue> = rule
         .path
+        .segments()
         .iter()
-        .map(|seg| {
-            let touch = interner
-                .touch_ind(seg)
-                .map_err(shamir_storage::error::DbError::from)?;
-            Ok(QueryValue::Int(touch.into_key().id() as i64))
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
+        .map(|seg| QueryValue::Int(seg.get() as i64))
+        .collect();
     m.insert("path".to_string(), QueryValue::List(path_ids));
 
     // type: Str.
     m.insert("type".to_string(), QueryValue::Str(rule.r#type.clone()));
 
     // Constraints (optional fields, only inserted when present).
-    insert_constraint_fields(&mut m, &rule.constraints);
+    insert_constraint_fields(&mut m, &rule.constraints, interner);
 
     // F-17 (#810) — persist `keyset_safe` only when true (omit when false
     // so legacy catalogue rows stay byte-identical).
@@ -89,24 +87,70 @@ fn serialise_one_rule_catalogue(
 
 /// Serialise a list of DTO rules into the **flat (de-interned) wire form**
 /// — paths as `List[Str]`, suitable for `GetTableSchema` responses.
-pub(super) fn serialise_rules_flat(rules: &[FieldRuleDto]) -> QueryValue {
-    let items: Vec<QueryValue> = rules.iter().map(serialise_one_rule_flat).collect();
+pub(super) fn serialise_rules_flat(rules: &[FieldRuleDto], interner: &Interner) -> QueryValue {
+    let items: Vec<QueryValue> = rules
+        .iter()
+        .map(|r| serialise_one_rule_flat(r, interner))
+        .collect();
     QueryValue::List(items)
 }
 
-/// Serialise one rule into the flat wire form (string paths).
-fn serialise_one_rule_flat(rule: &FieldRuleDto) -> QueryValue {
+/// Reverse-resolve one published field id to its spelling (flat wire form).
+fn id_str(interner: &Interner, id: u64) -> Option<String> {
+    interner
+        .get_str(&InternerKey::new(id))
+        .map(|s| s.to_string())
+}
+
+/// Scalar/structural `DVal` → `QueryValue` (constraint `one_of` literals).
+fn dval_scalar_to_qv(dval: &DVal) -> QueryValue {
+    match dval {
+        DVal::Null => QueryValue::Null,
+        DVal::Bool(v) => QueryValue::Bool(*v),
+        DVal::Int(v) => QueryValue::Int(*v),
+        DVal::Uint(v) => QueryValue::from(*v),
+        DVal::Float(v) => QueryValue::F64(*v),
+        DVal::Binary(v) => QueryValue::Bin(v.clone()),
+        DVal::String(v) => QueryValue::Str(v.clone()),
+        DVal::Array(items) => QueryValue::List(items.iter().map(dval_scalar_to_qv).collect()),
+        DVal::Map(_) | DVal::Executable(_) | DVal::ReflectiveKey { .. } => QueryValue::Null,
+    }
+}
+
+/// Scalar `QueryValue` → `DVal` (catalogue `one_of` decode).
+fn qv_scalar_to_dval(v: &QueryValue) -> Option<DVal> {
+    Some(match v {
+        QueryValue::Null => DVal::Null,
+        QueryValue::Bool(b) => DVal::Bool(*b),
+        QueryValue::Int(i) => DVal::Int(*i),
+        QueryValue::F64(f) => DVal::Float(*f),
+        QueryValue::Str(s) => DVal::String(s.clone()),
+        QueryValue::Bin(b) => DVal::Binary(b.clone()),
+        QueryValue::List(items) => DVal::Array(
+            items
+                .iter()
+                .map(qv_scalar_to_dval)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        _ => return None,
+    })
+}
+
+/// Serialise one rule into the flat wire form (de-interned string paths).
+fn serialise_one_rule_flat(rule: &FieldRuleDto, interner: &Interner) -> QueryValue {
     let mut m = new_map();
 
     let path_strs: Vec<QueryValue> = rule
         .path
+        .segments()
         .iter()
-        .map(|s| QueryValue::Str(s.clone()))
+        .filter_map(|seg| id_str(interner, seg.get()))
+        .map(QueryValue::Str)
         .collect();
     m.insert("path".to_string(), QueryValue::List(path_strs));
     m.insert("type".to_string(), QueryValue::Str(rule.r#type.clone()));
 
-    insert_constraint_fields(&mut m, &rule.constraints);
+    insert_constraint_fields(&mut m, &rule.constraints, interner);
 
     // F-17 (#810) — include `keyset_safe` when true (same omit-when-false
     // contract as the catalogue form).
@@ -120,7 +164,11 @@ fn serialise_one_rule_flat(rule: &FieldRuleDto) -> QueryValue {
 /// Insert the optional constraint fields from a DTO into a catalogue/flat
 /// Map. Shared by both serialisers — the constraint fields are identical in
 /// both forms (only `path` differs).
-fn insert_constraint_fields(m: &mut TMap<String, QueryValue>, c: &ConstraintsDto) {
+fn insert_constraint_fields(
+    m: &mut TMap<String, QueryValue>,
+    c: &ConstraintsDto,
+    interner: &Interner,
+) {
     if let Some(v) = c.required {
         m.insert("required".to_string(), QueryValue::Bool(v));
     }
@@ -158,7 +206,10 @@ fn insert_constraint_fields(m: &mut TMap<String, QueryValue>, c: &ConstraintsDto
         m.insert("min_len".to_string(), QueryValue::Int(v as i64));
     }
     if let Some(items) = &c.one_of {
-        m.insert("one_of".to_string(), QueryValue::List(items.clone()));
+        m.insert(
+            "one_of".to_string(),
+            QueryValue::List(items.iter().map(dval_scalar_to_qv).collect()),
+        );
     }
     // ③.2c — default (literal or expression; extends ②.4b literal-only).
     // WRITE: FilterValue → QueryValue.
@@ -209,8 +260,10 @@ fn insert_constraint_fields(m: &mut TMap<String, QueryValue>, c: &ConstraintsDto
         let mut cmp_m = new_map();
         let other_list: Vec<QueryValue> = cmp
             .other
+            .segments()
             .iter()
-            .map(|s| QueryValue::Str(s.clone()))
+            .filter_map(|seg| id_str(interner, seg.get()))
+            .map(QueryValue::Str)
             .collect();
         cmp_m.insert("other".to_string(), QueryValue::List(other_list));
         cmp_m.insert("op".to_string(), QueryValue::Str(cmp.op.clone()));
@@ -236,7 +289,13 @@ fn insert_constraint_fields(m: &mut TMap<String, QueryValue>, c: &ConstraintsDto
         );
         fk_m.insert(
             "ref_field".to_string(),
-            QueryValue::Str(fk.ref_field.clone()),
+            QueryValue::Str(
+                fk.ref_field
+                    .segments()
+                    .first()
+                    .and_then(|seg| id_str(interner, seg.get()))
+                    .unwrap_or_default(),
+            ),
         );
         // Phase D — persist the ON DELETE action so reverse-FK discovery
         // (RESTRICT / CASCADE / SET NULL) survives the catalogue round-trip.
@@ -318,16 +377,13 @@ pub(super) fn dto_list_from_catalogue(
 fn dto_one_from_catalogue(item: &QueryValue, interner: &Interner) -> Option<FieldRuleDto> {
     let m = item.as_object()?;
 
-    // path: List[Int] → List<String>.
+    // path: List[Int] of published field ids → IdPath (no dictionary lookups).
     let path_ids = m.get("path")?.as_array()?;
-    let path: Vec<String> = path_ids
+    let segments: Vec<FieldId> = path_ids
         .iter()
-        .map(|id_val| {
-            let id = id_val.as_i64()?;
-            let key = InternerKey::new(id as u64);
-            interner.get_str(&key).map(|s| s.to_string())
-        })
+        .map(|id_val| id_val.as_i64().and_then(|id| FieldId::new(id as u64)))
         .collect::<Option<Vec<_>>>()?;
+    let path = IdPath::new(segments)?;
 
     let r#type = m.get("type")?.as_str()?.to_string();
 
@@ -342,7 +398,12 @@ fn dto_one_from_catalogue(item: &QueryValue, interner: &Interner) -> Option<Fiel
         min_len: m.get("min_len").and_then(|v| v.as_i64()).map(|v| v as u64),
         one_of: m.get("one_of").and_then(|v| {
             if let QueryValue::List(items) = v {
-                Some(items.clone())
+                Some(
+                    items
+                        .iter()
+                        .map(qv_scalar_to_dval)
+                        .collect::<Option<Vec<_>>>()?,
+                )
             } else {
                 None
             }
@@ -359,8 +420,12 @@ fn dto_one_from_catalogue(item: &QueryValue, interner: &Interner) -> Option<Fiel
         array_of: m.get("array_of").and_then(|v| v.as_str()).map(String::from),
         scalar: m.get("scalar").and_then(|v| v.as_str()).map(String::from),
         format: m.get("format").and_then(|v| v.as_str()).map(String::from),
-        compare: m.get("compare").and_then(compare_dto_from_qv),
-        foreign_key: m.get("foreign_key").and_then(foreign_key_dto_from_qv),
+        compare: m
+            .get("compare")
+            .and_then(|v| compare_dto_from_qv(v, interner)),
+        foreign_key: m
+            .get("foreign_key")
+            .and_then(|v| foreign_key_dto_from_qv(v, interner)),
         unique: m.get("unique").and_then(|v| v.as_bool()),
         // ③.2d — server-stamping flags (absent = false for legacy rows).
         auto_now: m.get("auto_now").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -392,10 +457,12 @@ fn num_dto_from_qv(v: &QueryValue) -> Option<NumDto> {
 }
 
 /// Extract a `ForeignKeyDto` from a catalogue Map.
-fn foreign_key_dto_from_qv(v: &QueryValue) -> Option<ForeignKeyDto> {
+fn foreign_key_dto_from_qv(v: &QueryValue, interner: &Interner) -> Option<ForeignKeyDto> {
     let m = v.as_object()?;
     let ref_table = m.get("ref_table")?.as_str()?.to_string();
-    let ref_field = m.get("ref_field")?.as_str()?.to_string();
+    let ref_field_name = m.get("ref_field")?.as_str()?;
+    let ref_key = interner.get_ind(ref_field_name)?;
+    let ref_field = IdPath::new(vec![FieldId::new(ref_key.id())?])?;
     // Legacy catalogue rows written before on_delete exist — default to
     // NoAction (the serde/wire default) so they round-trip unchanged.
     let on_delete = match m.get("on_delete").and_then(|v| v.as_str()) {
@@ -456,16 +523,16 @@ fn catalogue_qv_to_filter_value(qv: &QueryValue, caller: &str, field: &str) -> O
 }
 
 /// Extract a `CompareDto` from a catalogue Map.
-fn compare_dto_from_qv(v: &QueryValue) -> Option<CompareDto> {
+fn compare_dto_from_qv(v: &QueryValue, interner: &Interner) -> Option<CompareDto> {
     let m = v.as_object()?;
     let other_arr = m.get("other")?.as_array()?;
-    let other: Vec<String> = other_arr
+    let segments: Vec<FieldId> = other_arr
         .iter()
-        .filter_map(|s| s.as_str().map(String::from))
-        .collect();
-    if other.is_empty() {
-        return None;
-    }
+        .filter_map(|s| s.as_str())
+        .map(|name| interner.get_ind(name))
+        .map(|key| key.and_then(|k| FieldId::new(k.id())))
+        .collect::<Option<Vec<_>>>()?;
+    let other = IdPath::new(segments)?;
     let op = m.get("op")?.as_str()?.to_string();
     Some(CompareDto { other, op })
 }

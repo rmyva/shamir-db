@@ -59,7 +59,7 @@ import {
 } from './lower-schema.js';
 import { FILTER_HANDLERS } from './lower-filter.js';
 import { VALUE_HANDLERS } from './lower-value.js';
-import { BATCH_HANDLERS } from './lower-batch.js';
+import { BATCH_HANDLERS, assignBodySlots, baseAlias, type BodySlots } from './lower-batch.js';
 import { projectDbReply } from './project-result.js';
 
 export { BridgeUnsupportedError } from './lower-schema.js';
@@ -146,6 +146,15 @@ function namedGrantValue(grant: CheckedGrant): Record<string, unknown> {
 /** Out-of-band checked-grant key attached to a numeric batch response. */
 const CHECKED_GRANTS: unique symbol = Symbol('shamir.checkedGrants');
 
+/**
+ * Out-of-band BodySlots map attached to the grant-expectation map
+ * (`deriveGrantExpectations`, computed from the PUBLIC batch before the
+ * send). The reply carries NUMERIC result slots; the projection re-keys them
+ * back to the public aliases with this map. Both sides call the SAME
+ * `assignBodySlots` (zero-based per body), so they cannot drift.
+ */
+const ALIAS_SLOTS: unique symbol = Symbol('shamir.aliasSlots');
+
 function attachChecked(target: object, checked: ReadonlyMap<string, CheckedGrant>): void {
   Object.defineProperty(target, CHECKED_GRANTS, {
     value: checked, enumerable: false, configurable: true, writable: true,
@@ -202,11 +211,24 @@ export function decodeDbReply(
       'named reply to a numeric request is refused (the numeric dial never negotiates a legacy named grant)',
     );
   }
+  const slots = expectations === undefined
+    ? undefined
+    : ((expectations as Record<symbol, unknown>)[ALIAS_SLOTS] as BodySlots | undefined);
   let decoded: Record<string, unknown>;
   if (expectations === undefined || expectations.size === 0) {
     decoded = decodeDbResponse(bytes) as unknown as Record<string, unknown>;
   } else {
-    bindBatchGrantSlots(expectations);
+    // The wire result map is keyed by numeric OpSlots (never an alias
+    // string): the designated grant slots are bound under their slot keys.
+    const bySlot = new Map<string, GrantExpectation>();
+    for (const [alias, expectation] of expectations) {
+      const slot = slots?.aliasToSlot.get(baseAlias(alias));
+      if (slot === undefined) {
+        throw new WireStrictError('decode', `numeric dial: the designated alias "${alias}" has no operation slot`);
+      }
+      bySlot.set(slot, expectation);
+    }
+    bindBatchGrantSlots(bySlot);
     try {
       decoded = decodeDbResponse(bytes) as unknown as Record<string, unknown>;
     } finally {
@@ -214,16 +236,60 @@ export function decodeDbReply(
     }
   }
   const projected = projectDbReply(decoded);
-  if (expectations === undefined || expectations.size === 0) return projected;
+  if (slots === undefined || slots.slotToAlias.size === 0) return projected;
   const inner = projected['response'];
   if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) return projected;
   const batch = inner as Record<string, unknown>;
   const results = batch['results'];
-  if (results === null || typeof results !== 'object' || Array.isArray(results)) return projected;
-  const slots = results as Record<string, unknown>;
+  if (results !== null && typeof results === 'object' && !Array.isArray(results)) {
+    // Slots back to the public labels on EVERY batch reply (missing results
+    // for `return_result: false` / `return_only` / `when`-skipped ops are
+    // VALID; only an unexpected extra slot is an error).
+    const bySlot = results as Record<string, unknown>;
+    const byAlias: Record<string, unknown> = {};
+    for (const [slot, item] of Object.entries(bySlot)) {
+      const alias = slots.slotToAlias.get(slot);
+      if (alias !== undefined) {
+        byAlias[alias] = item;
+      } else if (/^\d+$/.test(slot)) {
+        throw new WireStrictError('decode', `numeric dial: the reply carries an unexpected result slot ${slot}`);
+      } else {
+        byAlias[slot] = item;
+      }
+    }
+    batch['results'] = byAlias;
+  }
+  // `execution_plan` rows (`Vec<Vec<OpSlot>>`) and `edge_provenance` keys
+  // (`TMap<OpSlot, …>`) map back to the public labels too; an unknown slot
+  // keeps its decimal string (the server may reference a skipped op).
+  const plan = batch['execution_plan'];
+  if (Array.isArray(plan)) {
+    batch['execution_plan'] = plan.map((row) => Array.isArray(row)
+      ? row.map((item) => slots.slotToAlias.get(String(item)) ?? String(item))
+      : row);
+  }
+  const edge = batch['edge_provenance'];
+  if (edge !== null && typeof edge === 'object' && !Array.isArray(edge)) {
+    const remap = (record: Record<string, unknown>): Record<string, unknown> => {
+      const out: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(record)) {
+        out[slots.slotToAlias.get(key) ?? key] = item;
+      }
+      return out;
+    };
+    const outer = remap(edge as Record<string, unknown>);
+    for (const key of Object.keys(outer)) {
+      const innerMap = outer[key];
+      if (innerMap !== null && typeof innerMap === 'object' && !Array.isArray(innerMap)) {
+        outer[key] = remap(innerMap as Record<string, unknown>);
+      }
+    }
+    batch['edge_provenance'] = outer;
+  }
   const checked = new Map<string, CheckedGrant>();
+  const resultsMap = batch['results'] as Record<string, unknown>;
   for (const alias of expectations.keys()) {
-    const decodedGrant = slots[alias];
+    const decodedGrant = resultsMap[baseAlias(alias)];
     if (decodedGrant === undefined) {
       throw new WireStrictError('decode', `numeric dial: the reply carries no result for the designated alias "${alias}"`);
     }
@@ -235,7 +301,7 @@ export function decodeDbReply(
       throw new WireStrictError('decode', `numeric dial: the designated alias "${alias}" carries no checked grant`);
     }
     checked.set(alias, grant);
-    slots[alias] = { records: [], value: namedGrantValue(grant) };
+    resultsMap[baseAlias(alias)] = { records: [], value: namedGrantValue(grant) };
   }
   attachChecked(batch, checked);
   return projected;
@@ -258,6 +324,14 @@ export function takeCheckedGrants(response: object): ReadonlyMap<string, Checked
  */
 export function deriveGrantExpectations(batch: object): ReadonlyMap<string, GrantExpectation> {
   const out = new Map<string, GrantExpectation>();
+  // Attached even with zero grant expectations: the reply re-keying needs
+  // the same slot map on every batch reply.
+  const slots = assignBodySlots(batch);
+  if (slots.slotToAlias.size > 0) {
+    Object.defineProperty(out, ALIAS_SLOTS, {
+      value: slots, enumerable: false, configurable: true, writable: true,
+    });
+  }
   const queries = (batch as { queries?: unknown }).queries;
   if (queries === null || typeof queries !== 'object' || Array.isArray(queries)) return out;
   for (const [alias, entry] of Object.entries(queries as Record<string, unknown>)) {

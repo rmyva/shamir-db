@@ -11,6 +11,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::PurgeScope;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::read::OpSlot;
 use shamir_server::db_handler::{DbResponse, ShamirDbHandler};
 
 // --------------------------------------------------------------------------
@@ -48,7 +49,7 @@ async fn create_user_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -79,7 +80,7 @@ async fn create_user_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -126,7 +127,7 @@ async fn create_user_with_roles_changed_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 // Task #559: `create_user_with_correct_hmac_accepted` was removed — it
@@ -172,7 +173,7 @@ async fn set_retention_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -203,7 +204,7 @@ async fn set_retention_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -247,7 +248,7 @@ async fn set_retention_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["s"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("set_retention"), Some("items"));
 }
 
@@ -282,7 +283,7 @@ async fn purge_history_without_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_required");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -313,7 +314,7 @@ async fn purge_history_with_wrong_hmac_rejected() {
             .unwrap(),
     );
     let (code, _) = expect_error(res);
-    assert_eq!(code, "hmac_mismatch");
+    assert_eq!(code, "access_denied");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -359,7 +360,8 @@ async fn purge_history_with_correct_hmac_accepted() {
     // Accepted (not an hmac_* rejection) — the op's own semantics (empty
     // table, nothing to purge) are irrelevant to the HMAC gate under test.
     match res {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_ne!(code, "hmac_required");
             assert_ne!(code, "hmac_mismatch");
         }

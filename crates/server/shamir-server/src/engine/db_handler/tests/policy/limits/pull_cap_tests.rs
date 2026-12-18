@@ -1,6 +1,7 @@
 //! Wire-dispatched Pull characterization with an authorized repo-owner session.
 //! These pass existing behavior; removing bounds or breaking resume must fail.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -13,8 +14,10 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::ChangelogEvent;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
 use shamir_query_types::wire::{DbRequest, DbResponse};
@@ -53,23 +56,57 @@ async fn committed_fixture(
         .await
         .expect("add repo");
     let payload = "x".repeat(payload_bytes);
+    let instance = db
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in ["id", "payload"] {
+        let key = interner
+            .touch_ind(field)
+            .expect("interner touch")
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch");
+    }
+    let resolver: Rc<dyn FieldResolver> = Rc::new(dict);
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
     let mut committed = Vec::with_capacity(n);
     for i in 0..n {
         let mut batch = Batch::named("insert");
+        batch.scopes([scope.clone()]);
         batch.transactional();
         batch.insert(
             "row",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "payload" => payload.clone(),
-            }]),
+            insert("items")
+                .rows([doc! {
+                    "id" => format!("k{i}"),
+                    "payload" => payload.clone(),
+                }])
+                .build(resolver.as_ref())
+                .expect("insert builds"),
         );
         let response = db
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("commit row");
         assert!(
-            !response.results.contains_key("__error"),
+            response.results.get(&OpSlot(0)).is_none_or(|r| !r.skipped),
             "fixture commit failed: {response:?}",
         );
         let version = db

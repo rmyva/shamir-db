@@ -45,8 +45,13 @@ fn query_lang_unknown_rejected() {
 }
 
 #[test]
-fn query_lang_v4_accepted() {
-    assert!(check_query_lang(4).is_ok());
+fn query_lang_v4_rejected() {
+    // The field-id wire pins the static OQL grammar at version 5; v4 (and
+    // every earlier grammar) is refused, never downgraded (design §B.1).
+    assert!(matches!(
+        check_query_lang(4),
+        Err(VersionError::UnsupportedQueryLang { requested: 4, .. })
+    ));
 }
 
 #[test]

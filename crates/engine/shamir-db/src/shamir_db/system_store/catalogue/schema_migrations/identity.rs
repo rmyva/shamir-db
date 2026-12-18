@@ -9,7 +9,7 @@ use shamir_types::types::value::QueryValue;
 use crate::query::filter::{Filter, FilterValue};
 use crate::query::write::UpdateOp;
 use crate::query::TableRef;
-use crate::shamir_db::system_store::store::TABLE_DATABASES;
+use crate::shamir_db::system_store::store::{dval_from_qv, TABLE_DATABASES};
 use crate::shamir_db::system_store::SystemStore;
 use crate::{DbError, DbResult};
 
@@ -104,10 +104,10 @@ pub async fn ensure_database_identity(
     let update = UpdateOp {
         update: TableRef::new(TABLE_DATABASES),
         where_clause: Some(Filter::Eq {
-            field: vec!["name".to_string()],
+            field: SystemStore::field_target(&table, "name").await?,
             value: FilterValue::String(name.to_string()),
         }),
-        set: changes.clone(),
+        set: dval_from_qv(store, &table, &changes).await?,
         select: None,
         expected_version: Some(version),
     };

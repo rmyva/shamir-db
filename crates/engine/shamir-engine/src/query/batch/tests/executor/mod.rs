@@ -1,4 +1,4 @@
-mod common;
+pub(in crate::query::batch) mod common;
 pub mod guards;
 pub mod ops;
 pub mod runner;

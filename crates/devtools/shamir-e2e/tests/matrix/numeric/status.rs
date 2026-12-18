@@ -45,7 +45,9 @@ async fn status(
 /// failure, so the CI log names its cause alone.
 async fn run_step(client: &Client, db: &str, step: &str, op: shamir_query_types::batch::BatchOp) {
     let mut batch = Batch::new();
-    batch.id(step);
+    // Request ids are u64 presentation correlation (FK1 row 7); the step
+    // name stays in the panic messages, so a fixed id is fine here.
+    batch.id(0);
     batch.op("mk", op);
     tokio::time::timeout(AWAIT, client.execute(db, batch.build()))
         .await

@@ -18,6 +18,7 @@
 //! handle: they surface as a typed protocol error for the whole request.
 
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::subscription_wire::{CheckedGrant, ExpectedGrant, GrantSlot};
 use shamir_query_types::wire::preflight::root_sniff::{sniff_root, BodyCodec};
 use shamir_query_types::wire::DbRequest;
@@ -42,8 +43,8 @@ const QUERY_RECORDS_ID: u64 = 1;
 /// The request-derived expectation for one designated top-level alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpectedSlot {
-    /// The batch alias whose value slot carries the grant union.
-    pub alias: String,
+    /// The numeric op slot whose value slot carries the grant union.
+    pub slot: OpSlot,
     /// The expectation captured from the executed op.
     pub expected: ExpectedGrant,
 }
@@ -53,8 +54,8 @@ pub(crate) struct ExpectedSlot {
 /// projection, which keeps the historical `as i64` cast).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedSlot {
-    /// The batch alias whose value slot carried the grant.
-    pub alias: String,
+    /// The numeric op slot whose value slot carried the grant.
+    pub slot: OpSlot,
     /// The decoded-and-checked grant (exact `u64` ids).
     pub grant: CheckedGrant,
 }
@@ -67,7 +68,7 @@ pub(crate) fn expected_slots(req: &DbRequest) -> Vec<ExpectedSlot> {
         _ => return Vec::new(),
     };
     let mut slots = Vec::new();
-    for (alias, entry) in batch.queries.iter() {
+    for (slot, entry) in batch.queries.iter() {
         if !entry.return_result {
             continue;
         }
@@ -81,7 +82,7 @@ pub(crate) fn expected_slots(req: &DbRequest) -> Vec<ExpectedSlot> {
             _ => continue,
         };
         slots.push(ExpectedSlot {
-            alias: alias.clone(),
+            slot: *slot,
             expected,
         });
     }
@@ -113,9 +114,10 @@ pub(crate) fn check_reply_slots(
     };
     let mut grants = Vec::new();
     let mut granted_subs: Vec<u64> = Vec::new();
-    for slot in expected {
+    for expected_slot in expected {
+        let label = format!("op slot {}", expected_slot.slot.0);
         let Some(query_result) =
-            map_member(results, MemberKey::Str(&slot.alias)).map_err(scan_refusal)?
+            map_member(results, MemberKey::Id(expected_slot.slot.0)).map_err(scan_refusal)?
         else {
             // Missing / skipped / filtered slot: no grant, no handle.
             continue;
@@ -125,28 +127,26 @@ pub(crate) fn check_reply_slots(
         let Some(value) = value else {
             // No value slot: only a records-carried substitute is a
             // refusal; an empty result is a legitimate suppressed sibling.
-            refuse_records_carried(&slot.alias, query_result)?;
+            refuse_records_carried(&label, query_result)?;
             continue;
         };
-        let checked = GrantSlot::new(&slot.alias, value, slot.expected.clone())
+        let checked = GrantSlot::new(&label, value, expected_slot.expected.clone())
             .read()
             .map_err(|error| {
                 ClientError::Protocol(format!(
-                    "subscription grant slot refused for alias {:?}: {error}",
-                    slot.alias
+                    "subscription grant slot refused for {label}: {error}"
                 ))
             })?;
         if let Some(sub) = checked.sub() {
             if granted_subs.contains(&sub) {
                 return Err(ClientError::Protocol(format!(
-                    "subscription grant slot refused for alias {:?}: duplicate granted sub id {sub}",
-                    slot.alias
+                    "subscription grant slot refused for {label}: duplicate granted sub id {sub}"
                 )));
             }
             granted_subs.push(sub);
         }
         grants.push(CheckedSlot {
-            alias: slot.alias.clone(),
+            slot: expected_slot.slot,
             grant: checked,
         });
     }
@@ -203,8 +203,10 @@ fn scan_refusal(_: SlotScanError) -> ClientError {
 
 /// Navigate a numeric reply body to the raw `results` map span: root map
 /// `{3|16: payload}` → the one-entry field wrapper `{0: BatchResponse}` →
-/// `BatchResponse.results`.
-fn batch_results_span(body: &[u8]) -> Option<&[u8]> {
+/// `BatchResponse.results`. Also shared with the codec's producer-directed
+/// row validation, which re-decodes each op's records strictly against the
+/// producer role the request declares.
+pub(crate) fn batch_results_span(body: &[u8]) -> Option<&[u8]> {
     if classify_root(body) != RootClass::NumericMap {
         return None;
     }

@@ -1,11 +1,9 @@
 //! Tests for Migration DDL: start / commit / rollback / status.
 
-use shamir_types::mpack;
-
 use crate::batch::IntoBatchOp;
 use crate::ddl;
 
-use crate::ddl::tests::helpers::roundtrip;
+use crate::ddl::tests::helpers::{expect_variant, roundtrip};
 
 // ============================================================================
 // Migration DDL
@@ -18,18 +16,13 @@ fn start_migration_wire() {
         .hmac("deadbeef")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "start_migration": "users",
-            "repo": "main",
-            "dst_repo": "cold",
-            "dst_engine": "redb",
-            "dst_path": "/data/cold",
-            "hmac": "deadbeef"
-        })
-    );
+    let m = expect_variant!(roundtrip(&op), StartMigration);
+    assert_eq!(m.start_migration, "users");
+    assert_eq!(m.repo, "main");
+    assert_eq!(m.dst_repo, "cold");
+    assert_eq!(m.dst_engine, "redb");
+    assert_eq!(m.dst_path.as_deref(), Some("/data/cold"));
+    assert_eq!(m.hmac.as_deref(), Some("deadbeef"));
     assert!(op.is_admin());
 }
 
@@ -39,13 +32,13 @@ fn start_migration_minimal() {
         .hmac("cafe")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(j["start_migration"], "logs");
-    assert_eq!(j["repo"], "main");
-    assert_eq!(j["dst_repo"], "archive");
-    assert_eq!(j["dst_engine"], "fjall");
-    assert!(j.get("dst_path").is_none());
-    assert_eq!(j["hmac"], "cafe");
+    let m = expect_variant!(roundtrip(&op), StartMigration);
+    assert_eq!(m.start_migration, "logs");
+    assert_eq!(m.repo, "main");
+    assert_eq!(m.dst_repo, "archive");
+    assert_eq!(m.dst_engine, "fjall");
+    assert_eq!(m.dst_path, None);
+    assert_eq!(m.hmac.as_deref(), Some("cafe"));
 }
 
 #[test]
@@ -54,14 +47,9 @@ fn commit_migration_wire() {
         .hmac("abcd1234")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "commit_migration": "mig-001",
-            "hmac": "abcd1234"
-        })
-    );
+    let m = expect_variant!(roundtrip(&op), CommitMigration);
+    assert_eq!(m.commit_migration, "mig-001");
+    assert_eq!(m.hmac.as_deref(), Some("abcd1234"));
 }
 
 #[test]
@@ -70,26 +58,16 @@ fn rollback_migration_wire() {
         .hmac("ff00")
         .build()
         .unwrap();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "rollback_migration": "mig-001",
-            "hmac": "ff00"
-        })
-    );
+    let m = expect_variant!(roundtrip(&op), RollbackMigration);
+    assert_eq!(m.rollback_migration, "mig-001");
+    assert_eq!(m.hmac.as_deref(), Some("ff00"));
 }
 
 #[test]
 fn migration_status_wire() {
     let op = ddl::migration_status("mig-001");
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "migration_status": "mig-001"
-        })
-    );
+    let m = expect_variant!(roundtrip(&op), MigrationStatus);
+    assert_eq!(m.migration_status, "mig-001");
     assert!(op.is_admin());
 }
 
@@ -100,14 +78,9 @@ fn migration_status_wire() {
 #[test]
 fn start_backup_wire() {
     let op = ddl::start_backup("/backups/snap-1");
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "start_backup": true,
-            "to": "/backups/snap-1"
-        })
-    );
+    let b = expect_variant!(roundtrip(&op), StartBackup);
+    assert!(b.start_backup);
+    assert_eq!(b.to, "/backups/snap-1");
     assert!(op.is_admin());
     assert!(op.is_write());
 }
@@ -115,13 +88,8 @@ fn start_backup_wire() {
 #[test]
 fn backup_status_wire() {
     let op = ddl::backup_status();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "backup_status": true
-        })
-    );
+    let b = expect_variant!(roundtrip(&op), BackupStatus);
+    assert!(b.backup_status);
     assert!(op.is_admin());
     assert!(!op.is_write());
 }
@@ -129,13 +97,8 @@ fn backup_status_wire() {
 #[test]
 fn cancel_backup_wire() {
     let op = ddl::cancel_backup();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "cancel_backup": true
-        })
-    );
+    let b = expect_variant!(roundtrip(&op), CancelBackup);
+    assert!(b.cancel_backup);
     assert!(op.is_admin());
     assert!(op.is_write());
 }
@@ -153,18 +116,13 @@ fn start_export_wire() {
         .schema_only(false)
         .include_artifacts(false)
         .build();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "start_export": true,
-            "database": "appdb",
-            "repo": "main",
-            "table": "users",
-            "schema_only": false,
-            "include_artifacts": false
-        })
-    );
+    let e = expect_variant!(roundtrip(&op), StartExport);
+    assert!(e.start_export);
+    assert_eq!(e.database, "appdb");
+    assert_eq!(e.repo.as_deref(), Some("main"));
+    assert_eq!(e.table.as_deref(), Some("users"));
+    assert!(!e.schema_only);
+    assert!(!e.include_artifacts);
     assert!(op.is_admin());
     assert!(op.is_write());
 }
@@ -172,13 +130,13 @@ fn start_export_wire() {
 #[test]
 fn start_export_minimal_defaults_false() {
     let op = ddl::start_export("appdb").repo("main").build();
-    let j = roundtrip(&op);
-    assert_eq!(j["start_export"], true);
-    assert_eq!(j["database"], "appdb");
-    assert_eq!(j["repo"], "main");
-    assert!(j.get("table").is_none());
-    assert_eq!(j["schema_only"], false);
-    assert_eq!(j["include_artifacts"], false);
+    let e = expect_variant!(roundtrip(&op), StartExport);
+    assert!(e.start_export);
+    assert_eq!(e.database, "appdb");
+    assert_eq!(e.repo.as_deref(), Some("main"));
+    assert_eq!(e.table, None);
+    assert!(!e.schema_only);
+    assert!(!e.include_artifacts);
     assert!(op.is_admin());
     assert!(op.is_write());
 }
@@ -189,21 +147,18 @@ fn start_export_table_without_repo_wire_shape() {
     // infallible, mirroring StartMigration). No scope check enforces the
     // repo/table pairing in this phase — the online job is disabled.
     let op = ddl::start_export("appdb").table("users").build();
-    let j = roundtrip(&op);
-    assert!(j.get("repo").is_none());
-    assert_eq!(j["table"], "users");
+    let e = expect_variant!(roundtrip(&op), StartExport);
+    assert_eq!(e.repo, None);
+    assert_eq!(e.table.as_deref(), Some("users"));
+    assert!(e.start_export);
+    assert_eq!(e.database, "appdb");
 }
 
 #[test]
 fn export_status_wire() {
     let op = ddl::export_status();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "export_status": true
-        })
-    );
+    let e = expect_variant!(roundtrip(&op), ExportStatus);
+    assert!(e.export_status);
     assert!(op.is_admin());
     assert!(!op.is_write());
 }
@@ -211,13 +166,8 @@ fn export_status_wire() {
 #[test]
 fn cancel_export_wire() {
     let op = ddl::cancel_export();
-    let j = roundtrip(&op);
-    assert_eq!(
-        j,
-        mpack!({
-            "cancel_export": true
-        })
-    );
+    let e = expect_variant!(roundtrip(&op), CancelExport);
+    assert!(e.cancel_export);
     assert!(op.is_admin());
     assert!(op.is_write());
 }

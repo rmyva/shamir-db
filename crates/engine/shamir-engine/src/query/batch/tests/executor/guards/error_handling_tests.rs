@@ -1,16 +1,19 @@
 //! Error handling and validation tests for the batch executor.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::query::Query;
-use shamir_query_builder::write;
-use shamir_query_builder::write::doc;
+use shamir_query_builder::val;
+use shamir_query_builder::write::{self, doc, LocalFieldDictionary};
 use shamir_query_types::batch::BatchRequest;
+use shamir_query_types::read::FieldId;
 use shamir_types::access::{AccessError, Action, Actor, ResourcePath};
-use shamir_types::types::value::QueryValue;
 
 use crate::db_instance::db_instance::DbInstance;
+use crate::query::batch::tests::executor::common::default_repo_scope;
 use crate::query::batch::{
     execute_batch_unchecked as execute_batch, AccessGate, Authorized, BatchError, BatchResolver,
     TableResolver,
@@ -21,11 +24,44 @@ use crate::repo::RepoConfig;
 use crate::table::{TableConfig, TableManager};
 use shamir_storage::error::{DbError, DbResult};
 
-use super::super::common::setup_resolver;
+use super::super::common::{setup_resolver, TestResolver};
 
 /// Every awaited call in this module is bounded, so a regression that parks
 /// a call can never hang the suite.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+// ── dictionary scope ─────────────────────────────────────────────────
+
+/// Interner-backed dictionary for the `users` table: touches every spelling
+/// the test writes or navigates (`name`, and `id` for the qref nav steps)
+/// so the built records carry the REAL `FieldId`s the table's interner
+/// assigned, matching the ids the seeded rows are stored under.
+async fn users_scope(resolver: &TestResolver) -> Rc<dyn FieldResolver> {
+    let table = resolver
+        .db
+        .get_table(&resolver.repo, "users")
+        .await
+        .unwrap();
+    let interner = table.interner().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    for name in ["name", "id"] {
+        let key = interner
+            .touch_ind(name)
+            .expect("interner touch succeeds")
+            .into_key();
+        dict.touch(
+            name,
+            FieldId::new(key.id()).expect("interner ids are nonzero"),
+        )
+        .expect("valid field id");
+    }
+    table
+        .interner()
+        .persist()
+        .await
+        .expect("interner persist succeeds");
+    Rc::new(dict)
+}
 
 // ============================================================================
 // Circular dependency error
@@ -34,22 +70,54 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 #[tokio::test]
 async fn test_circular_dependency_error() {
     let resolver = setup_resolver().await;
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let scope = users_scope(&resolver).await;
 
     // a depends on b, b depends on a
     let mut b = Batch::new();
     b.id(1);
-    // We need to build $query refs manually because Handle is returned per-insert
-    // and we'd need both aliases before either is registered.
-    // Use raw qref since it's a circular dep that can't be expressed via Handle.
-    b.query(
+    // We need to build numeric op-slot refs manually because Handle is
+    // returned per registration and we'd need both slots before either is
+    // registered. Use raw qref since it's a circular dep that can't be
+    // expressed via `after`/`Handle`. Declared order fixes the slots:
+    // "a" → slot 0, "b" → slot 1; `[0].id` navigation mirrors the old
+    // `qref(alias, "[0].id")` shape.
+    let ref_to_b = val::qref(
+        1,
+        &scope,
+        [
+            val::NavStepInput::Index(0),
+            val::NavStepInput::Key("id".to_string()),
+        ],
+    )
+    .expect("field must resolve");
+    b.try_query(
         "a",
-        Query::from("users").where_eq("id", shamir_query_builder::val::qref("b", "[0].id")),
-    );
-    b.query(
+        Query::from("users")
+            .with_scope(Rc::clone(&scope))
+            .where_eq("id", ref_to_b),
+    )
+    .unwrap();
+    let ref_to_a = val::qref(
+        0,
+        &scope,
+        [
+            val::NavStepInput::Index(0),
+            val::NavStepInput::Key("id".to_string()),
+        ],
+    )
+    .expect("field must resolve");
+    b.try_query(
         "b",
-        Query::from("users").where_eq("id", shamir_query_builder::val::qref("a", "[0].id")),
-    );
-    let req = b.build();
+        Query::from("users")
+            .with_scope(Rc::clone(&scope))
+            .where_eq("id", ref_to_a),
+    )
+    .unwrap();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
@@ -67,15 +135,23 @@ async fn test_circular_dependency_error() {
 #[tokio::test]
 async fn test_unknown_table_fails_early() {
     let resolver = setup_resolver().await;
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let scope = users_scope(&resolver).await;
 
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "good",
         write::insert("users").row(doc().set("name", "Alice").unwrap()),
-    );
-    b.query("bad", Query::from("nonexistent_table"));
-    let req = b.build();
+        &scope,
+    )
+    .unwrap();
+    b.try_query("bad", Query::from("nonexistent_table"))
+        .unwrap();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
@@ -153,7 +229,16 @@ impl AccessGate for ClosedTableGate {
 fn single_read_batch(alias: &str, table: &str) -> BatchRequest {
     let mut b = Batch::new();
     b.id(1);
-    b.query(alias, Query::with_repo("default", table));
+    b.try_query(alias, Query::with_repo("default", table))
+        .unwrap();
+    // Name-only placeholder scope: the engine's FK1 §A slot lookup matches the
+    // request scope table by repo name; the fence is validated at the
+    // shamir-db admission boundary. Required so the refusal under test stays
+    // `unknown_table` instead of `unknown_repo_scope`.
+    b.scopes([shamir_query_types::read::ScopeTable {
+        repo: "default".to_string(),
+        incarnation: Vec::new(),
+    }]);
     b.build()
 }
 
@@ -236,11 +321,19 @@ async fn absent_repository_is_not_reported_as_unknown_table() {
     let resolver = tokio::time::timeout(CALL_TIMEOUT, setup_items_resolver())
         .await
         .expect("setup must be bounded by CALL_TIMEOUT");
+    let wire_scope = shamir_query_types::read::ScopeTable {
+        repo: "other_repo".to_string(),
+        incarnation: default_repo_scope(&resolver.db).await.incarnation,
+    };
 
     let mut b = Batch::new();
     b.id(1);
-    b.query("items_alias", Query::with_repo("other_repo", "items"));
-    let req = b.build();
+    b.try_query("items_alias", Query::with_repo("other_repo", "items"))
+        .unwrap();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
 
     let err = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -255,7 +348,8 @@ async fn absent_repository_is_not_reported_as_unknown_table() {
         code, None,
         "a missing repository must keep the existing shape, not unknown_table"
     );
-    assert_eq!(alias, "items_alias");
+    // Numeric labels are debug-only: the error carries the op slot rendering.
+    assert_eq!(alias, "0", "single-op batch reports slot 0");
     assert_eq!(
         message,
         "Table 'items' in repo 'other_repo' not found: Item not found: Repository 'other_repo' not found"
@@ -266,27 +360,30 @@ async fn absent_repository_is_not_reported_as_unknown_table() {
 // Request ID echoed in response
 // ============================================================================
 
+/// The numeric client-provided request id is echoed verbatim by the
+/// response (`BatchRequest.id: u64` → `BatchResponse.id: u64`).
+///
+/// NOTE: the pre-field-id wire API also admitted string request ids
+/// (`Batch::id("req-42")` echoed as `QueryValue::Str`). String ids have no
+/// representation in the field-id wire API (`BatchRequest.id` is `u64` and
+/// `BatchResponse.id` is `u64`; a batch `name` is presentation-only and is
+/// never serialized or echoed), so that half of the old test has no
+/// migrated equivalent.
 #[tokio::test]
 async fn test_request_id_echoed() {
     let resolver = setup_resolver().await;
-
-    // String ID
-    let mut b = Batch::new();
-    b.id("req-42");
-    b.query("q", Query::from("users"));
-    let req = b.build();
-    let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
-        .await
-        .unwrap();
-    assert_eq!(resp.id, QueryValue::Str("req-42".into()));
+    let wire_scope = default_repo_scope(&resolver.db).await;
 
     // Numeric ID
     let mut b = Batch::new();
     b.id(123);
-    b.query("q", Query::from("users"));
-    let req = b.build();
+    b.try_query("q", Query::from("users")).unwrap();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert_eq!(resp.id, QueryValue::Int(123));
+    assert_eq!(resp.id, 123);
 }

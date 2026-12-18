@@ -1,19 +1,14 @@
 use crate::read::filter::{Filter, FilterValue, ValueCompareOp};
+use crate::read::{FieldId, IdPath};
 use crate::wire::codec::tests::derive::typed_error_contract::{self, Expected};
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 
-// Hand-calculated named-Serde bytes independently pin the legacy representation.
-const NAMED_EQ: &[u8] = &[
-    0x83, 0xa2, b'o', b'p', 0xa2, b'e', b'q', 0xa5, b'f', b'i', b'e', b'l', b'd', 0x91, 0xa1, b'x',
-    0xa5, b'v', b'a', b'l', b'u', b'e', 0xa1, b'y',
-];
-
 fn cases() -> Vec<(Filter, u8, &'static str)> {
-    let path = || vec!["x".to_string()];
+    let path = || IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap();
     vec![
         (
             Filter::Eq {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::String("y".into()),
             },
             0,
@@ -21,7 +16,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Ne {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::Int(1),
             },
             1,
@@ -29,7 +24,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Gt {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::Int(2),
             },
             2,
@@ -37,7 +32,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Gte {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::Int(3),
             },
             3,
@@ -45,7 +40,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Lt {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::Int(4),
             },
             4,
@@ -53,7 +48,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Lte {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::Int(5),
             },
             5,
@@ -61,7 +56,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Like {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 pattern: "p".into(),
             },
             6,
@@ -69,7 +64,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::ILike {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 pattern: "p".into(),
             },
             7,
@@ -77,17 +72,29 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Regex {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 pattern: "p".into(),
             },
             8,
             "regex",
         ),
-        (Filter::IsNull { field: path() }, 9, "is_null"),
-        (Filter::IsNotNull { field: path() }, 10, "is_not_null"),
+        (
+            Filter::IsNull {
+                field: crate::read::FieldTarget::Source(path()),
+            },
+            9,
+            "is_null",
+        ),
+        (
+            Filter::IsNotNull {
+                field: crate::read::FieldTarget::Source(path()),
+            },
+            10,
+            "is_not_null",
+        ),
         (
             Filter::In {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 values: vec![FilterValue::Int(1)],
             },
             11,
@@ -95,7 +102,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::NotIn {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 values: vec![FilterValue::Int(1)],
             },
             12,
@@ -103,7 +110,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Contains {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::String("v".into()),
             },
             13,
@@ -111,7 +118,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::ContainsAny {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 values: vec![FilterValue::String("v".into())],
             },
             14,
@@ -119,7 +126,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::ContainsAll {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 values: vec![FilterValue::String("v".into())],
             },
             15,
@@ -127,39 +134,57 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Between {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 from: FilterValue::Int(1),
                 to: FilterValue::Int(2),
             },
             16,
             "between",
         ),
-        (Filter::Exists { field: path() }, 17, "exists"),
-        (Filter::NotExists { field: path() }, 18, "not_exists"),
+        (
+            Filter::Exists {
+                field: crate::read::FieldTarget::Source(path()),
+            },
+            17,
+            "exists",
+        ),
+        (
+            Filter::NotExists {
+                field: crate::read::FieldTarget::Source(path()),
+            },
+            18,
+            "not_exists",
+        ),
         (
             Filter::And {
-                filters: vec![Filter::IsNull { field: path() }],
+                filters: vec![Filter::IsNull {
+                    field: crate::read::FieldTarget::Source(path()),
+                }],
             },
             19,
             "and",
         ),
         (
             Filter::Or {
-                filters: vec![Filter::Exists { field: path() }],
+                filters: vec![Filter::Exists {
+                    field: crate::read::FieldTarget::Source(path()),
+                }],
             },
             20,
             "or",
         ),
         (
             Filter::Not {
-                filter: Box::new(Filter::IsNull { field: path() }),
+                filter: Box::new(Filter::IsNull {
+                    field: crate::read::FieldTarget::Source(path()),
+                }),
             },
             21,
             "not",
         ),
         (
             Filter::FieldEq {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::Bool(true),
             },
             22,
@@ -176,7 +201,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::Fts {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 query: "q".into(),
                 mode: "and".into(),
                 limit: None,
@@ -186,7 +211,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         ),
         (
             Filter::VectorSimilarity {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 query: vec![1.0],
                 k: 2,
                 ef_search: None,
@@ -198,7 +223,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
         (
             Filter::Computed {
                 expr_op: "lower".into(),
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 expr_args: None,
                 cmp: "eq".into(),
                 value: FilterValue::String("y".into()),
@@ -210,7 +235,7 @@ fn cases() -> Vec<(Filter, u8, &'static str)> {
 }
 
 #[test]
-fn all_filter_ids_have_numeric_prefix_and_unchanged_named_round_trips() {
+fn all_filter_ids_have_numeric_prefix_and_named_refusal() {
     let cases = cases();
     assert_eq!(cases.len(), 27);
     for (sample, id, name) in cases {
@@ -221,17 +246,9 @@ fn all_filter_ids_have_numeric_prefix_and_unchanged_named_round_trips() {
             numeric_round_trip, sample,
             "numeric round trip for {id} ({name})"
         );
-
-        let named = rmp_serde::to_vec_named(&sample).unwrap();
-        let named_round_trip = rmp_serde::from_slice::<Filter>(&named).unwrap();
-        assert_eq!(
-            named_round_trip, sample,
-            "named round trip for {id} ({name})"
-        );
-        assert_eq!(
-            rmp_serde::to_vec_named(&named_round_trip).unwrap(),
-            named,
-            "named bytes changed for {id} ({name})"
+        assert!(
+            rmp_serde::to_vec_named(&sample).is_err(),
+            "Filter must refuse named serialization for {id} ({name})"
         );
     }
     assert!(!crate::wire::codec::is_wire_mode());
@@ -239,73 +256,75 @@ fn all_filter_ids_have_numeric_prefix_and_unchanged_named_round_trips() {
 
 #[test]
 fn filter_variants_match_complete_hand_derived_wire_bytes() {
-    let path = || vec!["x".to_string()];
+    let path = || IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap();
     let cases: [(Filter, &[u8]); 6] = [
         (
             Filter::Eq {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 value: FilterValue::String("y".into()),
             },
             &[
-                0x81, 0x00, 0x82, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x05, 0xa1, b'y',
+                0x81, 0x00, 0x82, 0x00, 0x91, 0x01, 0x01, 0x81, 0x05, 0xa1, b'y',
             ],
         ),
         (
             Filter::And {
                 filters: vec![Filter::Or {
                     filters: vec![Filter::Not {
-                        filter: Box::new(Filter::IsNull { field: path() }),
+                        filter: Box::new(Filter::IsNull {
+                            field: crate::read::FieldTarget::Source(path()),
+                        }),
                     }],
                 }],
             },
             &[
                 0x81, 0x13, 0x81, 0x00, 0x91, 0x81, 0x14, 0x81, 0x00, 0x91, 0x81, 0x15, 0x81, 0x00,
-                0x81, 0x09, 0x81, 0x00, 0x91, 0xa1, b'x',
+                0x81, 0x09, 0x81, 0x00, 0x91, 0x01,
             ],
         ),
         (
             Filter::Computed {
                 expr_op: "lower".into(),
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 expr_args: None,
                 cmp: "eq".into(),
                 value: FilterValue::String("y".into()),
             },
             &[
-                0x81, 0x1a, 0x84, 0x00, 0xa5, b'l', b'o', b'w', b'e', b'r', 0x01, 0x91, 0xa1, b'x',
-                0x03, 0xa2, b'e', b'q', 0x04, 0x81, 0x05, 0xa1, b'y',
+                0x81, 0x1a, 0x84, 0x00, 0xa5, b'l', b'o', b'w', b'e', b'r', 0x01, 0x91, 0x01, 0x03,
+                0xa2, b'e', b'q', 0x04, 0x81, 0x05, 0xa1, b'y',
             ],
         ),
         (
             Filter::Contains {
-                field: path(),
-                value: FilterValue::Param { name: "p".into() },
+                field: crate::read::FieldTarget::Source(path()),
+                value: FilterValue::Param {
+                    slot: crate::read::BindingSlot(1),
+                },
             },
             &[
-                0x81, 0x0d, 0x82, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x0c, 0x81, 0x00, 0xa1, b'p',
+                0x81, 0x0d, 0x82, 0x00, 0x91, 0x01, 0x01, 0x81, 0x0c, 0x81, 0x00, 0x01,
             ],
         ),
         (
             Filter::Fts {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 query: "q".into(),
                 mode: "and".into(),
                 limit: None,
             },
             &[
-                0x81, 0x18, 0x83, 0x00, 0x91, 0xa1, b'x', 0x01, 0xa1, b'q', 0x02, 0xa3, b'a', b'n',
-                b'd',
+                0x81, 0x18, 0x83, 0x00, 0x91, 0x01, 0x01, 0xa1, b'q', 0x02, 0xa3, b'a', b'n', b'd',
             ],
         ),
         (
             Filter::Between {
-                field: path(),
+                field: crate::read::FieldTarget::Source(path()),
                 from: FilterValue::Int(1),
                 to: FilterValue::Int(2),
             },
             &[
-                0x81, 0x10, 0x83, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x02, 0x01, 0x02, 0x81, 0x02,
-                0x02,
+                0x81, 0x10, 0x83, 0x00, 0x91, 0x01, 0x01, 0x81, 0x02, 0x01, 0x02, 0x81, 0x02, 0x02,
             ],
         ),
     ];
@@ -329,22 +348,26 @@ fn filter_has_filter_specific_typed_error_contract() {
     // Complete valid Filter payloads precede the multi-entry and trailing-byte probes.
     assert_filter_error(
         &[
-            0x82, 0x00, 0x82, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x05, 0xa1, b'y', 0x01, 0xc0,
+            0x82, 0x00, 0x82, 0x00, 0x91, 0x01, 0x01, 0x81, 0x05, 0xa1, b'y', 0x01, 0xc0,
         ],
         Expected::MultipleEntries,
     );
     assert_filter_error(
         &[
-            0x81, 0x00, 0x82, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x05, 0xa1, b'y', 0xff,
+            0x81, 0x00, 0x82, 0x00, 0x91, 0x01, 0x01, 0x81, 0x05, 0xa1, b'y', 0xff,
         ],
         Expected::Decode,
     );
     assert_filter_error(&[0x81, 0xa1, b'x', 0xc0], Expected::InvalidIdentifier);
     assert_filter_error(&[0xa1, b'x'], Expected::InvalidShape);
-    assert_filter_error(&[0x81, 0x00, 0x01], Expected::Decode);
+    assert_filter_error(&[0x81, 0x00, 0x81, 0x01, 0xc0], Expected::InvalidShape);
+    assert_filter_error(
+        &[0x81, 0x00, 0x81, 0x00, 0x81, 0x00, 0x91, 0x01],
+        Expected::Decode,
+    );
     assert_filter_error(
         &[
-            0x81, 0xd0, 0x00, 0x82, 0x00, 0x91, 0xa1, b'x', 0x01, 0x81, 0x05, 0xa1, b'y',
+            0x81, 0xd0, 0x00, 0x82, 0x00, 0x91, 0x01, 0x01, 0x81, 0x05, 0xa1, b'y',
         ],
         Expected::InvalidIdentifier,
     );
@@ -361,13 +384,21 @@ fn filter_has_filter_specific_typed_error_contract() {
 }
 
 #[test]
-fn filter_named_golden_is_stable() {
+fn filter_named_serialization_refuses_field_paths() {
+    // Numeric-only Filter must refuse even in a mixed named parent tree.
     let sample = Filter::Eq {
-        field: vec!["x".into()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap(),
+        ),
         value: FilterValue::String("y".into()),
     };
-    assert_eq!(rmp_serde::to_vec_named(&sample).unwrap(), NAMED_EQ);
-    assert_eq!(rmp_serde::from_slice::<Filter>(NAMED_EQ).unwrap(), sample);
+    assert!(rmp_serde::to_vec_named(&sample).is_err());
+    // The legacy named source-map form is refused by the strict wire decoder.
+    assert!(wire_decode::<Filter>(&[
+        0x83, 0xa2, b'o', b'p', 0xa2, b'e', b'q', 0xa5, b'f', b'i', b'e', b'l', b'd', 0x91, 0xa1,
+        b'x', 0xa5, b'v', b'a', b'l', b'u', b'e', 0x01,
+    ])
+    .is_err());
     assert!(!crate::wire::codec::is_wire_mode());
 }
 
@@ -410,7 +441,9 @@ fn filter_exhaustive_variant_match_is_pinned() {
 #[test]
 fn filter_validation_rejects_only_one_level_beyond_limit_after_decode() {
     let mut at_limit = Filter::IsNull {
-        field: vec!["x".into()],
+        field: crate::read::FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(17).unwrap()]).unwrap(),
+        ),
     };
     for _ in 1..crate::read::filter::MAX_FILTER_DEPTH {
         at_limit = Filter::Not {

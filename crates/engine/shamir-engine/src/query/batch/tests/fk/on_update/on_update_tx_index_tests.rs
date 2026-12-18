@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -6,14 +7,17 @@ use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::Actor;
 use shamir_types::types::value::QueryValue;
 
 use super::support::{
-    bind_fk_validator, count_rows, insert_row, read_field_all, read_first_field, FkTestResolver,
+    bind_fk_validator, count_rows, insert_row, make_scope, read_field_all, read_first_field,
+    FkTestResolver,
 };
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::execute_batch_unchecked as execute_batch;
+use crate::query::batch::tests::executor::common::default_repo_scope;
 use crate::query::batch::{BatchResolver, TableResolver};
 use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
@@ -51,12 +55,21 @@ async fn cascade_and_direct_update_on_same_child_row_both_survive() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // parent(id=5); child(cid=50, parent_id=5, label="original").
     insert_row(
         &resolver,
         "ip",
         "parent",
+        scope.as_ref(),
         doc().set("id", 5).unwrap().set("name", "P5").unwrap(),
     )
     .await;
@@ -64,6 +77,7 @@ async fn cascade_and_direct_update_on_same_child_row_both_survive() {
         &resolver,
         "ic",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 50)
             .unwrap()
@@ -84,8 +98,9 @@ async fn cascade_and_direct_update_on_same_child_row_both_survive() {
     b.try_update(
         "upd_parent",
         write::update("parent")
-            .where_(filter::eq("id", 5))
-            .set(doc().set("id", 7).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap())
+            .set(doc().set("id", 7).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
     // (b) Direct UPDATE on the SAME child row, setting a DIFFERENT field.
@@ -94,16 +109,20 @@ async fn cascade_and_direct_update_on_same_child_row_both_survive() {
     b.try_update(
         "upd_child",
         write::update("child")
-            .where_(filter::eq("cid", 50))
-            .set(doc().set("label", "direct").unwrap()),
+            .where_(filter::eq(scope.as_ref(), "cid", 50_i64).unwrap())
+            .set(doc().set("label", "direct").unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("upd_parent"));
-    assert!(resp.results.contains_key("upd_child"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
+    assert!(resp.results.contains_key(&OpSlot(1)));
 
     // BOTH mutations must survive on the child row:
     //  - parent_id == 7  (the cascade fan-out was NOT overwritten)
@@ -148,12 +167,16 @@ async fn delete_then_update_same_row_in_one_tx_row_stays_deleted() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(&resolver, "items", &["id", "name"]).await;
 
     // items(id=5, name="original").
     insert_row(
         &resolver,
         "ii",
         "items",
+        scope.as_ref(),
         doc().set("id", 5).unwrap().set("name", "original").unwrap(),
     )
     .await;
@@ -163,21 +186,28 @@ async fn delete_then_update_same_row_in_one_tx_row_stays_deleted() {
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.try_delete("del", write::delete("items").where_(filter::eq("id", 5)))
-        .unwrap();
+    b.try_delete(
+        "del",
+        write::delete("items").where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap()),
+    )
+    .unwrap();
     b.try_update(
         "upd",
         write::update("items")
-            .where_(filter::eq("id", 5))
-            .set(doc().set("name", "resurrected").unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap())
+            .set(doc().set("name", "resurrected").unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("del"));
-    assert!(resp.results.contains_key("upd"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
+    assert!(resp.results.contains_key(&OpSlot(1)));
 
     // The row must stay deleted — the UPDATE must NOT resurrect it.
     assert_eq!(
@@ -228,6 +258,14 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Two parents (id=5, id=6), three children (two referencing 5, one 6) —
     // same shape as `on_update_cascade_rekeys_multiple_children_and_rows`.
@@ -235,6 +273,7 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         &resolver,
         "ip1",
         "parent",
+        scope.as_ref(),
         doc().set("id", 5).unwrap().set("name", "P5").unwrap(),
     )
     .await;
@@ -242,6 +281,7 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         &resolver,
         "ip2",
         "parent",
+        scope.as_ref(),
         doc().set("id", 6).unwrap().set("name", "P6").unwrap(),
     )
     .await;
@@ -249,6 +289,7 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         &resolver,
         "ic1",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 1)
             .unwrap()
@@ -262,6 +303,7 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         &resolver,
         "ic2",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 2)
             .unwrap()
@@ -275,6 +317,7 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         &resolver,
         "ic3",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 3)
             .unwrap()
@@ -298,11 +341,15 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
     b.try_update(
         "upd_parents",
         write::update("parent")
-            .where_(filter::in_("id", [5, 6]))
-            .set(doc().set("id", 99).unwrap()),
+            .where_(filter::in_(scope.as_ref(), "id", [5_i64, 6_i64]).unwrap())
+            .set(doc().set("id", 99).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -344,11 +391,20 @@ async fn on_update_set_null_with_index_fast_path_nulls_same_children() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     insert_row(
         &resolver,
         "ip",
         "parent",
+        scope.as_ref(),
         doc().set("id", 5).unwrap().set("name", "P5").unwrap(),
     )
     .await;
@@ -356,6 +412,7 @@ async fn on_update_set_null_with_index_fast_path_nulls_same_children() {
         &resolver,
         "ic1",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 1)
             .unwrap()
@@ -369,6 +426,7 @@ async fn on_update_set_null_with_index_fast_path_nulls_same_children() {
         &resolver,
         "ic2",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 2)
             .unwrap()
@@ -392,11 +450,15 @@ async fn on_update_set_null_with_index_fast_path_nulls_same_children() {
     b.try_update(
         "upd_parent",
         write::update("parent")
-            .where_(filter::eq("id", 5))
-            .set(doc().set("id", 7).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap())
+            .set(doc().set("id", 7).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -450,6 +512,14 @@ async fn on_update_restrict_blocks_on_middle_value_among_several_deduped_parents
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Three parent rows, none sharing a ref_field value.
     for id in [10_i64, 20, 30] {
@@ -457,6 +527,7 @@ async fn on_update_restrict_blocks_on_middle_value_among_several_deduped_parents
             &resolver,
             "ip",
             "parent",
+            scope.as_ref(),
             doc()
                 .set("id", id)
                 .unwrap()
@@ -473,6 +544,7 @@ async fn on_update_restrict_blocks_on_middle_value_among_several_deduped_parents
         &resolver,
         "ic1",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 200)
             .unwrap()
@@ -486,6 +558,7 @@ async fn on_update_restrict_blocks_on_middle_value_among_several_deduped_parents
         &resolver,
         "ic2",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 201)
             .unwrap()
@@ -504,19 +577,32 @@ async fn on_update_restrict_blocks_on_middle_value_among_several_deduped_parents
     b.try_update(
         "upd_parents",
         write::update("parent")
-            .where_(filter::in_("id", [10_i64, 20, 30]))
-            .set(doc().set("id", 999_i64).unwrap()),
+            .where_(filter::in_(scope.as_ref(), "id", [10_i64, 20_i64, 30_i64]).unwrap())
+            .set(doc().set("id", 999_i64).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let resp = execute_batch(&b.build(), &resolver, None, None, Actor::System, "test").await;
+    let resp = execute_batch(
+        &{
+            b.scopes([wire_scope.clone()]);
+            b.build()
+        },
+        &resolver,
+        None,
+        None,
+        Actor::System,
+        "test",
+    )
+    .await;
 
     match resp {
         Err(e) => {
-            let msg = format!("{e:?}");
+            let diag = format!("{e:?}");
             assert!(
-                msg.contains("fk_restrict"),
-                "expected fk_restrict error for the still-referenced middle \
-                 value, got: {msg}"
+                e.code() == Some("fk_restrict") && diag.contains("value still referenced"),
+                "expected fk_restrict rejection for the still-referenced middle \
+                 value with the UPDATE-specific 'value still referenced' \
+                 diagnostic, got: {diag}"
             );
         }
         Ok(_) => panic!(
@@ -637,11 +723,20 @@ async fn on_update_noop_after_cache_warm_skips_child_table_resolve() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&inner.db).await;
+
+    let (scope, _) = make_scope(
+        &inner,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     insert_row(
         &inner,
         "ip",
         "parent",
+        scope.as_ref(),
         doc().set("id", 5).unwrap().set("name", "P5").unwrap(),
     )
     .await;
@@ -649,6 +744,7 @@ async fn on_update_noop_after_cache_warm_skips_child_table_resolve() {
         &inner,
         "ic",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 50)
             .unwrap()
@@ -674,13 +770,24 @@ async fn on_update_noop_after_cache_warm_skips_child_table_resolve() {
     warm.try_update(
         "warm",
         write::update("parent")
-            .where_(filter::eq("id", 5))
-            .set(doc().set("id", 6).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap())
+            .set(doc().set("id", 6).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    execute_batch(&warm.build(), &resolver, None, None, Actor::System, "test")
-        .await
-        .unwrap();
+    execute_batch(
+        &{
+            warm.scopes([wire_scope.clone()]);
+            warm.build()
+        },
+        &resolver,
+        None,
+        None,
+        Actor::System,
+        "test",
+    )
+    .await
+    .unwrap();
 
     let count_after_warm = resolve_count.load(Ordering::SeqCst);
     assert!(
@@ -693,17 +800,28 @@ async fn on_update_noop_after_cache_warm_skips_child_table_resolve() {
     // cache warm, NONE of these may resolve `child` again.
     for i in 0..5u32 {
         let mut b = Batch::new();
-        b.id(2 + i);
+        b.id(u64::from(2_u32 + i));
         b.try_update(
             "noop",
             write::update("parent")
-                .where_(filter::eq("id", 6))
-                .set(doc().set("name", format!("renamed-{i}")).unwrap()),
+                .where_(filter::eq(scope.as_ref(), "id", 6_i64).unwrap())
+                .set(doc().set("name", format!("renamed-{i}")).unwrap())
+                .scoped(Rc::clone(&scope)),
         )
         .unwrap();
-        execute_batch(&b.build(), &resolver, None, None, Actor::System, "test")
-            .await
-            .unwrap();
+        execute_batch(
+            &{
+                b.scopes([wire_scope.clone()]);
+                b.build()
+            },
+            &resolver,
+            None,
+            None,
+            Actor::System,
+            "test",
+        )
+        .await
+        .unwrap();
     }
 
     assert_eq!(
@@ -750,11 +868,20 @@ async fn on_update_cascade_fires_correctly_after_cache_warmed_by_prior_noop() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     insert_row(
         &resolver,
         "ip",
         "parent",
+        scope.as_ref(),
         doc().set("id", 5).unwrap().set("name", "P5").unwrap(),
     )
     .await;
@@ -762,6 +889,7 @@ async fn on_update_cascade_fires_correctly_after_cache_warmed_by_prior_noop() {
         &resolver,
         "ic",
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 50)
             .unwrap()
@@ -780,13 +908,24 @@ async fn on_update_cascade_fires_correctly_after_cache_warmed_by_prior_noop() {
     warm.try_update(
         "warm",
         write::update("parent")
-            .where_(filter::eq("id", 5))
-            .set(doc().set("name", "still-P5").unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap())
+            .set(doc().set("name", "still-P5").unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    execute_batch(&warm.build(), &resolver, None, None, Actor::System, "test")
-        .await
-        .unwrap();
+    execute_batch(
+        &{
+            warm.scopes([wire_scope.clone()]);
+            warm.build()
+        },
+        &resolver,
+        None,
+        None,
+        Actor::System,
+        "test",
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         read_first_field(&resolver, "child", "parent_id").await,
@@ -801,13 +940,24 @@ async fn on_update_cascade_fires_correctly_after_cache_warmed_by_prior_noop() {
     b.try_update(
         "upd_parent",
         write::update("parent")
-            .where_(filter::eq("id", 5))
-            .set(doc().set("id", 7).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 5_i64).unwrap())
+            .set(doc().set("id", 7).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    execute_batch(&b.build(), &resolver, None, None, Actor::System, "test")
-        .await
-        .unwrap();
+    execute_batch(
+        &{
+            b.scopes([wire_scope.clone()]);
+            b.build()
+        },
+        &resolver,
+        None,
+        None,
+        Actor::System,
+        "test",
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         read_first_field(&resolver, "parent", "id").await,

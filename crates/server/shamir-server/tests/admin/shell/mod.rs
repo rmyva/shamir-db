@@ -21,6 +21,8 @@ pub(crate) mod ktav_edit;
 mod output;
 #[path = "core/runtime.rs"]
 mod runtime;
+#[path = "state_data/seed_wasm.rs"]
+mod seed_wasm;
 // `secure/` holds the transport-policy refusal scenarios; `#[path]` keeps
 // the Rust module tree (and every `super::` path inside the file) exactly
 // as before the move. The secure-listener fixture moved to the same folder

@@ -4,7 +4,9 @@
 //! hold. The grant is read through the checked grant reader and replaced by
 //! its named projection before the reply is decoded as a `DbResponse`.
 
-use shamir_query_types::subscription_wire::{CheckedGrant, ExpectedGrant, GrantSlot};
+use shamir_query_types::subscription_wire::{
+    CheckedGrant, ExpectedGrant, GrantSlot, SubscriptionResultValue,
+};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::db_message::DbResponse;
 
@@ -40,9 +42,11 @@ fn splice_checked_grants(bytes: &[u8], expected: &[(String, ExpectedGrant)]) -> 
         let grant = GrantSlot::new(alias, value, expected.clone())
             .read()
             .unwrap_or_else(|error| panic!("invalid grant for alias {alias:?}: {error}"));
+        // The named projection `QueryResultValue::Grant` decodes from is the
+        // one-entry tagged map `{9|10: grant}` (SubscriptionResultValue).
         let projection = match grant {
-            CheckedGrant::Subscribe(grant) => grant.to_named_value(),
-            CheckedGrant::Unsubscribe(grant) => grant.to_named_value(),
+            CheckedGrant::Subscribe(grant) => SubscriptionResultValue::Subscribe(grant),
+            CheckedGrant::Unsubscribe(grant) => SubscriptionResultValue::Unsubscribe(grant),
         };
         let start = value.as_ptr() as usize - bytes.as_ptr() as usize;
         let len = skip_value(value, 1).expect("checked grant value span");

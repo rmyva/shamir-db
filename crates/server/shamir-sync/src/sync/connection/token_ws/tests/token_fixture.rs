@@ -352,7 +352,9 @@ mod locator_controls {
         let table = format!("long_table_{}", "n".repeat(260));
         let mut batch = Batch::new();
         batch.id(1);
-        batch.query("read_all", Query::from(table));
+        batch
+            .try_query("read_all", Query::from(table))
+            .expect("seed query builds");
         let req = wire_encode(&DbRequest::Execute {
             query_version: 1,
             db: "main".to_owned(),

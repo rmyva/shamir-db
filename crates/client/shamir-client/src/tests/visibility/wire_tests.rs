@@ -8,6 +8,7 @@ use crate::{
     ClientError, DbRequest, DbResponse, VisibilityState, VisibilityWait, CURRENT_QUERY_LANG_VERSION,
 };
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 
 #[test]
 fn bounded_zero_and_u64_positions_roundtrip() {
@@ -113,11 +114,10 @@ async fn reconciliation_validates_target_and_prefix() {
 #[test]
 fn unsupported_protocol_error_remains_classified() {
     let result = crate::visibility::map_response(DbResponse::Error {
-        code: "unsupported_query_version".into(),
-        message: "legacy".into(),
+        fault: Box::new(WireFault::code(WireFaultCode::UnsupportedOperation)),
     });
     assert!(
-        matches!(&result, Err(ClientError::Db { code, .. }) if code == "unsupported_query_version"),
+        matches!(&result, Err(ClientError::Db { code, .. }) if code == "unsupported_operation"),
         "{result:?}",
     );
 }

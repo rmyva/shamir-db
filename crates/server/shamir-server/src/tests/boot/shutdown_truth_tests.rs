@@ -9,7 +9,6 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig, RepoInstance};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::tx::IsolationLevel;
 use shamir_db::{ShamirDb, ShutdownReport};
-use shamir_query_builder::write::doc;
 use tracing::Level;
 
 use crate::runtime::finish_shutdown;
@@ -147,8 +146,14 @@ fn clean_report_writes_j_and_hard_reopen_certifies_nothing() {
         let gate = repo.tx_gate().await.unwrap();
         let table = repo.get_table("items").await.unwrap();
         let interner = table.interner_for_test().get().await.unwrap();
+        let mut record = shamir_types::types::common::new_map();
+        record.insert(
+            "name".to_string(),
+            shamir_db::types::value::QueryValue::Str("durable".into()),
+        );
         let value =
-            query_value_to_inner(&doc().set("name", "durable").unwrap().build(), interner).unwrap();
+            query_value_to_inner(&shamir_db::types::value::QueryValue::Map(record), interner)
+                .unwrap();
         let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
         table.insert_tx(&value, Some(&mut tx)).await.unwrap();
         repo.commit_tx(tx).await.unwrap();

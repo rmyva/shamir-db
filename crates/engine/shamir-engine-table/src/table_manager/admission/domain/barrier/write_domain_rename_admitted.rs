@@ -346,7 +346,7 @@ impl TableManager {
             // Then drop the old index (removes old-id postings only).
             // P1-2 (#967): if this fails after create_index succeeded, both
             // old and new indexes exist — enrich the error with context AND
-            // write a structured `Failed { detail }` to the op-status log.
+            // write a structured typed `Failed { fault }` to the op-status log.
             match self
                 .index_manager
                 .drop_index(old_id, None, Some(old_name))
@@ -368,8 +368,14 @@ impl TableManager {
                                 old_name: old_name.to_string(),
                                 new_name: new_name.to_string(),
                             },
+                            // §15: the persisted status carries a typed,
+                            // code-only fault (Internal — the safe fallback
+                            // code); prose stays in the local error/log
+                            // channels only, never in the op-status record.
                             state: shamir_query_types::read::DdlOpState::Failed {
-                                detail: detail.clone(),
+                                fault: shamir_query_types::wire::WireFault::code(
+                                    shamir_query_types::wire::WireFaultCode::Internal,
+                                ),
                             },
                         };
                         if let Err(write_err) =
@@ -517,7 +523,7 @@ impl TableManager {
             // deadlock (`tokio::sync::Mutex` is NOT reentrant).
             // P1-2 (#967): if this fails after drop_unique_index succeeded,
             // the old index is gone but the new one doesn't exist — enrich the
-            // error with context AND write a structured `Failed { detail }`
+            // error with context AND write a structured typed `Failed { fault }`
             // to the op-status log.
             match self
                 .create_unique_index_body(new_name, &path_refs, permit)
@@ -540,8 +546,14 @@ impl TableManager {
                                 old_name: old_name.to_string(),
                                 new_name: new_name.to_string(),
                             },
+                            // §15: the persisted status carries a typed,
+                            // code-only fault (Internal — the safe fallback
+                            // code); prose stays in the local error/log
+                            // channels only, never in the op-status record.
                             state: shamir_query_types::read::DdlOpState::Failed {
-                                detail: detail.clone(),
+                                fault: shamir_query_types::wire::WireFault::code(
+                                    shamir_query_types::wire::WireFaultCode::Internal,
+                                ),
                             },
                         };
                         if let Err(write_err) =

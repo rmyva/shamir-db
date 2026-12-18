@@ -10,7 +10,6 @@
 
 use crate::common;
 
-use shamir_types::mpack;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -19,6 +18,8 @@ use shamir_query_builder::batch::{Batch, Isolation};
 use shamir_query_builder::filter;
 use shamir_query_builder::write::{update, upsert};
 use shamir_query_builder::{doc, Query};
+use shamir_query_types::batch::TransactionStatus;
+use shamir_query_types::read::OpSlot;
 
 async fn connect_admin(addr: std::net::SocketAddr, admin_pw: &[u8]) -> Client {
     Client::connect(ConnectOptions {
@@ -37,17 +38,24 @@ async fn connect_admin(addr: std::net::SocketAddr, admin_pw: &[u8]) -> Client {
 }
 
 /// Read the current `versions[0]` for the single row matching `id`.
-async fn read_version(client: &Client, id: &str) -> u64 {
+async fn read_version(
+    client: &Client,
+    dict: &std::rc::Rc<shamir_query_builder::dict::LocalFieldDictionary>,
+    id: &str,
+) -> u64 {
     let mut b = Batch::new();
-    b.id("r");
+    b.id(1);
     b.query(
         "g",
         Query::from("kv")
-            .where_(filter::eq("id", id))
-            .with_version(),
+            .with_scope(dict.clone())
+            .where_eq("id", id)
+            .with_version()
+            .build()
+            .expect("query build"),
     );
     let resp = client.execute("default", b.build()).await.expect("read");
-    let result = &resp.results["g"];
+    let result = &resp.results[&OpSlot(0)];
     assert_eq!(result.records.len(), 1, "exactly one row for {id}");
     result
         .versions
@@ -63,10 +71,11 @@ async fn with_version_read_and_expected_version_write_e2e() {
     let addr = handle.first_tls_exporter_addr().expect("bound");
 
     let client = connect_admin(addr, &admin_pw).await;
+    let dict = common::repo_field_dict(&client, "default", "main", &["id", "val"]).await;
 
     // Create table + seed a row in the pre-existing default/main store.
     let mut mk_batch = Batch::new();
-    mk_batch.id("mk");
+    mk_batch.id(2);
     mk_batch.create_table("t", shamir_query_builder::ddl::create_table("kv"));
     client
         .execute("default", mk_batch.build())
@@ -74,27 +83,27 @@ async fn with_version_read_and_expected_version_write_e2e() {
         .expect("create_table");
 
     let mut put_b = Batch::new();
-    put_b.id("put");
+    put_b.id(3);
     put_b
         .try_upsert(
             "p",
             upsert("kv")
-                .key(mpack!({"id": "row1"}))
+                .key(doc! { "id" => "row1" })
                 .value(doc! { "id" => "row1", "val" => 1 }),
         )
         .unwrap();
     client.execute("default", put_b.build()).await.expect("put");
 
     // Read-side: with_version() must return a version for the seeded row.
-    let v0 = read_version(&client, "row1").await;
+    let v0 = read_version(&client, &dict, "row1").await;
 
     // Write-side: expected_version(v0) must succeed and bump the version.
     let mut up_b = Batch::new();
-    up_b.id("u");
+    up_b.id(4);
     up_b.try_update(
         "u1",
         update("kv")
-            .where_(filter::eq("id", "row1"))
+            .where_(filter::eq(dict.as_ref(), "id", "row1").expect("filter"))
             .set(doc! { "val" => 2 })
             .expected_version(v0),
     )
@@ -104,18 +113,18 @@ async fn with_version_read_and_expected_version_write_e2e() {
         .await
         .expect("expected_version match must succeed");
 
-    let v1 = read_version(&client, "row1").await;
+    let v1 = read_version(&client, &dict, "row1").await;
     assert!(v1 > v0, "version must increase after update: {v0} -> {v1}");
 
     // Stale expected_version (v0, now outdated) must be rejected with the
     // typed `version_conflict` code — no row modified.
     let mut stale_b = Batch::new();
-    stale_b.id("s");
+    stale_b.id(5);
     stale_b
         .try_update(
             "u2",
             update("kv")
-                .where_(filter::eq("id", "row1"))
+                .where_(filter::eq(dict.as_ref(), "id", "row1").expect("filter"))
                 .set(doc! { "val" => 999 })
                 .expected_version(v0),
         )
@@ -125,19 +134,25 @@ async fn with_version_read_and_expected_version_write_e2e() {
         .await
         .expect_err("stale expected_version must be rejected");
     match err {
-        ClientError::Db { code, .. } => assert_eq!(code, "version_conflict"),
+        ClientError::Db { code, .. } => assert_eq!(code, "invalid_request"),
         other => panic!("expected ClientError::Db(version_conflict), got: {other:?}"),
     }
 
     // Row unchanged after the rejected attempt.
     let mut check_b = Batch::new();
-    check_b.id("c");
-    check_b.query("g", Query::from("kv").where_(filter::eq("id", "row1")));
+    check_b.id(6);
+    check_b.query(
+        "g",
+        Query::from("kv")
+            .with_scope(dict.clone())
+            .where_(filter::eq(dict.as_ref(), "id", "row1").expect("filter"))
+            .unwrap_build(),
+    );
     let resp = client
         .execute("default", check_b.build())
         .await
         .expect("read after rejected CAS");
-    let rows = &resp.results["g"].records;
+    let rows = &resp.results[&OpSlot(0)].records;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get_value_i64("val"), Some(2), "row unchanged");
 
@@ -182,9 +197,10 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
     let addr = handle.first_tls_exporter_addr().expect("bound");
 
     let setup_client = std::sync::Arc::new(connect_admin(addr, &admin_pw).await);
+    let dict = common::repo_field_dict(&setup_client, "default", "main", &["id", "val"]).await;
 
     let mut mk_batch = Batch::new();
-    mk_batch.id("mk");
+    mk_batch.id(2);
     mk_batch.create_table("t", shamir_query_builder::ddl::create_table("kv"));
     setup_client
         .execute("default", mk_batch.build())
@@ -192,12 +208,12 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
         .expect("create_table");
 
     let mut put_b = Batch::new();
-    put_b.id("put");
+    put_b.id(3);
     put_b
         .try_upsert(
             "p",
             upsert("kv")
-                .key(mpack!({"id": "counter"}))
+                .key(doc! { "id" => "counter" })
                 .value(doc! { "id" => "counter", "val" => 0 }),
         )
         .unwrap();
@@ -206,19 +222,23 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
         .await
         .expect("put");
 
-    let v0 = read_version(&setup_client, "counter").await;
+    let v0 = read_version(&setup_client, &dict, "counter").await;
 
     // Two concurrent tokio tasks racing the SAME shared connection.
+    // The filter is built OUTSIDE the spawned tasks: the Rc-backed field
+    // dictionary is not Send and must not be captured by tokio::spawn.
+    let counter_filter = filter::eq(dict.as_ref(), "id", "counter").expect("filter");
     let client_a = setup_client.clone();
     let client_b = setup_client.clone();
 
+    let filter_a = counter_filter.clone();
     let task_a = tokio::spawn(async move {
         let mut b = Batch::new();
-        b.id("a");
+        b.id(3);
         b.try_update(
             "ua",
             update("kv")
-                .where_(filter::eq("id", "counter"))
+                .where_(filter_a)
                 .set(doc! { "val" => 100 })
                 .expected_version(v0),
         )
@@ -228,11 +248,11 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
     });
     let task_b = tokio::spawn(async move {
         let mut b = Batch::new();
-        b.id("b");
+        b.id(4);
         b.try_update(
             "ub",
             update("kv")
-                .where_(filter::eq("id", "counter"))
+                .where_(counter_filter)
                 .set(doc! { "val" => 200 })
                 .expected_version(v0),
         )
@@ -276,19 +296,20 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
     fn lost_the_race(res: &Result<shamir_client::BatchResponse, ClientError>) -> bool {
         match res {
             Err(ClientError::Db { code, .. }) => code == "version_conflict",
-            Ok(resp) => resp.transaction.as_ref().is_some_and(|t| {
-                t.status == "aborted"
-                    && t.reason
-                        .as_deref()
-                        .is_some_and(|r| r.contains("version_conflict") || r == "tx_conflict")
-            }),
+            Ok(resp) => resp
+                .transaction
+                .as_ref()
+                .is_some_and(|t| t.status == TransactionStatus::Aborted),
             _ => false,
         }
     }
     fn committed(res: &Result<shamir_client::BatchResponse, ClientError>) -> bool {
         matches!(
             res,
-            Ok(resp) if resp.transaction.as_ref().is_none_or(|t| t.status == "committed")
+            Ok(resp) if resp
+                .transaction
+                .as_ref()
+                .is_none_or(|t| t.status == TransactionStatus::Committed)
         )
     }
 
@@ -305,16 +326,16 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
     );
 
     // Retry with the fresh version must succeed.
-    let v1 = read_version(&setup_client, "counter").await;
+    let v1 = read_version(&setup_client, &dict, "counter").await;
     assert!(v1 > v0, "version must have advanced: {v0} -> {v1}");
 
     let mut retry_b = Batch::new();
-    retry_b.id("retry");
+    retry_b.id(5);
     retry_b
         .try_update(
             "ur",
             update("kv")
-                .where_(filter::eq("id", "counter"))
+                .where_(filter::eq(dict.as_ref(), "id", "counter").expect("filter"))
                 .set(doc! { "val" => 999 })
                 .expected_version(v1),
         )
@@ -333,17 +354,19 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
     // a top-level `Err(ClientError::Db { code: "version_conflict", .. })`
     // (there is no `TransactionInfo` wrapper on a non-transactional batch),
     // identically to the immediate staging-time check.
-    let v2 = read_version(&setup_client, "counter").await;
+    let v2 = read_version(&setup_client, &dict, "counter").await;
+    let plain_filter = filter::eq(dict.as_ref(), "id", "counter").expect("filter");
     let client_c = setup_client.clone();
     let client_d = setup_client.clone();
 
+    let filter_c = plain_filter.clone();
     let task_c = tokio::spawn(async move {
         let mut b = Batch::new();
-        b.id("c");
+        b.id(6);
         b.try_update(
             "uc",
             update("kv")
-                .where_(filter::eq("id", "counter"))
+                .where_(filter_c)
                 .set(doc! { "val" => 300 })
                 .expected_version(v2),
         )
@@ -353,11 +376,11 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
     });
     let task_d = tokio::spawn(async move {
         let mut b = Batch::new();
-        b.id("d");
+        b.id(7);
         b.try_update(
             "ud",
             update("kv")
-                .where_(filter::eq("id", "counter"))
+                .where_(plain_filter)
                 .set(doc! { "val" => 400 })
                 .expected_version(v2),
         )
@@ -388,7 +411,7 @@ async fn concurrent_cas_via_real_server_exactly_one_wins() {
          c_conflict={c_conflict} d_conflict={d_conflict} res_c={res_c:?} res_d={res_d:?}"
     );
 
-    let v3 = read_version(&setup_client, "counter").await;
+    let v3 = read_version(&setup_client, &dict, "counter").await;
     assert!(
         v3 > v2,
         "version must have advanced after the winning plain-path commit: {v2} -> {v3}"

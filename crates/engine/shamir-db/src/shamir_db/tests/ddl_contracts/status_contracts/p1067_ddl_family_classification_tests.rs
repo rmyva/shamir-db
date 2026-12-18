@@ -19,9 +19,12 @@
 //! Uses the real `Batch`/`ddl::{drop_index,rename_index}` builder API,
 //! mirroring `p1065_ddl_status_contract_tests.rs`'s structure/API-usage style.
 
+use crate::shamir_db::dict_scope::field_scope;
+
 use shamir_engine::table::ddl_op_log;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::read::{DdlOpKind, DdlOpState};
 use shamir_types::types::record_id::RecordId;
 
@@ -54,15 +57,19 @@ async fn setup_with_all_families() -> ShamirDb {
 
     // index2 (functional) — via the wire DDL path, mirroring
     // `drop_index_index2_support.rs`'s own functional-index setup.
+    let scope = field_scope(&shamir, "testdb", "main", &["name"]).await;
     let mut b = Batch::new();
-    b.id("ci");
+    b.id(0);
     b.create_index(
         "op",
         ddl::create_index("idx_index2", "items")
             .field("name")
             .index_type("functional")
-            .functional_op("lower"),
+            .functional_op("lower")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     shamir
         .execute("testdb", &req)
@@ -448,7 +455,7 @@ async fn p1067_sorted_drop_op_id_round_trips() {
         )
         .await
         .unwrap();
-    let result = &resp.results["d"];
+    let result = &resp.results[&OpSlot(0)];
     let returned_op_id = result.op_id.expect("op_id must be set on the response");
     assert_eq!(
         returned_op_id, client_supplied_id,
@@ -493,7 +500,7 @@ async fn p1067_sorted_rename_op_id_round_trips() {
         )
         .await
         .unwrap();
-    let result = &resp.results["r"];
+    let result = &resp.results[&OpSlot(0)];
     let returned_op_id = result.op_id.expect("op_id must be set on the response");
     assert_eq!(
         returned_op_id, client_supplied_id,

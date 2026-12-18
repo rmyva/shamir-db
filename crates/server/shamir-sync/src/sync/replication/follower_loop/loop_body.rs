@@ -8,10 +8,10 @@ use shamir_db::engine::tx::{
 use shamir_db::ShamirDb;
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
-use shamir_query_types::wire::repl::ReplResponse;
 use shamir_query_types::wire::replicated::{
     ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
 };
+use shamir_query_types::wire::{ReplResponse, WireFaultCode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -558,7 +558,7 @@ pub(super) async fn run_follower_loop_internal(
                 stream_metrics.set_lag(current_version.saturating_sub(bookmark));
                 (events, gap_at, current_version)
             }
-            ReplResponse::Error { code, message, .. } => {
+            ReplResponse::Error { fault_code, .. } => {
                 // S5c-X 2c: the leader refuses to serve a completed_reseed
                 // repo to a legacy follower. New enough to understand the
                 // refusal → map it to the typed, terminal identity refusal
@@ -568,15 +568,15 @@ pub(super) async fn run_follower_loop_internal(
                 // leader still refuses to serve it every time (fail closed at
                 // the leader); the typed quarantine only applies to followers
                 // that understand the refusal code.
-                if code == "legacy_follower_refused" {
+                if fault_code == WireFaultCode::UnsupportedOperation {
                     return Err(ReplError::Seed(shamir_db::SeedRefusal::MissingIdentity));
                 }
                 // Any other structured error (e.g. denied_repo,
                 // unknown_repo): treat as transient — log + backoff.
                 warn!(
                     node_id = %node_id,
-                    code = %code,
-                    "follower_loop: leader returned error: {message}"
+                    code = ?fault_code,
+                    "follower_loop: leader returned numeric fault"
                 );
                 consecutive_failures += 1;
                 note_swallowed_failure(
@@ -585,7 +585,7 @@ pub(super) async fn run_follower_loop_internal(
                     subscription,
                     lease_generation,
                     consecutive_failures,
-                    &format!("leader error code {code}: {message}"),
+                    &format!("leader fault code {fault_code:?}"),
                     &mut stall_reported,
                 )
                 .await;

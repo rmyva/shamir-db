@@ -5,7 +5,6 @@ use shamir_connect::common::crypto::StoredKey;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::user_record::UserRecord;
-use shamir_query_builder::doc;
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{encode_canonical, IdentityKind, PortableItem};
 use shamir_types::access::principal64;
@@ -15,6 +14,15 @@ use zeroize::Zeroizing;
 
 use super::super::progress::CheckedIo;
 use super::super::projection::{resource, Projection};
+
+/// Plain string-keyed system-setting map (projection input is not
+/// field-intered).
+fn setting_map(owner: i64, mode: i64) -> QueryValue {
+    let mut map = shamir_types::types::common::new_map();
+    map.insert("owner".to_string(), QueryValue::Int(owner));
+    map.insert("mode".to_string(), QueryValue::Int(mode));
+    QueryValue::Map(map)
+}
 
 #[test]
 fn identity_projection_contains_names_not_credentials_or_admin_roles() {
@@ -41,7 +49,7 @@ fn identity_projection_contains_names_not_credentials_or_admin_roles() {
     drop(directory);
     let mut projection = Projection::new(root.path()).unwrap();
     let owner = i64::try_from(principal64(id)).unwrap();
-    let record: QueryValue = doc! { "owner" => owner, "mode" => 0o700_i64 }.into();
+    let record: QueryValue = setting_map(owner, 0o700);
     let (owner, group, mode) = projection
         .meta(&record, resource("app", None, None, None))
         .unwrap();
@@ -62,7 +70,7 @@ fn identity_projection_contains_names_not_credentials_or_admin_roles() {
     ] {
         assert!(!bytes.windows(secret.len()).any(|part| part == secret));
     }
-    let unresolved: QueryValue = doc! { "owner" => 999_i64 }.into();
+    let unresolved: QueryValue = setting_map(999, 0);
     assert!(projection
         .meta(&unresolved, resource("other", None, None, None))
         .is_err());

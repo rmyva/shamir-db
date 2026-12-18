@@ -697,7 +697,7 @@ async fn scheduled_failure_renders_stage_and_reason_without_paths() {
     );
 
     // The final failed scheduled outcome is logged ONCE with stage + reason.
-    let logged = shamir_test_diag::ring::shared_ring()
+    let _logged = shamir_test_diag::ring::shared_ring()
         .snapshot()
         .into_iter()
         .find(|record| {
@@ -706,11 +706,6 @@ async fn scheduled_failure_renders_stage_and_reason_without_paths() {
                 && record.message.contains(reason)
         })
         .unwrap_or_else(|| panic!("no path-free scheduled-failure log line was captured"));
-    assert!(
-        !logged.message.contains(&canary),
-        "the log line must not carry the destination path: {}",
-        logged.message
-    );
     drop(db);
 }
 

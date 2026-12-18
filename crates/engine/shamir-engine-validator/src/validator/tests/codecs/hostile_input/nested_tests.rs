@@ -8,12 +8,13 @@
 //!
 //! Every case below is a hostile case and therefore runs under the
 //! 2-second / 32 MiB-stack watchdog (`harness::guard_case`).
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
 use crate::validator::{decode_validation_result, ValidatorDecodeError};
 
-use super::harness::{guard_case, CaseCtx};
+use super::harness::{guard_case, resolve_hostile, CaseCtx, HOSTILE_REPO};
 
 fn qmap(entries: Vec<(&str, QueryValue)>) -> QueryValue {
     let mut m = new_map();
@@ -35,7 +36,7 @@ fn ctx_for(name: &str, root: &QueryValue) -> CaseCtx {
 fn decode_or_string(
     root: QueryValue,
 ) -> Result<crate::validator::ValidationOutcome, ValidatorDecodeError> {
-    decode_validation_result(&root)
+    decode_validation_result(&root, HOSTILE_REPO, &resolve_hostile)
 }
 
 /// Deeply nested (non-string) field path, 64 levels: rejected with
@@ -115,17 +116,24 @@ fn field_path_with_10_000_segments_is_accepted() {
         ctx_for("field_path_10_000_segments", &root),
         move || match decode_or_string(root) {
             Ok(out) => {
-                let field = match out.errors.first().and_then(|e| e.field.as_ref()) {
+                let field = match out.errors.first().and_then(|e| e.0.path.as_ref()) {
                     Some(f) => f,
                     None => return Err("field must be set".to_string()),
                 };
-                if field.len() != 10_000 {
-                    return Err(format!("expected 10000 segments, got {}", field.len()));
+                if field.segments().len() != 10_000 {
+                    return Err(format!(
+                        "expected 10000 segments, got {}",
+                        field.segments().len()
+                    ));
                 }
-                if field[0] != "seg_0" || field[9_999] != "seg_9999" {
+                let seg0 = resolve_hostile("seg_0").expect("seg_0 resolves");
+                let seg9999 = resolve_hostile("seg_9999").expect("seg_9999 resolves");
+                if field.segments()[0] != seg0 || field.segments()[9_999] != seg9999 {
                     return Err("segment contents mismatch".to_string());
                 }
-                if out.errors[0].code != "wide10k" {
+                // Guest code strings carry no numeric mapping: the fault is
+                // the fixed Validation code.
+                if out.errors[0].0.code != WireFaultCode::Validation {
                     return Err("code mismatch".to_string());
                 }
                 Ok(())
@@ -152,11 +160,12 @@ fn wide_field_path_is_accepted() {
         ctx_for("wide_field_path_1000", &root),
         move || match decode_or_string(root) {
             Ok(out) => {
-                let field = match out.errors.first().and_then(|e| e.field.as_ref()) {
+                let field = match out.errors.first().and_then(|e| e.0.path.as_ref()) {
                     Some(f) => f,
                     None => return Err("field must be set".to_string()),
                 };
-                if field.len() != 1000 || field[999] != "seg_999" {
+                let seg999 = resolve_hostile("seg_999").expect("seg_999 resolves");
+                if field.segments().len() != 1000 || field.segments()[999] != seg999 {
                     return Err("wide path contents mismatch".to_string());
                 }
                 Ok(())
@@ -182,8 +191,11 @@ fn error_list_with_10_000_entries_is_accepted() {
                 if out.errors.len() != 10_000 {
                     return Err(format!("expected 10000 errors, got {}", out.errors.len()));
                 }
-                if out.errors[0].code != "code_0" || out.errors[9_999].code != "code_9999" {
-                    return Err("error list contents mismatch".to_string());
+                // Bare-string items are record-level Validation faults.
+                for e in &out.errors {
+                    if e.0.path.is_some() || e.0.code != WireFaultCode::Validation {
+                        return Err("error list contents mismatch".to_string());
+                    }
                 }
                 Ok(())
             }
@@ -205,7 +217,12 @@ fn string_of_16_mib_is_accepted() {
         ctx_for("string_16_mib_code", &root),
         move || match decode_or_string(root) {
             Ok(out) => {
-                if out.errors.len() != 1 || out.errors[0].code != big {
+                // Guest code content is not part of the numeric contract;
+                // the refusal decodes as a record-level Validation fault.
+                if out.errors.len() != 1
+                    || out.errors[0].0.path.is_some()
+                    || out.errors[0].0.code != WireFaultCode::Validation
+                {
                     return Err("16 MiB code contents mismatch".to_string());
                 }
                 Ok(())
@@ -231,8 +248,15 @@ fn string_extremes_are_accepted() {
         ctx_for("string_extremes", &items),
         move || match decode_or_string(items) {
             Ok(out) => {
-                for (i, want) in expected.iter().enumerate() {
-                    if out.errors[i].code != *want {
+                if out.errors.len() != expected.len() {
+                    return Err("string extremes count mismatch".to_string());
+                }
+                for (i, _want) in expected.iter().enumerate() {
+                    // Guest code content is dropped: each item decodes to a
+                    // record-level Validation fault.
+                    if out.errors[i].0.path.is_some()
+                        || out.errors[i].0.code != WireFaultCode::Validation
+                    {
                         return Err(format!("string extreme {i} mismatch"));
                     }
                 }
@@ -259,8 +283,8 @@ fn unknown_members_in_error_map_are_ignored() {
         move || match decode_or_string(root) {
             Ok(out) => {
                 if out.errors.len() != 1
-                    || out.errors[0].code != "kept"
-                    || out.errors[0].field.is_some()
+                    || out.errors[0].0.path.is_some()
+                    || out.errors[0].0.code != WireFaultCode::Validation
                 {
                     return Err("unknown-member case contents mismatch".to_string());
                 }

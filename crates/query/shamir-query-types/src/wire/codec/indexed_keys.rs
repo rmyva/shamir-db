@@ -13,6 +13,15 @@ use std::io::Cursor;
 pub struct IndexedKeys<S>(pub S);
 struct IndexedValue<'a, T: ?Sized>(&'a T);
 
+/// Serializes `value` through the indexed-keys adapter, so hand-written wire
+/// types never construct the adapter outside the codec.
+pub(crate) fn serialize_indexed<T: Serialize + ?Sized, S: Serializer>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.serialize(IndexedKeys(serializer))
+}
+
 impl<T: Serialize + ?Sized> Serialize for IndexedValue<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(IndexedKeys(serializer))
@@ -78,10 +87,41 @@ impl<M: SerializeMap> SerializeMap for IndexedMap<M> {
         self.0.end()
     }
 }
-/// Writes struct fields under consecutive numeric keys, accounting for skipped fields.
-/// `M` is the underlying map serializer state; `next` is the declaration index.
+/// Declared field-name -> wire slot table for `BatchRequest`. Its `name`
+/// member carries unconditional `#[serde(skip_serializing)]`, so Serde never
+/// calls `skip_field` for it and sequential numbering would shift every later
+/// field; the table pins each field to its declaration slot instead.
+///
+/// Retired members are deliberately ABSENT so any accidental serialization of
+/// them fails with "unknown field" instead of emitting a tombstone slot:
+/// member 1 (`name`) is forbidden on the wire (FK1 §7), and members 11
+/// (`interner_epochs`) / 12 (`result_encoding`) are tombstoned ambient-name
+/// channels (FK1 §B). Member 13 (`scopes`) is serialized by `BatchRequest`'s
+/// hand-written `Serialize` through a dynamic map, never through this struct
+/// path.
+const BATCH_REQUEST_SLOTS: &[(&str, u64)] = &[
+    ("id", 0),
+    ("transactional", 2),
+    ("isolation", 3),
+    ("durability", 4),
+    ("index_visibility", 5),
+    ("visibility_wait", 6),
+    ("queries", 7),
+    ("return_all", 8),
+    ("return_only", 9),
+    ("limits", 10),
+];
+
+/// Streams struct fields as numeric-keyed map entries through the wrapped
+/// serializer. The map header uses the serializer-provided `len` contract
+/// (the count of fields actually written, since Serde never invokes
+/// `serialize_field` for skipped fields), and each entry is written as it
+/// arrives. Declaration slots come from `BATCH_REQUEST_SLOTS` for
+/// `BatchRequest` (whose skipped `name` field never reaches `skip_field`);
+/// other structs fall back to sequential numbering advanced by `skip_field`.
 pub struct IndexedStruct<M> {
     map: M,
+    slots: Option<&'static [(&'static str, u64)]>,
     next: u64,
 }
 impl<M: SerializeMap> SerializeStruct for IndexedStruct<M> {
@@ -89,11 +129,28 @@ impl<M: SerializeMap> SerializeStruct for IndexedStruct<M> {
     type Error = M::Error;
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
-        _: &'static str,
+        name: &'static str,
         value: &T,
     ) -> Result<(), M::Error> {
-        let index = self.next;
-        self.next += 1;
+        let index = match self.slots.and_then(|slots| {
+            slots
+                .iter()
+                .find(|(field, _)| *field == name)
+                .map(|(_, slot)| *slot)
+        }) {
+            Some(slot) => slot,
+            None if self.slots.is_none() => {
+                let index = self.next;
+                self.next += 1;
+                index
+            }
+            None => {
+                return Err(ser::Error::custom(format_args!(
+                    "unknown field `{}` for `BatchRequest` indexed slot table",
+                    name
+                )));
+            }
+        };
         self.map.serialize_entry(&index, &IndexedValue(value))
     }
     fn skip_field(&mut self, _: &'static str) -> Result<(), M::Error> {
@@ -278,11 +335,17 @@ impl<S: Serializer> Serializer for IndexedKeys<S> {
     }
     fn serialize_struct(
         self,
-        _: &'static str,
+        name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStruct, S::Error> {
+        let slots = if name == "BatchRequest" {
+            Some(BATCH_REQUEST_SLOTS)
+        } else {
+            None
+        };
         Ok(IndexedStruct {
             map: self.0.serialize_map(Some(len))?,
+            slots,
             next: 0,
         })
     }

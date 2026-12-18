@@ -148,8 +148,15 @@ function assertFrozen(rows: readonly SlotRow[]): void {
     const ids = rowsOf(rows, root)
       .map((row) => row.id)
       .sort((left, right) => left - right);
-    expect(ids, `root ${root} must be the contiguous slab 0..=max`).toEqual(
-      ids.map((_id, index) => index),
+    // ReplyRecord is the sparse exception: its explicitly assigned
+    // ReplyTypeId wire tags are pinned as the complete authorized set
+    // (`manifest.rs::validate_closure`); every other root is the
+    // contiguous slab 0..=max.
+    const expected = root === 'ReplyRecord'
+      ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 18, 25]
+      : ids.map((_id, index) => index);
+    expect(ids, `root ${root} must be ${root === 'ReplyRecord' ? 'the authorized sparse set' : 'the contiguous slab 0..=max'}`).toEqual(
+      expected,
     );
   }
   const seen = new Set<string>();
@@ -210,7 +217,7 @@ const rows = parseManifest(manifestText);
 describe('frozen slot/role manifest', () => {
   it('manifest_shape_is_a_unique_contiguous_slab_per_root', () => {
     assertFrozen(rows);
-    expect(rows.length, 'frozen slab size').toBe(102);
+    expect(rows.length, 'frozen slab size').toBe(106);
   });
 
   it('db_roots_agree_with_the_generated_id_tables', () => {
@@ -221,8 +228,10 @@ describe('frozen slot/role manifest', () => {
   });
 
   it('reply_records_keep_the_reserved_id_and_the_live_ids', () => {
-    // Ids 0-2 and 4-8 are live receipts, id 3 is the reserved legacy shape.
-    expect(liveIds(rows, 'ReplyRecord')).toEqual([0, 1, 2, 4, 5, 6, 7, 8]);
+    // Ids 0-2 and 4-8 are live receipts, id 3 is the reserved legacy shape;
+    // 13/18/25 are the sparse list-indexes / schema-receipt / describe-table
+    // receipts (`typed_reply_id_decode.rs`).
+    expect(liveIds(rows, 'ReplyRecord')).toEqual([0, 1, 2, 4, 5, 6, 7, 8, 13, 18, 25]);
     expect(reservedIds(rows, 'ReplyRecord')).toEqual([3]);
     // The grant slot reuses the WHOLE record-only hole as reserved ids.
     expect(reservedIds(rows, 'GrantResult')).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);

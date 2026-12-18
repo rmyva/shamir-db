@@ -471,10 +471,15 @@ export class WireWriter {
     throw new TypeError(`writeValue cannot encode ${typeof value}`);
   }
 
-  /** Map key: a string key as str; an integer key as unsigned/signed by sign. */
+  /** Map key: a string key as str, a bin key as bin (the Rust canonical
+   * form keeps the bin tag); an integer key as unsigned/signed by sign. */
   private writeKey(key: WireKey): void {
     if (typeof key === 'string') {
       this.writeStr(key);
+      return;
+    }
+    if (key instanceof Uint8Array) {
+      this.writeBin(key);
       return;
     }
     if (typeof key === 'bigint' ? key >= 0n : key >= 0) {

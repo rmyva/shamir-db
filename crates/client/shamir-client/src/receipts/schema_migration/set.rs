@@ -7,6 +7,7 @@
 //! anything can be sent: a malformed set can never reach the wire.
 
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationBody;
+use shamir_query_types::admin::types::MigrationDictionaries;
 
 use super::error::MigrationError;
 
@@ -20,12 +21,24 @@ pub struct ApplicationMigrationSet {
 }
 
 impl ApplicationMigrationSet {
-    /// Validate and build the set, caching the canonical checksums. Both the
-    /// structural validation (unique ids, contiguous one-based ordinals) and
-    /// the canonical checksum computation happen here — before any send.
+    /// Validate and build the set, caching the canonical checksums. Field-free
+    /// bodies (no id-addressed DDL paths) need no pinned dictionary; a body
+    /// whose operations carry field paths refuses closed here.
     pub fn new(bodies: Vec<SchemaMigrationBody>) -> Result<Self, MigrationError> {
+        Self::with_dictionaries(bodies, &MigrationDictionaries::new())
+    }
+
+    /// Validate and build the set with the caller-supplied per-repo reverse
+    /// dictionaries, so bodies WITH id-addressed field paths can have their
+    /// canonical checksums recomputed locally. The client has no public way
+    /// to learn the live dictionary today: the caller that built the bodies
+    /// through the typed builders supplies the same mappings.
+    pub fn with_dictionaries(
+        bodies: Vec<SchemaMigrationBody>,
+        dictionaries: &MigrationDictionaries,
+    ) -> Result<Self, MigrationError> {
         let inner = shamir_query_builder::SchemaMigrationSet::new(bodies)?;
-        let checksums = inner.checksums()?;
+        let checksums = inner.checksums(dictionaries)?;
         Ok(Self { inner, checksums })
     }
 

@@ -32,11 +32,23 @@ use shamir_engine::query::read::{
 };
 use shamir_engine::repo::{BoxRepo, RepoInstance};
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OutputSlot, Temporal};
+use shamir_query_types::TableRef;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
+
+fn fid(interner: &Interner, name: &str) -> FieldId {
+    FieldId::new(interner.touch_ind(name).unwrap().into_key().id())
+        .expect("interner ids are nonzero")
+}
+
+fn field(interner: &Interner, name: &str) -> FieldTarget {
+    FieldTarget::Source(IdPath::new(vec![fid(interner, name)]).expect("paths are nonempty"))
+}
 
 fn make_record(interner: &Interner, idx: u32) -> InnerValue {
     let touch = |s: &str| match interner.touch_ind(s).unwrap() {
@@ -52,7 +64,7 @@ fn make_record(interner: &Interner, idx: u32) -> InnerValue {
         InnerValue::Str(format!("u{}@example.com", idx)),
     );
     m.insert(touch("city"), InnerValue::Str("Jerusalem".into()));
-    m.insert(touch("active"), InnerValue::Bool(idx.is_multiple_of(2)));
+    m.insert(touch("status"), InnerValue::Bool(idx.is_multiple_of(2)));
     InnerValue::Map(m)
 }
 
@@ -105,9 +117,14 @@ fn main() {
 
     // ── Setup ────────────────────────────────────────────────────
     let interner: &'static Interner = Box::leak(Box::new(Interner::new()));
-    for k in ["id", "name", "age", "score", "email", "city", "active"] {
+    for k in ["id", "name", "age", "score", "email", "city", "status"] {
         let _ = interner.touch_ind(k);
     }
+    // ORDER BY below targets source fields, not projected output slots:
+    // the output-slot key map stays empty. The `move` bench closures each
+    // get a closure-owned clone so the shared (non-`Copy`) map is not
+    // moved out from under the later registrations.
+    let slot_keys = new_map();
     let records: Vec<(RecordId, InnerValue)> = (0..1000)
         .map(|i| (RecordId::new(), make_record(interner, i)))
         .collect();
@@ -115,24 +132,24 @@ fn main() {
     let select_5 = Select {
         items: vec![
             SelectItem::Field {
-                path: vec!["id".to_string()],
-                alias: None,
+                path: field(interner, "id"),
+                alias: OutputSlot(0),
             },
             SelectItem::Field {
-                path: vec!["name".to_string()],
-                alias: None,
+                path: field(interner, "name"),
+                alias: OutputSlot(1),
             },
             SelectItem::Field {
-                path: vec!["age".to_string()],
-                alias: None,
+                path: field(interner, "age"),
+                alias: OutputSlot(2),
             },
             SelectItem::Field {
-                path: vec!["score".to_string()],
-                alias: None,
+                path: field(interner, "score"),
+                alias: OutputSlot(3),
             },
             SelectItem::Field {
-                path: vec!["email".to_string()],
-                alias: None,
+                path: field(interner, "email"),
+                alias: OutputSlot(4),
             },
         ],
         distinct: false,
@@ -185,7 +202,7 @@ fn main() {
     .unwrap();
     let order_by_single = OrderBy {
         items: vec![OrderByItem {
-            field: vec!["age".to_string()],
+            field: field(interner, "age"),
             direction: OrderDirection::Asc,
             nulls: None,
         }],
@@ -193,12 +210,12 @@ fn main() {
     let order_by_two = OrderBy {
         items: vec![
             OrderByItem {
-                field: vec!["age".to_string()],
+                field: field(interner, "age"),
                 direction: OrderDirection::Asc,
                 nulls: None,
             },
             OrderByItem {
-                field: vec!["name".to_string()],
+                field: field(interner, "name"),
                 direction: OrderDirection::Asc,
                 nulls: None,
             },
@@ -212,11 +229,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_single = order_by_single.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "apply_order_by_qv/single_int_1000",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_single);
+                apply_order_by_qv(&mut recs, &order_by_single, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -224,11 +242,12 @@ fn main() {
     {
         let projected = projected.clone();
         let order_by_two = order_by_two.clone();
+        let slot_keys = slot_keys.clone();
         h.bench_batched(
             "apply_order_by_qv/two_fields_1000",
             move || projected.clone(),
             move |mut recs| {
-                apply_order_by_qv(&mut recs, &order_by_two);
+                apply_order_by_qv(&mut recs, &order_by_two, interner, &slot_keys);
                 black_box(recs);
             },
         );
@@ -318,49 +337,70 @@ fn main() {
     for &n in &[2_000usize, 5_000usize] {
         let table = setup_rt.block_on(build_table_with_n(n));
 
+        // FK1: field paths carry resolved numeric `FieldTarget`s, built
+        // through the TableManager's OWN interner — that dictionary owns
+        // the numeric field IDs the read pipeline resolves against; no
+        // named wire payload. The synthetic leaked interner above stays
+        // only for the local-row microbench data, which is internally
+        // consistent on its own.
+        let tbl_interner = setup_rt
+            .block_on(async { table.interner_for_test().get().await })
+            .unwrap();
+        let tfield = |name: &str| field(tbl_interner, name);
+
         // (A) push-down active: WHERE + LIMIT 10, no ORDER BY.
-        let q_pushdown: ReadQuery = {
-            use shamir_types::mpack;
-            let raw = mpack!({
-                "from": "rows",
-                "where": {"op": "eq", "field": ["status"], "value": "active"},
-                "select": {
-                    "items": [
-                        {"type": "field", "path": ["name"]},
-                        {"type": "field", "path": ["age"]},
-                        {"type": "field", "path": ["score"]},
-                        {"type": "field", "path": ["email"]}
-                    ],
-                    "distinct": false
-                },
-                "pagination": {"mode": "LimitOffset", "limit": 10}
-            });
-            let bytes = rmp_serde::to_vec_named(&raw).unwrap();
-            rmp_serde::from_slice(&bytes).unwrap()
+        let q_pushdown: ReadQuery = ReadQuery {
+            from: TableRef::new("rows"),
+            select: Select {
+                items: vec![
+                    SelectItem::Field {
+                        path: tfield("name"),
+                        alias: OutputSlot(0),
+                    },
+                    SelectItem::Field {
+                        path: tfield("age"),
+                        alias: OutputSlot(1),
+                    },
+                    SelectItem::Field {
+                        path: tfield("score"),
+                        alias: OutputSlot(2),
+                    },
+                    SelectItem::Field {
+                        path: tfield("email"),
+                        alias: OutputSlot(3),
+                    },
+                ],
+                distinct: false,
+            },
+            r#where: Some(Filter::Eq {
+                field: tfield("status"),
+                value: FilterValue::String("active".into()),
+            }),
+            group_by: None,
+            order_by: None,
+            pagination: Pagination::LimitOffset {
+                limit: Some(10),
+                offset: 0,
+            },
+            count_total: false,
+            temporal: Temporal::Latest,
+            with_version: false,
+            explain: false,
         };
 
         // (B) push-down disabled: same shape + ORDER BY name (no sorted
         //     index → falls to `read_collecting` which projects every
         //     match before sorting + truncating).
         let q_full: ReadQuery = {
-            use shamir_types::mpack;
-            let raw = mpack!({
-                "from": "rows",
-                "where": {"op": "eq", "field": ["status"], "value": "active"},
-                "select": {
-                    "items": [
-                        {"type": "field", "path": ["name"]},
-                        {"type": "field", "path": ["age"]},
-                        {"type": "field", "path": ["score"]},
-                        {"type": "field", "path": ["email"]}
-                    ],
-                    "distinct": false
-                },
-                "order_by": {"items": [{"field": ["name"], "direction": "asc"}]},
-                "pagination": {"mode": "LimitOffset", "limit": 10}
+            let mut q = q_pushdown.clone();
+            q.order_by = Some(OrderBy {
+                items: vec![OrderByItem {
+                    field: tfield("name"),
+                    direction: OrderDirection::Asc,
+                    nulls: None,
+                }],
             });
-            let bytes = rmp_serde::to_vec_named(&raw).unwrap();
-            rmp_serde::from_slice(&bytes).unwrap()
+            q
         };
 
         {

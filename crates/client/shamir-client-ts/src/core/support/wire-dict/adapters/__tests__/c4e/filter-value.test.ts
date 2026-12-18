@@ -53,22 +53,51 @@ describe('FilterValue adapter (round C4e)', () => {
     expect(roundTrip('8104c4020102')).toEqual({ variant: 'Binary', value: new Uint8Array([1, 2]) }); // 6 bytes; 12 hex.
     expect(roundTrip('8105a178')).toEqual({ variant: 'String', value: 'x' }); // 4 bytes; 8 hex.
     expect(roundTrip('81069100')).toEqual({ variant: 'Array', value: [{ variant: 'Null' }] }); // 4 bytes; 8 hex.
-    expect(roundTrip('8107810091a178')).toEqual({ variant: 'FieldRef', path: ['x'] }); // 7 bytes; 14 hex.
-    expect(roundTrip('81088100a171')).toEqual({ variant: 'QueryRef', alias: 'q', path: null }); // 6 bytes; 12 hex.
+    // FieldRef id 7 payload {0: Target}: Source = the nonempty nonzero
+    // field-id path [1] = `91 01`. Recount: 2 + 2 + 3 = 7 bytes; 14 hex.
+    expect(roundTrip('810781009101')).toEqual({ variant: 'FieldRef', path: [1n] }); // 7 bytes; 14 hex.
+    // FieldTarget output form `{0: slot}`: slot 5 = `81 00 05`. Recount:
+    // 2 + 2 + 3 = 7 bytes; 14 hex.
+    expect(roundTrip('81078100810005')).toEqual({ variant: 'FieldRef', path: { output: 5n } }); // 7 bytes; 14 hex.
+    // FieldTarget record identity `{1: nil}` = `81 01 c0`. Recount:
+    // 2 + 2 + 3 = 7 bytes; 14 hex.
+    expect(roundTrip('810781008101c0')).toEqual({ variant: 'FieldRef', path: { identity: true } }); // 7 bytes; 14 hex.
+    // QueryRef id 8 payload = the bare RefStep {0: op, 1: steps}; minimal
+    // frame op 0, empty steps = `82 00 00 01 90`. Recount: 2 + 5 = 7 bytes;
+    // 14 hex.
+    expect(roundTrip('81088200000190')).toEqual({ variant: 'QueryRef', op: 0n, steps: [] }); // 7 bytes; 14 hex.
     expect(roundTrip('810981008100a34e4f57')).toEqual({ variant: 'FnCall', call: 'NOW' }); // 9 bytes; 18 hex.
     expect(roundTrip('810a81008200000191810201')).toEqual({
       variant: 'Expr',
       expr: { op: 'add', args: [{ variant: 'Int', value: 1 }] },
     }); // 12 bytes; 24 hex.
-    expect(roundTrip('810b810083008109810091a178018105a37965730200')).toEqual({
+    expect(roundTrip('810b81008300810981009101' + '018105a37965730200')).toEqual({
       variant: 'Cond',
       cond: {
-        if: { variant: 'is_null', field: ['x'] },
+        if: { variant: 'is_null', field: [1n] },
         then: { variant: 'String', value: 'yes' },
         else: { variant: 'Null' },
       },
-    }); // 24 bytes; 48 hex.
-    expect(roundTrip('810c8100a170')).toEqual({ variant: 'Param', name: 'p' }); // 6 bytes; 12 hex.
+    }); // 24 bytes; 48 hex (the is_null filter path is the numeric [1]).
+    // Param id 12 payload {0: BindingSlot}: slot 5 = `05`. Recount:
+    // 2 + 2 + 1 = 5 bytes; 10 hex.
+    expect(roundTrip('810c810005')).toEqual({ variant: 'Param', slot: 5n }); // 5 bytes; 10 hex.
+    // LiteralKey id 13 payload {0: FieldId}: field 44 = `2c`. Recount:
+    // 2 + 2 + 1 = 5 bytes; 10 hex.
+    expect(roundTrip('810d81002c')).toEqual({ variant: 'LiteralKey', key: 44n }); // 5 bytes; 10 hex.
+    // Navigation id 14 payload {0: [Row10NavStep...]}: one step {0: field 1}
+    // = `91 81 00 01`. Recount: 2 + 2 + 4 = 8 bytes; 16 hex.
+    expect(roundTrip('810e810091810001')).toEqual({ variant: 'Navigation', steps: [{ field: 1n }] }); // 8 bytes; 16 hex.
+    // LiteralDocument id 15 payload {0: DVal}: the document map {1: "y"}
+    // with the canonical K(1) = `c4 01 01` key = `81 c4 01 01 a1 79`.
+    // Recount: 2 + 2 + 6 = 10 bytes; 20 hex.
+    expect(roundTrip('810f810081c401 01a179'.replaceAll(' ', ''))).toEqual({
+      variant: 'LiteralDocument',
+      value: { entries: [{ key: 1n, value: 'y' }] },
+    }); // 10 bytes; 20 hex.
+    // Reactive id 16 payload {0: event member 2 (key)}. Recount:
+    // 2 + 2 + 1 = 5 bytes; 10 hex.
+    expect(roundTrip('8110810002')).toEqual({ variant: 'Reactive', field: 2 }); // 5 bytes; 10 hex.
     expect(budget).toBeGreaterThan(0);
   });
 
@@ -79,11 +108,33 @@ describe('FilterValue adapter (round C4e)', () => {
     expect(() => roundTrip('8104920102')).toThrowError(expect.objectContaining({ kind: 'decode' }));
   });
 
-  it('QueryRef decodes the SOME path member and re-encodes it', () => {
-    // Hand-derived (decoder `QueryRefFields`, id 1 = Option<String>):
-    // `81 08 82 00 a1 71 01 a1 70` = map(1){8: map(2){0:"q", 1:"p"}}.
-    // Recount #1: 2 + (1 + 2 + 2 + 2) = 9 bytes. Recount #2: 18 hex, even.
-    expect(roundTrip('81088200a17101a170')).toEqual({ variant: 'QueryRef', alias: 'q', path: 'p' });
+  it('QueryRef decodes the populated steps member and re-encodes it', () => {
+    // Hand-derived (query_ref.rs RefStep: member 0 op, member 1 steps): the
+    // steps [{1: index 0}] = `91 81 01 00`, op 0:
+    // `81 08 82 00 00 01 91 81 01 00` = map(1){8: map(2){0:0, 1:[{1:0}]}}.
+    // Recount #1: 2 + (1 + 1 + 1 + 1 + 4) = 10 bytes. Recount #2: 20 hex.
+    expect(roundTrip('81088200000191810100')).toEqual({
+      variant: 'QueryRef', op: 0n, steps: [{ index: 0n }],
+    });
+    // A signed (IndexFromEnd) step is REFUSED in the reference context
+    // (`query_ref.rs` StrictRefSteps): step {1: -1} = `81 01 ff`.
+    // The frame `81 08 82 00 00 01 91 81 01 ff` is 10 bytes; 20 hex.
+    expect(() => roundTrip('810882000001918101ff'))
+      .toThrowError(expect.objectContaining({ kind: 'decode' }));
+  });
+
+  it('the row-10 Navigation admits {1: i64} steps and refuses other variants', () => {
+    const budget = sliceDepthBudget();
+    // {1: -1} (IndexFromEnd) = `81 01 ff`; steps [{...}] = `91 81 01 ff`;
+    // frame `81 0e 81 00 91 81 01 ff` = 8 bytes; 16 hex.
+    expect(roundTrip('810e8100918101ff')).toEqual({
+      variant: 'Navigation', steps: [{ indexFromEnd: -1n }],
+    }); // 8 bytes; 16 hex.
+    // The bare `all` id 2 at a step site is refused (Row10NavStepDe admits
+    // ONLY the one-entry maps): step `02` -> frame `81 0e 81 00 91 02`,
+    // 6 bytes; 12 hex.
+    expect(() => FILTER_VALUE_ADAPTER.read(new StrictReader(bytesOfHex('810e81009102')), budget))
+      .toThrowError(expect.objectContaining({ kind: 'decode' }));
   });
 
   it('FnCall Complex with EMPTY args round trips (oracle-pinned)', () => {
@@ -109,7 +160,8 @@ describe('FilterValue adapter (round C4e)', () => {
     const budget = sliceDepthBudget();
     const rejects: readonly [string, WireStrictError['kind']][] = [
       ['01', 'invalid-shape'], // bare payload-variant id 1 (decoder lines 351-359); 1 byte.
-      ['0d', 'invalid-identifier'], // bare id 13 > 12 (decoder line 451 → invalid-identifier at the site: `0d` decodes as a bare unsigned id). 1 byte.
+      ['0d', 'invalid-shape'], // bare id 13 of a payload variant (decoder `unit`: ids 1..=16 are invalid-shape). 1 byte.
+      ['11', 'invalid-identifier'], // bare id 17 beyond the declared 16 variants. 1 byte.
       ['80', 'invalid-shape'], // empty map. 1 byte.
       ['c0', 'invalid-shape'], // nil at the site. 1 byte.
       ['90', 'invalid-shape'], // empty array at the site. 1 byte.
@@ -122,12 +174,13 @@ describe('FilterValue adapter (round C4e)', () => {
     }
   });
 
-  it('the Single payload keeps its permissive map rules', () => {
+  it('the Single payload map is STRICT (unknown member ids refuse)', () => {
     const budget = sliceDepthBudget();
-    // Unknown member ids are ignored (`81 07 82 01 c0 00 91 a1 78`):
-    // FieldRef payload {1: nil, 0: ["x"]}. Recount: 9 bytes; 18 hex, even.
-    const reader = new StrictReader(bytesOfHex('81078201c00091a178'));
-    expect(FILTER_VALUE_ADAPTER.read(reader, budget)).toEqual({ variant: 'FieldRef', path: ['x'] });
+    // An unknown member id is `invalid-identifier` (decoder SingleVisitor
+    // line 250): FieldRef payload {1: nil, 0: [1]}. Frame
+    // `81 07 82 01 c0 00 91 01`; 9 bytes; 18 hex, even.
+    expect(() => FILTER_VALUE_ADAPTER.read(new StrictReader(bytesOfHex('81078201c00091 01'.replaceAll(' ', ''))), budget))
+      .toThrowError(expect.objectContaining({ kind: 'invalid-identifier' }));
     // A repeated id 0 is `decode` (`81 07 82 00 90 00 91 a1 78`); 9 bytes; 18 hex.
     expect(() => FILTER_VALUE_ADAPTER.read(
       new StrictReader(bytesOfHex('81078200900091a178')),

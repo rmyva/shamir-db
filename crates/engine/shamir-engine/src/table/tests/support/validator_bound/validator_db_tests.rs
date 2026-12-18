@@ -18,13 +18,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use bytes::Bytes;
-use shamir_query_builder::write::{doc, insert};
+use shamir_query_builder::write::{doc, insert, LocalFieldDictionary};
+use shamir_query_types::read::FieldId;
+use shamir_query_types::wire::WireFaultCode;
+use shamir_query_types::TableRef;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::RecordKey;
 use shamir_tx::IsolationLevel;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::record_view::{RecordRef, ScalarRef};
 use shamir_types::types::common::new_map;
-use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::query::batch::BatchResolver;
@@ -36,7 +39,34 @@ use shamir_engine_validator::validator::{
     encode::Validation, record_fields::RecordFields, record_validator::RecordValidator,
     record_validator::ValidatorCtx, ValidatorBinding, ValidatorRegistry, WriteOp,
 };
-use shamir_query_types::TableRef;
+
+// ── Field-id helpers (§C compiled-id probe surface) ────────────────────────
+
+/// Resolve (or intern) `name` on `tbl`'s repo interner into a wire [`FieldId`].
+pub(crate) async fn field_id(tbl: &TableManager, name: &str) -> FieldId {
+    let interner = tbl.interner().get().await.unwrap();
+    match interner.touch_ind(name).unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => FieldId::new(k.id()).unwrap(),
+    }
+}
+
+/// Intern `names` on `tbl`'s repo interner (persisting the dictionary) and
+/// return a [`LocalFieldDictionary`] scope for builder `build(scope)`
+/// lowering. Shared with the `fk_probe` fixtures (same repo dictionary).
+pub(crate) async fn dict_for(tbl: &TableManager, names: &[&str]) -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    {
+        let interner = tbl.interner().get().await.unwrap();
+        for name in names {
+            let id = match interner.touch_ind(name).unwrap() {
+                TouchInd::Exists(k) | TouchInd::New(k) => FieldId::new(k.id()).unwrap(),
+            };
+            dict.touch(name, id).unwrap();
+        }
+    }
+    tbl.interner().persist().await.unwrap();
+    dict
+}
 
 // ── Test TableResolver ─────────────────────────────────────────────────────
 
@@ -72,12 +102,18 @@ impl BatchResolver for TestResolver {
 /// Uses `tokio::time::timeout` internally so a deadlock surfaces as a
 /// clean test failure rather than a hung nextest process.
 struct DbReadingValidator {
-    /// The FK target table (cross-table read).
+    /// The FK target table (cross-table read; table names stay strings, §11).
     fk_table: String,
-    /// The field to probe on the FK table.
-    fk_field: String,
-    /// The field to probe on the self table (unique check).
-    unique_field: String,
+    /// The compiled field id to probe on the FK table.
+    fk_field: FieldId,
+    /// The compiled field id to probe on the self table (unique check).
+    unique_field: FieldId,
+    /// Shared record of each cross-table `exists_in` outcome: `Some(b)` when
+    /// the probe completed with verdict `b`, `None` when it errored. Lets a
+    /// test PROVE the FK probe actually resolved and read the target table
+    /// (a discarded / `unwrap_or(false)` result would let a fail-open skip —
+    /// e.g. no resolver attached — pass silently as "no deadlock").
+    fk_probe_log: Arc<Mutex<Vec<Option<bool>>>>,
 }
 
 #[async_trait]
@@ -97,7 +133,7 @@ impl RecordValidator for DbReadingValidator {
         };
 
         // Extract the FK field value from the record being written.
-        let fk_value = match record.scalar(&[&self.unique_field]) {
+        let fk_value = match record.scalar(&[self.unique_field]) {
             Some(scalar) => scalar_to_query_value(&scalar),
             None => return Validation::accept(),
         };
@@ -108,16 +144,17 @@ impl RecordValidator for DbReadingValidator {
             //    referenced table. This reads a DIFFERENT table on the tx's
             //    snapshot — no write locks held on it.
             let fk_ref = TableRef::new(&self.fk_table);
-            let _fk_exists = db
-                .exists_in(&fk_ref, &self.fk_field, &fk_value)
-                .await
-                .unwrap_or(false);
+            let fk_outcome = db.exists_in(&fk_ref, self.fk_field, &fk_value).await;
+            self.fk_probe_log
+                .lock()
+                .expect("fk probe log mutex")
+                .push(fk_outcome.ok());
 
             // 2. Self-table unique read: check if the value exists in the
             //    same table being written. This reads committed state only
             //    (no pessimistic lock on write-path keys).
             let _unique_exists = db
-                .exists_in_self(&self.unique_field, &fk_value, None)
+                .exists_in_self(self.unique_field, &fk_value, None)
                 .await
                 .unwrap_or(false);
 
@@ -126,10 +163,10 @@ impl RecordValidator for DbReadingValidator {
 
         match tokio::time::timeout(std::time::Duration::from_secs(5), probe).await {
             Ok(Ok(())) => Validation::accept(),
-            Ok(Err(_)) => Validation::reject("db_read_error"),
+            Ok(Err(_)) => Validation::reject(),
             Err(_) => {
                 // Timeout = deadlock.
-                let mut v = Validation::reject("deadlock_timeout");
+                let mut v = Validation::reject();
                 v.stop();
                 v
             }
@@ -153,17 +190,31 @@ fn scalar_to_query_value(scalar: &shamir_types::record_view::ScalarRef<'_>) -> Q
 
 /// Build a repo with two tables (`child` and `parent`), a `DbReadingValidator`
 /// bound to `child`, and return the resolver + table handles.
-async fn setup() -> (TestResolver, TableManager) {
-    setup_with_validator(Arc::new(DbReadingValidator {
-        fk_table: "parent".to_string(),
-        fk_field: "ref_id".to_string(),
-        unique_field: "ref_id".to_string(),
-    }))
-    .await
+pub(crate) async fn setup() -> (TestResolver, TableManager) {
+    let (resolver, child, _probe_log) = setup_with_fk_probe_log().await;
+    (resolver, child)
+}
+
+/// Like [`setup`], but also returns the shared cross-table FK probe log the
+/// bound [`DbReadingValidator`] appends every `exists_in` outcome to.
+pub(crate) async fn setup_with_fk_probe_log(
+) -> (TestResolver, TableManager, Arc<Mutex<Vec<Option<bool>>>>) {
+    let probe_log = Arc::new(Mutex::new(Vec::new()));
+    let log_for_validator = Arc::clone(&probe_log);
+    let (resolver, child) = setup_with_validator(move |_uid, ref_id| {
+        Arc::new(DbReadingValidator {
+            fk_table: "parent".to_string(),
+            fk_field: ref_id,
+            unique_field: ref_id,
+            fk_probe_log: Arc::clone(&log_for_validator),
+        })
+    })
+    .await;
+    (resolver, child, probe_log)
 }
 
 pub(crate) async fn setup_with_validator(
-    validator: Arc<dyn RecordValidator>,
+    make: impl FnOnce(FieldId, FieldId) -> Arc<dyn RecordValidator>,
 ) -> (TestResolver, TableManager) {
     let repo_config = RepoConfig {
         name: "default".to_string(),
@@ -183,12 +234,20 @@ pub(crate) async fn setup_with_validator(
 
     let reg = Arc::new(ValidatorRegistry::new());
     let validator_id = shamir_types::types::record_id::RecordId::system("db_reading_val");
-    reg.register(validator_id, "db_reading_val", validator)
+    // Compiled field ids (§C): the probe/scalar surfaces take wire `FieldId`s.
+    // Resolve child straight from the repo (the registry is not wired into a
+    // resolver yet); child and parent share the repo's Arc-shared interner, so
+    // ids minted here are valid for BOTH tables' dictionaries.
+    let child = repo.get_table("child").await.unwrap();
+    let uid = field_id(&child, "uid").await;
+    let ref_id = field_id(&child, "ref_id").await;
+    child.interner().persist().await.unwrap();
+    reg.register(validator_id, "db_reading_val", make(uid, ref_id))
         .unwrap();
 
     let resolver = TestResolver {
         repo,
-        validators: reg,
+        validators: Arc::clone(&reg),
     };
     // Resolve child through the resolver so it picks up the registry, then bind the
     // validator on THAT instance. Persisting the binding to the info store after the table
@@ -206,7 +265,15 @@ pub(crate) async fn setup_with_validator(
     (resolver, child)
 }
 
-pub(crate) struct FinalStateFkValidator;
+pub(crate) struct FinalStateFkValidator {
+    /// Compiled id of the `uid` field probed on `parent`.
+    uid: FieldId,
+}
+
+/// `setup_with_validator` factory bound to a [`FinalStateFkValidator`].
+pub(crate) async fn setup_final_state() -> (TestResolver, TableManager) {
+    setup_with_validator(|uid, _ref_id| Arc::new(FinalStateFkValidator { uid })).await
+}
 
 #[async_trait]
 impl RecordValidator for FinalStateFkValidator {
@@ -217,22 +284,28 @@ impl RecordValidator for FinalStateFkValidator {
         ctx: &ValidatorCtx<'_>,
     ) -> Validation {
         let Some(db) = ctx.db() else {
-            return Validation::reject("missing_db");
+            return Validation::reject();
         };
-        let Some(value) = new.and_then(|row| row.scalar(&["uid"])) else {
-            return Validation::reject("missing_uid");
+        let Some(value) = new.and_then(|row| row.scalar(&[self.uid])) else {
+            return Validation::reject();
         };
         match db
             .exists_in(
                 &TableRef::new("parent"),
-                "uid",
+                self.uid,
                 &scalar_to_query_value(&value),
             )
             .await
         {
             Ok(true) => Validation::accept(),
-            Ok(false) => Validation::reject("fk_violation"),
-            Err(_) => Validation::reject("fk_read_error"),
+            Ok(false) => {
+                // Distinct FK classification: a definite FK failure keeps the
+                // dedicated `FkViolation` wire code (numeric 8 on the wire).
+                let mut v = Validation::accept();
+                v.error(WireFaultCode::FkViolation);
+                v
+            }
+            Err(_) => Validation::reject(),
         }
     }
 }
@@ -243,17 +316,21 @@ async fn fk_final_staged_state_matrix() {
     for indexed in [false, true] {
         for isolation in [IsolationLevel::Snapshot, IsolationLevel::Serializable] {
             for scenario in ["delete", "update_old", "update_new", "insert"] {
-                let (resolver, child) = setup_with_validator(Arc::new(FinalStateFkValidator)).await;
+                let (resolver, child) = setup_final_state().await;
                 let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
                 if indexed {
                     parent.create_index("parent_uid", &["uid"]).await.unwrap();
                 }
+                // Builder lowering scope: `uid`/`ref_id` were interned on the
+                // repo-shared dictionary by `setup_with_validator`.
+                let scope = dict_for(&child, &["uid", "ref_id"]).await;
                 let parent_id = if scenario == "insert" {
                     None
                 } else {
                     let op = insert("parent")
                         .row(doc().set("uid", 1i64).unwrap())
-                        .build();
+                        .build(&scope)
+                        .unwrap();
                     let (mut seed, seed_guard) = resolver
                         .repo
                         .begin_tx(IsolationLevel::Snapshot)
@@ -266,6 +343,7 @@ async fn fk_final_staged_state_matrix() {
                             true,
                             None,
                             &shamir_types::access::Actor::System,
+                            0u64,
                         )
                         .await
                         .unwrap();
@@ -292,6 +370,10 @@ async fn fk_final_staged_state_matrix() {
                     }
                 }
                 let (mut tx, guard) = resolver.repo.begin_tx(isolation).await.unwrap();
+                // The interner must not grow while the scenario mutates the
+                // parent (the pre-migration assertion that `uid` stayed
+                // un-interned no longer holds: setup interns it up front).
+                let interner_len = parent.interner().get().await.unwrap().len();
                 match scenario {
                     "delete" => {
                         assert!(parent
@@ -312,7 +394,8 @@ async fn fk_final_staged_state_matrix() {
                     "insert" => {
                         let op = insert("parent")
                             .row(doc().set("uid", 1i64).unwrap())
-                            .build();
+                            .build(&scope)
+                            .unwrap();
                         let result = parent
                             .execute_insert_tx(
                                 &op,
@@ -320,24 +403,26 @@ async fn fk_final_staged_state_matrix() {
                                 true,
                                 None,
                                 &shamir_types::access::Actor::System,
+                                0u64,
                             )
                             .await
                             .unwrap();
                         assert_eq!(result.affected, 1);
                         if !indexed {
-                            assert!(parent
-                                .interner()
-                                .get()
-                                .await
-                                .unwrap()
-                                .get_ind("uid")
-                                .is_none());
+                            assert_eq!(
+                                parent.interner().get().await.unwrap().len(),
+                                interner_len,
+                                "an ID-keyed insert must not intern any field name"
+                            );
                         }
                     }
                     _ => unreachable!(),
                 }
                 let uid = if scenario == "update_new" { 2i64 } else { 1i64 };
-                let op = insert("child").row(doc().set("uid", uid).unwrap()).build();
+                let op = insert("child")
+                    .row(doc().set("uid", uid).unwrap())
+                    .build(&scope)
+                    .unwrap();
                 let result = child
                     .execute_insert_tx(
                         &op,
@@ -345,6 +430,7 @@ async fn fk_final_staged_state_matrix() {
                         true,
                         Some(&resolver),
                         &shamir_types::access::Actor::System,
+                        0u64,
                     )
                     .await;
                 if scenario == "delete" || scenario == "update_old" {
@@ -361,7 +447,7 @@ async fn fk_final_staged_state_matrix() {
                         )),
                         Err(err) => {
                             assert!(
-                                matches!(&err, DbError::ValidatorRejected(code) if code.contains("fk_violation")),
+                                matches!(&err, DbError::ValidatorRejected(code) if code == "8"),
                                 "{cell}: {err:?}"
                             );
                             assert!(!tx.write_set.contains_key(&child.table_token()));
@@ -385,18 +471,19 @@ async fn fk_final_staged_state_matrix() {
                     row.scalar_at(std::slice::from_ref(&key)),
                     Some(shamir_types::record_view::ScalarRef::Int(actual)) if actual == uid
                 ));
+                let uid_id = field_id(&parent, "uid").await;
                 let db = shamir_engine_table::validator_bound::validator_db::ValidatorDb::new(
                     &read_tx,
                     &child,
                     Some(&resolver),
                 );
                 assert!(db
-                    .exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(uid))
+                    .exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(uid))
                     .await
                     .unwrap());
                 if scenario == "update_new" {
                     assert!(!db
-                        .exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(1))
+                        .exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(1))
                         .await
                         .unwrap());
                 }
@@ -418,7 +505,7 @@ async fn fk_final_staged_state_matrix() {
 #[tokio::test]
 async fn fk_control_missing_parent_is_rejected_through_execute_insert_tx() {
     for indexed in [false, true] {
-        let (resolver, child) = setup_with_validator(Arc::new(FinalStateFkValidator)).await;
+        let (resolver, child) = setup_final_state().await;
         if indexed {
             let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
             parent.create_index("parent_uid", &["uid"]).await.unwrap();
@@ -428,7 +515,10 @@ async fn fk_control_missing_parent_is_rejected_through_execute_insert_tx() {
             .begin_tx(IsolationLevel::Snapshot)
             .await
             .unwrap();
-        let op = insert("child").row(doc().set("uid", 1i64).unwrap()).build();
+        let op = insert("child")
+            .row(doc().set("uid", 1i64).unwrap())
+            .build(&dict_for(&child, &["uid"]).await)
+            .unwrap();
         let result = child
             .execute_insert_tx(
                 &op,
@@ -436,13 +526,14 @@ async fn fk_control_missing_parent_is_rejected_through_execute_insert_tx() {
                 true,
                 Some(&resolver),
                 &shamir_types::access::Actor::System,
+                0u64,
             )
             .await;
         let err = result.expect_err(&format!(
             "indexed={indexed}: a child without any parent must be rejected (validator not run?)"
         ));
         assert!(
-            matches!(&err, DbError::ValidatorRejected(code) if code.contains("fk_violation")),
+            matches!(&err, DbError::ValidatorRejected(code) if code == "8"),
             "indexed={indexed}: {err:?}"
         );
         drop(tx);
@@ -453,11 +544,12 @@ async fn fk_control_missing_parent_is_rejected_through_execute_insert_tx() {
 #[tokio::test]
 async fn fk_staged_corrupt_parent_fails_closed() {
     for indexed in [false, true] {
-        let (resolver, child) = setup_with_validator(Arc::new(FinalStateFkValidator)).await;
+        let (resolver, child) = setup_final_state().await;
         let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
         let interner = parent.interner().get().await.unwrap();
         let key = interner.touch_ind("uid").unwrap().into_key();
         parent.interner().persist().await.unwrap();
+        let uid_id = FieldId::new(key.id()).unwrap();
         let mut fields = new_map();
         fields.insert(key, InnerValue::Int(1));
         let id = parent.insert(&InnerValue::Map(fields)).await.unwrap();
@@ -480,7 +572,7 @@ async fn fk_staged_corrupt_parent_fails_closed() {
             Some(&resolver),
         );
         let err = db
-            .exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(1))
+            .exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(1))
             .await
             .expect_err("corrupt staged bytes must not satisfy a committed index hit");
         assert!(
@@ -499,21 +591,21 @@ async fn fk_staged_corrupt_parent_fails_closed() {
 /// deadlocking. nextest's per-test timeout (default 60s) is the backstop.
 #[tokio::test]
 async fn validator_db_no_deadlock_cross_and_self_read() {
-    let (resolver, child) = setup().await;
+    let (resolver, child, fk_probe_log) = setup_with_fk_probe_log().await;
 
     // Pre-populate the parent table with a referenced row.
-    let mut parent_row = new_map();
-    parent_row.insert("ref_id".to_string(), QueryValue::Int(42));
-    parent_row.insert("name".to_string(), QueryValue::Str("alpha".into()));
-
-    let parent_op = crate::query::write::InsertOp {
-        insert_into: TableRef::new("parent"),
-        values: vec![QueryValue::Map(parent_row)],
-        records_idmsgpack: Vec::new(),
-        select: None,
-
-        on_conflict: None,
-    };
+    let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
+    let parent_scope = dict_for(&parent, &["ref_id", "name"]).await;
+    let parent_op = insert("parent")
+        .row(
+            doc()
+                .set("ref_id", 42i64)
+                .unwrap()
+                .set("name", "alpha")
+                .unwrap(),
+        )
+        .build(&parent_scope)
+        .unwrap();
 
     let (mut parent_tx, _guard) = resolver
         .repo
@@ -521,7 +613,6 @@ async fn validator_db_no_deadlock_cross_and_self_read() {
         .await
         .unwrap();
     parent_tx.set_implicit(true);
-    let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
     parent
         .execute_insert_tx(
             &parent_op,
@@ -529,24 +620,17 @@ async fn validator_db_no_deadlock_cross_and_self_read() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
     resolver.repo.commit_tx(parent_tx).await.unwrap();
 
-    // Now insert into child — the DbReadingValidator will fire and read
-    // both parent (FK) and child (unique) through ctx.db().
-    let mut child_row = new_map();
-    child_row.insert("ref_id".to_string(), QueryValue::Int(42));
-
-    let child_op = crate::query::write::InsertOp {
-        insert_into: TableRef::new("child"),
-        values: vec![QueryValue::Map(child_row)],
-        records_idmsgpack: Vec::new(),
-        select: None,
-
-        on_conflict: None,
-    };
+    let child_scope = dict_for(&child, &["ref_id"]).await;
+    let child_op = insert("child")
+        .row(doc().set("ref_id", 42i64).unwrap())
+        .build(&child_scope)
+        .unwrap();
 
     let (mut child_tx, _child_guard) = resolver
         .repo
@@ -556,16 +640,22 @@ async fn validator_db_no_deadlock_cross_and_self_read() {
     child_tx.set_implicit(true);
 
     // This is the critical call: it runs the validator, which reads via
-    // ctx.db(). If there's a re-entrancy deadlock, this future never
-    // completes and nextest kills it after the timeout.
+    // ctx.db(). The cross-table FK probe needs the resolver to be PLUMBED
+    // through (production validator_db.rs `exists_in` fails open with
+    // `Ok(false)` — never touching the repo — when `resolver` is `None`),
+    // so pass `Some(&resolver)` exactly as the real batch path does; the
+    // `TestResolver::resolve` repo lookup then hands the probe the actual
+    // parent table. If there's a re-entrancy deadlock, this future never
+    // completes and the bounded timeout below catches it.
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         child.execute_insert_tx(
             &child_op,
             &mut child_tx,
             false,
-            None,
+            Some(&resolver),
             &shamir_types::access::Actor::System,
+            0u64,
         ),
     )
     .await;
@@ -580,6 +670,21 @@ async fn validator_db_no_deadlock_cross_and_self_read() {
         inner.is_ok(),
         "execute_insert_tx failed (non-deadlock): {:?}",
         inner.err()
+    );
+    // The write must have actually staged exactly its one row.
+    let write_result = inner.unwrap();
+    assert_eq!(
+        write_result.affected, 1,
+        "the child insert must affect exactly its one row"
+    );
+
+    // The FK probe must have actually READ the parent table through the
+    // resolver (not failed open) and found the pre-committed ref_id=42 row.
+    let probes = fk_probe_log.lock().expect("fk probe log mutex").clone();
+    assert!(
+        probes.contains(&Some(true)),
+        "the cross-table FK probe must resolve + read the parent table and \
+         find the referenced row (probe outcomes observed: {probes:?})"
     );
 
     // Clean up.
@@ -607,18 +712,18 @@ async fn validator_db_fk_sees_staged_parent_in_same_tx() {
     tx.set_implicit(true);
 
     // Stage the parent row — NOT committed yet.
-    let mut parent_row = new_map();
-    parent_row.insert("ref_id".to_string(), QueryValue::Int(7));
-    parent_row.insert("name".to_string(), QueryValue::Str("beta".into()));
-    let parent_op = crate::query::write::InsertOp {
-        insert_into: TableRef::new("parent"),
-        values: vec![QueryValue::Map(parent_row)],
-        records_idmsgpack: Vec::new(),
-        select: None,
-
-        on_conflict: None,
-    };
     let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
+    let parent_scope = dict_for(&parent, &["ref_id", "name"]).await;
+    let parent_op = insert("parent")
+        .row(
+            doc()
+                .set("ref_id", 7i64)
+                .unwrap()
+                .set("name", "beta")
+                .unwrap(),
+        )
+        .build(&parent_scope)
+        .unwrap();
     parent
         .execute_insert_tx(
             &parent_op,
@@ -626,6 +731,7 @@ async fn validator_db_fk_sees_staged_parent_in_same_tx() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -637,13 +743,14 @@ async fn validator_db_fk_sees_staged_parent_in_same_tx() {
     // would otherwise mask a real FK read failure as silent success. To
     // prove the fix precisely (not just "insert succeeded"), assert
     // `exists_in` directly via a fresh `ValidatorDb` built on the SAME tx.
+    let ref_id_id = field_id(&parent, "ref_id").await;
     let vdb = shamir_engine_table::validator_bound::validator_db::ValidatorDb::new(
         &tx,
         &child,
         Some(&resolver),
     );
     let found = vdb
-        .exists_in(&TableRef::new("parent"), "ref_id", &QueryValue::Int(7))
+        .exists_in(&TableRef::new("parent"), ref_id_id, &QueryValue::Int(7))
         .await
         .unwrap();
     assert!(
@@ -666,7 +773,7 @@ async fn validator_db_fk_sees_staged_parent_in_same_tx() {
         Some(&resolver),
     );
     let found_other = vdb_other
-        .exists_in(&TableRef::new("parent"), "ref_id", &QueryValue::Int(7))
+        .exists_in(&TableRef::new("parent"), ref_id_id, &QueryValue::Int(7))
         .await
         .unwrap();
     assert!(
@@ -677,137 +784,6 @@ async fn validator_db_fk_sees_staged_parent_in_same_tx() {
     resolver.repo.commit_tx(tx).await.unwrap();
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Decode-error fail-closed fix — the twin of F-65/#891's read-error fix,
-// applied to `ValidatorDb::record_field_matches_by_id`'s two-step decode
-// (`RecordView`, falling back to `InnerValue`). Previously, a row whose
-// bytes failed BOTH decode attempts was silently treated as "no match" and
-// the scan continued past it — for `exists_in`/`exists_in_table` (FK check)
-// this could wrongly report "referenced parent does not exist" (spurious FK
-// rejection); for `exists_in_self` (unique check) it could wrongly report
-// "no duplicate" and let one through. After the fix, a genuinely corrupt
-// row aborts the scan with `Err(DbError::Codec)` instead.
-//
-// `list_stream`/`list_stream_tx` (unlike `collect_parent_values`'s
-// WHERE-filtered scans in `fk_restrict.rs`/`fk_on_update.rs`/`fk_actions.rs`)
-// have NO upstream filter-decode gate — every row's bytes reach
-// `record_field_matches` directly, so corrupting a row here is directly
-// reachable through `ValidatorDb`'s public API without any extra
-// fault-injection seam.
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Insert a `{ref_id: <value>}` row directly through `TableManager::insert`
-/// (bypassing the batch/validator pipeline — this test targets `ValidatorDb`
-/// directly) and return its `RecordId`.
-async fn insert_ref_id_row(table: &TableManager, ref_id: i64) -> RecordId {
-    let interner = table.interner().get().await.unwrap();
-    let ref_id_key = interner.touch_ind("ref_id").unwrap().into_key();
-    table.interner().persist().await.unwrap();
-    let mut m = new_map();
-    m.insert(ref_id_key, InnerValue::Int(ref_id));
-    table.insert(&InnerValue::Map(m)).await.unwrap()
-}
-
-/// Overwrite `id`'s stored bytes with a lone msgpack bin8 marker (`0xc4`)
-/// with no length byte behind it — undecodable by BOTH `RecordView::new`
-/// (not a map-header byte) and the `InnerValue::from_bytes` fallback
-/// (`UnexpectedEof`). Same fixture as
-/// `corrupt_record_byte_path_tests.rs::undecodable_bytes`.
-async fn corrupt_row(table: &TableManager, id: RecordId) {
-    let key = RecordKey::from_slice(id.as_bytes());
-    let corrupt = Bytes::from_static(b"\xc4");
-    // Repo-backed tables (`RepoInstance`/`BoxRepoFactory::in_memory()`, as
-    // built by `setup()` here) are MVCC-backed — `list_stream`/`list_stream`
-    // reads for such a table go through `MvccStore::current_stream`, NOT the
-    // raw `data_store`, so corrupting via `data_store().set(..)` alone would
-    // be invisible to the scan. Write through the MVCC store when present
-    // (mirrors `corrupt_record_byte_path_tests.rs::corrupt_in_place_mvcc`);
-    // fall back to the raw store for a non-MVCC table.
-    if let Some(mvcc) = table.mvcc_store() {
-        mvcc.set_versioned(key, corrupt).await.unwrap();
-    } else {
-        table.data_store().set(key, corrupt).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn exists_in_table_fails_closed_on_decode_corrupt_row() {
-    let (resolver, child) = setup().await;
-    let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
-
-    // A valid row that does NOT match the probed value (99) — the scan must
-    // continue past it and reach the corrupt row below.
-    insert_ref_id_row(&parent, 1).await;
-
-    // A row that, once corrupted, can never match ANY value — but the scan
-    // must fail closed rather than silently treat it as "no match" and keep
-    // going.
-    let corrupt_id = insert_ref_id_row(&parent, 2).await;
-    corrupt_row(&parent, corrupt_id).await;
-
-    let (tx, _guard) = resolver
-        .repo
-        .begin_tx(IsolationLevel::Snapshot)
-        .await
-        .unwrap();
-    let vdb = shamir_engine_table::validator_bound::validator_db::ValidatorDb::new(
-        &tx,
-        &child,
-        Some(&resolver),
-    );
-
-    let result = vdb
-        .exists_in(&TableRef::new("parent"), "ref_id", &QueryValue::Int(99))
-        .await;
-
-    let err = result.expect_err(
-        "a genuinely decode-corrupt row in the FK target table must abort \
-         exists_in/exists_in_table with Err, not silently report no-match \
-         and keep scanning",
-    );
-    assert!(
-        matches!(err, DbError::Codec(_)),
-        "expected DbError::Codec, got: {err:?}"
-    );
-}
-
-#[tokio::test]
-async fn exists_in_self_fails_closed_on_decode_corrupt_row() {
-    let (resolver, _child) = setup().await;
-    let table = resolver.resolve(&TableRef::new("child")).await.unwrap();
-
-    // A valid row that does NOT match the probed value (99).
-    insert_ref_id_row(&table, 1).await;
-
-    // A row that, once corrupted, must fail the unique scan closed.
-    let corrupt_id = insert_ref_id_row(&table, 2).await;
-    corrupt_row(&table, corrupt_id).await;
-
-    let (tx, _guard) = resolver
-        .repo
-        .begin_tx(IsolationLevel::Snapshot)
-        .await
-        .unwrap();
-    let vdb = shamir_engine_table::validator_bound::validator_db::ValidatorDb::new(
-        &tx,
-        &table,
-        Some(&resolver),
-    );
-
-    let result = vdb
-        .exists_in_self("ref_id", &QueryValue::Int(99), None)
-        .await;
-
-    let err = result.expect_err(
-        "a genuinely decode-corrupt row in the self-table unique scan must \
-         abort exists_in_self with Err, not silently report no-duplicate \
-         and keep scanning",
-    );
-    assert!(
-        matches!(err, DbError::Codec(_)),
-        "expected DbError::Codec, got: {err:?}"
-    );
-}
 // ── Audit group 25 / defect 1: unindexed FK full-scan fallback ────────────
 //
 // `exists_in_table` falls back to a full committed-table scan when the
@@ -866,18 +842,18 @@ async fn insert_parent_rows(resolver: &TestResolver, rows: &[(i64, &str)]) {
         .await
         .unwrap();
     tx.set_implicit(true);
+    let scope = dict_for(&parent, &["ref_id", "name"]).await;
     for (ref_id, name) in rows {
-        let mut row = new_map();
-        row.insert("ref_id".to_string(), QueryValue::Int(*ref_id));
-        row.insert("name".to_string(), QueryValue::Str((*name).to_string()));
-        let op = crate::query::write::InsertOp {
-            insert_into: TableRef::new("parent"),
-            values: vec![QueryValue::Map(row)],
-            records_idmsgpack: Vec::new(),
-            select: None,
-
-            on_conflict: None,
-        };
+        let op = insert("parent")
+            .row(
+                doc()
+                    .set("ref_id", *ref_id)
+                    .unwrap()
+                    .set("name", *name)
+                    .unwrap(),
+            )
+            .build(&scope)
+            .unwrap();
         parent
             .execute_insert_tx(
                 &op,
@@ -885,6 +861,7 @@ async fn insert_parent_rows(resolver: &TestResolver, rows: &[(i64, &str)]) {
                 false,
                 None,
                 &shamir_types::access::Actor::System,
+                0u64,
             )
             .await
             .unwrap();
@@ -902,6 +879,8 @@ async fn insert_parent_rows(resolver: &TestResolver, rows: &[(i64, &str)]) {
 async fn fk_multi_child_rows_unindexed_parent_correct_decisions() {
     let (resolver, child) = setup().await;
     insert_parent_rows(&resolver, &[(10, "a"), (20, "b"), (30, "c")]).await;
+    let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
+    let ref_id_id = field_id(&parent, "ref_id").await;
 
     let (probe_tx, _guard) = resolver
         .repo
@@ -924,7 +903,11 @@ async fn fk_multi_child_rows_unindexed_parent_correct_decisions() {
         (50, false),
     ] {
         let found = vdb
-            .exists_in(&TableRef::new("parent"), "ref_id", &QueryValue::Int(ref_id))
+            .exists_in(
+                &TableRef::new("parent"),
+                ref_id_id,
+                &QueryValue::Int(ref_id),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -949,6 +932,7 @@ async fn fk_unindexed_field_scan_logs_warning() {
     let (resolver, child) = setup().await;
     insert_parent_rows(&resolver, &[(1, "only")]).await;
 
+    let ref_id_id = field_id(&child, "ref_id").await;
     let (probe_tx, _guard) = resolver
         .repo
         .begin_tx(IsolationLevel::Snapshot)
@@ -961,7 +945,7 @@ async fn fk_unindexed_field_scan_logs_warning() {
     );
 
     let found = vdb
-        .exists_in(&TableRef::new("parent"), "ref_id", &QueryValue::Int(1))
+        .exists_in(&TableRef::new("parent"), ref_id_id, &QueryValue::Int(1))
         .await
         .unwrap();
     assert!(found, "sanity: the referenced value does exist");

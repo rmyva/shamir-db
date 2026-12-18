@@ -34,8 +34,12 @@ fn install_cli_final_step_is_paused_durable_and_exact_retry_idempotent() {
             .unwrap();
         let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
         let table = repo.get_table("empty").await.unwrap();
-        let value: shamir_db::types::value::QueryValue =
-            shamir_query_builder::doc! { "value" => 1 }.into();
+        // String-keyed record literal (the pre-interning shape `doc!` used to lower to).
+        let value: shamir_db::types::value::QueryValue = {
+            let mut fields = shamir_db::types::common::new_map();
+            fields.insert("value".to_string(), 1_i64.into());
+            shamir_db::types::value::QueryValue::Map(fields)
+        };
         let inner = shamir_types::codecs::interned::query_value_to_inner(
             &value,
             table.interner_for_test().get().await.unwrap(),

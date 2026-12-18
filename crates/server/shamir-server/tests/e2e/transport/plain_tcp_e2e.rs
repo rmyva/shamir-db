@@ -29,6 +29,7 @@ use shamir_connect::common::username::NormalizedUsername;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 
+use shamir_query_types::read::OpSlot;
 use shamir_server::db_handler::{DbRequest, DbResponse};
 
 // Wire-frame mirrors of the auth_init / challenge / client_proof / auth_ok
@@ -229,7 +230,7 @@ async fn plain_tcp_accept_loop_scram_batch() {
     // -----------------------------------------------------------------
     let mut next_rid: u32 = 1;
     let mut mk_batch = shamir_query_builder::batch::Batch::new();
-    mk_batch.id("mk-db");
+    mk_batch.id(1);
     mk_batch.create_db("mk", shamir_query_builder::ddl::create_db("prod"));
     let req = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -240,7 +241,7 @@ async fn plain_tcp_accept_loop_scram_batch() {
     match resp {
         DbResponse::Batch { response } => {
             assert!(
-                response.results.contains_key("mk"),
+                response.results.contains_key(&OpSlot(0)),
                 "create_db ok over plain TCP"
             );
         }

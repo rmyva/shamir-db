@@ -43,14 +43,16 @@ async fn rv_codec_status_non_superuser_numeric_error_bytes_are_exact() {
         )
         .await
         .expect("status refusal encodes");
-    let expected = wire_encode(&DbResponse::Error {
-        code: "permission_denied".to_string(),
-        message: "status requires superuser".to_string(),
-    })
+    let expected = wire_encode(&crate::db_handler::db_error_response(
+        "permission_denied".to_string(),
+        "status requires superuser".to_string(),
+    ))
     .expect("numeric error oracle encodes");
     assert_eq!(bytes, expected);
     let decoded: DbResponse = wire_decode(&bytes).expect("decode error reply");
-    assert!(matches!(decoded, DbResponse::Error { ref code, .. } if code == "permission_denied"));
+    assert!(
+        matches!(decoded, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -5,10 +5,9 @@
 //! raw push `data` bin.
 
 use shamir_query_types::subscription_wire::{
-    decode_grant, decode_subscription_data, SubscribeGrant, SubscriptionData, SubscriptionDataOp,
-    UnsubscribeGrant,
+    decode_grant, decode_subscription_data, SubscriptionData, SubscriptionDataOp,
 };
-use shamir_types::types::value::Value;
+use shamir_query_types::write::DVal;
 
 fn hex_bytes(s: &str) -> Vec<u8> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -16,10 +15,6 @@ fn hex_bytes(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).expect("test hex literal"))
         .collect()
-}
-
-fn named_bytes(value: &Value<String>) -> Vec<u8> {
-    rmp_serde::to_vec_named(value).expect("named projection encode")
 }
 
 /// Projection 1 — numeric access: the typed grant keeps the id an exact
@@ -55,53 +50,11 @@ fn numeric_projection_keeps_exact_u64_ids() {
     assert_eq!(grant.sub_id, u64::MAX);
 }
 
-/// Projection 2 — named local bytes: the legacy projection for the same
-/// input is byte-exact (§1 named grant twin with sub 7).
-#[test]
-fn named_projection_is_byte_exact() {
-    let bytes = named_bytes(&SubscribeGrant::granted(1, 7).to_named_value());
-    assert_eq!(
-        bytes,
-        hex_bytes(
-            "83b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401a373756207"
-        ),
-        "named subscribe grant bytes"
-    );
-    let bytes = named_bytes(&UnsubscribeGrant::new(7).to_named_value());
-    // §1 unsubscribe literal, byte for byte.
-    assert_eq!(
-        bytes,
-        hex_bytes("82b1756e7375627363726962655f6772616e74c3a67375625f696407"),
-        "named unsubscribe grant bytes"
-    );
-}
-
-/// High-id legacy fixture: at the named boundary the historical `as i64`
-/// cast is preserved (-1 for u64::MAX) while the numeric projection keeps
-/// the exact u64 — the two projections stay separate.
-#[test]
-fn high_id_cast_is_a_named_boundary_fixture_only() {
-    let bytes = named_bytes(&UnsubscribeGrant::new(u64::MAX).to_named_value());
-    assert_eq!(
-        bytes,
-        hex_bytes("82b1756e7375627363726962655f6772616e74c3a67375625f6964ff"),
-        "named high-id cast"
-    );
-    let bytes = named_bytes(&SubscribeGrant::granted(1, u64::MAX).to_named_value());
-    assert_eq!(
-        bytes,
-        hex_bytes(
-            "83b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401a3737562ff"
-        ),
-        "named subscribe high-id cast"
-    );
-}
-
 /// The additive typed inner decoder: the §2 Records / present-nil /
 /// Keys vectors decode with exact fields.
 #[test]
 fn typed_inner_decoder_decodes_the_section2_vectors() {
-    let data = decode_subscription_data(&hex_bytes("81008500a57573657273010002a16b032a0407"))
+    let data = decode_subscription_data(&hex_bytes("81008600a57573657273010002a16b032a04070500"))
         .expect("records put");
     let SubscriptionData::Records(record) = data else {
         panic!("expected records");
@@ -109,19 +62,16 @@ fn typed_inner_decoder_decodes_the_section2_vectors() {
     assert_eq!(record.table, "users");
     assert_eq!(record.op, SubscriptionDataOp::Put);
     assert_eq!(record.commit_version, 7);
-    assert!(matches!(record.value, Some(Value::Int(42))));
+    assert!(matches!(record.value, Some(DVal::Int(42))));
 
-    let data = decode_subscription_data(&hex_bytes("81008500a57573657273010002a16b03c00407"))
+    let data = decode_subscription_data(&hex_bytes("81008600a57573657273010002a16b03c004070500"))
         .expect("records present-nil");
     let SubscriptionData::Records(record) = data else {
         panic!("expected records");
     };
-    assert!(
-        matches!(record.value, Some(Value::Null)),
-        "present nil kept"
-    );
+    assert!(matches!(record.value, Some(DVal::Null)), "present nil kept");
 
-    let data = decode_subscription_data(&hex_bytes("81018400a57573657273010102a16b0309"))
+    let data = decode_subscription_data(&hex_bytes("81018500a57573657273010102a16b030900"))
         .expect("keys delete");
     let SubscriptionData::Keys(record) = data else {
         panic!("expected keys");
@@ -136,7 +86,7 @@ fn typed_inner_decoder_decodes_the_section2_vectors() {
 #[test]
 fn typed_inner_decoder_refusals_and_reactive_shapes() {
     assert!(decode_subscription_data(&[]).is_err(), "empty bin");
-    let mut trailing = hex_bytes("81008500a57573657273010002a16b032a0407");
+    let mut trailing = hex_bytes("81008600a57573657273010002a16b032a04070500");
     trailing.push(0x00);
     assert!(
         decode_subscription_data(&trailing).is_err(),
@@ -154,9 +104,14 @@ fn typed_inner_decoder_refusals_and_reactive_shapes() {
     assert_eq!(response.results.len(), 0);
     assert_eq!(response.execution_time_us, 5);
 
-    let data = decode_subscription_data(&hex_bytes("81038100a178")).expect("reactive error");
+    let data = decode_subscription_data(&hex_bytes("8103810081000a")).expect("reactive error");
     let SubscriptionData::ReactiveError(error) = data else {
         panic!("expected reactive error");
     };
-    assert_eq!(error.error, "x");
+    assert_eq!(
+        error.error,
+        shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::Internal
+        )
+    );
 }

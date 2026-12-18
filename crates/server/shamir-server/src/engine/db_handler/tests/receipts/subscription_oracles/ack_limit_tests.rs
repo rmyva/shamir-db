@@ -17,9 +17,12 @@ use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::Subscribe;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::FieldId;
 use shamir_query_types::read::QueryResult;
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::DbResponse;
@@ -30,6 +33,9 @@ use crate::db_handler::subscribe_handler::{
     ActivationRequest, CohortSelector,
 };
 use crate::db_handler::tests::handlers::subscribe_handler_tests::sub_db_with_cap;
+use crate::engine::subscriptions::core::payload::dval_from_query_value;
+
+use super::projected_reply_walk::remap_slots;
 use crate::subscriptions::SubscriptionRegistry;
 
 struct RecordingPush {
@@ -71,6 +77,14 @@ async fn sub_db_with_push(
     (db, registry, conn)
 }
 
+/// Dictionary for the `users` fixture write (`_id`).
+fn write_dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("_id", FieldId::new(1).expect("nonzero field id"))
+        .expect("dictionary touch");
+    dict
+}
+
 fn subscribe_batch() -> BatchRequest {
     let mut batch = Batch::new();
     batch.subscribe("s", Subscribe::table("users").build());
@@ -91,14 +105,14 @@ fn response_with_results(entries: Vec<(&str, Option<QueryValue>)>) -> BatchRespo
         results.insert(
             alias.to_string(),
             QueryResult {
-                value,
+                value: value.map(|v| QueryResultValue::Call(dval_from_query_value(&v, None))),
                 ..Default::default()
             },
         );
     }
     BatchResponse {
-        id: QueryValue::Int(1),
-        results,
+        id: 1,
+        results: remap_slots(results),
         execution_plan: vec![],
         edge_provenance: Default::default(),
         execution_time_us: 5,
@@ -176,7 +190,13 @@ async fn ack_at_the_exact_measured_limit_is_accepted_gate_released_slot_stays() 
     let mut pushed = Box::pin(sink.pushed.notified());
     pushed.as_mut().enable();
     let mut write = Batch::new();
-    write.insert("i", insert("users").row(doc! { "_id" => "k1" }));
+    write
+        .try_insert(
+            "i",
+            insert("users").row(doc! { "_id" => "k1" }),
+            &write_dict(),
+        )
+        .expect("matching write registers");
     db.execute_as(Actor::System, "test_db", &write.build())
         .await
         .expect("matching write");
@@ -208,10 +228,11 @@ async fn ack_one_byte_over_the_measured_limit_refuses_and_cleans_every_reservati
             limit,
             None,
         );
-        let Some(DbResponse::Error { code, .. }) = refusal else {
+        let Some(DbResponse::Error { fault }) = refusal else {
             panic!("a cap one byte below the measured length refuses the ack");
         };
-        assert_eq!(code, "result_too_large");
+        let (code, _) = crate::db_handler::db_fault_parts(&fault);
+        assert_eq!(code, "invalid_request");
         assert!(
             take_stashed_serialized_response(BodyCodec::Numeric).is_none(),
             "the rejected payload is never stashed for emission"

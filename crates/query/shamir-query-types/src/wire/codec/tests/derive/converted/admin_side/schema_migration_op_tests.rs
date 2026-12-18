@@ -12,6 +12,10 @@ use crate::security::validator::WriteOp;
 use crate::wire::codec::tests::derive::typed_error_contract;
 use crate::wire::codec::{wire_decode, wire_encode, StrictIdsError};
 
+fn id_path(value: u64) -> crate::read::IdPath {
+    crate::read::IdPath::new(vec![crate::read::FieldId::new(value).unwrap()]).unwrap()
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", content = "payload", rename_all = "snake_case")]
 enum SchemaMigrationOpTwin {
@@ -165,7 +169,7 @@ fn all_cases() -> Vec<(&'static str, SchemaMigrationOp, SchemaMigrationOpTwin)> 
                 add_schema_rule: "t".into(),
                 repo: "r".into(),
                 rule: FieldRuleDto {
-                    path: vec![],
+                    path: id_path(1),
                     r#type: "string".into(),
                     constraints: ConstraintsDto::default(),
                     keyset_safe: false,
@@ -178,7 +182,7 @@ fn all_cases() -> Vec<(&'static str, SchemaMigrationOp, SchemaMigrationOpTwin)> 
             RemoveSchemaRuleOp {
                 remove_schema_rule: "t".into(),
                 repo: "r".into(),
-                path: vec![],
+                path: id_path(1),
             }
         ),
         case!(
@@ -289,17 +293,62 @@ fn all_cases() -> Vec<(&'static str, SchemaMigrationOp, SchemaMigrationOpTwin)> 
 }
 
 #[test]
-fn schema_migration_op_named_twin_and_numeric_roundtrips_cover_all_variants() {
+fn schema_migration_rejects_function_and_validator_artifacts_in_wire_mode() {
+    let function = SchemaMigrationOp::CreateFunction(Box::new(CreateFunctionOp {
+        create_function: "f".into(),
+        source: Some("module".into()),
+        wasm: None,
+        replace: false,
+        visibility: None,
+        security: None,
+        secret_grants: vec![],
+        net_grants: vec![],
+        lang: None,
+        optimize: None,
+        hmac: None,
+    }));
+    let validator = SchemaMigrationOp::CreateValidator(Box::new(CreateValidatorOp {
+        create_validator: "v".into(),
+        source: None,
+        wasm: Some("module".into()),
+        replace: false,
+        hmac: None,
+    }));
+    assert!(wire_encode(&function).is_err());
+    assert!(wire_encode(&validator).is_err());
+
+    let metadata_only = SchemaMigrationOp::CreateFunction(Box::new(CreateFunctionOp {
+        create_function: "f".into(),
+        source: None,
+        wasm: None,
+        replace: false,
+        visibility: None,
+        security: None,
+        secret_grants: vec![],
+        net_grants: vec![],
+        lang: None,
+        optimize: None,
+        hmac: None,
+    }));
+    assert!(wire_encode(&metadata_only).is_ok());
+}
+
+#[test]
+fn schema_migration_op_named_forms_are_refused_and_numeric_roundtrips_cover_all_variants() {
     let cases = all_cases();
     assert_eq!(cases.len(), DECLARATION_ORDER.len());
-    for ((name, value, twin), (index, expected_name)) in cases.iter().zip(DECLARATION_ORDER) {
+    for ((name, value, _twin), (index, expected_name)) in cases.iter().zip(DECLARATION_ORDER) {
         assert_eq!(name, expected_name);
-        let named = rmp_serde::to_vec_named(value).unwrap();
-        assert_eq!(named, rmp_serde::to_vec_named(twin).unwrap(), "{name}");
-        assert_eq!(
-            rmp_serde::from_slice::<SchemaMigrationOp>(&named).unwrap(),
-            *value
-        );
+        let named = rmp_serde::to_vec_named(value);
+        assert!(wire_encode(value).is_ok(), "{name}: numeric serialization");
+        if matches!(
+            *name,
+            "CreateTable" | "SetTableSchema" | "AddSchemaRule" | "RemoveSchemaRule"
+        ) {
+            if let Ok(named) = named {
+                assert!(wire_decode::<SchemaMigrationOp>(&named).is_err(), "{name}");
+            }
+        }
 
         let numeric = wire_encode(value).unwrap();
         assert_eq!(&numeric[..2], &[0x81, *index], "{name}");

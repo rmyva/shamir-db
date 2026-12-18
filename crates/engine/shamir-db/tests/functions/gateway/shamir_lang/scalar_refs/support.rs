@@ -6,8 +6,11 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::field_scope;
 
 pub(super) const DB_NAME: &str = "scalar_ref_db";
 pub(super) const OWNER_ID: u64 = 1001;
@@ -17,7 +20,7 @@ pub(super) async fn setup(tables: &[&str]) -> ShamirDb {
     let db = ShamirDb::init_memory().await.expect("in-memory database");
     db.create_db(DB_NAME).await.expect("create database");
     let mut batch = Batch::new();
-    batch.id("create_repo");
+    batch.id(0);
     batch.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -97,12 +100,17 @@ pub(super) fn restricted() -> Actor {
 }
 
 pub(super) async fn seed_text(db: &ShamirDb, table: &str, id: i64, value: &str) {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut batch = Batch::new();
-    batch.id("seed");
-    batch.insert(
-        "insert",
-        insert(table).rows([doc! { "id" => id, "value" => value }]),
-    );
+    batch.id(1);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "insert",
+            insert(table).rows([doc! { "id" => id, "value" => value }]),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     db.execute(
         DB_NAME,
         &batch.to_request_via_msgpack().expect("seed request"),
@@ -112,12 +120,17 @@ pub(super) async fn seed_text(db: &ShamirDb, table: &str, id: i64, value: &str) 
 }
 
 pub(super) async fn seed_number(db: &ShamirDb, table: &str, id: i64, value: QueryValue) {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut batch = Batch::new();
-    batch.id("seed");
-    batch.insert(
-        "insert",
-        insert(table).rows([doc! { "id" => id, "value" => value }]),
-    );
+    batch.id(2);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "insert",
+            insert(table).rows([doc! { "id" => id, "value" => value }]),
+            scope.resolver.as_ref(),
+        )
+        .unwrap();
     db.execute(
         DB_NAME,
         &batch.to_request_via_msgpack().expect("seed request"),
@@ -127,9 +140,18 @@ pub(super) async fn seed_number(db: &ShamirDb, table: &str, id: i64, value: Quer
 }
 
 pub(super) async fn native_text(db: &ShamirDb, table: &str, id: i64) -> Option<String> {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut batch = Batch::new();
-    batch.id("verify_text");
-    batch.query("rows", Query::from(table).where_eq("id", id));
+    batch.id(3);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "rows",
+            Query::from(table)
+                .with_scope(scope.resolver.clone())
+                .where_eq("id", id),
+        )
+        .unwrap();
     let response = db
         .execute(
             DB_NAME,
@@ -137,7 +159,7 @@ pub(super) async fn native_text(db: &ShamirDb, table: &str, id: i64) -> Option<S
         )
         .await
         .expect("native builder verification");
-    let rows = &response.results["rows"].records;
+    let rows = &response.results[&OpSlot(0)].records;
     assert!(
         rows.len() <= 1,
         "unique fixture id should have at most one row"
@@ -148,9 +170,18 @@ pub(super) async fn native_text(db: &ShamirDb, table: &str, id: i64) -> Option<S
 }
 
 pub(super) async fn native_i64(db: &ShamirDb, table: &str, id: i64) -> Option<i64> {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut batch = Batch::new();
-    batch.id("verify_i64");
-    batch.query("rows", Query::from(table).where_eq("id", id));
+    batch.id(4);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "rows",
+            Query::from(table)
+                .with_scope(scope.resolver.clone())
+                .where_eq("id", id),
+        )
+        .unwrap();
     let response = db
         .execute(
             DB_NAME,
@@ -158,7 +189,7 @@ pub(super) async fn native_i64(db: &ShamirDb, table: &str, id: i64) -> Option<i6
         )
         .await
         .expect("native builder verification");
-    let rows = &response.results["rows"].records;
+    let rows = &response.results[&OpSlot(0)].records;
     assert!(
         rows.len() <= 1,
         "unique fixture id should have at most one row"
@@ -204,9 +235,18 @@ pub(super) fn assert_gateway_read_denial(result: DbResult<QueryValue>) {
 }
 
 pub(super) async fn native_exists(db: &ShamirDb, table: &str, id: i64) -> bool {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut batch = Batch::new();
-    batch.id("verify_exists");
-    batch.query("rows", Query::from(table).where_eq("id", id));
+    batch.id(5);
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "rows",
+            Query::from(table)
+                .with_scope(scope.resolver.clone())
+                .where_eq("id", id),
+        )
+        .unwrap();
     let response = db
         .execute(
             DB_NAME,
@@ -214,7 +254,7 @@ pub(super) async fn native_exists(db: &ShamirDb, table: &str, id: i64) -> bool {
         )
         .await
         .expect("native builder verification");
-    let rows = &response.results["rows"].records;
+    let rows = &response.results[&OpSlot(0)].records;
     assert!(
         rows.len() <= 1,
         "unique fixture id should have at most one row"

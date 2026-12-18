@@ -356,7 +356,7 @@ describe('round C4hi: wrong-shape tests and oracle-exact rejects', () => {
     const roundRejects = vectors.filter(
       (vector) => vector.kind === 'reject' && (roundFamilies.includes(vector.family) || vector.type === 'serde_bytes::ByteBuf'),
     );
-    expect(roundRejects.length).toBe(19);
+    expect(roundRejects.length).toBe(24);
     for (const vector of roundRejects) {
       expect(vector.error, vector.name).toBeDefined();
       if (vector.type !== 'serde_bytes::ByteBuf') {

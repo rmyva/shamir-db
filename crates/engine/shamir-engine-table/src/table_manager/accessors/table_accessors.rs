@@ -460,3 +460,33 @@ impl TableManager {
         &self.sorted_indexes
     }
 }
+
+impl TableManager {
+    /// Numeric DML output rows (FK1 §8, tag 22): convert a write result's
+    /// name-keyed [`shamir_query_types::write::InsertedRecord`] rows into
+    /// ID-keyed `DVal` map rows that carry the ORIGINAL record id — the
+    /// shape the engine accounting turns into
+    /// [`shamir_query_types::read::QueryRecord::dml_output`]. The name-keyed
+    /// accessor on `WriteResult.records` stays available for in-process
+    /// consumers.
+    ///
+    /// A row without a record id (overlay-only staging) converts with
+    /// `id = None`. Map keys are resolved through this table's interner; a
+    /// key that is not registered fails closed — no interning on the
+    /// accounting path.
+    pub async fn numeric_dml_rows(
+        &self,
+        records: &[shamir_query_types::write::InsertedRecord],
+    ) -> shamir_storage::error::DbResult<Vec<shamir_query_types::read::QueryRecord>> {
+        let interner = self.interner().get().await?;
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            let dval = crate::read::numeric_row::query_value_to_dval(&record.fields, interner)?;
+            rows.push(
+                shamir_query_types::read::QueryRecord::dml_output(dval, record.id)
+                    .map_err(shamir_storage::error::DbError::Codec)?,
+            );
+        }
+        Ok(rows)
+    }
+}

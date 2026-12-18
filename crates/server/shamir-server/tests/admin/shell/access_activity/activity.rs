@@ -242,7 +242,7 @@ fn activity_all_denied_without_activity_view_manage() {
         !run.contains_canary(user_password.as_str()),
         "the restricted user's secret leaked"
     );
-    refusal(&run, "sessions", "permission_denied", 4);
+    refusal(&run, "sessions", "access_denied", 4);
 }
 
 /// An unconfirmed `activity cancel` is refused BEFORE any dial: exit 6 with

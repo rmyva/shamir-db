@@ -3,6 +3,7 @@
 //! subscription overwrite, quarantined-subscription DROP, and the
 //! destination-preserving profile mutation guards.
 
+use crate::engine::table::TableManager;
 use crate::query::admin::ReplStream;
 use crate::repl_binding::binding::SubscriptionBinding;
 use crate::repl_binding::coverage::row_is_quarantined;
@@ -199,13 +200,24 @@ impl ShamirDb {
     /// Read the single subscription row named `name`, if any.
     pub(crate) async fn read_subscription_row(&self, name: &str) -> DbResult<Option<QueryValue>> {
         let table = self.system_store().subscriptions_table().await?;
+        // Existence check on a possibly never-written catalogue: an
+        // un-interned `name` spelling means no row was ever persisted —
+        // absent, not a boot failure.
+        if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let refs = crate::types::common::new_map();
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let existing = table
             .read(
                 &crate::query::read::ReadQuery::new("subscriptions").filter(
                     crate::query::filter::Filter::Eq {
-                        field: vec!["name".to_string()],
+                        field: subscription_field_target(&table, "name").await?,
                         value: crate::query::filter::FilterValue::String(name.to_string()),
                     },
                 ),
@@ -328,4 +340,26 @@ impl ShamirDb {
         }
         Ok(())
     }
+}
+
+/// Interned `FieldTarget` for one subscription-catalogue field spelling
+/// (FK1 §A: the numeric wire carries field ids only, never spellings).
+/// Lookup-only against the table's published dictionary — the catalogue
+/// field names are fixed — and never mints an id.
+async fn subscription_field_target(
+    table: &TableManager,
+    field: &str,
+) -> DbResult<shamir_query_types::read::FieldTarget> {
+    let id = table
+        .info_store_read_view()
+        .interned_field_id(field)
+        .await?
+        .ok_or_else(|| {
+            DbError::Internal(format!("subscription field {field:?} is not interned"))
+        })?;
+    let id = shamir_query_types::read::FieldId::new(id)
+        .ok_or_else(|| DbError::Internal(format!("interned id for {field:?} is zero")))?;
+    shamir_query_types::read::IdPath::new(vec![id])
+        .map(shamir_query_types::read::FieldTarget::Source)
+        .ok_or_else(|| DbError::Internal(format!("empty field path for {field:?}")))
 }

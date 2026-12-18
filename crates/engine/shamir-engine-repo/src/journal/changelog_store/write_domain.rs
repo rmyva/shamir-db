@@ -13,6 +13,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::meta::repo_identity::RepoIdentity;
+use rand::TryRngCore;
+use shamir_storage::error::{DbError, DbResult};
+
 #[cfg(any(test, feature = "test-util"))]
 use tokio::sync::Notify;
 
@@ -43,8 +47,14 @@ pub struct RepoWriteDomain {
     /// [`RepoWriteDomain::admit_with_reservation`], and already-held permits
     /// proceed. 0 = no reservation.
     reserved_token: AtomicU64,
+    dictionary_incarnation: arc_swap::ArcSwapOption<DictionaryIncarnation>,
     #[cfg(any(test, feature = "test-util"))]
     contended_admission: arc_swap::ArcSwapOption<Notify>,
+}
+
+struct DictionaryIncarnation {
+    identity: RepoIdentity,
+    token: [u8; 16],
 }
 
 /// Opaque capability issued by [`RepoWriteDomain::admit`].
@@ -118,6 +128,7 @@ impl RepoWriteDomain {
             repo_name: repo_name.into(),
             mutex: Arc::new(tokio::sync::Mutex::new(())),
             reserved_token: AtomicU64::new(0),
+            dictionary_incarnation: arc_swap::ArcSwapOption::empty(),
             #[cfg(any(test, feature = "test-util"))]
             contended_admission: arc_swap::ArcSwapOption::empty(),
         })
@@ -127,6 +138,25 @@ impl RepoWriteDomain {
     #[cfg(any(test, feature = "test-util"))]
     pub fn install_contended_admission_for_test(&self, notification: Arc<Notify>) {
         self.contended_admission.store(Some(notification));
+    }
+
+    /// Return this live domain's random dictionary token for the durable identity.
+    /// Callers hold a write admission permit, so identity changes are serialized.
+    pub fn dictionary_incarnation(&self, identity: RepoIdentity) -> DbResult<[u8; 16]> {
+        if let Some(current) = self.dictionary_incarnation.load_full() {
+            if current.identity == identity {
+                return Ok(current.token);
+            }
+        }
+        let mut token = [0; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut token)
+            .map_err(|error| {
+                DbError::Storage(format!("dictionary incarnation entropy: {error}"))
+            })?;
+        self.dictionary_incarnation
+            .store(Some(Arc::new(DictionaryIncarnation { identity, token })));
+        Ok(token)
     }
 
     /// Admit an ordinary repository write.

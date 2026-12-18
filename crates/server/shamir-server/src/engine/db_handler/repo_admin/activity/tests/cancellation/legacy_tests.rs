@@ -12,6 +12,8 @@ use shamir_db::access::{principal64, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
+
+use super::commit_cleanup_tests::repo_scope;
 use shamir_query_builder::{
     batch::Batch,
     wire::admin::{cancel_cursor_admin, cancel_request, cancel_tx},
@@ -228,7 +230,7 @@ async fn cancel_request_authorizes_by_user_before_refusing_or_cancelling() {
             for id in [live.id(), protected.id()] {
                 assert!(matches!(
                     Box::pin(handler.cancel_request(&outsider, id)).await,
-                    DbResponse::Error { code, .. } if code == "permission_denied"
+                    DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
                 ));
             }
             assert_eq!(live.cancel_handle().state(), CancelState::Running);
@@ -512,14 +514,17 @@ fn pessimistic_begin() -> DbRequest {
 }
 
 /// Stage one update of the seeded `n = 1` row inside an open transaction.
-fn tx_update(tx_handle: u64, n: i64) -> DbRequest {
+async fn tx_update(handler: &ShamirDbHandler, tx_handle: u64, n: i64) -> DbRequest {
+    let (resolver, scope) = repo_scope(handler.db()).await;
     let mut batch = Batch::new();
-    batch.id("blocked");
+    batch.scopes([scope]);
+    batch.id(1);
     batch.update(
         "blocked",
         shamir_query_builder::write::Update::with_repo("main", "items")
-            .where_(shamir_query_builder::filter::eq("n", 1i64))
+            .where_(shamir_query_builder::filter::eq(resolver.as_ref(), "n", 1i64).expect("filter"))
             .set(shamir_query_builder::doc! { "n" => n })
+            .scoped(resolver.clone())
             .build()
             .expect("build tx update"),
     );
@@ -610,13 +615,17 @@ async fn every_cancel_operation_counts_its_outcome_exactly_once() {
             // Only a REAL parked `TxExecute` (write waiting on an older
             // transaction's record lock) keeps such a row live; the wait is
             // awaited through the activity table, never slept on.
+            let (resolver, scope) = repo_scope(db.as_ref()).await;
             let mut seed = Batch::new();
-            seed.id("seed");
-            seed.insert(
+            seed.scopes([scope]);
+            seed.id(1);
+            seed.try_insert(
                 "i",
                 shamir_query_builder::write::insert("items")
                     .rows([shamir_query_builder::doc! { "n" => 1i64 }]),
-            );
+                resolver.as_ref(),
+            )
+            .expect("insert builder");
             let seeded = wire_execute(&handler, &caller, seed.build()).await;
             assert!(matches!(&seeded, DbResponse::Batch { .. }), "seed: {seeded:?}");
             let holder = Arc::new(session(7, 9, true));
@@ -625,7 +634,7 @@ async fn every_cancel_operation_counts_its_outcome_exactly_once() {
                 DbResponse::TxOpened { tx_handle, .. } => tx_handle,
                 other => panic!("holder TxBegin: {other:?}"),
             };
-            let staged = wire_request(&handler, &holder, tx_update(holder_tx, 2)).await;
+            let staged = wire_request(&handler, &holder, tx_update(&handler, holder_tx, 2).await).await;
             assert!(
                 matches!(&staged, DbResponse::TxBatch { .. }),
                 "the holder must stage the locked update: {staged:?}"
@@ -638,7 +647,7 @@ async fn every_cancel_operation_counts_its_outcome_exactly_once() {
                 let handler = handler.clone();
                 let waiter = Arc::clone(&waiter);
                 tokio::spawn(
-                    async move { wire_request(&handler, &waiter, tx_update(waiter_tx, 3)).await },
+                    async move { wire_request(&handler, &waiter, tx_update(&handler, waiter_tx, 3).await).await },
                 )
             };
             let id = tokio::time::timeout(

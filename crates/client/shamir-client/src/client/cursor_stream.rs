@@ -35,7 +35,7 @@ use std::task::{Context, Poll};
 
 use futures::stream::{self, Stream};
 
-use shamir_query_types::read::{QueryRecord, ReadQuery};
+use shamir_query_types::read::{QueryRecord, ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
 use crate::builder::cursor::{cancel_cursor, create_cursor, fetch_next};
@@ -61,6 +61,11 @@ enum State<'a> {
         // negligible, one-time cost.
         query: Box<ReadQuery>,
         page_size: u32,
+        // §B.6 scope fence (repo name + server-issued dictionary
+        // incarnation). The CLIENT does not yet learn the incarnation from
+        // the dictionary-dump reply (record 21 member 1) — OWNER DECISION
+        // pending — so callers must supply the scope table explicitly.
+        scopes: Vec<ScopeTable>,
     },
     Buffered {
         client: &'a Client,
@@ -125,8 +130,29 @@ async fn step<'a>(
                 db,
                 query,
                 page_size,
+                scopes,
             } => {
-                let req = create_cursor(db, *query, page_size);
+                // The caller supplies the §B.6 scope fence (the client has no
+                // independent incarnation source — owner decision pending);
+                // the builder derives the wire scopes from the fence's
+                // first (repo, incarnation) pair.
+                let Some(fence) = scopes.first() else {
+                    return Some((
+                        Err(ClientError::Protocol(
+                            "scope fence must name at least one repo".to_owned(),
+                        )),
+                        State::Exhausted,
+                    ));
+                };
+                let Ok(incarnation) = <[u8; 16]>::try_from(fence.incarnation.as_slice()) else {
+                    return Some((
+                        Err(ClientError::Protocol(
+                            "scope fence incarnation must be 16 bytes".to_owned(),
+                        )),
+                        State::Exhausted,
+                    ));
+                };
+                let req = create_cursor(db, *query, page_size, &fence.repo, incarnation);
                 match client.roundtrip(&req).await {
                     Ok(DbResponse::CursorPage {
                         cursor_id,
@@ -229,7 +255,13 @@ pub struct CursorStream<'a> {
 }
 
 impl<'a> CursorStream<'a> {
-    pub(crate) fn new(client: &'a Client, db: &str, query: ReadQuery, page_size: u32) -> Self {
+    pub(crate) fn new(
+        client: &'a Client,
+        db: &str,
+        query: ReadQuery,
+        page_size: u32,
+        scopes: Vec<ScopeTable>,
+    ) -> Self {
         let cursor_id = Arc::new(OnceLock::new());
         let cursor_id_for_stream = cursor_id.clone();
 
@@ -238,6 +270,7 @@ impl<'a> CursorStream<'a> {
             db: db.to_string(),
             query: Box::new(query),
             page_size,
+            scopes,
         };
 
         let inner = stream::unfold(initial, move |state| {

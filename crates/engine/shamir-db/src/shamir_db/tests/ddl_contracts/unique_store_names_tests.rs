@@ -3,7 +3,6 @@ use crate::engine::table::TableConfig;
 use crate::shamir_db::{ShamirDb, SystemStoreConfig};
 use crate::types::value::{InnerValue, QueryValue};
 use futures::StreamExt;
-use shamir_query_builder::doc;
 use shamir_storage::types::Repo;
 use shamir_types::types::record_id::RecordId;
 use tokio::runtime::Builder;
@@ -242,13 +241,14 @@ fn legacy_catalogue_row_without_store_id_remains_idless() {
                 || stored.starts_with("__info__old--")
                 || stored.starts_with("__history__old--")
         }));
-        let record: QueryValue = doc! {
-            "db_name" => "legacy",
-            "repo_name" => "main",
-            "table_name" => "old",
-            "enable_indexes" => false,
-        }
-        .into();
+        let record: QueryValue = {
+            let mut fields = shamir_types::types::common::new_map();
+            fields.insert("db_name".to_string(), QueryValue::Str("legacy".into()));
+            fields.insert("repo_name".to_string(), QueryValue::Str("main".into()));
+            fields.insert("table_name".to_string(), QueryValue::Str("old".into()));
+            fields.insert("enable_indexes".to_string(), QueryValue::Bool(false));
+            QueryValue::Map(fields)
+        };
         db.system_store().save_table_meta(&record).await.unwrap();
         db.flush_all_for_test().await.unwrap();
         drop(backing);

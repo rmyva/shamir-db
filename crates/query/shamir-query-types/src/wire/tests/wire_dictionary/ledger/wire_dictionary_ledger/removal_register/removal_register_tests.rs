@@ -78,7 +78,7 @@ fn register_data_file_passes_the_whole_ratchet() {
     let parsed = register::parse_register(REGISTER).expect("the register parses");
     assert_eq!(
         parsed.rows().len(),
-        43,
+        92,
         "the register must list every legacy identity plus the numeric event registration",
     );
     for class in Class::ALL {
@@ -96,10 +96,44 @@ fn register_data_file_passes_the_whole_ratchet() {
 #[test]
 fn slot_manifest_freezes_every_root_slot_and_tombstone() {
     let slots = manifest::check(SLOTS, corpus()).expect("the slot-manifest gate");
-    assert_eq!(slots, 102, "the frozen slab must keep every slot");
+    assert_eq!(slots, 103, "the frozen slab must keep every slot");
     let parsed = manifest::parse_slot_manifest(SLOTS).expect("parse");
     manifest::validate_roots(&parsed).expect("closed root set");
     manifest::validate_closure(&parsed).expect("contiguous slab");
+    assert_eq!(
+        parsed
+            .iter()
+            .filter(|slot| slot.root == "ReplyRecord")
+            .map(|slot| slot.id)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 18, 21, 25],
+        "ReplyRecord pins only its assigned sparse ReplyTypeId tags"
+    );
+    assert_eq!(
+        parsed
+            .iter()
+            .filter(|slot| slot.root == "GrantResult")
+            .map(|slot| (slot.id, slot.name.as_str(), slot.state))
+            .collect::<Vec<_>>(),
+        [
+            (0, "ExportStartReceipt", SlotState::Reserved),
+            (1, "ExportStatusReceipt", SlotState::Reserved),
+            (2, "ExportCancelReceipt", SlotState::Reserved),
+            (3, "SeedRepositoryStatusReserved", SlotState::Reserved),
+            (4, "ChangesSinceResponseDeferred", SlotState::Reserved),
+            (5, "SchemaMigrationApplyResultDeferred", SlotState::Reserved),
+            (6, "SchemaMigrationPlanResultDeferred", SlotState::Reserved),
+            (
+                7,
+                "SchemaMigrationStatusResultDeferred",
+                SlotState::Reserved
+            ),
+            (8, "SeedRepositoryStatusLive", SlotState::Reserved),
+            (9, "Subscribe", SlotState::Live),
+            (10, "Unsubscribe", SlotState::Live),
+        ],
+        "GrantResult retains its 0..=8 reserved slab and live tags 9..=10"
+    );
     assert_eq!(
         parsed
             .iter()

@@ -109,6 +109,83 @@ mod imp {
         #[cfg(feature = "query-builder")]
         #[link_name = "db_execute"]
         fn host_db_execute(rp: i32, rl: i32) -> i64;
+
+        // Dictionary imports (FKD1 lane 2 ABI). Reply bytes are written into
+        // a guest-provided (out_ptr, out_cap) buffer; the i64 return is the
+        // FULL reply length (`len > out_cap` = truncated). Errors are flat
+        // numeric WireFault replies, decoded by the dictionary module.
+        #[cfg(feature = "query-builder")]
+        #[link_name = "db_dictionary"]
+        fn host_db_dictionary(out_ptr: i32, out_cap: i32) -> i64;
+        #[cfg(feature = "query-builder")]
+        #[link_name = "db_touch_fields"]
+        fn host_db_touch_fields(names_ptr: i32, names_len: i32, out_ptr: i32, out_cap: i32) -> i64;
+        #[cfg(feature = "query-builder")]
+        #[link_name = "db_refresh"]
+        fn host_db_refresh(since: i64, out_ptr: i32, out_cap: i32) -> i64;
+    }
+
+    /// Guest-side cap for one dictionary reply; larger replies are refused
+    /// instead of retried forever.
+    #[cfg(feature = "query-builder")]
+    const MAX_DICTIONARY_REPLY: usize = 1 << 20;
+
+    /// Run a raw-byte dictionary import against a growable guest buffer.
+    ///
+    /// The import returns the FULL reply length; `len > cap` means the reply
+    /// was truncated and the call is retried with an exactly-sized buffer.
+    /// A non-positive return means the host produced no reply (absent).
+    #[cfg(feature = "query-builder")]
+    fn raw_dictionary_reply(call: impl Fn(i32, i32) -> i64) -> Result<Vec<u8>> {
+        let mut cap = 4096usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let (ptr, capacity) =
+                crate::__rt::guest_buffer_fields(buf.as_ptr() as usize, buf.len())?;
+            // Safety: the host writes at most `capacity` reply bytes into the
+            // guest buffer synchronously during the extern call.
+            let total = call(ptr, capacity);
+            if total <= 0 {
+                return Ok(Vec::new());
+            }
+            let total = total as usize;
+            if total <= buf.len() {
+                buf.truncate(total);
+                return Ok(buf);
+            }
+            if total > MAX_DICTIONARY_REPLY {
+                return Err(crate::error::Error::host(
+                    "dictionary reply exceeds the guest reply limit",
+                ));
+            }
+            cap = total;
+        }
+    }
+
+    /// Snapshot of the implicit repo's dictionary: `DictionarySnapshot`
+    /// payload bytes (FK1 §B.2 shape).
+    #[cfg(feature = "query-builder")]
+    pub fn db_dictionary() -> Result<Vec<u8>> {
+        raw_dictionary_reply(|out_ptr, out_cap| unsafe { host_db_dictionary(out_ptr, out_cap) })
+    }
+
+    /// Touch: register `names_blob` (length-prefixed UTF-8 name list, see the
+    /// dictionary module) and get the minted ids in request order.
+    #[cfg(feature = "query-builder")]
+    pub fn db_touch_fields(names_blob: &[u8]) -> Result<Vec<u8>> {
+        let names_ptr = names_blob.as_ptr() as i32;
+        let names_len = names_blob.len() as i32;
+        raw_dictionary_reply(|out_ptr, out_cap| unsafe {
+            host_db_touch_fields(names_ptr, names_len, out_ptr, out_cap)
+        })
+    }
+
+    /// Refresh: dictionary entries with id > `since` from the live snapshot.
+    #[cfg(feature = "query-builder")]
+    pub fn db_refresh(since: u64) -> Result<Vec<u8>> {
+        let since = i64::try_from(since)
+            .map_err(|_| crate::error::Error::host("refresh watermark outside the ABI range"))?;
+        raw_dictionary_reply(|out_ptr, out_cap| unsafe { host_db_refresh(since, out_ptr, out_cap) })
     }
 
     /// Encode `value` into an owned [`RequestBuffer`] for one host call.
@@ -358,16 +435,30 @@ mod test_imp {
     }
     #[cfg(feature = "query-builder")]
     pub fn db_execute(request: &[u8]) -> Vec<u8> {
-        #[cfg(feature = "query-builder")]
         match super::native_reply("db_execute", "", request) {
             super::NativeReply::Raw(bytes) => bytes,
             super::NativeReply::Packed(_, _) => host_only(),
         }
-        #[cfg(not(feature = "query-builder"))]
-        {
-            let _ = request;
-            host_only()
+    }
+
+    #[cfg(feature = "query-builder")]
+    fn raw_dictionary_seam(op: &str, request: &[u8]) -> Result<Vec<u8>> {
+        match super::native_reply(op, "", request) {
+            super::NativeReply::Raw(bytes) => Ok(bytes),
+            super::NativeReply::Packed(_, _) => host_only(),
         }
+    }
+    #[cfg(feature = "query-builder")]
+    pub fn db_dictionary() -> Result<Vec<u8>> {
+        raw_dictionary_seam("db_dictionary", &[])
+    }
+    #[cfg(feature = "query-builder")]
+    pub fn db_touch_fields(names_blob: &[u8]) -> Result<Vec<u8>> {
+        raw_dictionary_seam("db_touch_fields", names_blob)
+    }
+    #[cfg(feature = "query-builder")]
+    pub fn db_refresh(_since: u64) -> Result<Vec<u8>> {
+        raw_dictionary_seam("db_refresh", &[])
     }
 }
 
@@ -412,6 +503,18 @@ mod native_stubs {
     }
     #[cfg(feature = "query-builder")]
     pub fn db_execute(_request: &[u8]) -> Vec<u8> {
+        host_only()
+    }
+    #[cfg(feature = "query-builder")]
+    pub fn db_dictionary() -> crate::error::Result<Vec<u8>> {
+        host_only()
+    }
+    #[cfg(feature = "query-builder")]
+    pub fn db_touch_fields(_names_blob: &[u8]) -> crate::error::Result<Vec<u8>> {
+        host_only()
+    }
+    #[cfg(feature = "query-builder")]
+    pub fn db_refresh(_since: u64) -> crate::error::Result<Vec<u8>> {
         host_only()
     }
 }

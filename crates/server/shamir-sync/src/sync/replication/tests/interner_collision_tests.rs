@@ -16,6 +16,7 @@ use shamir_query_types::wire::repl::ReplResponse;
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -94,15 +95,21 @@ async fn separate_table_index_occupies_ids_but_named_select_converges() {
     let leader = database().await;
     let follower = database().await;
     let mut ddl = Batch::new();
+    let (resolver, scope) = field_scope(&follower, "app", "main", &["zzz"]).await;
+    ddl.scopes([scope]);
     ddl.create_index(
         "index",
-        create_index("zzz", "local").repo("main").field("zzz"),
+        create_index("zzz", "local")
+            .repo("main")
+            .field("zzz")
+            .build(&*resolver)
+            .expect("index op"),
     );
     let response = follower
         .execute_as(owner(), "app", &ddl.build())
         .await
         .unwrap();
-    assert!(!response.results.contains_key("__error"), "{response:?}");
+    assert!(!response.results.is_empty(), "{response:?}");
 
     let follower_repo = follower.get_db("app").unwrap().get_repo("main").unwrap();
     let manager = follower_repo.repo_interner().await.unwrap();
@@ -116,20 +123,41 @@ async fn separate_table_index_occupies_ids_but_named_select_converges() {
         .await
         .unwrap()
         .unwrap();
-    let expected = doc()
-        .set("label", "leader")
-        .unwrap()
-        .set("v", 20_i64)
-        .unwrap()
-        .build();
+    let expected = {
+        let mut map = shamir_db::types::common::new_map();
+        map.insert(
+            "label".to_string(),
+            shamir_db::types::value::QueryValue::from("leader"),
+        );
+        map.insert(
+            "v".to_string(),
+            shamir_db::types::value::QueryValue::from(20_i64),
+        );
+        shamir_db::types::value::QueryValue::Map(map)
+    };
     let mut write = Batch::new();
     write.transactional();
-    write.insert("write", insert("items").rows([expected.clone()]));
+    let (resolver, scope) = field_scope(&leader, "app", "main", &["label", "v"]).await;
+    write.scopes([scope]);
+    write
+        .try_insert(
+            "write",
+            insert("items").rows([doc()
+                .set("label", "leader")
+                .unwrap()
+                .set("v", 20_i64)
+                .unwrap()]),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     let response = leader
         .execute_as(owner(), "app", &write.build())
         .await
         .unwrap();
-    assert_eq!(response.transaction().unwrap().status, "committed");
+    assert_eq!(
+        response.transaction().unwrap().status,
+        shamir_query_types::batch::TransactionStatus::Committed
+    );
     let leader_repo = leader.get_db("app").unwrap().get_repo("main").unwrap();
     let leader_manager = leader_repo.repo_interner().await.unwrap();
     let leader_interner = leader_manager.get().await.unwrap();
@@ -163,16 +191,21 @@ async fn separate_table_index_occupies_ids_but_named_select_converges() {
     .unwrap();
     assert_eq!(follower_repo.replication_bookmark().await.unwrap(), target);
     let mut read = Batch::new();
-    read.query(
-        "read",
-        Query::with_repo("main", "items").select(["label", "v"]),
-    );
+    let (read_resolver, read_scope) = field_scope(&follower, "app", "main", &["label", "v"]).await;
+    read.scopes([read_scope]);
+    let read_handle = read
+        .try_query(
+            "read",
+            Query::with_repo("main", "items")
+                .select(["label", "v"])
+                .with_scope(read_resolver),
+        )
+        .expect("read query lowers through the dictionary scope");
     let response = follower
         .execute_as(owner(), "app", &read.build())
         .await
         .unwrap();
-    assert!(!response.results.contains_key("__error"), "{response:?}");
-    let result = response.result("read").unwrap();
+    let result = response.result(&read_handle).unwrap();
     assert!(result.corrupt_records.is_empty());
     assert_eq!(result.records.len(), 1);
     assert_eq!(result.records[0].as_value().into_owned(), expected);

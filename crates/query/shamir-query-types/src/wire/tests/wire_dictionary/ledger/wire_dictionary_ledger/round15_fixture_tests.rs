@@ -219,7 +219,7 @@ const POPULATED_NUMERIC: &[u8] = &[
 fn transaction_info_wire_round_trip() {
     let value = TransactionInfo {
         tx_id: 7,
-        status: "aborted".into(),
+        status: crate::batch::TransactionStatus::Aborted,
         reason: Some("why-2".into()),
         abort_code: Some("code-3".into()),
         error: Some("err-4".into()),

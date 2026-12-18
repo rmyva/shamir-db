@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use shamir_query_builder::batch::Batch;
@@ -5,14 +6,16 @@ use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::IdPath;
 use shamir_types::access::Actor;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 use smallvec::smallvec;
 
-use super::support::{insert_row, read_field_all, FkTestResolver};
+use super::support::{insert_row, intern_field_ids, make_scope, read_field_all, FkTestResolver};
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::execute_batch_unchecked as execute_batch;
+use crate::query::batch::tests::executor::common::default_repo_scope;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoConfig;
 use crate::table::TableConfig;
@@ -33,11 +36,16 @@ fn bind_self_ref_on_update(
     validator_name: &str,
     on_update: FkAction,
 ) {
+    let ids = intern_field_ids(db, "employees", &["manager_id", "id"]);
     let schema = SchemaValidator::new(vec![FieldRule {
-        path: vec!["manager_id".to_string()],
+        path: IdPath::new(vec![ids[0]]).expect("nonempty field path"),
         ty: TypeTag::Int,
         constraints: Constraints {
-            foreign_key: Some(ForeignKeyRef::with_on_update("employees", "id", on_update)),
+            foreign_key: Some(ForeignKeyRef::with_on_update(
+                "employees",
+                ids[1],
+                on_update,
+            )),
             required: false,
             nullable: true,
             ..Default::default()
@@ -89,12 +97,16 @@ async fn self_ref_on_update_cascade_rekeys_subordinates() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(&resolver, "employees", &["id", "name", "manager_id"]).await;
 
     // CEO(id=10), Sub1(manager_id=10), Sub2(manager_id=10).
     insert_row(
         &resolver,
         "i1",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 10_i64)
             .unwrap()
@@ -108,6 +120,7 @@ async fn self_ref_on_update_cascade_rekeys_subordinates() {
         &resolver,
         "i2",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 20_i64)
             .unwrap()
@@ -121,6 +134,7 @@ async fn self_ref_on_update_cascade_rekeys_subordinates() {
         &resolver,
         "i3",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 30_i64)
             .unwrap()
@@ -137,11 +151,15 @@ async fn self_ref_on_update_cascade_rekeys_subordinates() {
     b.try_update(
         "upd",
         write::update("employees")
-            .where_(filter::eq("id", 10_i64))
-            .set(doc().set("id", 77_i64).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 10_i64).unwrap())
+            .set(doc().set("id", 77_i64).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -181,11 +199,15 @@ async fn self_ref_on_update_restrict_blocks_rekey() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(&resolver, "employees", &["id", "name", "manager_id"]).await;
 
     insert_row(
         &resolver,
         "i1",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 10_i64)
             .unwrap()
@@ -199,6 +221,7 @@ async fn self_ref_on_update_restrict_blocks_rekey() {
         &resolver,
         "i2",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 20_i64)
             .unwrap()
@@ -215,19 +238,24 @@ async fn self_ref_on_update_restrict_blocks_rekey() {
     b.try_update(
         "upd",
         write::update("employees")
-            .where_(filter::eq("id", 10_i64))
-            .set(doc().set("id", 77_i64).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 10_i64).unwrap())
+            .set(doc().set("id", 77_i64).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
 
     match resp {
         Err(e) => {
-            let msg = format!("{e:?}");
+            let diag = format!("{e:?}");
             assert!(
-                msg.contains("fk_restrict"),
-                "self-ref on_update restrict should block, got: {msg}"
+                e.code() == Some("fk_restrict") && diag.contains("value still referenced"),
+                "expected fk_restrict rejection with the UPDATE-specific \
+                 'value still referenced' diagnostic, got: {diag}"
             );
         }
         Ok(_) => panic!("Expected fk_restrict on self-ref rekey with subordinate"),
@@ -265,11 +293,15 @@ async fn self_ref_on_update_set_null_nulls_subordinates() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(&resolver, "employees", &["id", "name", "manager_id"]).await;
 
     insert_row(
         &resolver,
         "i1",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 10_i64)
             .unwrap()
@@ -283,6 +315,7 @@ async fn self_ref_on_update_set_null_nulls_subordinates() {
         &resolver,
         "i2",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 20_i64)
             .unwrap()
@@ -299,11 +332,15 @@ async fn self_ref_on_update_set_null_nulls_subordinates() {
     b.try_update(
         "upd",
         write::update("employees")
-            .where_(filter::eq("id", 10_i64))
-            .set(doc().set("id", 77_i64).unwrap()),
+            .where_(filter::eq(scope.as_ref(), "id", 10_i64).unwrap())
+            .set(doc().set("id", 77_i64).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -345,11 +382,15 @@ async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(&resolver, "employees", &["id", "name", "manager_id"]).await;
 
     insert_row(
         &resolver,
         "i1",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 10_i64)
             .unwrap()
@@ -363,6 +404,7 @@ async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
         &resolver,
         "i2",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 20_i64)
             .unwrap()
@@ -376,6 +418,7 @@ async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
         &resolver,
         "i3",
         "employees",
+        scope.as_ref(),
         doc()
             .set("id", 30_i64)
             .unwrap()
@@ -392,11 +435,15 @@ async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
     b.try_update(
         "upd",
         write::update("employees")
-            .where_(filter::in_("id", [10_i64, 20_i64]))
-            .set(doc().set("id", 99_i64).unwrap()),
+            .where_(filter::in_(scope.as_ref(), "id", [10_i64, 20_i64]).unwrap())
+            .set(doc().set("id", 99_i64).unwrap())
+            .scoped(Rc::clone(&scope)),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();

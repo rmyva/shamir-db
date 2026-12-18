@@ -20,6 +20,7 @@
 //! re-evaluates `node.matches(record, ctx)` per call rather than baking in
 //! a frozen answer at cache-population time.
 
+use crate::query::filter::tests::eval_tests::shared::helpers::id_path;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -29,9 +30,10 @@ use crate::query::filter::eval::resolve_filter_query;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Cond, Filter, FilterExpr, FilterValue, FnCall};
 use crate::query::read::QueryResult;
+use shamir_query_types::read::{FieldTarget, OpSlot};
 use shamir_types::types::common::TMap;
 
-fn empty_refs() -> TMap<String, QueryResult> {
+fn empty_refs() -> TMap<OpSlot, QueryResult> {
     new_map()
 }
 
@@ -44,10 +46,10 @@ fn make_score_record(interner: &Interner, score: i64) -> InnerValue {
 }
 
 /// A `$cond` testing `score > 50 ? "high" : "low"`.
-fn make_score_cond() -> Cond {
+fn make_score_cond(interner: &Interner) -> Cond {
     Cond::new(
         Filter::Gt {
-            field: vec!["score".to_string()],
+            field: FieldTarget::Source(id_path(interner, &["score"])),
             value: FilterValue::Int(50),
         },
         FilterValue::String("high".to_string()),
@@ -66,7 +68,7 @@ fn prescan_populates_simple_cond() {
     let interner = Interner::new();
     let cond = Cond::new(
         Filter::IsNotNull {
-            field: vec!["x".to_string()],
+            field: FieldTarget::Source(id_path(&interner, &["x"])),
         },
         FilterValue::Bool(true),
         FilterValue::Bool(false),
@@ -100,8 +102,8 @@ fn prescan_populates_simple_cond() {
 #[test]
 fn cond_cache_get_hits_structurally_identical_condition_from_a_different_allocation() {
     let interner = Interner::new();
-    let first = make_score_cond();
-    let second = make_score_cond(); // identical content, DIFFERENT allocation
+    let first = make_score_cond(&interner);
+    let second = make_score_cond(&interner); // identical content, DIFFERENT allocation
 
     let fv_first = FilterValue::Cond {
         cond: Box::new(first),
@@ -127,7 +129,7 @@ fn cond_cache_get_hits_structurally_identical_condition_from_a_different_allocat
 #[test]
 fn cond_cache_get_misses_a_genuinely_different_condition() {
     let interner = Interner::new();
-    let first = make_score_cond(); // score > 50
+    let first = make_score_cond(&interner); // score > 50
 
     let fv_first = FilterValue::Cond {
         cond: Box::new(first),
@@ -138,7 +140,7 @@ fn cond_cache_get_misses_a_genuinely_different_condition() {
 
     let different = Cond::new(
         Filter::Lt {
-            field: vec!["age".to_string()],
+            field: FieldTarget::Source(id_path(&interner, &["age"])),
             value: FilterValue::Int(18),
         },
         FilterValue::String("minor".to_string()),
@@ -167,7 +169,7 @@ fn cond_cache_never_collides_across_dropped_and_reallocated_trees() {
     let mut cache = CondCache::new();
 
     {
-        let first = make_score_cond(); // score > 50
+        let first = make_score_cond(&interner); // score > 50
         let fv_first = FilterValue::Cond {
             cond: Box::new(first),
         };
@@ -177,7 +179,7 @@ fn cond_cache_never_collides_across_dropped_and_reallocated_trees() {
 
     let different = Cond::new(
         Filter::Lt {
-            field: vec!["age".to_string()],
+            field: FieldTarget::Source(id_path(&interner, &["age"])),
             value: FilterValue::Int(18),
         },
         FilterValue::String("minor".to_string()),
@@ -213,7 +215,7 @@ fn prescan_recurses_into_all_documented_shapes() {
     // Case 1: inside FilterValue::Array (an array element is a Cond).
     {
         let nested_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let fv = FilterValue::Array(vec![FilterValue::Int(1), nested_fv]);
         let mut cache = CondCache::new();
@@ -230,7 +232,7 @@ fn prescan_recurses_into_all_documented_shapes() {
     // Case 2: inside FilterValue::FnCall's args.
     {
         let nested_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let fv = FilterValue::FnCall {
             call: FnCall::complex("strings/upper", vec![nested_fv]),
@@ -249,7 +251,7 @@ fn prescan_recurses_into_all_documented_shapes() {
     // Case 3: inside FilterValue::Expr's args.
     {
         let nested_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let fv = FilterValue::Expr {
             expr: FilterExpr::add(vec![FilterValue::Int(1), nested_fv]),
@@ -269,11 +271,11 @@ fn prescan_recurses_into_all_documented_shapes() {
     // itself another $cond).
     {
         let inner_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let outer = Cond::new(
             Filter::IsNotNull {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
             },
             inner_fv,
             FilterValue::String("else".to_string()),
@@ -293,11 +295,11 @@ fn prescan_recurses_into_all_documented_shapes() {
     // Case 5: inside a Cond's OWN `or_else` branch.
     {
         let inner_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let outer = Cond::new(
             Filter::IsNotNull {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
             },
             FilterValue::String("then".to_string()),
             inner_fv,
@@ -319,11 +321,11 @@ fn prescan_recurses_into_all_documented_shapes() {
     // OUTER Cond's condition. Exercises prescan_filter's walk.
     {
         let inner_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let outer = Cond::new(
             Filter::Eq {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
                 value: inner_fv,
             },
             FilterValue::String("then".to_string()),
@@ -349,11 +351,11 @@ fn prescan_recurses_into_all_documented_shapes() {
     // Cond>], .. } — proves the walk isn't special-cased to just Eq.
     {
         let inner_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let outer = Cond::new(
             Filter::In {
-                field: vec!["x".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["x"])),
                 values: vec![inner_fv],
             },
             FilterValue::String("then".to_string()),
@@ -379,7 +381,7 @@ fn prescan_recurses_into_all_documented_shapes() {
     // prescan_filter arm.
     {
         let inner_fv = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         let outer = Cond::new(
             Filter::ValueCompare {
@@ -415,7 +417,7 @@ fn prescan_recurses_into_all_documented_shapes() {
 #[test]
 fn repeated_prescan_of_same_condition_is_idempotent() {
     let interner = Interner::new();
-    let cond = make_score_cond();
+    let cond = make_score_cond(&interner);
     let fv = FilterValue::Cond {
         cond: Box::new(cond),
     };
@@ -470,7 +472,7 @@ fn cached_cond_evaluates_correctly_per_record_not_stale() {
     // field names) before a query ever prescans/compiles a filter over them.
     interner.touch_ind("score").unwrap();
 
-    let cond = make_score_cond();
+    let cond = make_score_cond(&interner);
     let fv = FilterValue::Cond {
         cond: Box::new(cond),
     };
@@ -513,7 +515,7 @@ fn cached_cond_evaluates_correctly_per_record_not_stale() {
 #[test]
 fn uncached_cond_still_resolves_correctly_via_fallback() {
     let interner = Interner::new();
-    let cond = make_score_cond();
+    let cond = make_score_cond(&interner);
     let fv = FilterValue::Cond {
         cond: Box::new(cond),
     };
@@ -550,7 +552,7 @@ fn cache_populated_for_other_conditions_still_falls_back_correctly() {
     // First, independent Cond — this is the ONLY one prescanned into the cache.
     let other_cond = Cond::new(
         Filter::IsNotNull {
-            field: vec!["unrelated".to_string()],
+            field: FieldTarget::Source(id_path(&interner, &["unrelated"])),
         },
         FilterValue::Bool(true),
         FilterValue::Bool(false),
@@ -563,7 +565,7 @@ fn cache_populated_for_other_conditions_still_falls_back_correctly() {
     assert_eq!(cache.len(), 1, "sanity: cache holds only the OTHER Cond");
 
     // Second, independent Cond (the score cond) — NEVER prescanned.
-    let cond = make_score_cond();
+    let cond = make_score_cond(&interner);
     let fv = FilterValue::Cond {
         cond: Box::new(cond),
     };
@@ -607,7 +609,7 @@ fn cache_populated_for_other_conditions_still_falls_back_correctly() {
 fn cond_cache_hit_path_performs_no_content_key_formatting() {
     let interner = Interner::new();
     let fv = FilterValue::Cond {
-        cond: Box::new(make_score_cond()),
+        cond: Box::new(make_score_cond(&interner)),
     };
 
     let mut cache = CondCache::new();
@@ -652,7 +654,7 @@ fn cond_cache_distinct_filters_do_not_collide() {
     // Tree A: score > 50. Prescan, then DROP the tree (slot address freed).
     {
         let fv_a = FilterValue::Cond {
-            cond: Box::new(make_score_cond()),
+            cond: Box::new(make_score_cond(&interner)),
         };
         prescan_cond_cache(&fv_a, &interner, &mut cache);
         assert!(!cache.is_empty());
@@ -662,7 +664,7 @@ fn cond_cache_distinct_filters_do_not_collide() {
     // allocated — plausibly reusing tree A's freed condition address.
     let cond_b = Cond::new(
         Filter::Lt {
-            field: vec!["age".to_string()],
+            field: FieldTarget::Source(id_path(&interner, &["age"])),
             value: FilterValue::Int(18),
         },
         FilterValue::String("minor".to_string()),
@@ -677,12 +679,12 @@ fn cond_cache_distinct_filters_do_not_collide() {
 
     // Both conditions coexisting in ONE tree: each slot must resolve to its
     // OWN compiled node — no cross-condition reuse.
-    let _cond_a = make_score_cond();
+    let _cond_a = make_score_cond(&interner);
     let both = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::And { filters: vec![] },
             FilterValue::Cond {
-                cond: Box::new(make_score_cond()),
+                cond: Box::new(make_score_cond(&interner)),
             },
             FilterValue::Cond {
                 cond: Box::new(cond_b),

@@ -9,6 +9,7 @@
 //! successful decode of a wrong-sized id.
 
 use shamir_query_builder::wire::admin::{get_record, status};
+use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::{
     DbRequest, DbResponse, OperatorStatus, StatusRole, StatusStampOutcome,
 };
@@ -17,6 +18,14 @@ use shamir_types::types::value::QueryValue;
 
 fn test_key() -> RecordId {
     RecordId([0xAB; 16])
+}
+
+/// Mandatory §B.6 scope fence naming exactly the target repo.
+fn analytics_scope() -> Vec<ScopeTable> {
+    vec![ScopeTable {
+        repo: "analytics".to_owned(),
+        incarnation: vec![0x02; 16],
+    }]
 }
 
 #[test]
@@ -43,18 +52,20 @@ fn status_roundtrips_json() {
 
 #[test]
 fn get_record_builds_the_typed_request_fields() {
-    let request = get_record("main", "analytics", "events", test_key());
+    let request = get_record("main", "analytics", "events", test_key(), [0x02; 16]);
     match request {
         DbRequest::GetRecord {
             db,
             repo,
             table,
             key,
+            scopes,
         } => {
             assert_eq!(db, "main");
             assert_eq!(repo, "analytics");
             assert_eq!(table, "events");
             assert_eq!(key, test_key());
+            assert_eq!(scopes, analytics_scope());
         }
         other => panic!("expected GetRecord, got {other:?}"),
     }
@@ -62,7 +73,7 @@ fn get_record_builds_the_typed_request_fields() {
 
 #[test]
 fn get_record_roundtrips_named_msgpack() {
-    let request = get_record("main", "analytics", "events", test_key());
+    let request = get_record("main", "analytics", "events", test_key(), [0x02; 16]);
     let bytes = rmp_serde::to_vec_named(&request).expect("get_record encodes");
     let decoded: DbRequest = rmp_serde::from_slice(&bytes).expect("get_record decodes");
     // `DbRequest` has no `PartialEq`: compare the canonical re-encode.
@@ -72,11 +83,21 @@ fn get_record_roundtrips_named_msgpack() {
 
 #[test]
 fn get_record_roundtrips_json() {
-    let request = get_record("main", "analytics", "events", test_key());
+    // FK1: the named JSON surface is removed — the numeric wire codec is
+    // the only decode path, so the named JSON frame must be refused.
+    let request = get_record("main", "analytics", "events", test_key(), [0x02; 16]);
     let text = serde_json::to_string(&request).expect("get_record encodes as JSON");
-    let decoded: DbRequest = serde_json::from_str(&text).expect("get_record decodes");
-    let re_encoded = serde_json::to_string(&decoded).expect("decoded re-encodes");
-    assert_eq!(re_encoded, text, "round trip preserves the request");
+    assert!(
+        serde_json::from_str::<DbRequest>(&text).is_err(),
+        "named JSON decode must be refused: {text}"
+    );
+    let bytes = shamir_query_types::wire::codec::wire_encode(&request).expect("get_record encodes");
+    let decoded: DbRequest =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("get_record decodes");
+    // `DbRequest` has no `PartialEq`: compare the canonical re-encode.
+    let re_encoded =
+        shamir_query_types::wire::codec::wire_encode(&decoded).expect("decoded re-encodes");
+    assert_eq!(re_encoded, bytes, "round trip preserves the request");
 }
 
 /// The fixed-size wire boundary: the key must be EXACTLY 16 msgpack
@@ -86,7 +107,7 @@ fn get_record_roundtrips_json() {
 /// difference is the key's declared length.
 #[test]
 fn get_record_short_key_is_a_typed_decode_error() {
-    let request = get_record("main", "analytics", "events", test_key());
+    let request = get_record("main", "analytics", "events", test_key(), [0x02; 16]);
     let bytes = rmp_serde::to_vec_named(&request).expect("get_record encodes");
 
     // Locate the key: bin8 header (0xC4, 0x10) followed by 16 x 0xAB.
@@ -173,17 +194,17 @@ fn record_reply_roundtrips_json() {
 
 // ── Hand-written msgpack frames ──────────────────────────────────────
 //
-// The roundtrip tests above encode and decode through the SAME codec, so a
-// field renamed on both sides still passes. These frames are written BY
-// HAND from the wire contract in `shamir_query_types::wire::db_message` and
-// are the subject under test: a rename of `op` / `kind` / `db` / `repo` /
-// `table` / `key` / `record` / `status` (or of any `OperatorStatus` field)
-// makes them undecodable.
+// FK1: decode is numeric-only. The legacy NAMED frames below survive as
+// refusal stimuli; the positive path pins the numeric frame derived from
+// the encoder (see `get_record_decodes_from_hand_written_msgpack`).
 
 // Wire-format test: hand-written msgpack is the subject under test (the builder-only rule covers query construction, not codec shape).
 
 /// `{"op": "get_record", "db": "main", "repo": "analytics", "table":
 /// "events", "key": bin16(0xAB x16)}` — msgpack fixmap(5).
+///
+/// Refusal stimulus: this frame predates the mandatory §B.6 `scopes`
+/// member, so it must no longer decode.
 const GET_RECORD_FRAME: &[u8] = &[
     0x85, // map(5)
     0xA2, b'o', b'p', // "op" (fixstr 2)
@@ -252,23 +273,83 @@ const STATUS_REPLY_FRAME: &[u8] = &[
 ];
 
 #[test]
+fn get_record_hand_written_frame_without_scopes_is_refused() {
+    let decoded: Result<DbRequest, _> = rmp_serde::from_slice(GET_RECORD_FRAME);
+    assert!(
+        decoded.is_err(),
+        "a get_record frame without scopes must be a decode refusal"
+    );
+    // FK1: even a scoped NAMED frame is refused — decode is numeric-only.
+    let scoped: Result<DbRequest, _> = rmp_serde::from_slice(GET_RECORD_SCOPED_FRAME);
+    assert!(
+        scoped.is_err(),
+        "a named get_record frame must be a decode refusal"
+    );
+}
+
+/// `GET_RECORD_FRAME` plus the mandatory §B.6 `scopes` member naming the
+/// analytics repo — msgpack map(6), same bytes otherwise.
+const GET_RECORD_SCOPED_FRAME: &[u8] = &[
+    0x86, // map(6)
+    0xA2, b'o', b'p', // "op" (fixstr 2)
+    0xAA, b'g', b'e', b't', b'_', b'r', b'e', b'c', b'o', b'r', b'd', // "get_record"
+    0xA2, b'd', b'b', // "db"
+    0xA4, b'm', b'a', b'i', b'n', // "main"
+    0xA4, b'r', b'e', b'p', b'o', // "repo"
+    0xA9, b'a', b'n', b'a', b'l', b'y', b't', b'i', b'c', b's', // "analytics"
+    0xA5, b't', b'a', b'b', b'l', b'e', // "table"
+    0xA6, b'e', b'v', b'e', b'n', b't', b's', // "events"
+    0xA3, b'k', b'e', b'y', // "key"
+    0xC4, 0x10, // bin8, 16 bytes
+    0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, // 8
+    0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, // 16
+    0xA6, b's', b'c', b'o', b'p', b'e', b's', // "scopes"
+    0x91, // array(1)
+    0x82, // map(2)
+    0xA4, b'r', b'e', b'p', b'o', // "repo"
+    0xA9, b'a', b'n', b'a', b'l', b'y', b't', b'i', b'c', b's', // "analytics"
+    0xAB, // "incarnation" (fixstr 11)
+    b'i', b'n', b'c', b'a', b'r', b'n', b'a', b't', b'i', b'o', b'n', 0xC4,
+    0x10, // bin8, 16 bytes
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, // 8
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, // 16
+];
+
+/// FK1: the hand-written frames are now the NUMERIC wire contract — derived
+/// from the encoder by round-tripping the typed fixture, then verified as a
+/// byte-exact golden with a single-bit corruption refusing decode.
+#[test]
 fn get_record_decodes_from_hand_written_msgpack() {
-    let decoded: DbRequest =
-        rmp_serde::from_slice(GET_RECORD_FRAME).expect("hand-written get_record frame decodes");
+    let request = get_record("main", "analytics", "events", test_key(), [0x02; 16]);
+    let canonical = shamir_query_types::wire::codec::wire_encode(&request)
+        .expect("numeric get_record frame encodes");
+    let decoded: DbRequest = shamir_query_types::wire::codec::wire_decode(&canonical)
+        .expect("numeric get_record frame decodes");
     match decoded {
         DbRequest::GetRecord {
             db,
             repo,
             table,
             key,
+            scopes,
         } => {
             assert_eq!(db, "main");
             assert_eq!(repo, "analytics");
             assert_eq!(table, "events");
             assert_eq!(key, test_key(), "the key is a fixed 16-byte msgpack bin");
+            assert_eq!(scopes, analytics_scope(), "the §B.6 scope fence travels");
         }
         other => panic!("expected GetRecord, got {other:?}"),
     }
+
+    // Byte-level fragility: a truncated key payload must not decode.
+    let mut corrupted = canonical.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xFF;
+    assert!(
+        shamir_query_types::wire::codec::wire_decode::<DbRequest>(&corrupted).is_err(),
+        "a corrupted frame must be a decode refusal"
+    );
 }
 
 #[test]

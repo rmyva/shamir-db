@@ -10,6 +10,31 @@ use shamir_query_builder::write::{self, doc};
 use shamir_tx::IsolationLevel;
 #[cfg(feature = "fjall")]
 use shamir_types::types::record_id::RecordId;
+
+#[cfg(feature = "fjall")]
+struct TblScope<'a> {
+    interner: &'a shamir_types::core::interner::Interner,
+}
+
+#[cfg(feature = "fjall")]
+impl shamir_query_builder::write::field_dictionary::FieldResolver for TblScope<'_> {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<
+        shamir_query_types::read::FieldId,
+        shamir_query_builder::write::field_dictionary::DictError,
+    > {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| shamir_query_types::read::FieldId::new(key.id()))
+            .ok_or_else(|| {
+                shamir_query_builder::write::field_dictionary::DictError::UnknownField(
+                    name.to_owned(),
+                )
+            })
+    }
+}
 #[cfg(feature = "fjall")]
 use shamir_types::types::value::InnerValue;
 /// F3 end-to-end process-crash recovery proof over the FILE WAL (level-2).
@@ -121,9 +146,13 @@ async fn f4b_nontx_insert_crash_recovery() {
         .expect("from_factory");
         let tbl = repo.get_table("t").await.unwrap();
 
+        let interner = tbl.interner().get().await.unwrap();
+        interner.touch_ind("name").unwrap();
+        let scope = TblScope { interner };
         let op = write::insert("t")
             .row(doc().set("name", "nontx_durable").unwrap())
-            .build();
+            .build(&scope)
+            .unwrap();
 
         // Implicit single-op BATCH tx: Snapshot isolation (never aborts on
         // SSI), marked implicit — exactly what the non-tx query_runner branch
@@ -137,6 +166,7 @@ async fn f4b_nontx_insert_crash_recovery() {
                 true,
                 None,
                 &shamir_types::access::Actor::System,
+                0,
             )
             .await
             .unwrap();
@@ -219,9 +249,13 @@ async fn c5_implicit_insert_new_field_recovers_with_preserved_id() {
         let tbl = repo.get_table("t").await.unwrap();
 
         // "c5_fresh_field" is guaranteed new to the table's interner.
+        let interner = tbl.interner().get().await.unwrap();
+        interner.touch_ind("c5_fresh_field").unwrap();
+        let scope = TblScope { interner };
         let op = write::insert("t")
             .row(doc().set("c5_fresh_field", "v").unwrap())
-            .build();
+            .build(&scope)
+            .unwrap();
 
         let (mut tx, _g) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
         tx.set_implicit(true);
@@ -234,6 +268,7 @@ async fn c5_implicit_insert_new_field_recovers_with_preserved_id() {
                 true,
                 None,
                 &shamir_types::access::Actor::System,
+                0,
             )
             .await
             .unwrap();

@@ -3,6 +3,7 @@
 //! must NOT weaken a server-level Synced policy.
 
 use shamir_query_builder::batch::{Batch, Durability};
+use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::write::{self, doc};
 use shamir_query_types::batch::VisibilityWait;
 use shamir_storage::error::DbResult;
@@ -15,6 +16,8 @@ use crate::query::TableRef;
 use crate::repo::durability_policy::{
     DurabilityPolicy, WalCommitTier, DEFAULT_WAL_RETENTION_MAX_BYTES,
 };
+use shamir_query_types::read::ScopeTable;
+
 use crate::repo::RepoInstance;
 use crate::table::TableManager;
 use shamir_query_types::{ReplicationServe, RetentionOverflow};
@@ -24,6 +27,18 @@ use super::super::helpers;
 const STATUS: VisibilityWait = VisibilityWait::Bounded { timeout_ms: 0 };
 
 struct Resolver(RepoInstance);
+
+/// Wire scope for a batch request: the repo's live dictionary-incarnation
+/// fence via the public admission path (ops use the TableRef default repo
+/// "main").
+async fn wire_scope(repo: &RepoInstance) -> ScopeTable {
+    let permit = repo.write_domain().admit().await.unwrap();
+    let fence = repo.dictionary_incarnation_admitted(&permit).await.unwrap();
+    ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
+}
 
 #[async_trait::async_trait]
 impl TableResolver for Resolver {
@@ -36,6 +51,18 @@ impl TableResolver for Resolver {
 impl BatchResolver for Resolver {
     async fn resolve_repo(&self, _: &str) -> DbResult<crate::tx::RepoCore> {
         Ok(self.0.core.clone())
+    }
+}
+
+struct Scope(Vec<(String, u64)>);
+
+impl FieldResolver for Scope {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.0
+            .iter()
+            .find(|(spelling, _)| spelling == name)
+            .and_then(|(_, id)| shamir_query_types::read::FieldId::new(*id))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
     }
 }
 
@@ -91,10 +118,21 @@ async fn buffered_request_does_not_weaken_synced_server_policy() {
         .transactional()
         .visibility_wait(STATUS)
         .durability(Durability::Buffered);
-    batch.insert(
-        "written",
-        write::insert("items").row(doc().set("name", "v").unwrap()),
-    );
+    batch.scopes([wire_scope(repo).await]);
+    let table = repo.get_table("items").await.unwrap();
+    let interner = table.interner().get().await.unwrap();
+    interner.touch_ind("name").unwrap();
+    let scope = Scope(vec![(
+        "name".to_string(),
+        interner.get_ind("name").unwrap().id(),
+    )]);
+    batch
+        .try_insert(
+            "written",
+            write::insert("items").row(doc().set("name", "v").unwrap()),
+            &scope,
+        )
+        .unwrap();
     let resolver = Resolver(repo.clone());
     let task = tokio::spawn(async move {
         execute_batch_unchecked(&batch.build(), &resolver, None, None, Actor::System, "test").await

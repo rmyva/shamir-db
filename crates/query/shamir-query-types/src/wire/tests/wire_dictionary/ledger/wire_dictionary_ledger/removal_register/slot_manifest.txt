@@ -95,6 +95,10 @@ ReplyRecord	5	SchemaMigrationApplyResultDeferred	live
 ReplyRecord	6	SchemaMigrationPlanResultDeferred	live
 ReplyRecord	7	SchemaMigrationStatusResultDeferred	live
 ReplyRecord	8	SeedRepositoryStatusLive	live
+ReplyRecord	13	ListIndexes	live
+ReplyRecord	18	SchemaReceipt	live
+ReplyRecord	21	DictionaryReceipt	live
+ReplyRecord	25	DescribeTable	live
 SubscribeGrant	0	subscription_grant	live
 SubscribeGrant	1	sources_count	live
 SubscribeGrant	2	sub	live
@@ -119,5 +123,6 @@ SubscriptionRecord	1	op	live
 SubscriptionRecord	2	key	live
 SubscriptionRecord	3	value	live
 SubscriptionRecord	4	commit_version	live
+SubscriptionRecord	5	source_ordinal	live
 UnsubscribeGrant	0	unsubscribe_grant	live
 UnsubscribeGrant	1	sub_id	live

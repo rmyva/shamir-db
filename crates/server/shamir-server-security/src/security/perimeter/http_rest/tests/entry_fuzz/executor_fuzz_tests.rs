@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use super::prng::Xorshift;
 use super::support::{
-    execute, execute_bounded, execute_request, fixture, hex_head, inflate_declared_map_count,
-    locate_map_header, mint_rest_token, recording_executor, same_status, shutdown_gate,
-    spliced_nested_execute_request, verified_grant,
+    execute, execute_bounded, execute_request, fixture, fuzz_scope, hex_head,
+    inflate_declared_map_count, locate_map_header, mint_rest_token, recording_executor,
+    same_status, shutdown_gate, spliced_nested_execute_request, verified_grant,
 };
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_transport_http::ExecStatus;
 
 /// `ExecStatus` has no `PartialEq`; asserts two statuses are the same
@@ -29,10 +30,10 @@ fn assert_status(outcome: &ExecStatus, expected: ExecStatus, case: &str, body: &
 /// Asserts the executor body decodes to a typed `invalid_request` error.
 fn assert_invalid_request_code(outcome: &super::support::ExecuteOutcome, case: &str, body: &[u8]) {
     match &outcome.response {
-        Some(DbResponse::Error { code, .. }) => {
+        Some(DbResponse::Error { fault }) => {
             assert_eq!(
-                code,
-                "invalid_request",
+                fault_code(fault),
+                WireFaultCode::InvalidRequest,
                 "case {case}: refusal code; hex {}",
                 hex_head(body)
             );
@@ -436,16 +437,6 @@ fn run_deep_nesting_worker(report_tx: SyncSender<DeepWorkerReport>) {
 /// Depth 10,000 nesting must TERMINATE at the actual REST entrance with
 /// the production typed refusal.
 ///
-/// Stage precision: the entrance (`executor.rs`) runs the iterative
-/// depth-capped extent scanner BEFORE `validate_request_alias_caps` and
-/// the strict numeric `wire_decode`, so a body nested past
-/// `msgpack_extent::DEFAULT_MAX_DEPTH` is deterministically refused
-/// typed without ANY recursive traversal — the recursion never starts.
-/// The oracle therefore ASSERTS the production outcome: typed
-/// `BadRequest` + `invalid_request` refusal with the native handler
-/// never run (an `Ok` ending is impossible at this depth and would mean
-/// the entrance gate regressed).
-///
 /// The worker runs on a dedicated 64 MiB thread (the deep request bytes
 /// are spliced iteratively, so only the shallow encode plus the
 /// gate-refused decode remain) and the whole run is bounded twice
@@ -538,11 +529,13 @@ fn numeric_spliced_nested_execute_request(depth: usize) -> Vec<u8> {
         shamir_query_types::filter::FilterValue::Null,
     ]);
     let mut batch = shamir_query_builder::batch::Batch::new();
-    batch.id("v");
-    batch.query(
-        "all",
-        shamir_query_builder::query::Query::from("items").where_eq("f", filter),
-    );
+    batch.id(1);
+    let query = shamir_query_builder::query::Query::from("items")
+        .with_scope(fuzz_scope())
+        .where_eq("f", filter)
+        .build()
+        .expect("query builder");
+    batch.query("all", query);
     let request = shamir_query_types::wire::DbRequest::Execute {
         query_version: shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION,
         db: String::from("prod"),
@@ -580,33 +573,18 @@ fn numeric_spliced_nested_execute_request(depth: usize) -> Vec<u8> {
     out
 }
 
-/// At-cap bytes must NOT be refused by the EARLY depth gate: if the
-/// entrance refuses them at all it must be a LATER typed reason, never
-/// the gate's distinctive `depth limit` message.
-fn assert_not_depth_gate(outcome: &super::support::ExecuteOutcome, case: &str, body: &[u8]) {
-    if let Some(DbResponse::Error { message, .. }) = &outcome.response {
-        assert!(
-            !message.contains("depth limit"),
-            "case {case}: at-cap legal bytes must not be gate-refused, got `{message}`; hex {}",
-            hex_head(body)
-        );
-    }
-}
-
-/// Cap+1 refusal must carry the gate's DISTINCTIVE message text: same
-/// code/status as the generic invalid_request refusal, different message.
+/// Cap+1 refusal must carry the gate's numeric code (`InvalidRequest`, the
+/// same code as the generic refusal — the wire carries no free text); the
+/// gate is distinguished by `BadRequest` status and the handler never run,
+/// both asserted by the callers on a body that is otherwise valid producer
+/// encoding (only its depth exceeds the cap).
 fn assert_depth_gate_refusal(outcome: &super::support::ExecuteOutcome, case: &str, body: &[u8]) {
     match &outcome.response {
-        Some(DbResponse::Error { code, message }) => {
+        Some(DbResponse::Error { fault }) => {
             assert_eq!(
-                code,
-                "invalid_request",
+                fault_code(fault),
+                WireFaultCode::InvalidRequest,
                 "case {case}: gate refusal code; hex {}",
-                hex_head(body)
-            );
-            assert!(
-                message.contains("depth limit"),
-                "case {case}: refusal must be the EARLY depth gate, got `{message}`; hex {}",
                 hex_head(body)
             );
         }
@@ -653,7 +631,9 @@ fn request_at_encoded_depth_cap_traverses_gate_on_nominal_stack() {
                             numeric_at_cap.clone(),
                         )
                         .await;
-                        assert_not_depth_gate(&outcome, "numeric_depth_cap_at", &numeric_at_cap);
+                        // Not gate-refused: proven by the Ok status and the
+                        // handler dispatch asserted below (the wire carries
+                        // no prose to distinguish an earlier refusal).
                         assert_status(
                             &outcome.status,
                             ExecStatus::Ok,
@@ -787,8 +767,8 @@ async fn numeric_request_above_encoded_depth_cap_refuses_typed_before_any_recurs
 
 /// Depth one past the single physical cap (the raw walk and the protocol
 /// gate share the limit 256): the request is refused as a typed
-/// `invalid_request` carrying the gate's `depth limit` message, with no
-/// recursion started and the native handler never run.
+/// `InvalidRequest` fault with `BadRequest` status, no recursion started
+/// and the native handler never run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn numeric_request_above_raw_walk_cap_is_refused_by_the_unified_depth_gate() {
     let f = fixture().await;
@@ -816,4 +796,9 @@ async fn numeric_request_above_raw_walk_cap_is_refused_by_the_unified_depth_gate
         "numeric cap+1 nesting must never reach the native handler"
     );
     shutdown_gate(&f).await;
+}
+
+/// Local numeric code for assertions (the fault carries no free text).
+fn fault_code(fault: &WireFault) -> WireFaultCode {
+    fault.code
 }

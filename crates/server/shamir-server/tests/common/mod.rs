@@ -353,3 +353,32 @@ pub async fn spawn_with_random_token(temp: &TempDir, addr: &str) -> (ServerHandl
         .expect("bootstrap token file must exist right after boot");
     (handle, token)
 }
+
+/// FK1 — build a query-builder field dictionary for `(db, repo)` from the
+/// client's interner cache: dump the repo's published `(name, id)`
+/// dictionary once, then lower the requested spellings into a
+/// [`shamir_query_builder::dict::LocalFieldDictionary`] for the builders'
+/// explicit dictionary scopes. Field ids come only from the server.
+pub async fn repo_field_dict(
+    client: &shamir_client::Client,
+    db: &str,
+    repo: &str,
+    names: &[&str],
+) -> std::rc::Rc<shamir_query_builder::dict::LocalFieldDictionary> {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+
+    client
+        .dump_repo(db, repo)
+        .await
+        .expect("interner dump must succeed");
+    let mut dict = LocalFieldDictionary::new();
+    for name in names {
+        let raw = client
+            .resolve_field(db, repo, name)
+            .unwrap_or_else(|| panic!("field {name:?} missing from the {db}.{repo} dictionary"));
+        let id = FieldId::new(raw).expect("interner issued a zero id");
+        dict.touch(name, id).expect("dictionary touch failed");
+    }
+    std::rc::Rc::new(dict)
+}

@@ -37,15 +37,14 @@ use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Filter, FilterValue};
 use shamir_index::base_index::index_info_item::IndexInfoItem;
 use shamir_index::base_index::index_keys::build_index_key_from_record;
-use shamir_query_builder::val::lit_u64;
-use shamir_query_builder::{filter, val};
 use shamir_types::core::interner::Interner;
 use shamir_types::record_view::{RecordRef, RecordView};
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::InnerValue;
 
-use crate::query::filter::tests::eval_tests::shared::helpers::empty_refs;
+use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, id_path};
 use num_bigint::BigInt;
+use shamir_query_types::read::FieldTarget;
 /// Build a raw msgpack map `{ <bin key for `field`>: <uint64 value> }` — the
 /// exact storage shape a non-Rust encoder emits on the wire. Bypasses the
 /// Rust builder's `i64`-typed surface so a genuine `uint64 > i64::MAX`
@@ -84,33 +83,101 @@ fn string_record(interner: &Interner, value: u64) -> InnerValue {
     InnerValue::Map(map)
 }
 
+/// `lit_u64` numeric successor: the promoted-u64 operand is an exact `Big`.
+fn lit_u64(value: u64) -> FilterValue {
+    FilterValue::String(value.to_string())
+}
+
+fn field_n(interner: &Interner) -> shamir_query_types::read::IdPath {
+    id_path(interner, &["n"])
+}
+
+fn eq(field: &shamir_query_types::read::IdPath, v: FilterValue) -> Filter {
+    Filter::Eq {
+        field: FieldTarget::Source(field.clone()),
+        value: v,
+    }
+}
+
+fn lt(field: &shamir_query_types::read::IdPath, v: FilterValue) -> Filter {
+    Filter::Lt {
+        field: FieldTarget::Source(field.clone()),
+        value: v,
+    }
+}
+
+fn gt(field: &shamir_query_types::read::IdPath, v: FilterValue) -> Filter {
+    Filter::Gt {
+        field: FieldTarget::Source(field.clone()),
+        value: v,
+    }
+}
+
+fn gte(field: &shamir_query_types::read::IdPath, v: FilterValue) -> Filter {
+    Filter::Gte {
+        field: FieldTarget::Source(field.clone()),
+        value: v,
+    }
+}
+
+fn lte(field: &shamir_query_types::read::IdPath, v: FilterValue) -> Filter {
+    Filter::Lte {
+        field: FieldTarget::Source(field.clone()),
+        value: v,
+    }
+}
+
+fn between(field: &shamir_query_types::read::IdPath, lo: FilterValue, hi: FilterValue) -> Filter {
+    Filter::Between {
+        field: FieldTarget::Source(field.clone()),
+        from: lo,
+        to: hi,
+    }
+}
+
+fn in_(
+    field: &shamir_query_types::read::IdPath,
+    values: impl IntoIterator<Item = FilterValue>,
+) -> Filter {
+    Filter::In {
+        field: FieldTarget::Source(field.clone()),
+        values: values.into_iter().collect(),
+    }
+}
+
 fn assert_contract(record: &impl RecordRef, interner: &Interner, value: u64, string: bool) {
     let refs = empty_refs();
     let ctx = FilterContext::new(interner, &refs);
     let matches = |filter: Filter| compile_filter(&filter, interner).matches(record, &ctx);
+    let n = &field_n(interner);
     let other = if value == LOW { HIGH } else { LOW };
-    assert!(matches(filter::eq("n", lit_u64(value))));
-    assert!(!matches(filter::eq("n", lit_u64(other))));
+    assert!(matches(eq(n, lit_u64(value))));
+    assert!(!matches(eq(n, lit_u64(other))));
     // String/String is lexical; Big/String is numeric.
     assert_eq!(
-        matches(filter::lt("n", lit_u64(other))),
+        matches(lt(n, lit_u64(other))),
         if string { value == HIGH } else { value == LOW }
     );
     assert_eq!(
-        matches(filter::gt("n", lit_u64(other))),
+        matches(gt(n, lit_u64(other))),
         if string { value == LOW } else { value == HIGH }
     );
-    assert!(matches(filter::gte("n", lit_u64(value))));
-    assert!(matches(filter::lte("n", lit_u64(value))));
+    assert!(matches(gte(n, lit_u64(value))));
+    assert!(matches(lte(n, lit_u64(value))));
     // Between only extracts ScalarRef, so Big/raw-u64 are unsupported.
+    assert_eq!(matches(between(n, lit_u64(value), lit_u64(value))), string);
+    // Literal InSet and dynamic In share the same scalar extraction limit.
+    assert_eq!(matches(in_(n, [lit_u64(value)])), string);
+    assert!(!matches(in_(n, [lit_u64(other)])));
     assert_eq!(
-        matches(filter::between("n", lit_u64(value), lit_u64(value))),
+        matches(in_(
+            n,
+            [FilterValue::FieldRef {
+                path: FieldTarget::Source(field_n(interner)),
+            }],
+        )),
         string
     );
-    // Literal InSet and dynamic In share the same scalar extraction limit.
-    assert_eq!(matches(filter::in_("n", [lit_u64(value)])), string);
-    assert!(!matches(filter::in_("n", [lit_u64(other)])));
-    assert_eq!(matches(filter::in_("n", [val::col("n")])), string);
 }
 
 #[test]
@@ -260,7 +327,7 @@ fn fg6_lit_u64_eq_lens_path_matches_via_materialize_fallback() {
     // materialize_at + compare_values when scalar_at is None but the field
     // is present.
     let filter = Filter::Eq {
-        field: vec!["n".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["n"])),
         value: lit_u64(large),
     };
     let node = compile_filter(&filter, &interner);
@@ -294,7 +361,7 @@ fn fg6_lit_u64_eq_tree_path_matches_via_materialize_fallback() {
     );
 
     let filter = Filter::Eq {
-        field: vec!["n".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["n"])),
         value: lit_u64(large),
     };
     let node = compile_filter(&filter, &interner);
@@ -318,7 +385,7 @@ fn fg6_lit_u64_eq_tree_path_big_mismatch_does_not_match() {
     let other_large: u64 = i64::MAX as u64 + 1; // also promotes to Big, but != u64::MAX
 
     let filter = Filter::Eq {
-        field: vec!["n".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["n"])),
         value: lit_u64(other_large),
     };
     let node = compile_filter(&filter, &interner);
@@ -328,7 +395,7 @@ fn fg6_lit_u64_eq_tree_path_big_mismatch_does_not_match() {
     );
 }
 
-// ── Regression: lit_u64 on an ordinary Int field still matches ──────────────
+// ── Regression: a u64-range value that fits i64 matches an Int field ────────
 
 #[test]
 fn fg1_lit_u64_eq_matches_normal_int_field() {
@@ -341,9 +408,11 @@ fn fg1_lit_u64_eq_matches_normal_int_field() {
     map.insert(k, InnerValue::Int(9_000_000_000)); // fits in i64
     let record = InnerValue::Map(map);
 
+    // Numeric contract: a value inside i64 range is a plain Int literal —
+    // FilterValue::String is a genuine string, never a numeric channel.
     let filter = Filter::Eq {
-        field: vec!["n".to_string()],
-        value: lit_u64(9_000_000_000),
+        field: FieldTarget::Source(id_path(&interner, &["n"])),
+        value: FilterValue::Int(9_000_000_000),
     };
     let node = compile_filter(&filter, &interner);
     assert!(

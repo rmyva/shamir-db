@@ -43,18 +43,18 @@ impl ShamirDbHandler {
         wait: VisibilityWait,
     ) -> DbResponse {
         if let Err(e) = crate::version::check_query_lang(query_version) {
-            return DbResponse::Error {
-                code: "unsupported_query_version".into(),
-                message: e.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                "unsupported_query_version",
+                e.to_string(),
+            );
         }
         let wait = match self.transactions.resolve_wait(wait) {
             Ok(wait) => wait,
             Err(e) => {
-                return DbResponse::Error {
-                    code: e.code().unwrap_or("validation").into(),
-                    message: e.to_string(),
-                };
+                return crate::db_handler::db_error_response(
+                    e.code().unwrap_or("validation"),
+                    e.to_string(),
+                );
             }
         };
         match self

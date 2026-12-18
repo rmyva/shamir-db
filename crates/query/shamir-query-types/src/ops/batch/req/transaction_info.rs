@@ -1,17 +1,55 @@
 //! [`TransactionInfo`] — MVCC transaction metadata in batch responses.
 
+use crate::batch::VisibilityState;
+use crate::wire::{WireFault, WireFaultCode};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::batch::VisibilityState;
+/// Numeric transaction outcome on row 15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionStatus {
+    Committed,
+    Aborted,
+    Indeterminate,
+}
 
-/// Transaction metadata returned in batch responses.
+impl Serialize for TransactionStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(match self {
+            Self::Committed => 0,
+            Self::Aborted => 1,
+            Self::Indeterminate => 2,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StatusVisitor;
+        impl<'de> serde::de::Visitor<'de> for StatusVisitor {
+            type Value = TransactionStatus;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("transaction status 0, 1, or 2")
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    0 => Ok(TransactionStatus::Committed),
+                    1 => Ok(TransactionStatus::Aborted),
+                    2 => Ok(TransactionStatus::Indeterminate),
+                    _ => Err(E::custom("unknown transaction status")),
+                }
+            }
+        }
+        deserializer.deserialize_any(StatusVisitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TransactionInfo {
     /// Transaction ID (monotonic per repo).
     pub tx_id: u64,
 
-    /// Outcome: `"committed"`, `"aborted"`, or `"indeterminate"`.
-    pub status: String,
+    /// Numeric outcome: 0 committed, 1 aborted, 2 indeterminate.
+    pub status: TransactionStatus,
 
     /// Human-readable abort diagnostic (null when committed; omitted for
     /// indeterminate, whose `error` is `"wal_outcome_unknown"`).
@@ -21,7 +59,7 @@ pub struct TransactionInfo {
     /// also be retained here. Do not parse `reason` for a stable code:
     /// [`Self::abort_code`] is authoritative when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<WireFault>,
 
     /// Stable code of the operation that aborted the transaction (for
     /// example `"call_in_tx_not_supported"` or `"skip_aborted"`).
@@ -31,11 +69,11 @@ pub struct TransactionInfo {
     /// Absent when the abort carries no stable code, and for committed and
     /// indeterminate outcomes (neither aborts at the plan level).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub abort_code: Option<String>,
+    pub abort_code: Option<u64>,
 
     /// Published commit error; does not change committed status or abort reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<WireFault>,
 
     /// MVCC snapshot version the tx read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,7 +115,7 @@ impl TransactionInfo {
     ) -> Self {
         Self {
             tx_id,
-            status: "committed".into(),
+            status: TransactionStatus::Committed,
             reason: None,
             abort_code: None,
             error: None,
@@ -93,19 +131,23 @@ impl TransactionInfo {
         snapshot_version: u64,
         commit_version: u64,
         materialized: bool,
-        error: impl Into<String>,
+        error: WireFault,
     ) -> Self {
         let mut info = Self::committed(tx_id, snapshot_version, commit_version, materialized);
-        info.error = Some(error.into());
+        info.error = Some(error);
         info
     }
 
-    pub fn aborted(tx_id: u64, reason: impl Into<String>) -> Self {
+    /// Abort carrying the typed fault of the operation that aborted the
+    /// transaction. The fault is the authoritative classification: `reason`
+    /// carries the full fault (repo/path/op slots included when known) and
+    /// `abort_code` mirrors its numeric code.
+    pub fn aborted(tx_id: u64, fault: WireFault) -> Self {
         Self {
             tx_id,
-            status: "aborted".into(),
-            reason: Some(reason.into()),
-            abort_code: None,
+            status: TransactionStatus::Aborted,
+            abort_code: Some(fault.code as u64),
+            reason: Some(fault),
             error: None,
             snapshot_version: None,
             commit_version: None,
@@ -124,10 +166,10 @@ impl TransactionInfo {
     pub fn indeterminate(tx_id: u64, snapshot_version: u64, commit_version: u64) -> Self {
         Self {
             tx_id,
-            status: "indeterminate".into(),
+            status: TransactionStatus::Indeterminate,
             reason: None,
             abort_code: None,
-            error: Some("wal_outcome_unknown".into()),
+            error: Some(WireFault::code(WireFaultCode::WalOutcomeUnknown)),
             snapshot_version: Some(snapshot_version),
             commit_version: Some(commit_version),
             materialized: false,
@@ -142,8 +184,8 @@ impl TransactionInfo {
     }
 
     /// Attach the stable code of the operation that aborted the transaction.
-    pub fn with_abort_code(mut self, code: impl Into<String>) -> Self {
-        self.abort_code = Some(code.into());
+    pub fn with_abort_code(mut self, code: u64) -> Self {
+        self.abort_code = Some(code);
         self
     }
 
@@ -160,11 +202,14 @@ impl TransactionInfo {
     /// existing construction path (including old payloads without the field)
     /// can fail this check because of it.
     pub fn validate(&self) -> Result<(), &'static str> {
-        match (self.status.as_str(), self.visibility) {
-            ("committed", Some(visibility)) if self.reason.is_none() => visibility.validate(),
-            ("aborted", None) => Ok(()),
-            // Visibility absent, reason absent, attempted version required.
-            ("indeterminate", None) if self.reason.is_none() && self.commit_version.is_some() => {
+        match (self.status, self.visibility) {
+            (TransactionStatus::Committed, Some(visibility)) if self.reason.is_none() => {
+                visibility.validate()
+            }
+            (TransactionStatus::Aborted, None) => Ok(()),
+            (TransactionStatus::Indeterminate, None)
+                if self.reason.is_none() && self.commit_version.is_some() =>
+            {
                 Ok(())
             }
             _ => Err("malformed transaction visibility metadata"),
@@ -172,11 +217,11 @@ impl TransactionInfo {
     }
 
     pub fn is_committed(&self) -> bool {
-        self.status == "committed"
+        self.status == TransactionStatus::Committed
     }
 
     pub fn is_indeterminate(&self) -> bool {
-        self.status == "indeterminate"
+        self.status == TransactionStatus::Indeterminate
     }
 }
 
@@ -186,11 +231,11 @@ impl<'de> Deserialize<'de> for TransactionInfo {
         #[derive(Deserialize)]
         struct Fields {
             tx_id: u64,
-            status: String,
-            reason: Option<String>,
+            status: TransactionStatus,
+            reason: Option<WireFault>,
             #[serde(default)]
-            abort_code: Option<String>,
-            error: Option<String>,
+            abort_code: Option<u64>,
+            error: Option<WireFault>,
             snapshot_version: Option<u64>,
             commit_version: Option<u64>,
             #[serde(default = "default_materialized")]

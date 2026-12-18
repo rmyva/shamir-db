@@ -22,9 +22,11 @@ use shamir_client::builder::doc;
 use shamir_client::builder::write::insert;
 use shamir_client::{BodyCodec, TokenHttpClient, TokenHttpOptions};
 use shamir_query_types::batch::BatchRequest;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::db_message::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use shamir_query_types::wire::preflight::{sniff_root, BodyCodec as SniffCodec};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::TableRef;
 use shamir_test_diag::FlakeGuard;
 
@@ -187,9 +189,8 @@ async fn rest_strict_invalid_numeric_body_is_400_in_the_numeric_codec() {
     );
     let decoded = wire_decode::<DbResponse>(&body).expect("numeric error body decodes strictly");
     match decoded {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "invalid_request");
-            assert_eq!(message, "invalid_request");
+        DbResponse::Error { fault } => {
+            assert_eq!(fault.code, WireFaultCode::InvalidRequest);
         }
         other => panic!("expected Error, got {other:?}"),
     }
@@ -233,7 +234,7 @@ fn subscription_execute_request(batch: BatchRequest) -> DbRequest {
 /// A valid, complete subscribe request on `items` (with snapshot).
 fn subscribe_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("sub-req");
+    batch.id(1);
     let sub = Subscribe::table(TableRef::with_repo("main", "items")).with_initial();
     batch.subscribe("sub", sub.build());
     batch.build()
@@ -242,19 +243,24 @@ fn subscribe_batch() -> BatchRequest {
 /// A batch with one unsubscribe op.
 fn unsubscribe_batch(sub_id: u64) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("unsub-req");
+    batch.id(2);
     batch.unsubscribe("uns", sub_id);
     batch.build()
 }
 
 /// A MIXED batch: insert + subscribe (the refusal precedes dispatch).
-fn mixed_write_and_subscribe_batch() -> BatchRequest {
+fn mixed_write_and_subscribe_batch(
+    dict: &shamir_client::builder::dict::LocalFieldDictionary,
+) -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("mixed-req");
-    batch.insert(
-        "ins",
-        insert("items").rows([doc! { "k" => "denied", "marker" => "denied" }]),
-    );
+    batch.id(3);
+    // The insert is refused before dispatch (400), so placeholder ids in
+    // the dictionary are never consulted by the server.
+    let op = insert("items")
+        .rows([doc! { "k" => "denied", "marker" => "denied" }])
+        .build(dict)
+        .expect("insert build");
+    batch.insert("ins", op);
     let sub = Subscribe::table(TableRef::with_repo("main", "items"));
     batch.subscribe("sub", sub.build());
     batch.build()
@@ -274,7 +280,10 @@ async fn rest_numeric_subscribe_and_unsubscribe_posts_are_refused_400() {
     for (label, batch) in [
         ("subscribe", subscribe_batch()),
         ("unsubscribe", unsubscribe_batch(1)),
-        ("mixed write + subscribe", mixed_write_and_subscribe_batch()),
+        (
+            "mixed write + subscribe",
+            mixed_write_and_subscribe_batch(&fixture.items_dict),
+        ),
     ] {
         let request = numeric_request_body(&batch);
         let (status, body) = raw_rest_post(fixture.plain, &fixture.read_write, &request).await;
@@ -284,15 +293,17 @@ async fn rest_numeric_subscribe_and_unsubscribe_posts_are_refused_400() {
             Ok(SniffCodec::Numeric),
             "numeric {label} refusal is numeric-coded"
         );
-        let DbResponse::Error { code, message } =
+        let DbResponse::Error { fault } =
             wire_decode::<DbResponse>(&body).expect("numeric error body decodes")
         else {
             panic!("expected Error, got {}", hex_bounded(&body, 128))
         };
-        assert_eq!(code, "not_supported_over_rest", "{label} refusal code");
+        // The REST gate folds every label refusal (incl. not_supported_over_rest)
+        // to the fallback numeric code InvalidRequest.
         assert_eq!(
-            message, "not_supported_over_rest",
-            "{label} refusal message"
+            fault.code,
+            WireFaultCode::InvalidRequest,
+            "{label} refusal code"
         );
     }
 
@@ -301,13 +312,18 @@ async fn rest_numeric_subscribe_and_unsubscribe_posts_are_refused_400() {
         .await
         .expect("numeric REST connect timeout");
     let mut read = Batch::new();
-    read.id("rd-after");
-    read.query("rd", shamir_client::builder::Query::from("items"));
+    read.id(4);
+    read.query(
+        "rd",
+        shamir_client::builder::Query::from("items")
+            .build()
+            .expect("query build"),
+    );
     let resp = tokio::time::timeout(AWAIT, numeric.execute("default", read.build()))
         .await
         .expect("read timeout")
         .expect("read batch");
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp.results.get(&OpSlot(0)).expect("rd result");
     assert!(
         rd.records.is_empty(),
         "the refused mixed write landed no row"

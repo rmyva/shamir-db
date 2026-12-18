@@ -15,6 +15,11 @@
 /// `build()`.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum QueryBuildError {
+    /// A textual field spelling could not be resolved against the query's
+    /// dictionary scope. Refresh (BatchOps 60/61) and retry the lowering;
+    /// builders never allocate implicitly.
+    #[error("{0}")]
+    Dictionary(#[from] crate::dict::DictError),
     /// `.having(f)` was called without a prior `.group_by(...)`.
     ///
     /// HAVING is only meaningful over an aggregation; without GROUP BY the

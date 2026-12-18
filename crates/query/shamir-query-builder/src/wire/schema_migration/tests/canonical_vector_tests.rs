@@ -6,8 +6,8 @@
 
 use crate::ddl;
 use crate::wire::schema_migration::{SchemaMigration, SchemaMigrationSet};
-use shamir_query_types::admin::types::schema_migration::canonical_body_checksum;
 use shamir_query_types::admin::types::schema_migration::{
+    canonical_body_checksum_with, MigrationDictionaries, PinnedFieldDictionary,
     SchemaMigrationBody, SchemaMigrationFunctionDependencies, SchemaMigrationOp,
 };
 use shamir_query_types::admin::Retention;
@@ -23,6 +23,43 @@ fn fixture_cases() -> Vec<serde_json::Value> {
 
 fn string_field(case: &serde_json::Value, key: &str) -> String {
     case[key].as_str().unwrap().to_owned()
+}
+
+/// Hash-based deterministic field dictionary for schema-rule lowering.
+fn ddl_fid(name: &str) -> shamir_query_types::read::FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    shamir_query_types::read::FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+struct DdlDict;
+
+impl crate::dict::FieldResolver for DdlDict {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<shamir_query_types::read::FieldId, crate::dict::DictError> {
+        Ok(ddl_fid(name))
+    }
+}
+
+fn scope() -> std::rc::Rc<dyn crate::dict::FieldResolver> {
+    std::rc::Rc::new(DdlDict)
+}
+
+/// Pinned per-repo reverse dictionary: the FNV ids the builders lowered
+/// resolve back to their semantic spellings, so the checksums computed over
+/// the numeric DTOs equal the pinned named-path fixtures (FK1 §11).
+fn pinned_dictionaries() -> MigrationDictionaries {
+    let mut dictionaries = MigrationDictionaries::new();
+    dictionaries.pin(
+        "main",
+        PinnedFieldDictionary::from_pairs([(ddl_fid("a"), "a")]).unwrap(),
+    );
+    dictionaries
 }
 
 /// Rebuild the typed bodies of one fixture case from the DDL builders.
@@ -175,8 +212,9 @@ fn assert_migration_matches(case: &serde_json::Value, set: &SchemaMigrationSet) 
         "case {} did not pin every migration it describes",
         string_field(case, "name")
     );
-    let bytes = set.canonical_bytes().unwrap();
-    let checksums = set.checksums().unwrap();
+    let dictionaries = pinned_dictionaries();
+    let bytes = set.canonical_bytes(&dictionaries);
+    let checksums = set.checksums(&dictionaries);
     for (index, migration) in migrations.iter().enumerate() {
         let body = &set.bodies()[index];
         metadata_matches(body, migration);
@@ -192,14 +230,18 @@ fn assert_migration_matches(case: &serde_json::Value, set: &SchemaMigrationSet) 
             });
             assert_args_match(operation, args);
         }
+        // FK1 §11: every DDL field path resolves through the pinned
+        // dictionary, so the pinned bytes and checksum (generated over the
+        // historical named paths) must be reproduced EXACTLY — this proves
+        // the semantic checksum is spelling-stable.
         assert_eq!(
-            hex(&bytes[index]),
+            hex(&bytes.as_ref().unwrap()[index]),
             migration["expected_canonical_bytes_hex"].as_str().unwrap(),
             "canonical bytes drifted for case {}",
             string_field(case, "name")
         );
         assert_eq!(
-            hex(&checksums[index]),
+            hex(&checksums.as_ref().unwrap()[index]),
             migration["expected_checksum_hex"].as_str().unwrap(),
             "checksum drifted for case {}",
             string_field(case, "name")
@@ -217,7 +259,11 @@ fn all_nineteen_kinds(case: &serde_json::Value) -> SchemaMigrationBody {
             .unwrap(),
         ddl::rename_table("t", "u").build(),
         ddl::create_index("ix", "t")
-            .fts(vec!["a".to_owned()], ddl::Tokenizer::Whitespace)
+            .fts(
+                scope().as_ref(),
+                vec!["a".to_owned()],
+                ddl::Tokenizer::Whitespace,
+            )
             .unwrap(),
         ddl::drop_index("ix", "t")
             .hmac("tag")
@@ -228,9 +274,11 @@ fn all_nineteen_kinds(case: &serde_json::Value) -> SchemaMigrationBody {
         ddl::set_table_schema("t").build(),
         ddl::add_schema_rule("t")
             .rule(ddl::field(["a"]).f64_type().min_f64(1.0).max_f64(-0.0))
-            .build()
+            .build(scope().as_ref())
             .unwrap(),
-        ddl::remove_schema_rule("t", ["a"]).build(),
+        ddl::remove_schema_rule("t", ["a"])
+            .build(scope().as_ref())
+            .unwrap(),
         ddl::create_function("f")
             .source("fn f() {}")
             .build()
@@ -393,12 +441,45 @@ fn order_swap_control() {
             .build()
             .unwrap()
     };
-    let straight = canonical_body_checksum(&build(false)).unwrap();
-    let swapped = canonical_body_checksum(&build(true)).unwrap();
+    let dictionaries = pinned_dictionaries();
+    let straight = canonical_body_checksum_with(&build(false), &dictionaries).unwrap();
+    let swapped = canonical_body_checksum_with(&build(true), &dictionaries).unwrap();
     assert_ne!(
         straight, swapped,
         "swapping two operations with identical metadata must change the checksum"
     );
+}
+
+#[test]
+fn canonical_bytes_refuse_closed_without_the_pinned_dictionary() {
+    use shamir_query_types::admin::types::schema_migration::SchemaMigrationCanonicalError;
+    let operations = vec![ddl::create_index("ix", "t")
+        .fts(
+            scope().as_ref(),
+            vec!["a".to_owned()],
+            ddl::Tokenizer::Whitespace,
+        )
+        .unwrap()];
+    let set = SchemaMigrationSet::new(vec![build_single(
+        &fixture_cases()[0],
+        Vec::new(),
+        operations,
+    )])
+    .unwrap();
+    // Unpinned repo: refuse closed; a submitted hash is never trusted.
+    assert!(matches!(
+        set.canonical_bytes(&MigrationDictionaries::new()),
+        Err(SchemaMigrationCanonicalError::InvalidModel(message))
+            if message.contains("pinned repository dictionary")
+    ));
+    // Pinned repo but the id is missing from the dictionary: refuse closed.
+    let mut empty_dictionary = MigrationDictionaries::new();
+    empty_dictionary.pin("main", PinnedFieldDictionary::new());
+    assert!(matches!(
+        set.canonical_bytes(&empty_dictionary),
+        Err(SchemaMigrationCanonicalError::InvalidModel(message))
+            if message.contains("missing from the pinned repository dictionary")
+    ));
 }
 
 fn hex(bytes: &[u8]) -> String {

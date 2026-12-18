@@ -561,10 +561,8 @@ impl RequestHandler for ShamirDbHandler {
                 match super::super::native_handler::decode_request_gated(req) {
                     Ok(decoded) => decoded,
                     Err((message, reply_codec)) => {
-                        let response = DbResponse::Error {
-                            code: "invalid_request".into(),
-                            message,
-                        };
+                        let response =
+                            crate::db_handler::db_error_response("invalid_request", message);
                         return encode_reply(&response, reply_codec)
                             .map_err(|encode_err| format!("response encode: {}", encode_err));
                     }
@@ -610,10 +608,10 @@ impl ShamirDbHandler {
             Ok(bytes) => Some(bytes),
             Err(canon::CanonicalOpError::UnsupportedOperation) => None,
             Err(canon::CanonicalOpError::Encoding(_)) => {
-                let response = DbResponse::Error {
-                    code: "hmac_required".into(),
-                    message: "request canonical encoding failed".into(),
-                };
+                let response = crate::db_handler::db_error_response(
+                    "hmac_required",
+                    "request canonical encoding failed",
+                );
                 return encode_reply(&response, codec)
                     .map_err(|encode_err| format!("response encode: {}", encode_err));
             }
@@ -720,10 +718,7 @@ impl ShamirDbHandler {
                 tx_handle,
             } => {
                 if let Err(e) = crate::version::check_query_lang(query_version) {
-                    DbResponse::Error {
-                        code: "unsupported_query_version".into(),
-                        message: e.to_string(),
-                    }
+                    crate::db_handler::db_error_response("unsupported_query_version", e.to_string())
                 } else {
                     match visibility_wait {
                         None => self.tx_commit(session, &db, tx_handle).await,
@@ -790,8 +785,9 @@ impl ShamirDbHandler {
                 db,
                 query,
                 page_size,
+                scopes,
             } => {
-                self.create_cursor(session, query_version, &db, query, page_size, codec)
+                self.create_cursor(session, query_version, &db, query, page_size, scopes, codec)
                     .await
             }
             DbRequest::FetchNext {
@@ -817,8 +813,9 @@ impl ShamirDbHandler {
                 repo,
                 table,
                 key,
+                scopes,
             } => {
-                self.get_record(session, &db, &repo, &table, key, codec)
+                self.get_record(session, &db, &repo, &table, key, scopes, codec)
                     .await
             }
             // Admin-shell PR3, P1 — the typed operator status snapshot.
@@ -866,7 +863,6 @@ pub(in crate::engine::db_handler) fn error_code(e: &BatchError) -> &str {
         | BatchError::ExecutionTimedOut { .. } => "limits",
         BatchError::CircularDependency { .. }
         | BatchError::UnknownAlias { .. }
-        | BatchError::AfterPathIgnored { .. }
         | BatchError::InvalidWhenFilter { .. }
         | BatchError::InvalidCondCondition { .. } => "validation",
         BatchError::Timeout { .. } => "timeout",
@@ -987,10 +983,10 @@ impl ShamirDbHandler {
                         shamir_db::DbError::Validation(_) => "validation",
                         _ => "query",
                     };
-                    DbResponse::Error {
-                        code: code.to_string(),
-                        message: format!("Failed to read DDL op status: {}", other),
-                    }
+                    crate::db_handler::db_error_response(
+                        code.to_string(),
+                        format!("Failed to read DDL op status: {}", other),
+                    )
                 }
             },
         }

@@ -24,7 +24,26 @@ import { fixture } from '../../../../../visibility/__tests__/fixture.js';
 import { ApplicationMigrationClient } from '../client.js';
 import { MigrationError } from '../error.js';
 import { ApplicationMigrationSet } from '../../canonical/set.js';
+import { MigrationDictionaries, PinnedFieldDictionary } from '../../canonical/dictionary.js';
 import { schemaMigration, migrationDdl } from '../../model/index.js';
+
+/** Hash-based deterministic field id — mirrors the Rust test's `ddl_fid`. */
+function ddlFid(name: string): bigint {
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  for (const byte of new TextEncoder().encode(name)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x0000_0100_0000_01b3n) & 0xffff_ffff_ffff_ffffn;
+  }
+  return hash;
+}
+
+/** Pin the DDL path spellings used by `makeSet` for repo "main" (FK1 §11). */
+function pinnedDicts(...spellings: string[]): MigrationDictionaries {
+  return new MigrationDictionaries().pin(
+    'main',
+    PinnedFieldDictionary.fromPairs(spellings.map((s) => [ddlFid(s), s] as const)),
+  );
+}
 
 /**
  * Fixture wrapper that tracks every opened ShamirClient so `afterEach`
@@ -127,14 +146,17 @@ async function answer(
 
 /** The typed set under test: two ordered bodies. */
 function makeSet(): ApplicationMigrationSet {
-  return new ApplicationMigrationSet([
-    schemaMigration(M1, 1n, 'create items table', [
-      migrationDdl.createTable('mig_items'),
-    ]),
-    schemaMigration(M2, 2n, 'create items index', [
-      migrationDdl.createIndex('mig_items_idx', 'mig_items', [['id']]),
-    ]),
-  ]);
+  return new ApplicationMigrationSet(
+    [
+      schemaMigration(M1, 1n, 'create items table', [
+        migrationDdl.createTable('mig_items'),
+      ]),
+      schemaMigration(M2, 2n, 'create items index', [
+        migrationDdl.createIndex('mig_items_idx', 'mig_items', [['id']]),
+      ]),
+    ],
+    pinnedDicts('id'),
+  );
 }
 
 /** Runner over the fixture transport for THIS identity and set. */

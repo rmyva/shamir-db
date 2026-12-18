@@ -32,8 +32,8 @@
 #
 # [counters] class<TAB>live rows; must equal the live rows of [identities].
 [counters]
-acceptor	5
-emitter	9
+acceptor	17
+emitter	18
 fixture	4
 selector	9
 # [identities] the legacy named-network identities, OBSERVED at this baseline.
@@ -41,18 +41,65 @@ selector	9
 acceptor	client-mux	SessionEnvelope	s2c	-	classify_frame	-	rust-mux	crates/client/shamir-client/src/client/session/mux/reader.rs	classify_frame	retired
 acceptor	db-body	DbRequest	c2s	-	decode_db_request_named	-	server-db-handler	crates/query/shamir-query-types/src/wire/preflight/request_decode.rs	BodyCodec::Named	live
 acceptor	db-rest	DbRequest	c2s	-	named_body_is_one_value	-	http-rest-executor	crates/server/shamir-server-security/src/security/perimeter/http_rest/executor.rs	named_body_is_one_value	retired
+acceptor	ddl-check-function-source	CheckFunctionSpec.source	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	live
+acceptor	ddl-check-function-wasm	CheckFunctionSpec.wasm	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	live
+acceptor	ddl-compare-other	CompareDto.other	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	CompareDto requires numeric wire decoding	live
+acceptor	ddl-create-function-source	CreateFunctionOp.source	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	live
+acceptor	ddl-create-function-wasm	CreateFunctionOp.wasm	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	live
+acceptor	ddl-create-index-fields	CreateIndexOp.fields	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire decoding	live
+acceptor	ddl-create-index-include	CreateIndexOp.include	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire decoding	live
+acceptor	ddl-create-validator-source	CreateValidatorOp.source	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	deserialize_artifact_refusal	live
+acceptor	ddl-create-validator-wasm	CreateValidatorOp.wasm	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	deserialize_artifact_refusal	live
+acceptor	ddl-field-rule-path	FieldRuleWire.0	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	FieldRuleDto requires numeric wire decoding	live
+acceptor	ddl-foreign-key-ref-field	ForeignKeyDto.ref_field	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	ForeignKeyDto requires numeric wire decoding	live
+acceptor	ddl-remove-schema-rule-path	RemoveSchemaRuleOp.path	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	IdPath	live
+acceptor	error-message	DbResponse.Error	s2c	-	DbResponse::Error	-	shamir-query-types	crates/query/shamir-query-types/src/wire/db_message.rs	message: String	retired
+acceptor	filter-field-path	Filter.field	-	-	de_field_path	-	filter-named-reader	crates/query/shamir-query-types/src/read/filter/filter_enum/filter_deserialize.rs	#[serde(deserialize_with = "de_field_path")]	retired
+acceptor	filtervalue-fieldref	FilterValue.FieldRef	-	-	deserialize_named	-	filter-value-named-reader	crates/query/shamir-query-types/src/read/filter_value_decoder.rs	"$ref" => map.next_value().map(|path| FilterValue::FieldRef { path })	retired
+acceptor	filtervalue-queryref	FilterValue.QueryRef	-	-	deserialize_named	-	filter-value-named-reader	crates/query/shamir-query-types/src/read/filter_value_decoder.rs	"$query" => map.next_value().map(|id| FilterValue::QueryRef { id })	retired
+acceptor	insert-op-values	InsertOp.values	-	-	-	-	query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_values	retired
+acceptor	lane-c3-constraintsdto-one-of	ConstraintsDto.one_of	c2s	-	deserialize_literal_dvals	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	one_of: Option<Vec<QueryValue>>	retired
+acceptor	lane-c3-createindexop-functional-args	CreateIndexOp.functional_args	c2s	-	deserialize_literal_dvals	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	functional_args: Option<Vec<QueryValue>>	retired
+acceptor	lane-c3-pagination-after-key	Pagination.After.key	c2s	-	deserialize	-	shamir-query-types	crates/query/shamir-query-types/src/read/clause/limit.rs	key: Vec<QueryValue>	retired
 acceptor	native-db	DbRequest	c2s	-	native_handler_named_decode	-	server-db-handler	crates/server/shamir-server/src/engine/db_handler/repo_admin/native_handler.rs	BodyCodec::Named	retired
+acceptor	numeric-conflict-target	InsertConflict.target	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/insert_conflict.rs	pub target: Vec<String>	retired
+acceptor	numeric-set-key	SetOp.key	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_with = "deserialize_value"	retired
+acceptor	numeric-set-value	SetOp.value	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_with = "deserialize_value"	retired
+acceptor	numeric-update-set	UpdateOp.set	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_with = "deserialize_value"	retired
 acceptor	reply-decode	DbResponse	s2c	-	decode_db_response_named_fallback	-	rust-client	crates/query/shamir-query-types/src/wire/preflight/reply/decode.rs	BodyCodec::Named	live
 acceptor	rust-client-api	DbResponse	s2c	-	client_decode_db_response	-	rust-client	crates/client/shamir-client/src/client/api/codec.rs	BodyCodec	live
 acceptor	rust-client-grant	QueryResult.value	s2c	-	grant_reader_sniff	-	rust-client	crates/client/shamir-client/src/client/subscription/grant_reader.rs	sniff_root	live
 acceptor	token-ws	DbRequest	c2s	-	token_loop_named_decode	-	token-ws-server	crates/server/shamir-sync/src/sync/connection/token_ws/token_loop.rs	BodyCodec::Named	retired
 acceptor	ts-client	QueryResult.value	s2c	-	namedGrantFromValue	-	ts-sdk	crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/impl/c4k/subscription/grant.ts	namedGrantFromValue	live
-emitter	builder-public	BatchRequest	c2s	Batch::to_msgpack	-	-	builder-callers	crates/query/shamir-query-builder/src/batch/batch_refs.rs	to_vec_named	live
+emitter	builder-public	BatchRequest	c2s	Batch::to_msgpack	-	-	builder-callers	crates/query/shamir-query-builder/src/batch/batch_refs.rs	to_vec_named	retired
 emitter	client-dial	DbRequest	c2s	encode_named_into	-	-	server-db-handler	crates/client/shamir-client/src/client/api/codec.rs	encode_named_into	live
-emitter	db-body	DbResponse	s2c	encode_reply_named	-	-	rust-client	crates/query/shamir-query-types/src/wire/preflight/reply/encode.rs	to_vec_named	live
+emitter	db-body	DbResponse	s2c	encode_reply_named	-	-	rust-client	crates/query/shamir-query-types/src/wire/preflight/reply/encode.rs	to_vec_named	retired
 emitter	db-rest	DbResponse	s2c	http_rest_encode_reply	-	-	rest-client	crates/server/shamir-server-security/src/security/perimeter/http_rest/executor.rs	BodyCodec::Named	retired
 emitter	db-rest-ping	DbResponse.Pong	s2c	launcher_named_ping	-	-	python-reference-datadir	crates/server/shamir-server/src/engine/server/server_launcher/http/launcher.rs	to_vec_named	retired
+emitter	ddl-check-function-source	CheckFunctionSpec.source	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	live
+emitter	ddl-check-function-wasm	CheckFunctionSpec.wasm	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	live
+emitter	ddl-compare-other	CompareDto.other	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	CompareDto requires numeric wire encoding	live
+emitter	ddl-create-function-source	CreateFunctionOp.source	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	live
+emitter	ddl-create-function-wasm	CreateFunctionOp.wasm	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	live
+emitter	ddl-create-index-fields	CreateIndexOp.fields	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire encoding	live
+emitter	ddl-create-index-include	CreateIndexOp.include	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire encoding	live
+emitter	ddl-create-validator-source	CreateValidatorOp.source	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	serialize_artifact_refusal	live
+emitter	ddl-create-validator-wasm	CreateValidatorOp.wasm	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	serialize_artifact_refusal	live
+emitter	ddl-field-rule-path	FieldRuleWire.0	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	FieldRuleDto requires numeric wire encoding	live
+emitter	ddl-foreign-key-ref-field	ForeignKeyDto.ref_field	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	ForeignKeyDto requires numeric wire encoding	live
+emitter	ddl-remove-schema-rule-path	RemoveSchemaRuleOp.path	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	IdPath	live
+emitter	filter-field-path	Filter.field	-	-	Filter::Serialize	-	filter-named-writer	crates/query/shamir-query-types/src/read/filter/filter_enum/filter_serialize.rs	field: FieldPath	retired
+emitter	filtervalue-fieldref	FilterValue.FieldRef	-	-	named::serialize	-	filter-value-named-writer	crates/query/shamir-query-types/src/read/filter/filter_value.rs	NamedFilterValue::FieldRef { path }	retired
+emitter	filtervalue-queryref	FilterValue.QueryRef	-	named::serialize	-	-	filter-value-named-writer	crates/query/shamir-query-types/src/read/filter/filter_value.rs	NamedFilterValue::QueryRef {	retired
+emitter	insert-op-values	InsertOp.values	-	-	-	-	query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_values	retired
+emitter	lane-c3-constraintsdto-one-of	ConstraintsDto.one_of	c2s	serialize_literal_dvals	-	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	one_of: Option<Vec<QueryValue>>	retired
+emitter	lane-c3-createindexop-functional-args	CreateIndexOp.functional_args	c2s	serialize_literal_dvals	-	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	functional_args: Option<Vec<QueryValue>>	retired
+emitter	lane-c3-pagination-after-key	Pagination.After.key	c2s	serialize	-	-	shamir-query-types	crates/query/shamir-query-types/src/read/clause/limit.rs	key: Vec<QueryValue>	retired
 emitter	native-db	DbResponse	s2c	handler_core_encode_reply	-	-	rust-client	crates/server/shamir-server/src/engine/db_handler/handler/core.rs	encode_reply	live
+emitter	numeric-conflict-target	InsertConflict.target	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/insert_conflict.rs	pub target: Vec<String>	retired
+emitter	numeric-set-key	SetOp.key	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_with = "serialize_value"	retired
+emitter	numeric-set-value	SetOp.value	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_with = "serialize_value"	retired
+emitter	numeric-update-set	UpdateOp.set	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_with = "serialize_value"	retired
 emitter	replication-event-interior	Pull.events.bin	s2c	repl_handler_events_named	-	-	follower-loop	crates/server/shamir-server/src/engine/db_handler/handlers/repl_handler.rs	to_vec_named	retired
 emitter	replication-event-interior-inproc	Pull.events.bin	s2c	in_process_events_named	-	-	follower-loop	crates/server/shamir-sync/src/sync/replication/transport/in_process.rs	to_vec_named	retired
 emitter	replication-event-interior-numeric	Pull.events.bin	s2c	wire_encode	-	-	follower-loop	crates/query/shamir-query-types/src/wire/replicated/event.rs	ReplicatedEvent	live
@@ -60,7 +107,7 @@ emitter	replication-transport	ReplRequest	both	prod_factory_named	-	-	follower-d
 emitter	subscription-ack	DbResponse	s2c	subscribe_handler_encode_reply	-	-	grant-readers	crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_handler.rs	encode_reply	live
 emitter	subscription-bridge	SubscriptionPush.data.bin	s2c	named_encode	-	-	push-readers	crates/server/shamir-server/src/engine/subscriptions/core/payload.rs	named_encode	live
 emitter	subscription-cache	SubscriptionData	s2c	deliver_cache_named	-	-	push-readers	crates/server/shamir-server/src/engine/subscriptions/cache/deliver_cache.rs	BodyCodec	live
-emitter	subscription-reactive	QueryResult.value	s2c	reactive_nested_named	-	-	ts-named-grant-scan	crates/server/shamir-server/src/engine/subscriptions/flow/reactive.rs	to_vec_named	live
+emitter	subscription-reactive	QueryResult.value	s2c	reactive_nested_named	-	-	ts-named-grant-scan	crates/server/shamir-server/src/engine/subscriptions/flow/reactive.rs	to_vec_named	retired
 emitter	sync-request-loop	SessionEnvelope	s2c	request_loop_write_numeric	-	-	native-client	crates/server/shamir-sync/src/sync/connection/request_loop.rs	write_named	retired
 emitter	token-ws	SessionEnvelope	s2c	token_loop_write_numeric	-	-	token-ws-client	crates/server/shamir-sync/src/sync/connection/token_ws/token_loop.rs	write_named	retired
 fixture	builder-wire-ops-matrix	BatchRequest	c2s	builder-fixture-writer	-	wire_ops_matrix	query-builder-tests	crates/query/shamir-query-builder/tests/wire_ops_matrix.rs	to_vec_named	live
@@ -76,6 +123,8 @@ selector	builder-msgpack-conversion	-	-	to_request_via_msgpack	-	-	builder-calle
 selector	client-dial-option	-	-	with_body_codec	-	-	rust-client	crates/client/shamir-client/src/client/session/options.rs	with_body_codec	live
 selector	cohort-selector	-	-	CohortSelector::DEFAULT	-	-	subscription-bridge	crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_handler.rs	CohortSelector	live
 selector	http-header-knob	-	-	X-Shamir-Body-Codec	-	-	http-clients	crates/net/shamir-transport-http/src/gate.rs	X-Shamir-Body-Codec	live
+selector	query-named-aggregate-order-group-returning	Aggregate/OrderBy/GroupBy/Returning	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/read/clause/agg.rs	Field(Vec<String>)	retired
+selector	query-named-select	SelectItem/SelectExpr	c2s	SelectItem::Serialize	SelectItem::Deserialize	-	shamir-query-types	crates/query/shamir-query-types/src/read/core/select.rs	alias: Option<OutputSlot>	retired
 selector	replication-factory-selector	-	-	build_prod_factory_with_codec	-	-	replication-dial	crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs	build_prod_factory_with_codec	retired
 selector	root-sniff	-	-	sniff_root	-	-	every-dial	crates/query/shamir-query-types/src/wire/preflight/root_sniff.rs	pub fn sniff_root	live
 selector	ts-body-codec-option	-	-	bodyCodec	-	-	ts-sdk	crates/client/shamir-client-ts/src/core/types/connection.ts	bodyCodec?:	retired

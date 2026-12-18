@@ -49,8 +49,12 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::batch::BatchRequest;
 use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot, ScopeTable};
+use shamir_query_types::subscription_wire::SubscriptionResultValue;
 use shamir_query_types::TableRef;
 
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
@@ -169,12 +173,71 @@ struct Subscriber {
     conn: ConnectionServices,
 }
 
-/// The simple `thread_id == 42` Eq filter used by the standard fan-out benches.
-fn default_filter() -> Filter {
-    Filter::Eq {
-        field: vec!["thread_id".into()],
-        value: FilterValue::Int(42),
+/// Which synthetic filter a fan-out variant uses; the concrete `Filter`
+/// (with live interner field ids) is built inside `build_fanout_fixture`,
+/// after the repo fence exists.
+#[derive(Debug, Clone, Copy)]
+enum FilterKind {
+    /// `thread_id == 42` Eq filter (standard + keys variants).
+    ThreadIdEq42,
+    /// `$in` over 10 `body` string literals.
+    BodyIn10,
+}
+
+/// Resolve `name` to a single-segment source `FieldTarget` through the live
+/// dictionary.
+fn source_target(resolver: &dyn FieldResolver, name: &str) -> FieldTarget {
+    let id = resolver.field(name).expect("field resolves");
+    FieldTarget::Source(IdPath::new(vec![id]).expect("nonempty path"))
+}
+
+/// Build the variant's concrete filter from live field ids.
+fn variant_filter(kind: FilterKind, resolver: &dyn FieldResolver) -> Filter {
+    match kind {
+        FilterKind::ThreadIdEq42 => Filter::Eq {
+            field: source_target(resolver, "thread_id"),
+            value: FilterValue::Int(42),
+        },
+        FilterKind::BodyIn10 => Filter::In {
+            field: source_target(resolver, "body"),
+            values: (0..10)
+                .map(|i| FilterValue::String(format!("msg-{i}")))
+                .collect(),
+        },
     }
+}
+
+/// The live dictionary resolver and scope fence for `app/main`, built the
+/// public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`).
+async fn live_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (std::sync::Arc<dyn FieldResolver + Send + Sync>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        Arc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }
 
 /// Register N subscriptions on the same table with a caller-provided filter.
@@ -183,6 +246,7 @@ async fn setup_subscribers_with_filter(
     n: usize,
     keys: bool,
     filter: Filter,
+    scope: &ScopeTable,
 ) -> (Vec<Subscriber>, JoinSet<()>) {
     let mut subs = Vec::with_capacity(n);
     // JoinSet is reserved for future explicit bridge-task ownership; today
@@ -216,6 +280,7 @@ async fn setup_subscribers_with_filter(
         let sub_op = sub_builder.build();
         let mut sb = Batch::new();
         sb.id((i as u64) + 1);
+        sb.scopes([scope.clone()]);
         sb.subscribe("m", sub_op);
         let resp = decode(
             &handler
@@ -223,25 +288,21 @@ async fn setup_subscribers_with_filter(
                 .await
                 .unwrap(),
         );
-        let sub_id = {
-            use shamir_types::types::value::QueryValue;
-            match resp {
-                DbResponse::Batch { response } => {
-                    let v = response
-                        .results
-                        .get("m")
-                        .and_then(|qr| qr.value.as_ref())
-                        .expect("subscribe result has no value");
-                    match v {
-                        QueryValue::Map(m) => match m.get("sub") {
-                            Some(QueryValue::Int(id)) => *id as u64,
-                            other => panic!("sub field not Int: {:?}", other),
-                        },
-                        other => panic!("value not Map: {:?}", other),
+        let sub_id = match resp {
+            DbResponse::Batch { response } => {
+                let v = response
+                    .results
+                    .get(&OpSlot(0))
+                    .and_then(|qr| qr.value.as_ref())
+                    .expect("subscribe result has no value");
+                match v {
+                    QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) => {
+                        grant.sub.expect("subscription not activated")
                     }
+                    other => panic!("expected subscribe grant: {other:?}"),
                 }
-                _ => panic!("expected Batch response"),
             }
+            _ => panic!("expected Batch response"),
         };
 
         subs.push(Subscriber {
@@ -270,6 +331,10 @@ struct FanoutFixture {
     writer_session: Session,
     writer_conn: ConnectionServices,
     n: usize,
+    /// Live dictionary resolver for the repo (builds the writer's inserts).
+    resolver: std::sync::Arc<dyn FieldResolver + Send + Sync>,
+    /// Live scope fence carried by every writer batch.
+    scope: ScopeTable,
     /// `true` for the `$in`-filter variant, whose inserted `body` values
     /// must cycle `msg-0..msg-9` (`i % 10`) to exercise the `$in` match;
     /// the standard/keys variants use a distinct `body` per insert
@@ -280,12 +345,14 @@ struct FanoutFixture {
 async fn build_fanout_fixture(
     n: usize,
     keys: bool,
-    filter: Filter,
+    filter: FilterKind,
     body_mod_10: bool,
 ) -> Arc<FanoutFixture> {
     let shamir = make_db_one_repo("app", "main", "messages").await;
+    let (resolver, scope) = live_scope(&shamir, &["thread_id", "body", "_id"]).await;
+    let filter = variant_filter(filter, resolver.as_ref());
     let handler = ShamirDbHandler::new(shamir);
-    let (subs, _joinset) = setup_subscribers_with_filter(&handler, n, keys, filter).await;
+    let (subs, _joinset) = setup_subscribers_with_filter(&handler, n, keys, filter, &scope).await;
 
     // Writer needs ITS own session/conn (any will do).
     let writer_session = fixture_session();
@@ -306,6 +373,8 @@ async fn build_fanout_fixture(
         writer_session,
         writer_conn,
         n,
+        resolver,
+        scope,
         body_mod_10,
     })
 }
@@ -316,21 +385,23 @@ async fn run_fanout_iter(fixture: Arc<FanoutFixture>, iter_idx: u64) {
     for i in 0..K {
         let mut wb = Batch::new();
         wb.id((iter_idx * 1000) + (i as u64) + 10_000);
+        wb.scopes([fixture.scope.clone()]);
         let body = if fixture.body_mod_10 {
             format!("msg-{}", i % 10)
         } else {
             format!("msg-{i}")
         };
-        wb.insert(
-            "ins",
-            insert("messages").row(
+        let op = insert("messages")
+            .row(
                 doc! { "_id" => format!("k{}-{}", iter_idx, i) }
                     .set("thread_id", 42_i64)
                     .unwrap()
                     .set("body", body)
                     .unwrap(),
-            ),
-        );
+            )
+            .build(fixture.resolver.as_ref())
+            .expect("insert builder");
+        wb.insert("ins", op);
         let _ = fixture
             .handler
             .handle(
@@ -376,7 +447,7 @@ fn register_fanout_variant(
     group: &str,
     n: usize,
     keys: bool,
-    filter: Filter,
+    filter: FilterKind,
     body_mod_10: bool,
 ) {
     let fixture = rt.block_on(build_fanout_fixture(n, keys, filter, body_mod_10));
@@ -422,7 +493,7 @@ fn main() {
             "subscription_fanout",
             n,
             false,
-            default_filter(),
+            FilterKind::ThreadIdEq42,
             false,
         );
     }
@@ -434,7 +505,7 @@ fn main() {
             "subscription_fanout_keys",
             n,
             true,
-            default_filter(),
+            FilterKind::ThreadIdEq42,
             false,
         );
     }
@@ -456,19 +527,13 @@ fn main() {
     // path exercises the `TSet` build + `FilterValue::clone` costs that are
     // eliminated by compile-once caching.)
     for &n in ns {
-        let filter = Filter::In {
-            field: vec!["body".into()],
-            values: (0..10)
-                .map(|i| FilterValue::String(format!("msg-{i}")))
-                .collect(),
-        };
         register_fanout_variant(
             &mut h,
             &server_rt,
             "subscription_fanout_in",
             n,
             false,
-            filter,
+            FilterKind::BodyIn10,
             true,
         );
     }

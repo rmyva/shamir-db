@@ -7,6 +7,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationStatusRequest, SchemaMigrationTarget,
 };
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 use std::str::FromStr;
 use std::time::Duration;
@@ -68,7 +69,7 @@ async fn run_status_batch(
     );
     let request = b.to_request_via_msgpack().unwrap();
     let response = bounded(db.execute(database_name, &request)).await.unwrap();
-    super::super::helpers::reply_value(&response.results["status"].records[0])
+    super::super::helpers::reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 fn field<'a>(value: &'a QueryValue, key: &str) -> &'a QueryValue {
@@ -137,6 +138,7 @@ fn database_identity_survives_cold_restart_and_rename() {
                 0,
                 metadata.clone(),
                 migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )

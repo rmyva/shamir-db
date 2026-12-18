@@ -14,6 +14,8 @@ use shamir_client::{Client, ConnectOptions};
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{self, RepoEngine};
+use shamir_query_builder::dict::LocalFieldDictionary;
+use shamir_query_types::read::{FieldId, ScopeTable};
 
 use crate::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig, TlsConfig,
@@ -182,4 +184,40 @@ pub(super) async fn setup_cancel_table(client: &Client) {
             .expect("persistent fixture DDL deadline")
             .expect("persistent fixture DDL");
     }
+}
+
+/// Live dictionary resolver and scope fence for the `main` fixture repo,
+/// built the public write-admission way through the test seam's database:
+/// textual filter/query keys lower through the interned ids and every
+/// batch must carry the returned `ScopeTable`.
+pub(super) async fn seam_scope(
+    db: &shamir_db::ShamirDb,
+    fields: &[&str],
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    let database = db.get_db(CANCEL_DB).expect("fixture db exists");
+    let repo = database.get_repo("main").expect("fixture repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
 }

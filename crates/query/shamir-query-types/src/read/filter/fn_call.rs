@@ -62,4 +62,44 @@ impl FnCall {
             FnCall::Complex { args, .. } => args,
         }
     }
+
+    /// Row-10 closed argument shapes: pick/omit/object take exactly one array
+    /// of literal keys; has_key exactly one literal key; value_nav/exists one
+    /// navigation operand; get_path a key array or one navigation operand.
+    pub(crate) fn validate_arguments(&self) -> Result<(), &'static str> {
+        let (name, args) = match self {
+            Self::Simple(name) => (name.as_str(), &[][..]),
+            Self::Complex { name, args } => (name.as_str(), args.as_slice()),
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "pick" | "omit" | "object" if args.len() != 1 || !is_key_array(&args[0]) => {
+                return Err("function requires one array of literal keys");
+            }
+            "has_key" if args.len() != 1 || !is_key(&args[0]) => {
+                return Err("function requires exactly one literal key");
+            }
+            "value_nav" | "exists" if args.len() != 1 || !is_navigation(&args[0]) => {
+                return Err("function requires one navigation operand");
+            }
+            "get_path"
+                if args.len() != 1 || !(is_key_array(&args[0]) || is_navigation(&args[0])) =>
+            {
+                return Err("function requires a key array or one navigation operand");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn is_key(value: &FilterValue) -> bool {
+    matches!(value, FilterValue::LiteralKey { .. })
+}
+
+fn is_key_array(value: &FilterValue) -> bool {
+    matches!(value, FilterValue::Array(keys) if keys.iter().all(is_key))
+}
+
+fn is_navigation(value: &FilterValue) -> bool {
+    matches!(value, FilterValue::Navigation { .. })
 }

@@ -42,7 +42,8 @@ async fn vr5_cofilter_sees_staged_and_filters_residual() {
         tbl.clone().filtered_ann_thresholds_for_test(),
         Some((16, 0.15))
     );
-    tbl.create_index_v2(&vector_index_op(2)).await.unwrap();
+    let op = vector_index_op(&tbl, 2).await;
+    tbl.create_index_v2(&op).await.unwrap();
     tbl.create_index("tag_idx", &["tag"]).await.unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
@@ -78,10 +79,11 @@ async fn vr5_cofilter_sees_staged_and_filters_residual() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = super::super::shared::scope::rows_scope(&tbl, &["embedding", "tag"]).await;
 
     let query = ReadQuery::new("vecs").filter(qf::and(vec![
-        qf::vector_similarity("embedding", vec![1.0, 0.0], 5),
-        qf::eq("tag", "red"),
+        qf::vector_similarity(&*scope, "embedding", vec![1.0, 0.0], 5).unwrap(),
+        qf::eq(&*scope, "tag", "red").unwrap(),
     ]));
 
     let result = tbl.read_tx(&query, &ctx, Some(&tx)).await.unwrap();

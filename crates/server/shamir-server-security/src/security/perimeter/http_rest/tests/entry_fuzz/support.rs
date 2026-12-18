@@ -3,6 +3,7 @@
 //! mirroring the sibling gate tests' fixture shape.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,8 +14,10 @@ use shamir_connect::server::audit_chain::{
 use shamir_connect::server::token::{OwnerFloors, TokenChannels, TokenMode, Verified};
 use shamir_connect::server::TokenSessionStore;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::query::Query;
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::FieldId;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::preflight::BodyCodec;
 use shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION;
@@ -156,6 +159,14 @@ pub(crate) async fn shutdown_gate(f: &Fixture) {
     f.gate.shutdown().await;
 }
 
+/// Dictionary scope for fuzz fixtures: the single textual field `f` all
+/// nested filter fixtures reference, mapped to a fixed id.
+pub(crate) fn fuzz_scope() -> Rc<dyn FieldResolver> {
+    let dict = LocalFieldDictionary::from_pairs([("f", FieldId::new(1).expect("field id"))])
+        .expect("fuzz dictionary");
+    Rc::new(dict)
+}
+
 fn peer() -> PeerInfo {
     PeerInfo {
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 7340),
@@ -168,8 +179,8 @@ fn peer() -> PeerInfo {
 /// and strict numeric wire encoder.
 pub(crate) fn execute_request() -> Vec<u8> {
     let mut b = Batch::new();
-    b.id("v");
-    b.query("all", Query::from("items"));
+    b.id(1);
+    b.query("all", Query::from("items").build().expect("query builder"));
     let request = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: String::from("prod"),
@@ -541,8 +552,13 @@ pub(crate) fn nested_execute_request(depth: usize) -> Vec<u8> {
         value = FilterValue::Array(vec![value]);
     }
     let mut b = Batch::new();
-    b.id("v");
-    b.query("all", Query::from("items").where_eq("f", value));
+    b.id(1);
+    let query = Query::from("items")
+        .with_scope(fuzz_scope())
+        .where_eq("f", value)
+        .build()
+        .expect("query builder");
+    b.query("all", query);
     let req = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: String::from("prod"),

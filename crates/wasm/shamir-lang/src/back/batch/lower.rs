@@ -282,23 +282,23 @@ fn list(ctx: &mut LowerCtx, region: InstId, count: i32, span: Span) -> Result<In
     ctx.builder.append(InstKind::CellPass(cell), span)
 }
 
-/// `batch_id`: a copy of the six plan cells with slot 0 (`id`) replaced.
+/// `batch_id`: a copy of the five plan cells with slot 0 (`id`) replaced.
 fn with_id(ctx: &mut LowerCtx, batch: InstId, id: InstId, span: Span) -> Result<InstId, IrError> {
     let descriptor = statics(ctx)?.request_descriptor;
     let payload = ctx.builder.append(InstKind::CellLoadPayload(batch), span)?;
     let old_region = ctx.builder.append(InstKind::I32WrapI64(payload), span)?;
-    let six = constant(ctx, 6, span)?;
-    let region = ctx.builder.append(InstKind::CellsAlloc(six), span)?;
+    let five = constant(ctx, 5, span)?;
+    let region = ctx.builder.append(InstKind::CellsAlloc(five), span)?;
     ctx.builder.append(
         InstKind::CellsCopy {
             dest: region,
             source: old_region,
-            count: six,
+            count: five,
         },
         span,
     )?;
     set_slot(ctx, region, 0, id, span)?;
-    record(ctx, region, descriptor, 6, span)
+    record(ctx, region, descriptor, 5, span)
 }
 
 /// One `eq` filter record over the static field path of `name`.

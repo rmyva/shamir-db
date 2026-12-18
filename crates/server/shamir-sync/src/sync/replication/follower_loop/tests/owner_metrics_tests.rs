@@ -19,6 +19,7 @@ use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -357,21 +358,26 @@ async fn real_follower_apply_records_durable_receipt_and_converges_metrics() {
     let follower = Arc::new(follower_db().await);
     let owner = Actor::User(principal64_from_username("metrics-test"));
     let mut batch = Batch::named("metrics-write");
-    batch.id("metrics-write");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("items").rows([doc! {
-            "id" => "receipt-event",
-            "value" => 1i64,
-        }]),
-    );
+    let (resolver, scope) = field_scope(&leader, "metrics", "main", &["id", "value"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! {
+                "id" => "receipt-event",
+                "value" => 1i64,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     let response = leader
         .execute_as(owner, "metrics", &batch.build())
         .await
         .expect("leader write succeeds");
     assert!(
-        !response.results.contains_key("__error"),
+        !response.results.is_empty(),
         "leader write failed: {response:?}"
     );
 

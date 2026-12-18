@@ -11,13 +11,19 @@ use crate::{
 };
 use shamir_lang::{compile, CompileOptions};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::filter::{and, eq};
 use shamir_query_builder::query::Query;
 use shamir_query_builder::shamir_query_types::batch::{BatchRequest, BatchResponse};
-use shamir_query_builder::shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_builder::shamir_query_types::read::{
+    FieldId, OpSlot, QueryRecord, QueryResult, QueryStats,
+};
+use shamir_query_builder::shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_builder::shamir_query_types::write::DVal;
 use shamir_query_builder::write::{delete, doc, insert, update};
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::QueryValue;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// Records every request and answers with a canned response.
@@ -73,31 +79,121 @@ fn text(value: &str) -> QueryValue {
     QueryValue::Str(value.to_string())
 }
 
-/// `{ "records": [ { id, name } ] }` for the aliases `u` and `b`.
+/// Dump-backed dictionary lowering every textual field spelling of these
+/// fixtures (`id`, `name`, `role`, `owner`, `status`, `profile`, `tags`,
+/// `active`, `city`) to repo-published field IDs.
+fn fixture_scope() -> Rc<dyn FieldResolver> {
+    let dictionary = LocalFieldDictionary::from_pairs([
+        ("id", FieldId::new(1).expect("fixture field id is nonzero")),
+        (
+            "name",
+            FieldId::new(2).expect("fixture field id is nonzero"),
+        ),
+        (
+            "role",
+            FieldId::new(3).expect("fixture field id is nonzero"),
+        ),
+        (
+            "owner",
+            FieldId::new(4).expect("fixture field id is nonzero"),
+        ),
+        (
+            "status",
+            FieldId::new(5).expect("fixture field id is nonzero"),
+        ),
+        (
+            "profile",
+            FieldId::new(6).expect("fixture field id is nonzero"),
+        ),
+        (
+            "tags",
+            FieldId::new(7).expect("fixture field id is nonzero"),
+        ),
+        (
+            "active",
+            FieldId::new(8).expect("fixture field id is nonzero"),
+        ),
+        (
+            "city",
+            FieldId::new(9).expect("fixture field id is nonzero"),
+        ),
+    ])
+    .expect("fixture dictionary builds");
+    Rc::new(dictionary)
+}
+
+fn users_query() -> Query {
+    Query::from("users").with_scope(fixture_scope())
+}
+
+/// Numeric record rows keyed by op slot: `u` = slot 0, `b` = slot 1. Each
+/// row is a tag-22 full-record `{22:{0:BIN(DVal map)}}` envelope whose map is
+/// keyed by the fixture field IDs (`id` = 1, `name` = 2).
 fn canned_response() -> Vec<u8> {
     let result = |id: i64, name: &str| QueryResult {
-        records: vec![QueryRecord::Direct(map_of(&[
-            ("id", int(id)),
-            ("name", text(name)),
-        ]))],
+        records: vec![QueryRecord::Full(
+            DVal::Map({
+                let mut row: TMap<FieldId, DVal> = new_map();
+                row.insert(
+                    FieldId::new(1).expect("fixture field id is nonzero"),
+                    DVal::Int(id),
+                );
+                row.insert(
+                    FieldId::new(2).expect("fixture field id is nonzero"),
+                    DVal::String(name.to_string()),
+                );
+                row
+            }),
+            None,
+        )],
         ..Default::default()
     };
-    rmp_serde::to_vec_named(&BatchResponse {
-        id: QueryValue::Null,
-        results: [
-            ("u".to_string(), result(1, "Ada")),
-            ("b".to_string(), result(2, "Zed")),
-        ]
-        .into_iter()
-        .collect(),
+    let mut results = new_map();
+    results.insert(OpSlot(0), result(1, "Ada"));
+    results.insert(OpSlot(1), result(2, "Zed"));
+    let bytes = wire_encode(&BatchResponse {
+        id: 0,
+        results,
         execution_plan: Vec::new(),
         execution_time_us: 0,
         edge_provenance: Default::default(),
         transaction: None,
         interner_delta: Default::default(),
     })
-    .expect("response encodes")
-    .to_vec()
+    .expect("response encodes as numeric wire bytes");
+    wire_decode::<BatchResponse>(&bytes).expect("canned response decodes strictly");
+    bytes
+}
+
+/// A valid numeric reply whose slot-`slot` result carries `records_scanned`.
+/// This is the row-14/row-7 wire contract shape; `response_affected` success
+/// paths must be fed exactly this.
+fn numeric_affected_response(slot: u64, count: u64) -> Vec<u8> {
+    let mut results = new_map();
+    results.insert(
+        OpSlot(slot),
+        QueryResult {
+            stats: Some(QueryStats {
+                index_used: None,
+                records_scanned: count,
+                records_returned: 0,
+                execution_time_us: 0,
+            }),
+            ..Default::default()
+        },
+    );
+    let bytes = wire_encode(&BatchResponse {
+        id: 0,
+        results,
+        execution_plan: Vec::new(),
+        execution_time_us: 0,
+        edge_provenance: Default::default(),
+        transaction: None,
+        interner_delta: Default::default(),
+    })
+    .expect("affected response encodes as numeric wire bytes");
+    wire_decode::<BatchResponse>(&bytes).expect("affected response decodes strictly");
+    bytes
 }
 
 fn gateway(response: Vec<u8>) -> Arc<RecordingDb> {
@@ -155,24 +251,26 @@ fn assert_codec(error: &FunctionError, marker: &str) {
     );
 }
 
-fn assert_matches_native_batch(guest_bytes: &[u8], batch: &Batch) -> Vec<String> {
+fn assert_matches_native_batch(guest_bytes: &[u8], batch: &Batch) -> Vec<OpSlot> {
     let native_request = batch
         .try_build()
         .expect("native batch builds typed request");
-    let expected_named_bytes =
-        rmp_serde::to_vec_named(&native_request).expect("native request encodes as named DTO");
+    let expected_wire_bytes = batch
+        .to_msgpack()
+        .expect("native batch encodes numeric wire bytes");
     assert_eq!(
-        guest_bytes, expected_named_bytes,
-        "gateway receives exact named bytes from native typed batch"
+        guest_bytes,
+        expected_wire_bytes.as_slice(),
+        "gateway receives exact numeric wire bytes from native typed batch"
     );
-    let typed_request_aliases: Vec<String> = native_request.queries.keys().cloned().collect();
+    let typed_request_slots: Vec<OpSlot> = native_request.queries.keys().copied().collect();
     let gateway_request: BatchRequest =
-        rmp_serde::from_slice(guest_bytes).expect("gateway request decodes as named BatchRequest");
+        wire_decode(guest_bytes).expect("gateway request decodes as numeric BatchRequest");
     assert_eq!(
         gateway_request, native_request,
         "gateway receives typed batch"
     );
-    typed_request_aliases
+    typed_request_slots
 }
 
 const READ_ONE: &str = "@entry procedure users() -> i64 {\n\
@@ -197,10 +295,16 @@ async fn batch_read_sends_the_exact_dto_and_projects_the_rows() {
     let requests = db.requests.lock().expect("requests lock");
     assert_eq!(requests.len(), 1);
     let mut native = Batch::new();
-    native.query("u", Query::from("users").where_eq("role", "admin"));
+    native.query(
+        "u",
+        users_query()
+            .where_eq("role", "admin")
+            .build()
+            .expect("native query builds"),
+    );
     assert_eq!(
         assert_matches_native_batch(&requests[0], &native),
-        vec!["u"]
+        vec![OpSlot(0)]
     );
 }
 
@@ -230,26 +334,37 @@ async fn batch_with_id_insert_and_two_filters_encodes_every_shape() {
     let requests = db.requests.lock().expect("requests lock");
     assert_eq!(requests.len(), 1);
     let mut native = Batch::new();
-    native.id("req-1");
-    native.insert(
-        "a",
-        insert("users").row(
-            doc()
-                .set("name", "Zed")
-                .expect("native insert document builds"),
-        ),
-    );
+    native.id(1);
+    native
+        .try_insert(
+            "a",
+            insert("users").row(
+                doc()
+                    .set("name", "Zed")
+                    .expect("native insert document builds"),
+            ),
+            fixture_scope().as_ref(),
+        )
+        .expect("native insert builds");
     native.query(
         "b",
-        Query::from("users")
+        users_query()
             .where_eq("name", "Zed")
-            .where_eq("role", "admin"),
+            .where_eq("role", "admin")
+            .build()
+            .expect("native query builds"),
     );
-    native.query("c", Query::from("users").where_eq("id", 7));
-    native.query("d", Query::from("users"));
+    native.query(
+        "c",
+        users_query()
+            .where_eq("id", 7)
+            .build()
+            .expect("native query builds"),
+    );
+    native.query("d", users_query().build().expect("native query builds"));
     assert_eq!(
         assert_matches_native_batch(&requests[0], &native),
-        vec!["a", "b", "c", "d"]
+        vec![OpSlot(0), OpSlot(1), OpSlot(2), OpSlot(3)]
     );
 }
 
@@ -345,19 +460,23 @@ async fn queries_keep_the_insertion_order_of_the_builder_calls() {
     let requests = db.requests.lock().expect("requests lock");
     assert_eq!(requests.len(), 1);
     let mut native = Batch::new();
-    native.insert(
-        "zeta",
-        insert("users").row(
-            doc()
-                .set("name", "Zed")
-                .expect("native insert document builds"),
-        ),
-    );
-    native.query("alpha", Query::from("users"));
-    native.query("mid", Query::from("users"));
+    let scope = fixture_scope();
+    native
+        .try_insert(
+            "zeta",
+            insert("users").row(
+                doc()
+                    .set("name", "Zed")
+                    .expect("native insert document builds"),
+            ),
+            scope.as_ref(),
+        )
+        .expect("native insert builds");
+    native.query("alpha", users_query().build().expect("native query builds"));
+    native.query("mid", users_query().build().expect("native query builds"));
     assert_eq!(
         assert_matches_native_batch(&requests[0], &native),
-        vec!["zeta", "alpha", "mid"]
+        vec![OpSlot(0), OpSlot(1), OpSlot(2)]
     );
 }
 
@@ -378,7 +497,7 @@ const MUTATION_PLAN: &str = r#"@entry procedure mutate(owner: i64, status: strin
 #[tokio::test]
 async fn batch_update_delete_match_native_builder_bytes_and_keep_order() {
     let function = compiled(MUTATION_PLAN).await;
-    let db = gateway(affected_response_for("zeta", int(3)));
+    let db = gateway(numeric_affected_response(0, 3));
     let db_gateway: Arc<dyn DbGateway> = db.clone();
     let ctx = FnCtx::new().with_db(db_gateway, "main".to_string());
     let params: TMap<String, QueryValue> = [
@@ -398,36 +517,58 @@ async fn batch_update_delete_match_native_builder_bytes_and_keep_order() {
     let requests = db.requests.lock().expect("requests lock");
     assert_eq!(requests.len(), 1);
     let mut native = Batch::new();
+    let scope = fixture_scope();
     native
         .try_update(
             "zeta",
             update("profiles")
-                .where_(and(vec![eq("owner", 42_i64), eq("status", "active")]))
+                .where_(and(vec![
+                    eq(scope.as_ref(), "owner", 42_i64).expect("native update filter lowers"),
+                    eq(scope.as_ref(), "status", "active").expect("native update filter lowers"),
+                ]))
                 .set(
                     doc()
-                        .set_value(
+                        .set_dval(
                             "profile",
-                            map_of(&[("active", QueryValue::Bool(true)), ("city", text("Paris"))]),
+                            DVal::Map({
+                                let mut profile: TMap<FieldId, DVal> = new_map();
+                                profile.insert(
+                                    FieldId::new(8).expect("fixture field id is nonzero"),
+                                    DVal::Bool(true),
+                                );
+                                profile.insert(
+                                    FieldId::new(9).expect("fixture field id is nonzero"),
+                                    DVal::String("Paris".to_owned()),
+                                );
+                                profile
+                            }),
                         )
-                        .set_value("tags", QueryValue::List(vec![text("vip"), text("paid")])),
-                ),
+                        .set("tags", QueryValue::List(vec![text("vip"), text("paid")]))
+                        .expect("native update document builds"),
+                )
+                .scoped(Rc::clone(&scope)),
         )
         .expect("native update builds");
     native
-        .try_delete("alpha", delete("sessions").where_(eq("owner", 42_i64)))
+        .try_delete(
+            "alpha",
+            delete("sessions")
+                .where_(eq(scope.as_ref(), "owner", 42_i64).expect("native delete filter lowers")),
+        )
         .expect("native delete builds");
     native
         .try_update(
             "mid",
             update("profiles")
-                .where_(eq("id", 7_i64))
-                .set(doc().set("status", "archived").expect("native set builds")),
+                .where_(eq(scope.as_ref(), "id", 7_i64).expect("native update filter lowers"))
+                .set(doc().set("status", "archived").expect("native set builds"))
+                .scoped(Rc::clone(&scope)),
         )
         .expect("native update builds");
 
     assert_eq!(
         assert_matches_native_batch(&requests[0], &native),
-        vec!["zeta", "alpha", "mid"]
+        vec![OpSlot(0), OpSlot(1), OpSlot(2)]
     );
 }
 
@@ -469,14 +610,19 @@ fn affected_response_for(alias: &str, count: QueryValue) -> Vec<u8> {
         map_of(&[("stats", map_of(&[("records_scanned", count)]))]),
     )
 }
-
 #[tokio::test]
 async fn response_affected_projects_zero_and_i64_max() {
     let function = compiled(AFFECTED_ONE).await;
     for count in [0, i64::MAX] {
-        let observed = call_with(&function, gateway(affected_response_for("u", int(count))))
-            .await
-            .expect("valid affected count projects");
+        let observed = call_with(
+            &function,
+            gateway(numeric_affected_response(
+                0,
+                u64::try_from(count).expect("count fits u64"),
+            )),
+        )
+        .await
+        .expect("valid affected count projects");
         assert_eq!(observed, int(count));
     }
 }
@@ -493,9 +639,10 @@ async fn response_affected_missing_alias_is_null_only_with_results_map() {
 }"#,
     )
     .await;
-    // A valid root results map with no `absent` entry represents no result;
-    // the same absence at the root/results boundary is a kind-3 error below.
-    let result = call_with(&function, gateway(response_with_results(map_of(&[]))))
+    // A valid numeric results map with no entry for the projected slot
+    // represents no result; the same absence at the root/results boundary
+    // is a kind-3 error below.
+    let result = call_with(&function, gateway(numeric_empty_results_response()))
         .await
         .expect("missing alias in a valid results map is nullable");
     assert_eq!(result, int(-1));
@@ -504,6 +651,21 @@ async fn response_affected_missing_alias_is_null_only_with_results_map() {
         .await
         .expect_err("missing results root must not become null");
     assert_codec(&error, "arg");
+}
+
+fn numeric_empty_results_response() -> Vec<u8> {
+    let bytes = wire_encode(&BatchResponse {
+        id: 0,
+        results: new_map(),
+        execution_plan: Vec::new(),
+        execution_time_us: 0,
+        edge_provenance: Default::default(),
+        transaction: None,
+        interner_delta: Default::default(),
+    })
+    .expect("empty results response encodes as numeric wire bytes");
+    wire_decode::<BatchResponse>(&bytes).expect("empty results response decodes strictly");
+    bytes
 }
 
 fn response_root_missing_results() -> Vec<u8> {

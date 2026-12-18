@@ -31,11 +31,14 @@ use shamir_query_builder::apply_application_schema_migration;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::SchemaMigration;
-use shamir_query_types::admin::types::schema_migration::canonical_body_checksum;
+use shamir_query_types::admin::types::schema_migration::{
+    canonical_body_checksum_with, MigrationDictionaries, PinnedFieldDictionary,
+};
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationPredecessor,
     SchemaMigrationStatusRequest, SchemaMigrationSubmission, SchemaMigrationTarget,
 };
+use shamir_query_types::read::OpSlot;
 
 use super::fixture::{on_big_stack, Fixture};
 use crate::sync::durability::backup::restore::{restore_with_probe, RestoreReport};
@@ -65,7 +68,13 @@ fn migration_body(ordinal: u64, table: &str) -> SchemaMigrationBody {
 }
 
 fn submission(body: &SchemaMigrationBody) -> SchemaMigrationSubmission {
-    SchemaMigrationSubmission::new(body, canonical_body_checksum(body).unwrap())
+    // create-table carries no field paths: an empty pinned dictionary suffices.
+    let mut dictionaries = MigrationDictionaries::new();
+    dictionaries.pin("main", PinnedFieldDictionary::new());
+    SchemaMigrationSubmission::new(
+        body,
+        canonical_body_checksum_with(body, &dictionaries).unwrap(),
+    )
 }
 
 fn status_batch(identity: &DatabaseIdentity) -> shamir_query_builder::BatchRequest {
@@ -91,7 +100,7 @@ async fn run_status(
         .execute(DB_NAME, &request)
         .await
         .expect("status executes");
-    reply_value(&response.results["status"].records[0])
+    reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 async fn apply_migration(
@@ -115,7 +124,7 @@ async fn apply_migration(
     );
     let request = b.build();
     let response = db.execute(DB_NAME, &request).await.expect("apply executes");
-    reply_value(&response.results["apply"].records[0])
+    reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 /// The predecessor the client derives from status: the last applied entry,

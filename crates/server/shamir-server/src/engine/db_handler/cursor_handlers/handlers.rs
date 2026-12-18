@@ -3,6 +3,7 @@
 use shamir_connect::server::session::Session;
 use shamir_db::query::batch::BatchError;
 use shamir_db::query::read::{At, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::CursorId;
 use shamir_types::types::common::{new_map, TMap};
 
@@ -28,6 +29,10 @@ impl ShamirDbHandler {
     /// FG-5b CREATE — resolve the query's table, open an MVCC snapshot
     /// pinned for the cursor's whole lifetime, run the first page, and
     /// park the cursor in the registry bound to this session.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope fence and codec ride with the request"
+    )]
     pub(in crate::engine::db_handler) async fn create_cursor(
         &self,
         session: &Session,
@@ -35,26 +40,40 @@ impl ShamirDbHandler {
         db_name: &str,
         query: ReadQuery,
         page_size: u32,
+        scopes: Vec<ScopeTable>,
         codec: BodyCodec,
     ) -> DbResponse {
         let repo = query.from.repo.clone();
         let table = query.from.table.clone();
         let response = self
-            .create_cursor_inner(session, query_version, db_name, query, page_size, codec)
+            .create_cursor_inner(
+                session,
+                query_version,
+                db_name,
+                query,
+                page_size,
+                scopes,
+                codec,
+            )
             .await;
-        if let (Some(audit), DbResponse::Error { code, .. }) = (&self.audit, &response) {
+        if let (Some(audit), DbResponse::Error { fault }) = (&self.audit, &response) {
+            let (code, _) = crate::db_handler::db_fault_parts(fault);
             drop(enqueue_refused_read_audit(
                 &self.cancel_refusal_audit,
                 audit,
                 session,
                 "create_cursor",
                 (db_name, &repo, &table),
-                code,
+                &code,
             ));
         }
         response
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope fence and codec ride with the request"
+    )]
     async fn create_cursor_inner(
         &self,
         session: &Session,
@@ -62,13 +81,14 @@ impl ShamirDbHandler {
         db_name: &str,
         query: ReadQuery,
         page_size: u32,
+        scopes: Vec<ScopeTable>,
         codec: BodyCodec,
     ) -> DbResponse {
         if let Err(e) = crate::version::check_query_lang(query_version) {
-            return DbResponse::Error {
-                code: "unsupported_query_version".into(),
-                message: e.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                "unsupported_query_version",
+                e.to_string(),
+            );
         }
 
         let repo_name = query.from.repo.clone();
@@ -98,6 +118,12 @@ impl ShamirDbHandler {
         let Some(authorized_config) = repo.table_config(&table_name) else {
             return error_response(&crate::db_handler::operator_state::table_unavailable_error());
         };
+        if let Err(e) =
+            crate::db_handler::cursor_support::validate_scope_fence(&repo, &repo_name, &scopes)
+                .await
+        {
+            return error_response(&e);
+        }
         let Some(authorized_registration) = repo.table_registration(&table_name) else {
             return error_response(&crate::db_handler::operator_state::table_unavailable_error());
         };
@@ -212,10 +238,19 @@ impl ShamirDbHandler {
             tracing::warn!(?e, db = db_name, repo = %repo_name, "create_cursor: drain_all failed");
         }
 
-        let empty_refs: TMap<String, shamir_db::query::read::QueryResult> = new_map();
+        let empty_refs: TMap<
+            shamir_query_types::read::OpSlot,
+            shamir_db::query::read::QueryResult,
+        > = new_map();
         let ctx = match build_filter_context(&table, &empty_refs).await {
             Ok(c) => c,
             Err(e) => return error_response(&e),
+        };
+        let interner = match table.info_store_read_view().interner_read_view().await {
+            Ok(i) => i,
+            Err(e) => {
+                return error_response(&BatchError::query_coded("", "internal", e.to_string()))
+            }
         };
 
         // W-4 (#790, Wave D review): reserve the RI-15 upfront budget slice
@@ -394,7 +429,7 @@ impl ShamirDbHandler {
             match page
                 .records
                 .last()
-                .and_then(|r| order_by_field_value(&query, r))
+                .and_then(|r| order_by_field_value(&query, r, &interner))
             {
                 Some(last_value) => {
                     // CR-A4: how many rows in THIS page already share the
@@ -411,7 +446,7 @@ impl ShamirDbHandler {
                         .records
                         .iter()
                         .filter(|r| {
-                            order_by_field_value(&query, r)
+                            order_by_field_value(&query, r, &interner)
                                 .is_some_and(|v| same_boundary_value(&v, &last_value))
                         })
                         .count() as u64;
@@ -439,7 +474,7 @@ impl ShamirDbHandler {
             if has_more {
                 page.records
                     .last()
-                    .and_then(|r| order_by_field_value(&query, r))
+                    .and_then(|r| order_by_field_value(&query, r, &interner))
             } else {
                 None
             }
@@ -461,7 +496,7 @@ impl ShamirDbHandler {
         let cursor_id = self.next_cursor_id();
         let response = DbResponse::CursorPage {
             cursor_id: CursorId(cursor_id),
-            page,
+            page: Box::new(page),
             has_more,
         };
 
@@ -561,10 +596,9 @@ impl ShamirDbHandler {
                 // `RequestHandler::handle`, same as any other error response.
                 error_response(&BatchError::CursorLimitExceeded { limit })
             }
-            Err(_) => DbResponse::Error {
-                code: "cursor_error".into(),
-                message: "could not register cursor".into(),
-            },
+            Err(_) => {
+                crate::db_handler::db_error_response("cursor_error", "could not register cursor")
+            }
         }
     }
 }

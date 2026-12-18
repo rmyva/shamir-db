@@ -55,6 +55,9 @@ export const C4M_ADAPTER_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'BatchOp',
   'DeliverMode',
   'SubscribeOp',
+  // The custom serde of source.rs 74-120 (write order {0, 2, 4}, the None
+  // filter hole) makes the source adapter-owned, no longer a slice struct.
+  'SubscriptionSource',
 ]);
 
 /** The snapshot `impl` each C4m seed must carry (fail-closed emission). */
@@ -66,6 +69,7 @@ export const C4M_ADAPTER_IMPL: Readonly<Record<string, string>> = {
   BatchOp: 'hand_written',
   DeliverMode: 'derived',
   SubscribeOp: 'derived',
+  SubscriptionSource: 'custom numeric codec',
 };
 
 export const C4M_ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
@@ -76,4 +80,5 @@ export const C4M_ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
   BatchOp: 'batch-op',
   DeliverMode: 'deliver-mode',
   SubscribeOp: 'subscribe-op',
+  SubscriptionSource: 'subscription-source',
 };

@@ -71,7 +71,9 @@ async fn fixture(lifetime: Duration) -> (ShamirDbHandler, Session, u64) {
 fn read(limits: BatchLimits) -> BatchRequest {
     let mut batch = Batch::new();
     batch.limits(limits);
-    batch.query("read", Query::from("items"));
+    batch
+        .try_query("read", Query::from("items"))
+        .expect("query registers");
     batch.build()
 }
 
@@ -92,7 +94,12 @@ async fn assert_removed(handler: &ShamirDbHandler, session: &Session, handle: u6
         Err(TxRegistryError::TxNotFound),
     ));
     match execute(handler, session, handle, read(BatchLimits::default())).await {
-        DbResponse::Error { code, .. } => assert_eq!(code, "tx_not_found"),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::InvalidRequest
+            )
+        }
         other => panic!("removed handle remained executable: {other:?}"),
     }
     assert!(handler.tx_registry.is_empty());
@@ -146,7 +153,10 @@ fn tiny_remaining_lifetime_expires_while_waiting_for_context() {
         drop(guard);
         drop(it);
         match call.await {
-            DbResponse::Error { code, .. } => assert_eq!(code, "limits"),
+            DbResponse::Error { fault } => {
+                let (code, _) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "invalid_request")
+            }
             other => panic!("expected cooperative execution timeout, got {other:?}"),
         }
         assert_removed(&handler, &session, handle).await;
@@ -163,7 +173,10 @@ fn work_limit_error_removes_handle() {
             ..BatchLimits::default()
         };
         match execute(&handler, &session, handle, read(limits)).await {
-            DbResponse::Error { code, .. } => assert_eq!(code, "work_budget_exceeded"),
+            DbResponse::Error { fault } => {
+                let (code, _) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "invalid_request")
+            }
             other => panic!("expected work-limit error, got {other:?}"),
         }
         assert_removed(&handler, &session, handle).await;

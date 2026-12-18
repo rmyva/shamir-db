@@ -8,7 +8,7 @@ use crate::wasm::fuel::{pool_refund, FuelLease};
 use async_trait::async_trait;
 use shamir_types::types::value::QueryValue;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wasmtime::{Store, StoreLimitsBuilder};
 
@@ -207,6 +207,7 @@ impl ShamirFunction for WasmFunction {
             fuel_pool: fuel_pool.clone(),
             fuel_baseline: AtomicU64::new(lease.amount()),
             own_cap_left: AtomicU64::new(effective_limit),
+            dictionary_snapshot: OnceLock::new(),
             #[cfg(test)]
             observer: observer.clone(),
             #[cfg(test)]

@@ -115,7 +115,7 @@ where
 
     // Provision a db + repo + table so write/interner ops have a target.
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("ic", ddl::create_db("ic"));
     client_a
         .execute("default", mk_db.build())
@@ -123,7 +123,7 @@ where
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client_a
@@ -163,8 +163,13 @@ async fn ambient_delta_client_b_learns_without_dump() {
         // interner_epochs[main]=0; the server attaches the delta; B's cache
         // merges it — WITHOUT an explicit dump.
         let mut read_batch = Batch::new();
-        read_batch.id("b-read");
-        read_batch.query("r", shamir_query_builder::Query::from("items"));
+        read_batch.id(0);
+        read_batch.query(
+            "r",
+            shamir_query_builder::Query::from("items")
+                .build()
+                .expect("query build"),
+        );
         let resp = client_b
             .execute("ic", read_batch.build())
             .await
@@ -203,8 +208,13 @@ async fn ambient_delta_empty_when_up_to_date() {
 
         // B learns via ambient sync (first read).
         let mut read1 = Batch::new();
-        read1.id("b1");
-        read1.query("r", shamir_query_builder::Query::from("items"));
+        read1.id(1);
+        read1.query(
+            "r",
+            shamir_query_builder::Query::from("items")
+                .build()
+                .expect("query build"),
+        );
         client_b
             .execute("ic", read1.build())
             .await
@@ -215,8 +225,13 @@ async fn ambient_delta_empty_when_up_to_date() {
 
         // Second read: B is now up-to-date → delta entries should be empty.
         let mut read2 = Batch::new();
-        read2.id("b2");
-        read2.query("r", shamir_query_builder::Query::from("items"));
+        read2.id(2);
+        read2.query(
+            "r",
+            shamir_query_builder::Query::from("items")
+                .build()
+                .expect("query build"),
+        );
         let resp2 = client_b
             .execute("ic", read2.build())
             .await
@@ -251,8 +266,13 @@ async fn ambient_delta_epoch_advances_cas_max() {
 
         // B learns.
         let mut read1 = Batch::new();
-        read1.id("b1");
-        read1.query("r", shamir_query_builder::Query::from("items"));
+        read1.id(1);
+        read1.query(
+            "r",
+            shamir_query_builder::Query::from("items")
+                .build()
+                .expect("query build"),
+        );
         client_b
             .execute("ic", read1.build())
             .await
@@ -274,8 +294,13 @@ async fn ambient_delta_epoch_advances_cas_max() {
 
         // B reads again — must learn deac_2 (delta) and epoch must not regress.
         let mut read2 = Batch::new();
-        read2.id("b2");
-        read2.query("r", shamir_query_builder::Query::from("items"));
+        read2.id(2);
+        read2.query(
+            "r",
+            shamir_query_builder::Query::from("items")
+                .build()
+                .expect("query build"),
+        );
         client_b
             .execute("ic", read2.build())
             .await

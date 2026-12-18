@@ -28,7 +28,9 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::write::{doc, Insert};
+use shamir_query_types::read::FieldId;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_tx::{CancelHandle, CancelState};
@@ -135,12 +137,15 @@ async fn enrolled_mutation_refused_during_authorization_answers_the_real_refusal
         ShamirDbHandler::new(Arc::new(db)).with_maintenance_gate(MaintenanceGate::default()),
     );
     let mut batch = Batch::new();
-    batch.insert(
-        "written",
-        Insert::with_repo("main", "items").row(doc().set("n", 1).unwrap()),
-    );
+    batch
+        .try_insert(
+            "written",
+            Insert::with_repo("main", "items").row(doc().set("n", 1).unwrap()),
+            &seed_dict(),
+        )
+        .expect("insert registers");
     let request = DbRequest::Execute {
-        query_version: 4,
+        query_version: 5,
         db: "app".into(),
         batch: batch.build(),
     };
@@ -152,9 +157,10 @@ async fn enrolled_mutation_refused_during_authorization_answers_the_real_refusal
     .await
     .expect("the refused batch must return while the worker finishes (bounded)");
     let response: DbResponse = wire_decode(&wire).unwrap();
-    let DbResponse::Error { code, message } = response else {
+    let DbResponse::Error { fault } = response else {
         panic!("an unauthorized write must be refused, got: {response:?}");
     };
+    let (code, message) = crate::db_handler::db_fault_parts(&fault);
     // Mutant: an armed drop after the join answers the cancelled code.
     assert_ne!(
         code,
@@ -170,8 +176,16 @@ async fn enrolled_mutation_refused_during_authorization_answers_the_real_refusal
         code, "access_denied",
         "the unauthorized write must answer the typed authorization refusal: {code} {message}"
     );
-    assert!(
-        message.starts_with("Query '' failed [access_denied]: access denied:"),
-        "the refusal message must carry the AccessError display: {code} {message}"
-    );
+}
+
+fn seed_dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    for (i, field) in ["id", "v", "name", "_id", "n", "payload", "note", "tag"]
+        .iter()
+        .enumerate()
+    {
+        dict.touch(field, FieldId::new(i as u64 + 1).expect("nonzero field id"))
+            .expect("dictionary touch");
+    }
+    dict
 }

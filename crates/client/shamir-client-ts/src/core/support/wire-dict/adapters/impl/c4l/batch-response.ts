@@ -124,6 +124,45 @@ function readStringMap(reader: StrictReader, readValue: (reader: StrictReader) =
   return out;
 }
 
+/** Read one `map<OpSlot, T>` member: unsigned keys; the TS named side
+ * carries each slot as its decimal string. */
+function readSlotMap(reader: StrictReader, readValue: (reader: StrictReader) => unknown): Record<string, unknown> {
+  const count = reader.readMapHeader();
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < count; i += 1) {
+    const slot = String(reader.readU64());
+    if (slot in out) throw decodeError(`duplicate operation slot ${slot}`);
+    out[slot] = readValue(reader);
+  }
+  return out;
+}
+
+/** Write one `map<OpSlot, T>` member from decimal-slot keys. */
+function writeSlotKeyMap(writer: WireWriter, value: unknown, what: string, writeValue: (writer: WireWriter, item: unknown) => void): void {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError(`BatchResponse ${what} requires an object map keyed by decimal operation slots`);
+  }
+  const record = value as Record<string, unknown>;
+  writer.writeMapHeader(Object.keys(record).length);
+  for (const key of Object.keys(record)) {
+    if (!/^\d+$/.test(key)) {
+      throw new TypeError(`BatchResponse ${what} keys must be decimal operation slots, got "${key}"`);
+    }
+    writer.writeUnsigned(BigInt(key));
+    writeValue(writer, record[key]);
+  }
+}
+
+/** One OpSlot plan entry: a decimal string or number; the TS named side
+ * carries decimal strings (the demux maps slots back to public labels). */
+function planEntry(item: unknown): bigint {
+  const raw = typeof item === 'number' ? String(item) : item;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+    throw new TypeError('BatchResponse execution_plan rows require decimal operation slots');
+  }
+  return BigInt(raw);
+}
+
 /** Write one `map<String, T>` member (insertion order, like Rust `TMap`). */
 function writeStringMap(writer: WireWriter, value: unknown, what: string, writeValue: (writer: WireWriter, item: unknown) => void): void {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -166,13 +205,15 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
           break;
         case 2: {
           const outer = reader.readArrayHeader();
+          // `Vec<Vec<OpSlot>>`: each entry is an unsigned slot.
           const plan: string[][] = [];
           for (let i = 0; i < outer; i += 1) plan.push(readPlanRow(reader));
           values.set(id, plan);
           break;
         }
         case 3:
-          values.set(id, readStringMap(reader, (entryReader) => readStringMap(entryReader, (innerReader) => sliceCodec().read(innerReader, 'EdgeKind', budget))));
+          // `TMap<OpSlot, TMap<OpSlot, EdgeKind>>`: unsigned slot keys.
+          values.set(id, readSlotMap(reader, (entryReader) => readSlotMap(entryReader, (innerReader) => sliceCodec().read(innerReader, 'EdgeKind', budget))));
           break;
         case 4:
           values.set(id, reader.readU64());
@@ -224,8 +265,8 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
     }
     checkU64(executionTimeUs, 'execution_time_us');
     const executionPlan = record['execution_plan'] ?? [];
-    if (!Array.isArray(executionPlan) || executionPlan.some((row) => !Array.isArray(row) || row.some((item) => typeof item !== 'string'))) {
-      throw new TypeError('BatchResponse execution_plan requires an array of arrays of strings');
+    if (!Array.isArray(executionPlan) || executionPlan.some((row) => !Array.isArray(row))) {
+      throw new TypeError('BatchResponse execution_plan requires an array of arrays of decimal operation slots');
     }
     const edge = record['edge_provenance'] ?? {};
     const interner = record['interner_delta'] ?? {};
@@ -244,14 +285,14 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
     writeResultsMember(writer, record['results'] ?? {}, budget);
     writer.writeUnsigned(2);
     writer.writeArrayHeader(executionPlan.length);
-    for (const row of executionPlan as readonly string[][]) {
+    for (const row of executionPlan as readonly unknown[][]) {
       writer.writeArrayHeader(row.length);
-      for (const item of row) writer.writeStr(item);
+      for (const item of row) writer.writeUnsigned(planEntry(item));
     }
     if (typeof edge === 'object' && edge !== null && Object.keys(edge).length > 0) {
       writer.writeUnsigned(3);
-      writeStringMap(writer, edge, 'edge_provenance', (edgeWriter, inner) =>
-        writeStringMap(edgeWriter, inner, 'edge_provenance edge', (innerWriter, kind) =>
+      writeSlotKeyMap(writer, edge, 'edge_provenance', (edgeWriter, inner) =>
+        writeSlotKeyMap(edgeWriter, inner, 'edge_provenance edge', (innerWriter, kind) =>
           sliceCodec().write(innerWriter, 'EdgeKind', kind, budget)));
     }
     writer.writeUnsigned(4);
@@ -272,7 +313,7 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
 function readPlanRow(reader: StrictReader): string[] {
   const count = reader.readArrayHeader();
   const items: string[] = [];
-  for (let i = 0; i < count; i += 1) items.push(reader.readStr());
+  for (let i = 0; i < count; i += 1) items.push(String(reader.readU64()));
   return items;
 }
 
@@ -285,9 +326,12 @@ function readResultsMember(reader: StrictReader, budget: number): Record<string,
   const count = reader.readMapHeader();
   const out: Record<string, unknown> = {};
   for (let i = 0; i < count; i += 1) {
-    const alias = reader.readStr();
-    const expectation = batchGrantSlotExpectations.get(alias);
-    out[alias] = expectation !== undefined
+    // `TMap<OpSlot, QueryResult>`: the wire keys are unsigned OpSlots; the
+    // TS named side carries each slot as its decimal string (the demux maps
+    // slots back to the public aliases).
+    const slot = String(reader.readU64());
+    const expectation = batchGrantSlotExpectations.get(slot);
+    out[slot] = expectation !== undefined
       ? readGrantResultSlot(reader, expectation)
       : sliceCodec().read(reader, 'QueryResult', budget);
   }
@@ -301,10 +345,13 @@ function writeResultsMember(writer: WireWriter, value: unknown, budget: number):
   }
   const record = value as Record<string, unknown>;
   writer.writeMapHeader(Object.keys(record).length);
-  for (const alias of Object.keys(record)) {
-    writer.writeStr(alias);
-    const expectation = batchGrantSlotExpectations.get(alias);
-    const item = record[alias];
+  for (const slot of Object.keys(record)) {
+    if (!/^\d+$/.test(slot)) {
+      throw new TypeError(`BatchResponse results keys must be decimal operation slots, got "${slot}"`);
+    }
+    writer.writeUnsigned(BigInt(slot));
+    const expectation = batchGrantSlotExpectations.get(slot);
+    const item = record[slot];
     if (expectation !== undefined && isGrantCarrier(item)) {
       encodeGrantResultSlot(writer, item);
     } else {

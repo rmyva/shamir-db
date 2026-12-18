@@ -1,6 +1,7 @@
 //! BackupStatus schedule-section regressions through the real engine admin adapter.
 
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,8 +17,10 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::backup_status;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::write;
-use shamir_types::types::common::new_map;
+use shamir_query_builder::write::doc;
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 
@@ -53,13 +56,16 @@ async fn fixture(root: &Path) -> (Arc<ShamirDb>, OnlineBackupRegistry) {
     )
     .await
     .expect("add repo");
+    let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
+    batch.scopes([scope]);
     for (alias, n) in [("a", 1), ("b", 2)] {
-        let mut row = new_map();
-        row.insert("n".into(), QueryValue::Int(n));
-        batch.op(
+        batch.insert(
             alias,
-            write::Insert::with_repo("main", "rows").row(QueryValue::Map(row)),
+            write::Insert::with_repo("main", "rows")
+                .row(doc().set("n", n).expect("field n"))
+                .build(resolver.as_ref())
+                .expect("seed insert builds"),
         );
     }
     db.execute("app", &batch.build())
@@ -145,14 +151,17 @@ async fn status(
         DbResponse::Batch { mut response } => {
             let mut result = response
                 .results
-                .shift_remove("status")
+                .shift_remove(&OpSlot(0))
                 .expect("status alias");
             match result.records.pop() {
                 Some(shamir_query_types::read::QueryRecord::Direct(value)) => Ok(value),
                 other => panic!("expected direct record: {other:?}"),
             }
         }
-        DbResponse::Error { code, .. } => Err(code),
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
+            Err(code)
+        }
         other => panic!("unexpected response: {other:?}"),
     }
 }
@@ -621,7 +630,7 @@ async fn non_superuser_is_refused_with_a_configured_schedule() {
         .await
         .expect("bounded handler");
     match status(&h, false, deadline).await {
-        Err(code) => assert_eq!(code, "permission_denied"),
+        Err(code) => assert_eq!(code, "access_denied"),
         Ok(_) => panic!("non-superuser must be refused"),
     }
     assert_eq!(port.calls.load(Ordering::SeqCst), 0);
@@ -650,4 +659,38 @@ fn typed_cancelled_outcome_is_labeled_cancelled() {
         .expect("cancel outcome");
     assert_eq!(run.result, "cancelled");
     assert_eq!(run.stage, "preparing");
+}
+
+/// Resolver + wire scope fence for `app/main` (field `n`), built the
+/// public way (see `cursor/get_record_tests.rs::repo_scope_named`): touch
+/// the field in the repo interner and mint the write-admission dictionary
+/// incarnation. Seed inserts must run in a batch carrying the scope.
+async fn seed_scope(db: &ShamirDb) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let instance = db
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner.touch_ind("n").expect("interner touch").into_key();
+    let id = FieldId::new(key.id()).expect("interner issued a zero id");
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("n", id).expect("dictionary touch");
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

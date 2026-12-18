@@ -229,7 +229,7 @@ fn rest_control(fixture: &SecureFixture, token: &Zeroizing<String>) {
             let response = shamir_query_types::wire::codec::wire_decode::<DbResponse>(&body)
                 .expect("REST refusal body must decode as DbResponse");
             assert!(
-                matches!(&response, DbResponse::Error { code, .. } if code == DENIED),
+                matches!(&response, DbResponse::Error { ref fault } if shamir_server::db_handler::db_fault_label(fault) == DENIED),
                 "REST body must carry the typed {DENIED} refusal"
             );
         })
@@ -367,7 +367,7 @@ fn wss_control(fixture: &SecureFixture, token: &Zeroizing<String>) {
             send_envelope(&mut ws, sid, 2, payload.as_slice()).await;
             let reply = read_envelope(&mut ws, 2).await;
             assert!(
-                matches!(&reply, DbResponse::Error { code, .. } if code == DENIED),
+                matches!(&reply, DbResponse::Error { ref fault } if shamir_server::db_handler::db_fault_label(fault) == DENIED),
                 "WSS envelope must carry the typed {DENIED} refusal"
             );
         })

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
 use shamir_connect::server::token::{TokenChannels, TokenMode};
 use shamir_query_builder::{batch::Batch, ddl, Query};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION as CURRENT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
@@ -70,16 +71,34 @@ async fn websocket(
 }
 
 async fn ws_data(harness: &Harness, tls: bool) {
+    let dict_admin = shamir_client::Client::connect(shamir_client::ConnectOptions {
+        addr: harness.native_addr(),
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        password: zeroize::Zeroizing::new(ADMIN_PASSWORD.to_vec()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    })
+    .await
+    .expect("admin client");
+    let dict = crate::common::repo_field_dict(&dict_admin, "default", "main", &["name"]).await;
+    drop(dict_admin);
     let make = |write: bool| {
         let mut batch = Batch::new();
         if write {
-            batch.insert(
-                "write",
-                shamir_query_builder::write::insert("items")
-                    .row(shamir_query_builder::doc! { "name" => "matrix-ws" }),
-            );
+            batch
+                .try_insert(
+                    "write",
+                    shamir_query_builder::write::insert("items")
+                        .row(shamir_query_builder::doc! { "name" => "matrix-ws" }),
+                    dict.as_ref(),
+                )
+                .expect("insert builder");
         } else {
-            batch.query("read", Query::from("items"));
+            batch.query("read", Query::from("items").build().expect("query build"));
         }
         DbRequest::Execute {
             query_version: CURRENT,
@@ -114,10 +133,9 @@ async fn ws_data(harness: &Harness, tls: bool) {
         let DbResponse::Batch { response } = response else {
             panic!("expected batch")
         };
-        let alias = if write { "write" } else { "read" };
-        assert!(response.results.contains_key(alias));
+        assert!(response.results.contains_key(&OpSlot(0)));
         if !write {
-            assert!(response.results[alias]
+            assert!(response.results[&OpSlot(0)]
                 .records
                 .iter()
                 .any(|r| r.get_value_str("name") == Some("matrix-ws")));
@@ -143,7 +161,7 @@ async fn ws_data(harness: &Harness, tls: bool) {
     };
     let response = ResponseEnvelope::from_msgpack(&frame).expect("response envelope");
     assert!(
-        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&response.res).expect("denial"), DbResponse::Error { code, .. } if code == "token_read_only")
+        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&response.res).expect("denial"), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
     let scoped = harness
         .token_with_options(
@@ -175,7 +193,7 @@ async fn ws_data(harness: &Harness, tls: bool) {
     };
     let response = ResponseEnvelope::from_msgpack(&frame).expect("response envelope");
     assert!(
-        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&response.res).expect("scope denial"), DbResponse::Error { code, .. } if code == "token_database_denied")
+        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&response.res).expect("scope denial"), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
 }
 
@@ -199,12 +217,15 @@ async fn https_rest_matrix(harness: &Harness) {
         .execute("default", create.build())
         .await
         .expect("create table");
+    let dict = crate::common::repo_field_dict(&client, "default", "main", &["name"]).await;
     let mut seed = Batch::new();
-    seed.insert(
+    seed.try_insert(
         "seed",
         shamir_query_builder::write::insert("items")
             .row(shamir_query_builder::doc! { "name" => "matrix-https" }),
-    );
+        dict.as_ref(),
+    )
+    .expect("insert builder");
     client
         .execute("default", seed.build())
         .await
@@ -214,13 +235,16 @@ async fn https_rest_matrix(harness: &Harness) {
     for (write, alias) in [(true, "write"), (false, "read")] {
         let mut batch = Batch::new();
         if write {
-            batch.insert(
-                alias,
-                shamir_query_builder::write::insert("items")
-                    .row(shamir_query_builder::doc! { "name" => "tls-write" }),
-            );
+            batch
+                .try_insert(
+                    alias,
+                    shamir_query_builder::write::insert("items")
+                        .row(shamir_query_builder::doc! { "name" => "tls-write" }),
+                    dict.as_ref(),
+                )
+                .expect("insert builder");
         } else {
-            batch.query(alias, Query::from("items"));
+            batch.query(alias, Query::from("items").build().expect("query build"));
         }
         let body = shamir_query_types::wire::codec::wire_encode(&DbRequest::Execute {
             query_version: CURRENT,
@@ -236,9 +260,9 @@ async fn https_rest_matrix(harness: &Harness) {
         else {
             panic!("expected batch")
         };
-        assert!(response.results.contains_key(alias));
+        assert!(response.results.contains_key(&OpSlot(0)));
         if !write {
-            assert!(response.results[alias]
+            assert!(response.results[&OpSlot(0)]
                 .records
                 .iter()
                 .any(|r| r.get_value_str("name") == Some("tls-write")));
@@ -246,11 +270,14 @@ async fn https_rest_matrix(harness: &Harness) {
     }
     let readonly = harness.token("https-ro", TokenMode::ReadOnly).await;
     let mut batch = Batch::new();
-    batch.insert(
-        "write",
-        shamir_query_builder::write::insert("items")
-            .row(shamir_query_builder::doc! { "name" => "denied" }),
-    );
+    batch
+        .try_insert(
+            "write",
+            shamir_query_builder::write::insert("items")
+                .row(shamir_query_builder::doc! { "name" => "denied" }),
+            dict.as_ref(),
+        )
+        .expect("insert builder");
     let body = shamir_query_types::wire::codec::wire_encode(&DbRequest::Execute {
         query_version: CURRENT,
         db: "default".into(),
@@ -260,7 +287,7 @@ async fn https_rest_matrix(harness: &Harness) {
     let (head, bytes) = post(harness, true, &readonly, &body).await;
     assert_eq!(status(&head), 403);
     assert!(
-        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&bytes).expect("denial"), DbResponse::Error { code, .. } if code == "token_read_only")
+        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&bytes).expect("denial"), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
     let scoped = harness
         .token_with_options(
@@ -274,7 +301,7 @@ async fn https_rest_matrix(harness: &Harness) {
         .token
         .to_string();
     let mut batch = Batch::new();
-    batch.query("read", Query::from("items"));
+    batch.query("read", Query::from("items").build().expect("query build"));
     let body = shamir_query_types::wire::codec::wire_encode(&DbRequest::Execute {
         query_version: CURRENT,
         db: "default".into(),
@@ -284,7 +311,7 @@ async fn https_rest_matrix(harness: &Harness) {
     let (head, bytes) = post(harness, true, &scoped, &body).await;
     assert_eq!(status(&head), 403);
     assert!(
-        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&bytes).expect("scope denial"), DbResponse::Error { code, .. } if code == "token_database_denied")
+        matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&bytes).expect("scope denial"), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
     let rest_only = harness
         .token_with_channels("rest-only", TokenMode::ReadOnly, TokenChannels::Rest)
@@ -329,9 +356,10 @@ async fn https_rest_matrix(harness: &Harness) {
         .expect("close WS-only socket");
     let (head, bytes) = post(harness, true, &ws_only, &ping).await;
     assert_eq!(status(&head), 403);
+    // Channel denial is an authz refusal: AccessDenied in both directions.
     assert!(matches!(
         shamir_query_types::wire::codec::wire_decode::<DbResponse>(&bytes).expect("WS-only REST denial"),
-        DbResponse::Error { code, .. } if code == "token_channel_denied"
+        DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
     let both = harness
         .token_with_channels("both", TokenMode::ReadOnly, TokenChannels::Both)
@@ -381,9 +409,13 @@ async fn https_rest_matrix(harness: &Harness) {
             isolation: None,
         },
         DbRequest::CreateCursor {
+            // TODO(FK1 scopes): success-path tests must present the live
+            // dictionary incarnation fence; the empty scope here only keeps the
+            // literal compiling and will be refused by the server fence check.
+            scopes: Vec::new(),
             query_version: CURRENT,
             db: "default".into(),
-            query: Query::from("items").build(),
+            query: Query::from("items").build().expect("query build"),
             page_size: 1,
         },
         DbRequest::Execute {
@@ -399,7 +431,7 @@ async fn https_rest_matrix(harness: &Harness) {
         assert_eq!(status(&head), 400);
         assert!(matches!(
             shamir_query_types::wire::codec::wire_decode::<DbResponse>(&bytes).expect("not supported"),
-            DbResponse::Error { code, .. } if code == "not_supported_over_rest"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest
         ));
     }
 }

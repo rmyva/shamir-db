@@ -5,6 +5,7 @@ use num_bigint::BigInt;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, NavStep, RefStep};
 use shamir_types::codecs::interned::query_value_to_inner_with;
 use shamir_types::codecs::CodecError;
 use shamir_types::core::interner::{Interner, InternerKey};
@@ -13,13 +14,39 @@ use shamir_types::types::numeric_key::numeric_eq_values;
 use shamir_types::types::value::{InnerValue, QueryValue, Value};
 use smallvec::SmallVec;
 
+use super::ref_nav::{dval_to_query_value, navigate_query_value, resolve_query_ref_value};
 use crate::query::filter::caches::cond_cache::{compile_cond_cached, cond_cache_get};
 use crate::query::filter::caches::query_ref_cache::query_ref_key;
 use crate::query::filter::evaluation::filter_node::CompactPath;
 use crate::query::filter::evaluation::runtime::core::eval_context::FilterContext;
 use crate::query::filter::evaluation::semantics::numeric_cmp::cmp_i64_f64;
 use crate::query::filter::{FilterExpr, FilterExprOp, FilterValue};
-use crate::query::read::QueryResult;
+
+/// Map a numeric field path to the `RecordRef` lens key path: every segment
+/// is already a repository-published `FieldId`; the lens keys are the same
+/// numbers wrapped as `InternerKey`. No interner lookup, ever.
+#[inline]
+pub fn id_path_keys(path: &IdPath) -> CompactPath {
+    path.segments()
+        .iter()
+        .map(|&id| InternerKey::new(id.get()))
+        .collect()
+}
+
+/// Numeric keys for a whole `IdPath` (owned `Vec` form).
+#[inline]
+pub fn id_path_keys_vec(path: &IdPath) -> Vec<InternerKey> {
+    id_path_keys(path).to_vec()
+}
+
+/// Presentation spelling of a field id (EXPLAIN/display only). Pure lookup:
+/// never admits, never invents.
+#[inline]
+pub(crate) fn field_spelling(interner: &Interner, id: FieldId) -> Option<String> {
+    interner
+        .get_str(&InternerKey::new(id.get()))
+        .map(|spelling| spelling.to_string())
+}
 
 /// Dispatch a scalar with runtime-aware argon2 offloading. Multi-thread Tokio
 /// runtimes hand off the worker, not the call to the blocking pool; do not call
@@ -61,55 +88,6 @@ pub fn resolve_field_ref<'a>(record: &'a InnerValue, path: &[u64]) -> Option<&'a
 /// those sites to the lens.
 pub fn resolve_field(record: &InnerValue, path: &[u64]) -> Option<InnerValue> {
     resolve_field_ref(record, path).cloned()
-}
-
-/// Resolve a field path (segments) into interned u64 keys.
-pub fn intern_field_path(field: &[String], interner: &Interner) -> Option<Vec<u64>> {
-    let mut keys = Vec::with_capacity(field.len());
-    for part in field {
-        let interned = interner.get_ind(part)?;
-        keys.push(interned.id());
-    }
-    Some(keys)
-}
-
-/// Inline-allocated variant of [`intern_field_path`] for hot compile paths.
-///
-/// Returns a `CompactPath` (`SmallVec<[InternerKey; 4]>`) so `FilterNode`
-/// callers that store the result in `field_path` avoid a heap allocation for
-/// the typical 1-3 segment case AND can pass the path straight to `RecordRef`
-/// methods without re-wrapping each segment into an `InternerKey` per row
-/// (F10 — previously returned `SmallVec<[u64; 4]>` and every `matches()` arm
-/// rebuilt a `SmallVec<[InternerKey; 4]>` from it).
-pub(in crate::query::filter) fn intern_field_path_compact(
-    field: &[String],
-    interner: &Interner,
-) -> Option<CompactPath> {
-    let mut keys: CompactPath = SmallVec::with_capacity(field.len());
-    for part in field {
-        // `get_ind` returns `InternerKey` directly — store it as-is so
-        // `matches()` arms can pass `field_path` to `RecordRef` methods
-        // without re-wrapping each segment per row (F10).
-        keys.push(interner.get_ind(part)?);
-    }
-    Some(keys)
-}
-
-pub(in crate::query::filter) fn intern_field_path_compact_with(
-    field: &[String],
-    interner: &Interner,
-    overlay_ids: Option<&shamir_collections::TFxMap<String, u64>>,
-) -> Option<CompactPath> {
-    let mut keys: CompactPath = SmallVec::with_capacity(field.len());
-    for part in field {
-        let key = interner.get_ind(part).or_else(|| {
-            overlay_ids
-                .and_then(|ids| ids.get(part).copied())
-                .map(InternerKey::new)
-        })?;
-        keys.push(key);
-    }
-    Some(keys)
 }
 
 /// Lossy numeric → `f64` for cross-type comparison (NaN on overflow). Works
@@ -316,39 +294,46 @@ pub fn resolve_filter_query(
         FilterValue::String(s) => Some(QueryValue::Str(s.clone())),
         FilterValue::Binary(b) => Some(QueryValue::Bin(b.clone())),
         FilterValue::FieldRef { path } => {
-            // F1: check the pre-interned path cache first (populated once by
-            // `prescan_field_path_cache`, e.g. `SelectProjection::new`) —
-            // avoids re-allocating a `Vec<u64>` and re-issuing one
-            // `Interner::get_ind` (DashMap shard lookup) PER SEGMENT, PER
-            // record. The cache key is the CONTENT of THIS `FieldRef` node
-            // (its `path`) — see
-            // `field_path_cache.rs`'s doc comment. When
-            // `ctx.field_path_cache` is `None` (every caller that hasn't
-            // opted in: WHERE, `when`, `for_each`'s `over`, write-value
-            // resolution), behavior is IDENTICAL to before this cache
-            // existed.
-            // F-21 group: on a cache hit, pass the cached path SLICE straight
-            // to `materialize_at` instead of cloning it into a fresh
-            // `SmallVec` per row — the whole point of caching the interned
-            // path is defeated if every hit still re-allocates a copy of it.
+            // Field-target resolution is ID-native: `Source` paths are
+            // repository-published field ids mapped straight onto lens keys
+            // (no interner, no cache needed — the path IS the key). A visible
+            // output slot resolves only where slots exist (HAVING's per-row
+            // `slot_values`); WHERE cannot see an output slot.
             let owned_ipath;
-            let ipath: &[InternerKey] =
-                match ctx.field_path_cache.and_then(|c| c.get(path.as_slice())) {
-                    Some(cached) if ctx.interner_overlay.is_none() => cached.as_slice(),
-                    Some(_) | None => {
-                        let keys = path
-                            .iter()
-                            .map(|name| ctx.resolve_interner_id(name).map(InternerKey::new))
-                            .collect::<Option<SmallVec<[InternerKey; 4]>>>()?;
-                        owned_ipath = keys;
-                        owned_ipath.as_slice()
+            let ipath: &[InternerKey] = match path {
+                FieldTarget::Source(path) => {
+                    // F1 heritage: the pre-interned path cache is kept for
+                    // allocation reuse, but the keys derive from the field
+                    // ids directly — a hit and a miss build identical paths.
+                    match ctx.field_path_cache.and_then(|c| c.get(path)) {
+                        Some(cached) => cached.as_slice(),
+                        None => {
+                            owned_ipath = id_path_keys(path);
+                            owned_ipath.as_slice()
+                        }
                     }
-                };
+                }
+                FieldTarget::Output(slot) => {
+                    return ctx.slot_values.get(&slot.0).cloned();
+                }
+                // Record identity is not addressable as a filter operand.
+                FieldTarget::RecordIdentity => return None,
+            };
             record
                 .materialize_at(ipath)
                 .and_then(|iv| ctx.resolve_query_value(&iv).ok())
         }
-        FilterValue::QueryRef { alias, path } => {
+        FilterValue::QueryRef {
+            reference: RefStep { op, steps },
+        } => {
+            // Document refs resolve through the PRODUCER repo's dictionary
+            // (the `FieldId` keys in the referenced rows belong to the
+            // producer's scope, §C), falling back to the consumer interner
+            // when producer == consumer (same-repo, the default). The
+            // string-keyed `QueryValue` presentation — keyed by equal
+            // registered spellings — is the validated destination mapping;
+            // foreign IDs are never copied or re-interned here.
+            let ref_interner = ctx.producer_interner.unwrap_or(ctx.interner);
             // F2: check the lazy per-scan cache first (slot RESERVED once by
             // `prescan_query_ref_cache`, e.g. `SelectProjection::new`; VALUE
             // filled lazily on the first row that hits this node via
@@ -366,30 +351,30 @@ pub fn resolve_filter_query(
             // shape `In`'s `ref_column_sets` (`filter_node.rs`) already uses.
             //
             // The cache key is the CONTENT of THIS `QueryRef` node (its
-            // `alias`/`path`, via `query_ref_key`) — see
+            // typed `RefStep`, via `query_ref_key`) — see
             // `query_ref_cache.rs`'s doc comment. When
             // `ctx.query_ref_cache` is `None` (every caller that hasn't
             // opted in: WHERE, `when`, `for_each`'s `over`, write-value
             // resolution), behavior is IDENTICAL to before this cache
             // existed.
-            //
-            // The final `QueryValue::clone` of the resolved target is NOT
-            // removed by this cache (cache hit or miss) — it is unavoidable
-            // within this function's `Option<QueryValue>` (owned) contract;
-            // see `query_ref_cache.rs`'s "What this caches" honesty section.
+            //            // F2: check the lazy per-scan cache first (slot RESERVED once by
+            // `prescan_query_ref_cache`, e.g. `SelectProjection::new`; VALUE
+            // filled lazily on the first row that hits this node via
+            // `OnceLock::get_or_init`). The referenced result is keyed by the
+            // typed `RefStep.op` slot — there is no alias string to strip and
+            // no path grammar to parse: navigation is the typed `NavStep`
+            // list itself.
             if let Some(cell) = ctx.query_ref_cache.and_then(|c| c.get(&query_ref_key(fv))) {
                 return cell
                     .get_or_init(|| {
-                        let key = alias.strip_prefix('@').unwrap_or(alias.as_str());
                         ctx.resolved_refs
-                            .get(key)
-                            .and_then(|qr| resolve_query_ref_value(qr, path.as_deref()))
+                            .get(op)
+                            .and_then(|qr| resolve_query_ref_value(qr, steps, ref_interner))
                     })
                     .clone();
             }
-            let key = alias.strip_prefix('@').unwrap_or(alias.as_str());
-            let qr = ctx.resolved_refs.get(key)?;
-            resolve_query_ref_value(qr, path.as_deref())
+            let qr = ctx.resolved_refs.get(op)?;
+            resolve_query_ref_value(qr, steps, ref_interner)
         }
         FilterValue::FnCall { call } => {
             // Args are QueryValue → straight to funclib. Result is QueryValue
@@ -401,11 +386,11 @@ pub fn resolve_filter_query(
             }
             call_scalar_offloaded(ctx.scalars.clone(), call.name(), qv_args)
         }
-        FilterValue::Param { name } => {
-            // Injected sub-batch parameter. Populated by the recursive
-            // sub-batch executor (P3); empty at the top level. The param
-            // scope is name-keyed (`QueryValue`) — returned directly, no conversion.
-            ctx.params.get(name.as_str()).cloned()
+        FilterValue::Param { slot } => {
+            // Injected sub-batch parameter, keyed by binding slot. Populated
+            // by the recursive sub-batch executor (P3); empty at the top
+            // level. Returned directly, no conversion.
+            ctx.params.get(&slot.0).cloned()
         }
         // `$cond` ternary (#635). `condition` is compiled and evaluated
         // against the SAME `record`/`ctx` the caller already has, then the
@@ -465,6 +450,25 @@ pub fn resolve_filter_query(
             }
             Some(QueryValue::List(out))
         }
+        // Row-10 literal key: a typed document key value. There is no
+        // string/integer `QueryValue` representation that preserves the key
+        // type (implicit casts are prohibited), so evaluation refuses it
+        // here — key-typed operands require the funclib key-typed ABI.
+        FilterValue::LiteralKey { .. } => None,
+        // Row-10 value navigation: apply the typed steps to the current
+        // record. An empty step list is the identity (the whole record).
+        FilterValue::Navigation { steps } => {
+            let whole = record.to_query_value(ctx.interner).ok()?;
+            navigate_query_value(&whole, steps, ctx.interner)
+        }
+        // Row-10 literal document argument: convert once to the presentation
+        // `QueryValue` (document keys render through their registered
+        // spellings; executable/reflective nodes are refused upstream).
+        FilterValue::LiteralDocument { value } => dval_to_query_value(value, ctx.interner),
+        // Reactive built-ins (wire tag 16) are event-scope fields delivered
+        // by the reactive pipeline; they are never evaluated against a scan
+        // row here — typed refusal (absent).
+        FilterValue::Reactive { .. } => None,
     }
 }
 
@@ -734,124 +738,13 @@ pub fn resolve_filter_value(
     .ok()
 }
 
-/// Extract a value from a QueryResult by a simple path like "\[0\].id".
-///
-/// **Phase 2 — Call-aware**: when the `QueryResult` carries a
-/// `value` (a stored-procedure / `BatchOp::Call` return — object /
-/// array / scalar), the path is applied to that `value` instead of
-/// to the records array. This lets later batch ops reference a Call's
-/// result with the same `$query` syntax used for Read results:
-///
-/// - `@proc`              → entire `value` (scalar / object / array).
-/// - `@proc.id`           → object field.
-/// - `@proc[0]`           → array index.
-/// - `@proc[0].name`      → chained.
-///
-/// For ordinary Read results (`value` is `None`), the records-based
-/// behaviour is preserved unchanged.
-///
-/// C6 (#80): returns `QueryValue` (name-keyed) — the filter comparison
-/// layer is now QueryValue-native.
-pub(in crate::query::filter) fn resolve_query_ref_value(
-    qr: &QueryResult,
-    path: Option<&str>,
-) -> Option<QueryValue> {
-    // Call-result path: source is `QueryResult.value`.
-    if let Some(value) = &qr.value {
-        return resolve_query_value_path(value, path).cloned();
-    }
-
-    // Read-result path: source is `QueryResult.records`.
-    let path = path?;
-    if !path.starts_with('[') {
-        return None;
-    }
-    let bracket_end = path.find(']')?;
-    let index: usize = path[1..bracket_end].parse().ok()?;
-    let record = qr.records.get(index)?;
-
-    let rest = &path[bracket_end + 1..];
-    let record_qv = record.as_value();
-    if rest.is_empty() {
-        return Some(record_qv.into_owned());
-    }
-    let rest = rest.strip_prefix('.')?;
-    Some(record_qv.get(rest)?.clone())
-}
-
-/// Extract a column of values from all records in a QueryResult.
-///
-/// Supports `[].field` pattern — iterates all records, extracts `field` from each.
-///
-/// C6 (#80): returns `Vec<QueryValue>` (name-keyed).
-pub fn resolve_query_ref_column(qr: &QueryResult, path: Option<&str>) -> Vec<QueryValue> {
-    let path = match path {
-        Some(p) => p,
-        None => return Vec::new(),
-    };
-    if !path.starts_with("[]") {
-        return Vec::new();
-    }
-    let rest = &path[2..];
-    let field = match rest.strip_prefix('.') {
-        Some(f) => f,
-        None => return Vec::new(),
-    };
-
-    qr.records
-        .iter()
-        .filter_map(|record| {
-            let record_qv = record.as_value();
-            Some(record_qv.get(field)?.clone())
-        })
-        .collect()
-}
-
-/// Walk a path like `.field`, `[0]`, `[0].name`, or `None` (root) through a
-/// `QueryValue`. Used by [`resolve_query_ref_value`] when the source is a
-/// Call result (`QueryResult.value`).
-///
-/// Supported segments:
-/// - `.field`     → Map field access.
-/// - `[n]`        → List index.
-/// - `[n].field`  → chained.
-///
-/// The path is intentionally a subset of the full `QueryReference` grammar —
-/// it is what the `QueryRef.path` string carries in practice for Call refs.
-pub(in crate::query::filter) fn resolve_query_value_path<'a>(
-    mut cur: &'a QueryValue,
-    path: Option<&str>,
-) -> Option<&'a QueryValue> {
-    // Preserve the original semantics: a `None` path returns the root
-    // value itself (Some(cur)), not None.
-    let mut rest = match path {
-        Some(p) => p,
-        None => return Some(cur),
-    };
-    while !rest.is_empty() {
-        if let Some(after_dot) = rest.strip_prefix('.') {
-            let end = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
-            let field = &after_dot[..end];
-            cur = match cur {
-                QueryValue::Map(m) => m.get(field)?,
-                _ => return None,
-            };
-            rest = &after_dot[end..];
-        } else if rest.starts_with('[') {
-            let bracket_end = rest.find(']')?;
-            let idx: usize = rest[1..bracket_end].parse().ok()?;
-            cur = match cur {
-                QueryValue::List(l) => l.get(idx)?,
-                _ => return None,
-            };
-            rest = &rest[bracket_end + 1..];
-        } else {
-            return None;
-        }
-    }
-    Some(cur)
-}
+pub use super::ref_nav::resolve_query_ref_column;
 
 pub fn is_column_query_ref(fv: &FilterValue) -> bool {
-    matches!(fv, FilterValue::QueryRef { path: Some(p), .. } if p.starts_with("[]"))
+    matches!(
+        fv,
+        FilterValue::QueryRef {
+            reference: RefStep { steps, .. }
+        } if matches!(steps.first(), Some(NavStep::All))
+    )
 }

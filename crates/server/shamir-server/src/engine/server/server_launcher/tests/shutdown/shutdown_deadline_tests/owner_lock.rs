@@ -300,10 +300,14 @@ async fn run_sources_before_flush() {
         .tx_begin_as(tx_owner.clone(), "app", "main", "pessimistic")
         .await
         .expect("begin interactive tx");
+    let (resolver, scope) = super::items_scope(db.as_ref()).await;
     let mut batch = shamir_query_builder::batch::Batch::new();
+    batch.scopes([scope]);
     let insert = shamir_query_builder::write::Insert::with_repo("main", "items")
         .row(shamir_query_builder::doc! { "id" => 1_i64 });
-    batch.insert("staged", insert);
+    batch
+        .try_insert("staged", insert, resolver.as_ref())
+        .expect("insert builder");
     db.tx_execute_as(tx_owner.clone(), "app", &batch.build(), &mut ctx)
         .await
         .expect("stage a write that takes the record lock");

@@ -46,10 +46,9 @@ impl<'de> Visitor<'de> for FilterValueVisitor {
     }
 
     fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(match i64::try_from(value) {
-            Ok(value) => FilterValue::Int(value),
-            Err(_) => FilterValue::String(value.to_string()),
-        })
+        i64::try_from(value)
+            .map(FilterValue::Int)
+            .map_err(|_| E::custom("unsigned filter integer exceeds signed 64-bit range"))
     }
 
     fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
@@ -86,25 +85,18 @@ impl<'de> Visitor<'de> for FilterValueVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut marker: Option<(&str, FilterValue)> = None;
-        let mut path: Option<Option<String>> = None;
         while let Some(key) = map.next_key::<String>()? {
-            if key == "path" {
-                if path.is_some() {
-                    return Err(A::Error::custom("duplicate key path"));
-                }
-                path = Some(
-                    map.next_value()
-                        .map_err(|e| A::Error::custom(format!("invalid path: {e}")))?,
-                );
-                continue;
-            }
             let name = match key.as_str() {
-                "$ref" => "$ref",
-                "$query" => "$query",
+                "$ref" => return Err(A::Error::custom("named field references are not supported")),
+                "$query" => return Err(A::Error::custom("named query references are local-only")),
                 "$fn" => "$fn",
                 "$expr" => "$expr",
                 "$cond" => "$cond",
-                "$param" => "$param",
+                "$param" => {
+                    return Err(A::Error::custom(
+                        "named parameter references are local-only",
+                    ));
+                }
                 _ => return Err(A::Error::custom(format!("unexpected key {key}"))),
             };
             if let Some((previous, _)) = &marker {
@@ -113,30 +105,17 @@ impl<'de> Visitor<'de> for FilterValueVisitor {
                 )));
             }
             let value = match name {
-                "$ref" => map.next_value().map(|path| FilterValue::FieldRef { path }),
-                "$query" => map
-                    .next_value()
-                    .map(|alias| FilterValue::QueryRef { alias, path: None }),
                 "$fn" => map.next_value().map(|call| FilterValue::FnCall { call }),
                 "$expr" => map.next_value().map(|expr| FilterValue::Expr { expr }),
                 "$cond" => map.next_value().map(|cond| FilterValue::Cond { cond }),
-                "$param" => map.next_value().map(|name| FilterValue::Param { name }),
                 _ => return Err(A::Error::custom("invalid discriminator")),
             }
             .map_err(|e| A::Error::custom(format!("invalid {name}: {e}")))?;
             marker = Some((name, value));
         }
-        match (marker, path) {
-            (Some((_, FilterValue::QueryRef { alias, .. })), path) => Ok(FilterValue::QueryRef {
-                alias,
-                path: path.flatten(),
-            }),
-            (Some((name, _)), Some(_)) => {
-                Err(A::Error::custom(format!("path not allowed with {name}")))
-            }
-            (Some((_, value)), None) => Ok(value),
-            (None, Some(_)) => Err(A::Error::custom("path requires $query")),
-            (None, None) => Err(A::Error::custom("missing filter value discriminator")),
+        match marker {
+            Some((_, value)) => Ok(value),
+            None => Err(A::Error::custom("missing filter value discriminator")),
         }
     }
 }
@@ -149,7 +128,11 @@ mod wire {
     use serde::Deserializer;
 
     use super::FilterValue;
-    use crate::read::filter::{Cond, FieldPath, FilterExpr, FnCall};
+    use crate::ops::write::operand::DVal;
+    use crate::read::filter::filter_enum::Row10NavStepsOwned;
+    use crate::read::filter::filter_value::ReactiveEventField;
+    use crate::read::filter::{Cond, FilterExpr, FnCall};
+    use crate::read::{BindingSlot, FieldTarget, RefStep};
     use crate::wire::codec::external_enum::{
         EXTERNAL_ENUM_INVALID_IDENTIFIER, EXTERNAL_ENUM_INVALID_SHAPE,
         EXTERNAL_ENUM_MULTIPLE_ENTRIES,
@@ -194,8 +177,10 @@ mod wire {
                 fn visit_i128<E: Error>(self, _: i128) -> Result<Self::Value, E> {
                     Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
                 }
-                fn visit_u128<E: Error>(self, _: u128) -> Result<Self::Value, E> {
-                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                fn visit_u128<E: Error>(self, value: u128) -> Result<Self::Value, E> {
+                    u64::try_from(value)
+                        .map(Id)
+                        .map_err(|_| E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
                 }
                 fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
                     Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
@@ -220,6 +205,52 @@ mod wire {
         }
     }
 
+    struct SingleTarget(FieldTarget);
+
+    impl<'de> Deserialize<'de> for SingleTarget {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct SingleTargetVisitor;
+
+            impl<'de> Visitor<'de> for SingleTargetVisitor {
+                type Value = SingleTarget;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a one-field indexed map containing target")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    match map.next_key::<Id>()? {
+                        Some(Id(0)) => {
+                            let target = map.next_value()?;
+                            if map.next_key::<IgnoredAny>()?.is_some() {
+                                return Err(A::Error::custom(EXTERNAL_ENUM_MULTIPLE_ENTRIES));
+                            }
+                            Ok(SingleTarget(target))
+                        }
+                        Some(_) => Err(A::Error::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER)),
+                        None => Err(A::Error::missing_field("value")),
+                    }
+                }
+
+                fn visit_bytes<E: Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+                }
+                fn visit_borrowed_bytes<E: Error>(self, _: &'de [u8]) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+                }
+                fn visit_byte_buf<E: Error>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+                    Err(A::Error::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+                }
+            }
+
+            deserializer.deserialize_struct("FilterValuePayload", &["value"], SingleTargetVisitor)
+        }
+    }
+
     struct Single<T>(T);
 
     impl<'de, T: Deserialize<'de>> Deserialize<'de> for Single<T> {
@@ -241,7 +272,7 @@ mod wire {
                             }
                             value = Some(map.next_value()?);
                         } else {
-                            let _: IgnoredAny = map.next_value()?;
+                            return Err(A::Error::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER));
                         }
                     }
                     value
@@ -261,58 +292,90 @@ mod wire {
         }
     }
 
-    struct QueryRefFields {
-        alias: String,
-        path: Option<String>,
-    }
+    struct QueryRefFields(RefStep);
 
     impl<'de> Deserialize<'de> for QueryRefFields {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct QueryRefVisitor;
-            impl<'de> Visitor<'de> for QueryRefVisitor {
-                type Value = QueryRefFields;
+            RefStep::deserialize(deserializer).map(Self)
+        }
+    }
+
+    struct ReactiveEventFieldWire(ReactiveEventField);
+
+    impl<'de> Deserialize<'de> for ReactiveEventFieldWire {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ReactiveEventFieldVisitor;
+
+            impl<'de> Visitor<'de> for ReactiveEventFieldVisitor {
+                type Value = ReactiveEventFieldWire;
 
                 fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    formatter.write_str("an indexed query-reference map")
+                    formatter.write_str("an unsigned reactive event field index in 0..=3")
                 }
 
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut alias = None;
-                    let mut path: Option<Option<String>> = None;
-                    while let Some(Id(id)) = map.next_key()? {
-                        match id {
-                            0 => {
-                                if alias.is_some() {
-                                    return Err(A::Error::duplicate_field("alias"));
-                                }
-                                alias = Some(map.next_value()?);
-                            }
-                            1 => {
-                                if path.is_some() {
-                                    return Err(A::Error::duplicate_field("path"));
-                                }
-                                path = Some(map.next_value::<Option<String>>()?);
-                            }
-                            _ => {
-                                let _: IgnoredAny = map.next_value()?;
-                            }
-                        }
-                    }
-                    Ok(QueryRefFields {
-                        alias: alias.ok_or_else(|| A::Error::missing_field("alias"))?,
-                        path: path.flatten(),
-                    })
+                fn visit_u8<E: Error>(self, value: u8) -> Result<Self::Value, E> {
+                    ReactiveEventField::from_index(u64::from(value))
+                        .map(ReactiveEventFieldWire)
+                        .ok_or_else(|| E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
                 }
-
-                fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
-                    Err(A::Error::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+                fn visit_u16<E: Error>(self, value: u16) -> Result<Self::Value, E> {
+                    ReactiveEventField::from_index(u64::from(value))
+                        .map(ReactiveEventFieldWire)
+                        .ok_or_else(|| E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_u32<E: Error>(self, value: u32) -> Result<Self::Value, E> {
+                    ReactiveEventField::from_index(u64::from(value))
+                        .map(ReactiveEventFieldWire)
+                        .ok_or_else(|| E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+                    ReactiveEventField::from_index(value)
+                        .map(ReactiveEventFieldWire)
+                        .ok_or_else(|| E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_i8<E: Error>(self, _: i8) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_i16<E: Error>(self, _: i16) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_i32<E: Error>(self, _: i32) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_i128<E: Error>(self, _: i128) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_u128<E: Error>(self, value: u128) -> Result<Self::Value, E> {
+                    u64::try_from(value)
+                        .ok()
+                        .and_then(ReactiveEventField::from_index)
+                        .map(ReactiveEventFieldWire)
+                        .ok_or_else(|| E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_borrowed_str<E: Error>(self, _: &'de str) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_string<E: Error>(self, _: String) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_bytes<E: Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_borrowed_bytes<E: Error>(self, _: &'de [u8]) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                }
+                fn visit_byte_buf<E: Error>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+                    Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
                 }
             }
-            deserializer.deserialize_struct(
-                "FilterValueQueryRef",
-                &["alias", "path"],
-                QueryRefVisitor,
-            )
+
+            deserializer.deserialize_any(ReactiveEventFieldVisitor)
         }
     }
 
@@ -351,7 +414,7 @@ mod wire {
         fn unit<E: Error>(self, id: u64) -> Result<FilterValue, E> {
             if id == 0 {
                 Ok(FilterValue::Null)
-            } else if id <= 12 {
+            } else if id <= 16 {
                 Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
             } else {
                 Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
@@ -383,9 +446,7 @@ mod wire {
             self.unit(id)
         }
         fn visit_u128<E: Error>(self, id: u128) -> Result<Self::Value, E> {
-            if id == 0 {
-                Ok(FilterValue::Null)
-            } else if id <= 12 {
+            if id <= 16 {
                 Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
             } else {
                 Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
@@ -412,11 +473,7 @@ mod wire {
                 .ok_or_else(|| A::Error::custom(EXTERNAL_ENUM_INVALID_SHAPE))?
                 .0;
             if id == 0 {
-                map.next_value::<()>()?;
-                if map.next_key::<IgnoredAny>()?.is_some() {
-                    return Err(A::Error::custom(EXTERNAL_ENUM_MULTIPLE_ENTRIES));
-                }
-                return Ok(FilterValue::Null);
+                return Err(A::Error::custom(EXTERNAL_ENUM_INVALID_SHAPE));
             }
             let value = match id {
                 1 => map.next_value().map(FilterValue::Bool),
@@ -428,14 +485,11 @@ mod wire {
                 5 => map.next_value().map(FilterValue::String),
                 6 => map.next_value().map(FilterValue::Array),
                 7 => map
-                    .next_value::<Single<FieldPath>>()
-                    .map(|Single(path)| FilterValue::FieldRef { path }),
+                    .next_value::<SingleTarget>()
+                    .map(|SingleTarget(path)| FilterValue::FieldRef { path }),
                 8 => map
                     .next_value::<QueryRefFields>()
-                    .map(|value| FilterValue::QueryRef {
-                        alias: value.alias,
-                        path: value.path,
-                    }),
+                    .map(|value| FilterValue::QueryRef { reference: value.0 }),
                 9 => map
                     .next_value::<Single<FnCall>>()
                     .map(|Single(call)| FilterValue::FnCall { call }),
@@ -446,8 +500,24 @@ mod wire {
                     .next_value::<Single<Box<Cond>>>()
                     .map(|Single(cond)| FilterValue::Cond { cond }),
                 12 => map
-                    .next_value::<Single<String>>()
-                    .map(|Single(name)| FilterValue::Param { name }),
+                    .next_value::<Single<BindingSlot>>()
+                    .map(|Single(slot)| FilterValue::Param { slot }),
+                13 => map
+                    .next_value::<Single<crate::read::FieldId>>()
+                    .map(|Single(key)| FilterValue::LiteralKey { key }),
+                14 => map
+                    .next_value::<Single<Row10NavStepsOwned>>()
+                    .map(|Single(Row10NavStepsOwned(steps))| FilterValue::Navigation { steps }),
+                15 => map.next_value::<Single<DVal>>().and_then(|Single(value)| {
+                    super::super::validate_literal_document(&value)
+                        .map(|()| FilterValue::LiteralDocument {
+                            value: Box::new(value),
+                        })
+                        .map_err(A::Error::custom)
+                }),
+                16 => map
+                    .next_value::<Single<ReactiveEventFieldWire>>()
+                    .map(|Single(ReactiveEventFieldWire(field))| FilterValue::Reactive { field }),
                 _ => return Err(A::Error::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER)),
             }?;
             if map.next_key::<IgnoredAny>()?.is_some() {

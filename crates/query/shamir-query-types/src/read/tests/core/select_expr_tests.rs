@@ -4,8 +4,8 @@
 //! SAME `resolve_filter_query` evaluator `SelectItem::Function` already
 //! uses instead of a bespoke evaluator.
 
-use crate::filter::{FilterExpr, FilterExprOp, FilterValue};
-use crate::read::{SelectExpr, SelectExprValue};
+use crate::filter::{FieldId, FilterExpr, FilterExprOp, FilterValue, IdPath};
+use crate::read::{FieldTarget, SelectExpr, SelectExprValue};
 
 // ============================================================================
 // Literal variants — all 5 `SelectExprValue` cases map 1:1 to `FilterValue`.
@@ -61,12 +61,16 @@ fn literal_string_translates_to_filter_value_string() {
 #[test]
 fn field_translates_to_filter_value_field_ref_with_identical_path() {
     let expr = SelectExpr::Field {
-        path: vec!["address".to_string(), "city".to_string()],
+        path: FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(17).unwrap(), FieldId::new(300).unwrap()]).unwrap(),
+        ),
     };
     assert_eq!(
         expr.to_filter_value(),
         FilterValue::FieldRef {
-            path: vec!["address".to_string(), "city".to_string()],
+            path: FieldTarget::Source(
+                IdPath::new(vec![FieldId::new(17).unwrap(), FieldId::new(300).unwrap()]).unwrap()
+            ),
         }
     );
 }
@@ -80,7 +84,7 @@ fn field_translates_to_filter_value_field_ref_with_identical_path() {
 fn add_translates_to_filter_expr_add() {
     let expr = SelectExpr::Add {
         left: Box::new(SelectExpr::Field {
-            path: vec!["price".to_string()],
+            path: FieldTarget::Source(IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap()),
         }),
         right: Box::new(SelectExpr::Literal {
             value: SelectExprValue::Int(1),
@@ -93,7 +97,9 @@ fn add_translates_to_filter_expr_add() {
                 FilterExprOp::Add,
                 vec![
                     FilterValue::FieldRef {
-                        path: vec!["price".to_string()],
+                        path: FieldTarget::Source(
+                            IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap()
+                        ),
                     },
                     FilterValue::Int(1),
                 ],
@@ -127,10 +133,10 @@ fn sub_translates_to_filter_expr_sub() {
 fn mul_translates_to_filter_expr_mul() {
     let expr = SelectExpr::Mul {
         left: Box::new(SelectExpr::Field {
-            path: vec!["price".to_string()],
+            path: FieldTarget::Source(IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap()),
         }),
         right: Box::new(SelectExpr::Field {
-            path: vec!["qty".to_string()],
+            path: FieldTarget::Source(IdPath::new(vec![FieldId::new(22).unwrap()]).unwrap()),
         }),
     };
     assert_eq!(
@@ -140,10 +146,14 @@ fn mul_translates_to_filter_expr_mul() {
                 FilterExprOp::Mul,
                 vec![
                     FilterValue::FieldRef {
-                        path: vec!["price".to_string()],
+                        path: FieldTarget::Source(
+                            IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap()
+                        ),
                     },
                     FilterValue::FieldRef {
-                        path: vec!["qty".to_string()],
+                        path: FieldTarget::Source(
+                            IdPath::new(vec![FieldId::new(22).unwrap()]).unwrap()
+                        ),
                     },
                 ],
             ),
@@ -183,14 +193,14 @@ fn nested_add_of_mul_and_field_translates_recursively() {
     let expr = SelectExpr::Add {
         left: Box::new(SelectExpr::Mul {
             left: Box::new(SelectExpr::Field {
-                path: vec!["price".to_string()],
+                path: FieldTarget::Source(IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap()),
             }),
             right: Box::new(SelectExpr::Field {
-                path: vec!["qty".to_string()],
+                path: FieldTarget::Source(IdPath::new(vec![FieldId::new(22).unwrap()]).unwrap()),
             }),
         }),
         right: Box::new(SelectExpr::Field {
-            path: vec!["tax".to_string()],
+            path: FieldTarget::Source(IdPath::new(vec![FieldId::new(23).unwrap()]).unwrap()),
         }),
     };
 
@@ -203,16 +213,22 @@ fn nested_add_of_mul_and_field_translates_recursively() {
                         FilterExprOp::Mul,
                         vec![
                             FilterValue::FieldRef {
-                                path: vec!["price".to_string()],
+                                path: FieldTarget::Source(
+                                    IdPath::new(vec![FieldId::new(21).unwrap()]).unwrap(),
+                                ),
                             },
                             FilterValue::FieldRef {
-                                path: vec!["qty".to_string()],
+                                path: FieldTarget::Source(
+                                    IdPath::new(vec![FieldId::new(22).unwrap()]).unwrap(),
+                                ),
                             },
                         ],
                     ),
                 },
                 FilterValue::FieldRef {
-                    path: vec!["tax".to_string()],
+                    path: FieldTarget::Source(
+                        IdPath::new(vec![FieldId::new(23).unwrap()]).unwrap(),
+                    ),
                 },
             ],
         ),

@@ -5388,6 +5388,14 @@
       {
        "name": "rename",
        "value": "for_each"
+      },
+      {
+       "name": "serialize_with",
+       "value": "reject_nested_scopes_ser"
+      },
+      {
+       "name": "deserialize_with",
+       "value": "reject_nested_scopes_de"
       }
      ]
     }
@@ -6527,10 +6535,13 @@
    "crate": "shamir-query-types",
    "path": "src/ops/write/types.rs",
    "kind": "struct",
-   "impl": "derived",
+   "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "plain struct",
+   "reason": "hand-written strict numeric Serialize/Deserialize; numeric map keys are fixed at indices 0..4; values is a tombstone retained only for index accounting and is neither emitted nor accepted",
    "serde": [
+    {
+     "name": "strict_numeric_keys"
+    },
     {
      "name": "deny_unknown_fields"
     }
@@ -6545,15 +6556,11 @@
     {
      "name": "values",
      "wire": "values",
-     "type": "Vec<QueryValue>",
+     "type": "tombstone: Vec<QueryValue> (index retained only; not emitted or accepted)",
      "serde": [
       {
-       "name": "serialize_with",
-       "value": "serialize_values"
-      },
-      {
-       "name": "deserialize_with",
-       "value": "deserialize_values"
+       "name": "tombstone",
+       "value": "index 1 only; omitted by Serialize and rejected by Deserialize"
       }
      ]
     },
@@ -7014,44 +7021,31 @@
    "crate": "shamir-query-types",
    "path": "src/ops/subscribe/source.rs",
    "kind": "struct",
-   "impl": "derived",
+   "impl": "custom numeric codec",
    "verdict": "indexed",
-   "reason": "plain struct",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "reason": "FK1 §16 fixed member ids (table 0, events 2, filter 4); members 1 and 3 are forbidden",
+   "serde": [],
    "fields": [
     {
      "name": "table",
      "wire": "table",
      "type": "TableRef",
-     "serde": []
+     "serde": [],
+     "numeric_id": 0
     },
     {
      "name": "filter",
      "wire": "filter",
      "type": "Option<Filter>",
-     "serde": [
-      {
-       "name": "default"
-      },
-      {
-       "name": "skip_serializing_if",
-       "value": "Option::is_none"
-      }
-     ]
+     "serde": [],
+     "numeric_id": 4
     },
     {
      "name": "events",
      "wire": "events",
      "type": "EventMask",
-     "serde": [
-      {
-       "name": "default"
-      }
-     ]
+     "serde": [],
+     "numeric_id": 2
     }
    ]
   },
@@ -11408,7 +11402,11 @@
    "impl": "derived",
    "verdict": "indexed",
    "reason": "plain struct (only flattened INTO FieldRuleDto, which carries the named verdict)",
-   "serde": [],
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
    "fields": [
     {
      "name": "required",

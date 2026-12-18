@@ -21,7 +21,7 @@ use tokio::time::timeout_at;
 // Deadlines use Tokio's `Instant` (required by `timeout_at`); StdInstant = std.
 use tokio::time::Instant;
 
-use super::build::{build_family, build_for, expect_ready, index_name, BuildOutcome};
+use super::build::{build_family, expect_ready, index_name, BuildOutcome};
 use super::fixture::{current_rows, load_fixture, readiness_read, Fixture};
 use super::model::TABLE;
 use super::model::{phase_bound, skipped_line, PhaseRecord, Run};
@@ -67,7 +67,7 @@ pub async fn reopen_config(
             &fixture.repo,
             "create_index",
             &format!("{cfg}:{f}"),
-            Some(build_for(f)),
+            Some(f),
             Arc::clone(&id_seq),
             pace.clone(),
         )

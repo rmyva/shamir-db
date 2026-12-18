@@ -9,6 +9,12 @@
 use std::sync::Arc;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
@@ -49,11 +55,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 }
 
 /// A functional `lower(<field>)` index create op.
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -112,9 +118,13 @@ async fn p1038_index2_lease_holds_blocks_drop_until_released() {
     }
 
     // Build a functional index.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     // Verify the index is usable.
     let registry = tbl.index2_registry();
@@ -222,9 +232,13 @@ async fn p1038_index2_lease_returns_drain_error_not_none() {
     }
 
     // Build a functional index.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     // Verify the index is usable before DROP starts.
     let registry = tbl.index2_registry();
@@ -311,9 +325,13 @@ async fn p1038_index2_backoff_pairing_contended_and_uncontended() {
     }
 
     // Build a functional index.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     let gate = tbl.index2_registry().reader_gate();
 
@@ -330,9 +348,13 @@ async fn p1038_index2_backoff_pairing_contended_and_uncontended() {
     );
 
     // Re-create the index for the contended test.
-    tbl.create_index_v2(&functional_lower_op("lower_name2", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name2",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     // -----------------------------------------------------------------
     // 3b. Contended DROP — drain_waits() == 1

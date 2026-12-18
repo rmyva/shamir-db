@@ -12,7 +12,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use shamir_types::mpack;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -22,6 +21,7 @@ use shamir_client::builder::doc;
 use shamir_client::builder::write::upsert;
 use shamir_client::builder::Query;
 use shamir_client::{Client, ConnectLocalOptions, ResumeLocalOptions};
+use shamir_query_types::read::OpSlot;
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -152,41 +152,41 @@ async fn sdk_full_lifecycle_over_local_ipc() {
 
     // 2. create db
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("mk", ddl::create_db("prod"));
     let resp = client
         .execute("default", mk_db.build())
         .await
         .expect("create db");
-    assert!(resp.results.contains_key("mk"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // 3. create repo + table
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     let resp = client
         .execute("prod", mk_table.build())
         .await
         .expect("create table");
-    assert!(resp.results.contains_key("mr"));
-    assert!(resp.results.contains_key("tb"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
+    assert!(resp.results.contains_key(&OpSlot(1)));
 
     // 4. write + read in one batch
     let mut batch = Batch::new();
-    batch.id("rw");
+    batch.id(3);
     batch
         .try_upsert(
             "ins",
             upsert("items")
-                .key(mpack!({"sku": "X1"}))
-                .value(doc! { "sku" => "X1", "qty" => 42 }),
+                .key(doc! { "sku" => "X1" })
+                .value(doc! { "sku" => "X1", "qty" => 42_i64 }),
         )
         .unwrap();
-    batch.query("rd", Query::from("items"));
+    batch.query("rd", Query::from("items").build().expect("query build"));
     let work = batch.build();
     let resp = client.execute("prod", work).await.expect("rw");
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp.results.get(&OpSlot(1)).expect("rd result");
     assert_eq!(rd.records.len(), 1);
     assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
     assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));

@@ -6,8 +6,8 @@ import type { SubId } from '../../types/stream/subscribe.js';
 const hex = (s: string): Uint8Array =>
   Uint8Array.from((s.match(/.{2}/g) as string[]).map((h) => parseInt(h, 16)));
 
-// data_tests.rs RECORDS_HEX — the 19-byte Records literal.
-const RECORDS_HEX = '81008500a57573657273010002a16b032a0407';
+// data_tests.rs RECORDS_HEX — the 21-byte Records literal (with source_ordinal).
+const RECORDS_HEX = '81008600a57573657273010002a16b032a04070500';
 
 describe('SubscriptionHandle', () => {
   it('yields events via async iteration', async () => {

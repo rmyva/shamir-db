@@ -6,7 +6,7 @@
 //! All batches (read/write AND DDL ops) are constructed with
 //! `shamir_query_builder` and round-tripped through MessagePack.
 
-use shamir_types::mpack;
+use std::rc::Rc;
 
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
@@ -19,6 +19,26 @@ use shamir_query_builder::doc;
 use shamir_query_builder::q;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::write::DVal;
+
+use crate::scope_util::{self, field_scope};
+
+/// Resolver + wire scope for the `posts` fixture repo (FK1 numeric wire).
+async fn repo_scope(shamir: &ShamirDb) -> scope_util::RepoScope {
+    field_scope(
+        shamir,
+        "testdb",
+        "main",
+        &["body", "email", "name", "label", "embedding", "emb"],
+    )
+    .await
+}
+
+/// Resolver + wire scope for the `users` fixture repo (FK1 numeric wire).
+async fn users_scope(shamir: &ShamirDb) -> scope_util::RepoScope {
+    field_scope(shamir, "testdb", "main", &["score", "email", "name"]).await
+}
 
 async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
@@ -40,15 +60,19 @@ async fn exec_built(shamir: &ShamirDb, req: BatchRequest) -> BatchResponse {
 #[tokio::test]
 async fn fts_index_and_query() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "posts")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("whitespace"),
+            .fts_tokenizer("whitespace")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -58,15 +82,28 @@ async fn fts_index_and_query() {
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
-        insert("posts").row(doc! { "body" => "hello rust world" }),
+        insert("posts")
+            .row(doc! { "body" => "hello rust world" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.insert(
         "w2",
-        insert("posts").row(doc! { "body" => "rust is great" }),
+        insert("posts")
+            .row(doc! { "body" => "rust is great" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    b.insert("w3", insert("posts").row(doc! { "body" => "hello python" }));
+    b.insert(
+        "w3",
+        insert("posts")
+            .row(doc! { "body" => "hello python" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
@@ -75,32 +112,46 @@ async fn fts_index_and_query() {
 
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", Query::from("posts").fts("body", "hello world", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "hello world", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1, "expected 1 record, got {records:?}");
     assert_eq!(records[0].get_value_str("body"), Some("hello rust world"));
     // Verify the FTS index was used (BM25-ranked).
-    let stats = resp.results["q"].stats.as_ref().expect("stats present");
+    let stats = resp.results[&OpSlot(0)]
+        .stats
+        .as_ref()
+        .expect("stats present");
     assert_eq!(stats.index_used.as_deref(), Some("index2_ranked"));
 }
 
 #[tokio::test]
 async fn fts_or_query() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "posts")
             .field("body")
-            .index_type("fts"),
+            .index_type("fts")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -110,9 +161,28 @@ async fn fts_or_query() {
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert("w1", insert("posts").row(doc! { "body" => "apple orange" }));
-    b.insert("w2", insert("posts").row(doc! { "body" => "banana pear" }));
-    b.insert("w3", insert("posts").row(doc! { "body" => "cherry grape" }));
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "w1",
+        insert("posts")
+            .row(doc! { "body" => "apple orange" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    b.insert(
+        "w2",
+        insert("posts")
+            .row(doc! { "body" => "banana pear" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    b.insert(
+        "w3",
+        insert("posts")
+            .row(doc! { "body" => "cherry grape" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
@@ -121,14 +191,21 @@ async fn fts_or_query() {
 
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", Query::from("posts").fts("body", "apple banana", "or"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "apple banana", "or"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 2);
 }
 
@@ -139,15 +216,19 @@ async fn fts_or_query() {
 #[tokio::test]
 async fn functional_lower_eq() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("email_lower", "posts")
             .field("email")
             .index_type("functional")
-            .functional_op("lower"),
+            .functional_op("lower")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -157,13 +238,20 @@ async fn functional_lower_eq() {
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
-        insert("posts").row(doc! { "email" => "Alice@FOO.com", "name" => "alice" }),
+        insert("posts")
+            .row(doc! { "email" => "Alice@FOO.com", "name" => "alice" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.insert(
         "w2",
-        insert("posts").row(doc! { "email" => "BOB@bar.org", "name" => "bob" }),
+        insert("posts")
+            .row(doc! { "email" => "BOB@bar.org", "name" => "bob" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -173,19 +261,22 @@ async fn functional_lower_eq() {
 
     let mut b = Batch::new();
     b.id(3);
+    b.scopes([scope.scope.clone()]);
+    // q! bakes the dictionary scope and returns a built ReadQuery.
     b.query(
         "q",
-        q!(from posts where computed("lower", email, "eq", "alice@foo.com")),
+        q!(Rc::clone(&scope.resolver); from posts where computed("lower", email, "eq", "alice@foo.com"))
+            .unwrap(),
     );
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].get_value_str("name"), Some("alice"));
-    let stats = resp.results["q"].stats.as_ref().expect("stats");
+    let stats = resp.results[&OpSlot(0)].stats.as_ref().expect("stats");
     assert_eq!(stats.index_used.as_deref(), Some("index2"));
 }
 
@@ -196,16 +287,20 @@ async fn functional_lower_eq() {
 #[tokio::test]
 async fn vector_hnsw_similarity() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("vec_idx", "posts")
             .field("embedding")
             .index_type("vector")
             .vector_dim(3)
-            .vector_metric("cosine"),
+            .vector_metric("cosine")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -215,20 +310,36 @@ async fn vector_hnsw_similarity() {
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
         insert("posts")
-            .row(doc! { "label" => "x" }.set_value("embedding", mpack!([1.0, 0.0, 0.0]))),
+            .row(doc! { "label" => "x" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(1.0), DVal::Float(0.0), DVal::Float(0.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.insert(
         "w2",
         insert("posts")
-            .row(doc! { "label" => "y" }.set_value("embedding", mpack!([0.0, 1.0, 0.0]))),
+            .row(doc! { "label" => "y" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(0.0), DVal::Float(1.0), DVal::Float(0.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.insert(
         "w3",
         insert("posts")
-            .row(doc! { "label" => "x_near" }.set_value("embedding", mpack!([0.95, 0.1, 0.0]))),
+            .row(doc! { "label" => "x_near" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(0.95), DVal::Float(0.1), DVal::Float(0.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -238,21 +349,29 @@ async fn vector_hnsw_similarity() {
 
     let mut b = Batch::new();
     b.id(3);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "q",
-        Query::from("posts").where_(shamir_query_builder::filter::vector_similarity(
-            "embedding",
-            vec![1.0, 0.0, 0.0],
-            2,
-        )),
-    );
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .where_(
+                shamir_query_builder::filter::vector_similarity(
+                    scope.resolver.as_ref(),
+                    "embedding",
+                    vec![1.0, 0.0, 0.0],
+                    2,
+                )
+                .expect("vector filter lowering"),
+            ),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 2, "expected top-2, got {records:?}");
     let label_strs: Vec<String> = records
         .iter()
@@ -261,7 +380,10 @@ async fn vector_hnsw_similarity() {
     let labels: Vec<&str> = label_strs.iter().map(String::as_str).collect();
     assert!(labels.contains(&"x"), "x should be in top-2: {labels:?}");
     // Verify HNSW index was used (ranked path).
-    let stats = resp.results["q"].stats.as_ref().expect("stats present");
+    let stats = resp.results[&OpSlot(0)]
+        .stats
+        .as_ref()
+        .expect("stats present");
     assert_eq!(stats.index_used.as_deref(), Some("index2_ranked"));
 }
 
@@ -272,13 +394,24 @@ async fn vector_hnsw_similarity() {
 #[tokio::test]
 async fn fts_brute_force_fallback() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
-    b.insert("w1", insert("posts").row(doc! { "body" => "hello world" }));
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "w1",
+        insert("posts")
+            .row(doc! { "body" => "hello world" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     b.insert(
         "w2",
-        insert("posts").row(doc! { "body" => "no match here" }),
+        insert("posts")
+            .row(doc! { "body" => "no match here" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -288,18 +421,25 @@ async fn fts_brute_force_fallback() {
 
     let mut b = Batch::new();
     b.id(2);
-    b.query("q", Query::from("posts").fts("body", "hello", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "hello", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].get_value_str("body"), Some("hello world"));
     // No FTS index -> full-scan fallback (not "index2").
-    let stats = resp.results["q"].stats.as_ref().expect("stats");
+    let stats = resp.results[&OpSlot(0)].stats.as_ref().expect("stats");
     assert_ne!(stats.index_used.as_deref(), Some("index2"));
 }
 
@@ -310,22 +450,28 @@ async fn fts_brute_force_fallback() {
 #[tokio::test]
 async fn create_index_persists_metadata() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     // Create all 3 index types via builder
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "fts",
         ddl::create_index("body_fts", "posts")
             .field("body")
-            .index_type("fts"),
+            .index_type("fts")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.create_index(
         "fn",
         ddl::create_index("email_lower", "posts")
             .field("email")
             .index_type("functional")
-            .functional_op("lower"),
+            .functional_op("lower")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.create_index(
         "vec",
@@ -333,7 +479,9 @@ async fn create_index_persists_metadata() {
             .field("emb")
             .index_type("vector")
             .vector_dim(3)
-            .vector_metric("cosine"),
+            .vector_metric("cosine")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -344,7 +492,14 @@ async fn create_index_persists_metadata() {
     // Verify: all 3 should appear.
     let mut b = Batch::new();
     b.id(2);
-    b.query("q1", Query::from("posts").fts("body", "test", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q1",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "test", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
@@ -355,7 +510,7 @@ async fn create_index_persists_metadata() {
     // via the index path (not fall through to full-scan).
     // Empty results via index -> stats.index_used should be set OR empty results.
     // This just proves the index exists and is queryable.
-    assert!(resp.results.contains_key("q1"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 }
 
 // ============================================================================
@@ -372,15 +527,19 @@ async fn create_index_persists_metadata() {
 #[tokio::test]
 async fn fts_stemmed_en_query() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "posts")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("stemmed_en"),
+            .fts_tokenizer("stemmed_en")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -390,7 +549,14 @@ async fn fts_stemmed_en_query() {
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert("w1", insert("posts").row(doc! { "body" => "running fast" }));
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "w1",
+        insert("posts")
+            .row(doc! { "body" => "running fast" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
@@ -402,14 +568,21 @@ async fn fts_stemmed_en_query() {
     // raw != stored "run" hash -> zero results.
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", Query::from("posts").fts("body", "running", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "running", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
@@ -425,15 +598,19 @@ async fn fts_stemmed_en_query() {
 #[tokio::test]
 async fn fts_stopwords_filtered() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "posts")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("stemmed_en"),
+            .fts_tokenizer("stemmed_en")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -443,7 +620,14 @@ async fn fts_stopwords_filtered() {
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert("w1", insert("posts").row(doc! { "body" => "the cat sat" }));
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "w1",
+        insert("posts")
+            .row(doc! { "body" => "the cat sat" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
@@ -454,14 +638,21 @@ async fn fts_stopwords_filtered() {
     // index time and query time, so the lookup matches by "cat" only.
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", Query::from("posts").fts("body", "the cat", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "the cat", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
@@ -494,15 +685,19 @@ async fn fts_stopwords_filtered() {
 #[tokio::test]
 async fn fts_ngram_query() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "posts")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("ngram3"),
+            .fts_tokenizer("ngram3")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -512,13 +707,17 @@ async fn fts_ngram_query() {
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
-        insert("posts").rows([
-            doc! { "body" => "hello world" },
-            doc! { "body" => "help wanted" },
-            doc! { "body" => "goodbye" },
-        ]),
+        insert("posts")
+            .rows([
+                doc! { "body" => "hello world" },
+                doc! { "body" => "help wanted" },
+                doc! { "body" => "goodbye" },
+            ])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -532,14 +731,21 @@ async fn fts_ngram_query() {
     // world" contains all three; "help wanted" has only "hel".
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", Query::from("posts").fts("body", "hello", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "hello", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
@@ -562,15 +768,19 @@ async fn fts_ngram_query() {
 #[tokio::test]
 async fn fts_stemmed_fr_query() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "posts")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("stemmed_fr"),
+            .fts_tokenizer("stemmed_fr")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -580,12 +790,16 @@ async fn fts_stemmed_fr_query() {
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
-        insert("posts").rows([
-            doc! { "body" => "les chats noirs" },
-            doc! { "body" => "un chien blanc" },
-        ]),
+        insert("posts")
+            .rows([
+                doc! { "body" => "les chats noirs" },
+                doc! { "body" => "un chien blanc" },
+            ])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -598,14 +812,21 @@ async fn fts_stemmed_fr_query() {
     // raw != stored "chat" hash -> zero results.
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", Query::from("posts").fts("body", "chats", "and"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::from("posts")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "chats", "and"),
+    )
+    .unwrap();
     let resp = exec_built(
         &shamir,
         b.to_request_via_msgpack().expect("batch request encoding"),
     )
     .await;
 
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
@@ -632,15 +853,19 @@ async fn setup_users() -> ShamirDb {
 #[tokio::test]
 async fn covering_index_include_stored_in_meta() {
     let shamir = setup_users().await;
+    let scope = users_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("score_sorted", "users")
             .field("score")
             .sorted()
-            .include(vec![vec!["email".to_string()], vec!["name".to_string()]]),
+            .include(vec![vec!["email".to_string()], vec!["name".to_string()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     exec_built(
         &shamir,
@@ -664,15 +889,19 @@ async fn covering_index_include_stored_in_meta() {
 #[tokio::test]
 async fn covering_index_include_on_non_sorted_is_error() {
     let shamir = setup_users().await;
+    let scope = users_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("email_idx", "users")
             .field("email")
             // NOT sorted — include is invalid here.
-            .include(vec![vec!["name".to_string()]]),
+            .include(vec![vec!["name".to_string()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     // DDL errors are returned as Err(DbError) from execute().

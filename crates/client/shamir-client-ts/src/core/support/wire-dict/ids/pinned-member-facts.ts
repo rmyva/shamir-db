@@ -4,7 +4,11 @@
  * mirrors (`ids/__tests__/adapter-mirror.ts`, `ids/__tests__/ids-drift.test.ts`)
  * restate these closed lists on purpose and must agree line by line.
  */
+import { EXT_ENUM_BOX_MEMBER_SEEDS, OPTIONAL_BIN_MEMBER_SEEDS } from './nested-seeds.js';
+import type { SnapshotField } from './generate-nested.js';
+
 export { PINNED_DESERIALIZE_WITH, QUALIFIED_SKIP_VALUES, VEC_VEC_STRING_MEMBER_SEEDS } from './nested-seeds.js';
+
 
 /**
  * Round C4j2 closure-gate: the CLOSED list of the round's OWN slice
@@ -105,3 +109,27 @@ export const PUSH_KIND_IDS: Readonly<Record<string, number>> = {
   Ready: 3,
   Closed: 4,
 };
+/**
+ * Round C4f audit fix (edge case 1): the GENERIC closed
+ * `EXT_ENUM_BOX_MEMBER_SEEDS` key completeness for one enum — every seed key
+ * of THIS enum must have exactly one struct-shape variant (missing,
+ * duplicated, or to unit/newtype mutated seeded arithmetic variant fails).
+ * It is enforced BEFORE the generic all-unit enum selection branch in
+ * `selectSliceTypes`, so a `SelectExpr` mutation from named to all-unit can
+ * no longer bypass Box-variant completeness into `SLICE_ENUMS` (and the
+ * same gate inside `extEnumAdmissible` keeps the named form excluded).
+ */
+export function boxEnumSeedsComplete(
+  name: string,
+  variants: readonly { readonly wire: string; readonly shape: string }[],
+): boolean {
+  for (const key of Object.keys(EXT_ENUM_BOX_MEMBER_SEEDS)) {
+    if (!key.startsWith(`${name}::`)) continue;
+    const matches = variants.filter((variant) => variant.wire === key.slice(name.length + 2));
+    if (matches.length !== 1 || matches[0]!.shape !== 'struct') return false;
+  }
+  return true;
+}
+/** Exact owner/field-wire + member type + single `with` fact allowlist behind `OPTIONAL_BIN_MEMBER_SEEDS`; any unseeded owner key or mutated/extra fact fails closed. */
+export function fieldRidesOptionalBin(field: SnapshotField, memberKey?: string): boolean { if (memberKey === undefined) return false; const seed = OPTIONAL_BIN_MEMBER_SEEDS[memberKey]; const facts = (field.serde ?? []).filter((fact) => fact.name === 'with'); return seed !== undefined && field.type === seed.type && facts.length === 1 && facts[0]!.value === seed.fact; }
+

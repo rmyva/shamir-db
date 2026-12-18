@@ -11,6 +11,11 @@ use shamir_query_types::TableRef;
 
 use crate::table::fk_reverse_cache::{ReverseFkEntry, TaggedReverseFkEntry};
 
+/// Numeric rebuild scan: `ReverseFkEntry` carries schema-authoritative
+/// `IdPath`/`FieldId` values verbatim (design §C) — no name decoding, and no
+/// never-interned failure mode: an unpublished id reaches the downstream RI
+/// scan keyed by its numeric id.
+///
 /// Shared O(tables) rebuild scan: for every table in `repo_name`, resolve it
 /// and collect every FK it declares (ANY `on_delete` action, including
 /// `NoAction` — the cache is a repo-wide snapshot both `fk_restrict.rs`'s
@@ -48,12 +53,17 @@ pub async fn build_reverse_fk_entries(
         let child_table = resolver.resolve_unfenced(&child_ref).await?;
 
         for (field_path, fk) in child_table.collect_fk_refs() {
+            // `IdPath`/`FieldId` are the numeric wire types: the entry
+            // carries schema-authoritative ids verbatim — no decoding and
+            // no never-interned failure mode. A never-interned child id is
+            // NOT an error (see this function's doc): it still reaches the
+            // downstream RI scan/barrier, keyed by its numeric id.
             entries.push(TaggedReverseFkEntry {
                 parent_table: fk.ref_table.clone(),
                 entry: ReverseFkEntry {
                     child_table: name.clone(),
-                    child_field: field_path.join("."),
-                    parent_ref_field: fk.ref_field.clone(),
+                    child_field: field_path.clone(),
+                    parent_ref_field: fk.ref_field,
                     on_delete: fk.on_delete,
                     on_update: fk.on_update,
                 },

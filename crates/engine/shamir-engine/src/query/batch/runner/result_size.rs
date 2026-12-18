@@ -3,10 +3,71 @@
 use crate::query::read::{QueryRecord, QueryResult};
 use shamir_engine_query::query::read::value_bytes::ValueBytes;
 use shamir_query_types::read::ddl::DdlOpState;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::read::TypedReplyDto;
 use shamir_query_types::wire::codec::with_named_mode;
+use shamir_query_types::write::DVal;
 use shamir_types::types::common::TMap;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
+
+fn dval_bytes(value: &DVal) -> u64 {
+    match value {
+        DVal::Null
+        | DVal::Bool(_)
+        | DVal::Int(_)
+        | DVal::Uint(_)
+        | DVal::Float(_)
+        | DVal::ReflectiveKey { .. } => 9,
+        DVal::Binary(bytes) => 9u64.saturating_add(bytes.len() as u64),
+        DVal::String(text) => 9u64.saturating_add(text.len() as u64),
+        DVal::Array(items) => items.iter().fold(ValueBytes::SHELL, |size, item| {
+            size.saturating_add(dval_bytes(item))
+        }),
+        DVal::Map(fields) => fields.values().fold(
+            ValueBytes::SHELL.saturating_add(ValueBytes::ENTRY.saturating_mul(fields.len() as u64)),
+            |size, value| size.saturating_add(dval_bytes(value)),
+        ),
+        DVal::Executable(_) => 64,
+    }
+}
+
+fn query_result_value_bytes(value: &QueryResultValue) -> u64 {
+    match value {
+        QueryResultValue::Unresolved(_) => 64,
+        // Opaque raw payload: accounted by its byte length, not navigated.
+        QueryResultValue::UnresolvedRaw(bytes) => {
+            ValueBytes::SHELL.saturating_add(bytes.len() as u64)
+        }
+        QueryResultValue::Call(dval) => dval_bytes(dval),
+        QueryResultValue::SubBatch(children) => {
+            children.values().fold(ValueBytes::SHELL, |size, child| {
+                size.saturating_add(ResultSize::result(child))
+            })
+        }
+        QueryResultValue::Loop(iterations) => {
+            iterations
+                .iter()
+                .fold(ValueBytes::SHELL, |size, iteration| {
+                    size.saturating_add(iteration.values().fold(
+                        ValueBytes::SHELL,
+                        |size, child| {
+                            size.saturating_add(ValueBytes::ENTRY.saturating_add(8))
+                                .saturating_add(ResultSize::result(child))
+                        },
+                    ))
+                })
+        }
+        QueryResultValue::Grant(_) => 64,
+    }
+}
+
+fn record_id_bytes(id: &Option<RecordId>) -> u64 {
+    id.as_ref()
+        .map(|id| 43u64.saturating_add(id.to_string().len() as u64))
+        .unwrap_or(0)
+}
 
 /// One primary export for the estimator and incremental container formula.
 pub(in crate::query::batch) struct ResultSize;
@@ -86,10 +147,22 @@ impl ResultSize {
                     size
                 }
                 QueryRecord::TypedReply(reply) => Self::typed_reply(reply),
+                QueryRecord::Full(value, id) => {
+                    dval_bytes(value).saturating_add(record_id_bytes(id))
+                }
+                QueryRecord::Projection(values, id) => {
+                    let payload = values
+                        .values()
+                        .fold(0u64, |size, value| size.saturating_add(dval_bytes(value)));
+                    payload.saturating_add(record_id_bytes(id))
+                }
+                QueryRecord::Result(value, id) => {
+                    dval_bytes(value).saturating_add(record_id_bytes(id))
+                }
             });
         }
         if let Some(value) = value {
-            size = size.saturating_add(Self::value(value));
+            size = size.saturating_add(query_result_value_bytes(value));
         }
         if let Some(stats) = stats {
             size = size.saturating_add(256);
@@ -126,8 +199,8 @@ impl ResultSize {
         if let Some(status) = ddl_status {
             size = size.saturating_add(128);
             match status {
-                DdlOpState::Failed { detail } => {
-                    size = size.saturating_add(detail.len() as u64);
+                DdlOpState::Failed { .. } => {
+                    size = size.saturating_add(16);
                 }
                 DdlOpState::InProgress
                 | DdlOpState::Succeeded { .. }
@@ -141,11 +214,11 @@ impl ResultSize {
     /// Newly assembled alias map and serialized result envelopes only. Inner
     /// payloads (including nested Batch/ForEach values) were charged at dispatch;
     /// do not traverse them again. Empty maps and empty records lists still pay.
-    pub(in crate::query::batch) fn assembled(results: &TMap<String, QueryResult>) -> u64 {
+    pub(in crate::query::batch) fn assembled(results: &TMap<OpSlot, QueryResult>) -> u64 {
         let mut size = Self::SHELL;
-        for (alias, result) in results {
+        for (_slot, result) in results {
             size = size
-                .saturating_add(Self::ENTRY + alias.len() as u64)
+                .saturating_add(Self::ENTRY + 8)
                 .saturating_add(Self::SHELL)
                 .saturating_add(Self::ENTRY + 7) // records key
                 .saturating_add(Self::sequence(result.records.len()));

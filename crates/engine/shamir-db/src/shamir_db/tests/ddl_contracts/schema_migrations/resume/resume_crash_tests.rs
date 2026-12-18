@@ -8,6 +8,7 @@
 //! acquire(1), intent(2), complete(3), applied(4), release(5), and arming
 //! `skip = 2k-2, n = 1` fails the run exactly BEFORE append `k` is written.
 
+use crate::shamir_db::dict_scope::field_scope;
 use std::time::Duration;
 
 use shamir_query_builder::batch::Batch;
@@ -37,11 +38,12 @@ async fn create_table(db: &ShamirDb, name: &str) {
 }
 
 /// A two-operation body: create a table, then an index on it.
-fn multi_op_body() -> SchemaMigrationBody {
+fn multi_op_body(scope: &dyn shamir_query_builder::dict::FieldResolver) -> SchemaMigrationBody {
     let create = ddl::create_table("items_1").build();
     let index = ddl::create_index("ix_items_name", "items_1")
         .field("name")
-        .build();
+        .build(scope)
+        .unwrap();
     SchemaMigration::new("alpha-001", 1, "multi operation migration")
         .op(create)
         .expect("typed create-table operation is admitted")
@@ -286,7 +288,13 @@ async fn crash_after_index_effect_before_completion_resumes_without_replaying() 
     let migration = SchemaMigration::new("alpha-001", 1, "index migration")
         .op(ddl::create_index("ix_items_name", "items_1")
             .field("name")
-            .build())
+            .build(
+                field_scope(&db, "testdb", "main", &["name"])
+                    .await
+                    .resolver
+                    .as_ref(),
+            )
+            .unwrap())
         .expect("typed create-index operation is admitted")
         .build()
         .expect("test migration body is valid");
@@ -305,13 +313,16 @@ async fn crash_after_index_effect_before_completion_resumes_without_replaying() 
         )],
     )
     .await;
+    let scope = field_scope(&db, "testdb", "main", &["name"]).await;
     let mut effect = Batch::new();
     effect.op(
         "ix",
         ddl::create_index("ix_items_name", "items_1")
             .field("name")
-            .build(),
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    effect.scopes([scope.scope.clone()]);
     db.execute_as(
         super::helpers::OWNER,
         "testdb",
@@ -440,7 +451,12 @@ async fn crash_after_rename_effect_resumes_and_appends_the_completion_without_re
 #[tokio::test]
 async fn crash_between_operations_resumes_completed_op_without_replay_and_runs_the_next() {
     let (dir, db) = persistent_owner_db().await;
-    let migration = multi_op_body();
+    let migration = multi_op_body(
+        field_scope(&db, "testdb", "main", &["name"])
+            .await
+            .resolver
+            .as_ref(),
+    );
 
     // Crash built directly in the journal (see `journal_prefix`): the crash
     // point must not depend on how many durable tails a DDL effect spends.

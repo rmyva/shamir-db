@@ -5,12 +5,12 @@
  *
  * Two distinct tag tables exist on the Rust side and BOTH are mirrored:
  *   - `QueryValue` (`encode_value`): Null 0, Bool 1, Int 2, F64 3, Big 4,
- *     Dec 5, Str 6, Bin 7, List 8, Set 9, Map 10 — used for
- *     `functional_args` and `one_of`.
- *   - `FilterValue` (`encode_filter_value`): Null 0, Bool 1, Int 2, Float 3,
- *     Binary 4, String 5, Array 6 — used for constraint `default`; the
- *     dynamic variants (`FieldRef`/`QueryRef`/`FnCall`/`Expr`/`Cond`/`Param`)
- *     are excluded and rejected.
+ *     Dec 5, Str 6, Bin 7, List 8, Set 9, Map 10 — used by the map/set
+ *     internals of this module.
+ *   - `FilterValue` (`encode_default_value` in `ddl.rs`): Null 0, Bool 1,
+ *     Int 2, Float 3, String 6, Binary 7, Array 8 — literal-only, used for
+ *     constraint `default`; the dynamic variants (`FieldRef`/`QueryRef`/
+ *     `FnCall`/`Expr`/`Cond`/`Param`) are excluded and rejected.
  *
  * TS JSON-shaped values (`WireValue` / `WriteValue`) carry no Int/Float tag,
  * so the split follows the wire-value convention: a safe-integer `number` or
@@ -97,12 +97,12 @@ export function encodeQueryValue(e: Encoder, value: unknown, depth = 0): void {
 }
 
 /**
- * `FilterValue`-table encoding (`encode_filter_value` in `ddl.rs`). Accepts
+ * `FilterValue`-table encoding (`encode_default_value` in `ddl.rs`). Accepts
  * the JSON-shaped `WriteValue` union; literal-only — expression forms are
  * rejected exactly like the Rust dynamic-variant arm.
  */
-export function encodeFilterValue(e: Encoder, value: unknown, depth = 0): void {
-  checkDepth(depth, 'filter value');
+export function encodeDefaultValue(e: Encoder, value: unknown, depth = 0): void {
+  checkDepth(depth, 'schema default');
   if (value === null) {
     e.u8(0);
     return;
@@ -113,7 +113,7 @@ export function encodeFilterValue(e: Encoder, value: unknown, depth = 0): void {
     return;
   }
   if (typeof value === 'number') {
-    encodeNumber(e, value, 3, 'filter float');
+    encodeNumber(e, value, 3, 'schema default');
     return;
   }
   if (typeof value === 'bigint') {
@@ -123,26 +123,28 @@ export function encodeFilterValue(e: Encoder, value: unknown, depth = 0): void {
   }
   if (value instanceof MigrationFloat) {
     e.u8(3);
-    e.f64Bits(finiteFloat(value.value, 'filter float'));
+    e.f64Bits(finiteFloat(value.value, 'schema default'));
     return;
   }
   if (value instanceof Uint8Array) {
-    e.u8(4);
+    e.u8(7);
     e.bytes(value);
     return;
   }
   if (typeof value === 'string') {
-    e.u8(5);
+    e.u8(6);
     e.str(value);
     return;
   }
   if (Array.isArray(value)) {
-    e.u8(6);
+    e.u8(8);
     e.count(value.length);
-    for (const item of value) encodeFilterValue(e, item, depth + 1);
+    for (const item of value) encodeDefaultValue(e, item, depth + 1);
     return;
   }
-  throw new CanonicalEncodeError('dynamic filter value is excluded');
+  throw new CanonicalEncodeError(
+    'non-literal schema default is not admitted in the canonical encoding',
+  );
 }
 
 /**

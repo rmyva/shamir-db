@@ -5,12 +5,13 @@ mod numeric;
 use shamir_client::{
     ApiToken, ClientError, DbRequest, TokenHttpClient, TokenHttpOptions, CURRENT_QUERY_LANG_VERSION,
 };
+use shamir_query_types::read::OpSlot;
 
 use super::common::{boot, read_batch, seed_batch, write_batch, TokenFixture};
 
-async fn seed_items(client: &TokenHttpClient) {
+async fn seed_items(fixture: &TokenFixture, client: &TokenHttpClient) {
     client
-        .execute("default", seed_batch())
+        .execute("default", seed_batch(&fixture.items_dict))
         .await
         .expect("insert row");
 }
@@ -20,7 +21,7 @@ async fn assert_seeded_read(client: &TokenHttpClient) {
         .execute("default", read_batch())
         .await
         .expect("read items");
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp.results.get(&OpSlot(0)).expect("rd result");
     assert_eq!(rd.records.len(), 1);
     assert_eq!(rd.records[0].get_value_str("marker"), Some("token-rest"));
 }
@@ -44,7 +45,7 @@ async fn token_ping_over_tls() {
 async fn token_execute_over_tls_creates_writes_and_reads() {
     let fixture = boot().await;
     let client = fixture.connect_tls(&fixture.read_write).await;
-    seed_items(&client).await;
+    seed_items(&fixture, &client).await;
     assert_seeded_read(&client).await;
     client.close().await;
     fixture.shutdown().await;
@@ -72,11 +73,11 @@ async fn token_unknown_secret_is_unauthorized() {
 async fn token_read_only_write_is_denied_but_read_works() {
     let fixture = boot().await;
     let writer = fixture.connect_tls(&fixture.read_write).await;
-    seed_items(&writer).await;
+    seed_items(&fixture, &writer).await;
 
     let reader = fixture.connect_tls(&fixture.read_only).await;
     let err = reader
-        .execute("default", write_batch())
+        .execute("default", write_batch(&fixture.items_dict))
         .await
         .expect_err("read-only write must fail");
     let ClientError::Db { code, .. } = err else {
@@ -117,7 +118,7 @@ async fn token_plain_loopback_listener_serves_ping_and_execute() {
     let fixture = boot().await;
     let client = fixture.connect_plain(&fixture.read_write).await;
     client.ping().await.expect("ping");
-    seed_items(&client).await;
+    seed_items(&fixture, &client).await;
     assert_seeded_read(&client).await;
     client.close().await;
     fixture.shutdown().await;

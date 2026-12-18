@@ -12,6 +12,8 @@ use crate::shamir_db::shamir_db::TerminalRowSetFaultForTest;
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::shamir_db::dict_scope::field_scope;
 use shamir_query_builder::ddl::{
     alter_subscription, drop_subscription, repl_scope, replication_profile, subscription,
 };
@@ -20,6 +22,21 @@ use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::batch::BatchError;
 
 /// In-memory ShamirDb with `testdb/{main,side}`, each with a `users` table.
+/// Numeric `FieldTarget` for one field spelling in the store dictionary
+/// (the field-ID wire carries ids only).
+fn numeric_target(
+    interner: &shamir_types::core::interner::Interner,
+    field: &str,
+) -> shamir_query_types::read::FieldTarget {
+    let key = interner
+        .get_ind(field)
+        .unwrap_or_else(|| panic!("field {field:?} not interned in the store dictionary"));
+    let id = shamir_query_types::read::FieldId::new(key.id()).expect("nonzero field id");
+    shamir_query_types::read::FieldTarget::Source(
+        shamir_query_types::read::IdPath::new(vec![id]).expect("nonempty path"),
+    )
+}
+
 async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
     let testdb = shamir.create_db("testdb").await.expect("create_db");
@@ -38,7 +55,10 @@ async fn setup() -> ShamirDb {
 async fn read_users(shamir: &ShamirDb, repo: &str) -> Result<(), BatchError> {
     let mut b = Batch::new();
     b.id(9);
-    b.query("r", Query::with_repo(repo, "users"));
+    let rs = field_scope(shamir, "testdb", repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_query("r", Query::with_repo(repo, "users").with_scope(rs.resolver))
+        .expect("fixture query build");
     shamir
         .execute(
             "testdb",
@@ -266,11 +286,12 @@ async fn pending_protection_survives_another_subscription_resume() {
     let interner = table.interner_for_test().get().await.unwrap();
     let refs = crate::types::common::new_map();
     let ctx = crate::query::filter::FilterContext::new(interner, &refs);
+    let target = numeric_target(interner, "name");
     let mut row = table
         .read(
             &crate::query::read::ReadQuery::new("subscriptions").filter(
                 crate::query::filter::Filter::Eq {
-                    field: vec!["name".to_string()],
+                    field: target,
                     value: crate::query::filter::FilterValue::String("sub_a".to_string()),
                 },
             ),

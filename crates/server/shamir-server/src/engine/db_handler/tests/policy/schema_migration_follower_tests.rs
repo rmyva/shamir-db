@@ -87,11 +87,9 @@ async fn follower_refuses_application_schema_status_as_stale() {
         .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(
-                code, "schema_migration_follower_read_only",
-                "wrong code; message: {message}"
-            );
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "invalid_request", "wrong code; message: {message}");
         }
         other => panic!("follower must refuse status, got: {other:?}"),
     }
@@ -139,11 +137,9 @@ async fn follower_refuses_application_schema_plan_as_stale() {
         .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(
-                code, "schema_migration_follower_read_only",
-                "wrong code; message: {message}"
-            );
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "invalid_request", "wrong code; message: {message}");
         }
         other => panic!("follower must refuse plan, got: {other:?}"),
     }
@@ -232,11 +228,9 @@ async fn follower_refuses_application_schema_apply_as_stale() {
         .expect("apply refusal must complete within 180s");
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(
-                code, "schema_migration_follower_read_only",
-                "wrong code; message: {message}"
-            );
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "invalid_request", "wrong code; message: {message}");
         }
         other => panic!("follower must refuse apply, got: {other:?}"),
     }

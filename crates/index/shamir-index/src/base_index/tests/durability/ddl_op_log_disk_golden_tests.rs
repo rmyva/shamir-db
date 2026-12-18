@@ -42,9 +42,7 @@ fn rv_query_types_a984dfed_ddl_op_log_disk_bytes_unchanged() {
     let op_id = RecordId::try_from_bytes(&(0x01u8..=0x10).collect::<Vec<u8>>()).unwrap();
     let status = DdlOpStatus {
         op_id,
-        kind: DdlOpKind::Other {
-            description: "x".to_string(),
-        },
+        kind: DdlOpKind::Other,
         state: DdlOpState::InProgress,
     };
 
@@ -119,9 +117,7 @@ fn ddl_op_log_old_bincode_record_is_refused() {
     let op_id = RecordId::try_from_bytes(&(0x01u8..=0x10).collect::<Vec<u8>>()).unwrap();
     let status = DdlOpStatus {
         op_id,
-        kind: DdlOpKind::Other {
-            description: "x".to_string(),
-        },
+        kind: DdlOpKind::Other,
         state: DdlOpState::InProgress,
     };
     let payload = postcard::to_bytes(&DiskStatusShadow {

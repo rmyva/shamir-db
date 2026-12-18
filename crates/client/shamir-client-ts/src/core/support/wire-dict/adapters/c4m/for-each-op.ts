@@ -3,7 +3,7 @@
  * `BatchOp::ForEach` variant (declaration id 67, the data-dependent loop,
  * #653; `crates/query/shamir-query-types/src/ops/batch/for_each_op.rs`),
  * pinned by the converted oracle `converted/roots_side/write_ops/
- * for_each_op_tests.rs` (the two over-hole frames, 101/103 bytes, and the
+ * for_each_op_tests.rs` (the two over-hole frames, 89/90 bytes, and the
  * typed refusals) and the `BATCH_OP_FOR_EACH_NUMERIC` /
  * `FOR_EACH_OP_NUMERIC` / `TX_EXECUTE_NESTED_NUMERIC` goldens of
  * `request_tests.rs` 588-617, 732-748.
@@ -14,7 +14,7 @@
  * members have NO default and NO skip attribute — every one is ALWAYS
  * written and a missing member is the `decode` class.
  *
- * Named-form TS value: `{ over, bind_row, batch }`. The recursion bound is
+ * Named-form TS value: `{ over, bind_row (numeric BindingSlot), batch }`. The recursion bound is
  * the shared slice depth budget, decremented at THIS adapter's `batch`
  * member (the cycle back edge `ForEachOp → BatchRequest`).
  */
@@ -60,7 +60,8 @@ export const FOR_EACH_OP_ADAPTER: WireDictAdapter = {
           values.set(id, sliceCodec().read(reader, 'FilterValue', budget));
           break;
         case 1:
-          values.set(id, reader.readStr());
+          // `BindingSlot(u64)` — a numeric loop-element slot.
+          values.set(id, reader.readU64());
           break;
         default:
           // The cycle back edge: the nested `BatchRequest` costs one level
@@ -97,14 +98,14 @@ export const FOR_EACH_OP_ADAPTER: WireDictAdapter = {
         throw new TypeError(`ForEachOp named-form value requires "${key}"`);
       }
     }
-    if (typeof record['bind_row'] !== 'string') {
-      throw new TypeError('ForEachOp bind_row requires a string');
+    if (typeof record['bind_row'] !== 'number' || !Number.isSafeInteger(record['bind_row']) || record['bind_row'] < 0) {
+      throw new TypeError('ForEachOp bind_row requires an unsigned binding slot');
     }
     writer.writeMapHeader(3);
     writer.writeUnsigned(0);
     sliceCodec().write(writer, 'FilterValue', record['over'], budget);
     writer.writeUnsigned(1);
-    writer.writeStr(record['bind_row']);
+    writer.writeUnsigned(record['bind_row']);
     writer.writeUnsigned(2);
     sliceCodec().write(writer, 'BatchRequest', record['batch'], budget - 1);
   },

@@ -31,12 +31,16 @@ use std::sync::Arc;
 
 use serial_test::serial;
 use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
 use shamir_query_builder::{batch::Batch, write};
-use shamir_query_types::batch::{BatchResponse, VisibilityWait};
+use shamir_query_types::batch::{BatchResponse, TransactionStatus, VisibilityWait};
+use shamir_query_types::read::FieldId;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_storage::error::DbResult;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::access::Actor;
+use shamir_types::core::interner::Interner;
 use shamir_types::types::value::InnerValue;
 use shamir_wal::{WalAppendError, WalOpV2};
 
@@ -48,6 +52,19 @@ use crate::tx::tests::drain::truncation::truncation_tests::reopen_disk_repo;
 use crate::tx::CommitError;
 
 const STATUS: VisibilityWait = VisibilityWait::Bounded { timeout_ms: 0 };
+
+struct TblScope<'a> {
+    interner: &'a Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
 
 struct Resolver(RepoInstance);
 
@@ -69,12 +86,17 @@ impl BatchResolver for Resolver {
 /// explicit client surface. `Err` here is itself a contract violation for a
 /// commit-outcome error — callers panic.
 async fn batch_insert(repo: &RepoInstance, value: &str) -> BatchResponse {
+    let tbl = repo.get_table("t").await.unwrap();
+    let interner = tbl.interner().get().await.unwrap();
+    interner.touch_ind("name").unwrap();
+    let scope = TblScope { interner };
+    let op = write::insert("t")
+        .row(doc().set("name", value).unwrap())
+        .build(&scope)
+        .unwrap();
     let mut batch = Batch::new();
     batch.transactional().visibility_wait(STATUS);
-    batch.insert(
-        "w",
-        write::insert("t").row(doc().set("name", value).unwrap()),
-    );
+    batch.insert("w", op);
     let request = batch.build();
     let resolver = Resolver(repo.clone());
     match execute_batch_unchecked(&request, &resolver, None, None, Actor::System, "test").await {
@@ -120,7 +142,7 @@ async fn rv_wal_3b29232e_seal_fsync_failure_leaves_commit_indeterminate() {
         let info = response
             .transaction
             .expect("transactional batch always attaches transaction metadata");
-        if info.status != "indeterminate" {
+        if info.status != TransactionStatus::Indeterminate {
             assert!(
                 info.is_committed(),
                 "unexpected non-committed status: {info:?}"
@@ -142,7 +164,10 @@ async fn rv_wal_3b29232e_seal_fsync_failure_leaves_commit_indeterminate() {
             "batch snapshot must be the pre-commit sampled watermark"
         );
         assert_eq!(info.reason, None);
-        assert_eq!(info.error.as_deref(), Some("wal_outcome_unknown"));
+        assert_eq!(
+            info.error.as_ref().map(|fault| fault.code),
+            Some(WireFaultCode::Internal)
+        );
         assert!(info.validate().is_ok(), "malformed indeterminate info");
         assert!(!info.is_committed());
         assert!(
@@ -167,8 +192,11 @@ async fn rv_wal_3b29232e_seal_fsync_failure_leaves_commit_indeterminate() {
         .await
         .expect("post-fault batch must finish within 120 seconds");
         let info = response.transaction.expect("tx metadata");
-        assert_eq!(info.status, "aborted");
-        assert_eq!(info.reason.as_deref(), Some("wal_requires_reopen"));
+        assert_eq!(info.status, TransactionStatus::Aborted);
+        assert_eq!(
+            info.reason.as_ref().map(|fault| fault.code),
+            Some(WireFaultCode::Internal)
+        );
     }
 
     // Drop BEFORE clearing the env var, then reopen: fresh RepoInstance runs

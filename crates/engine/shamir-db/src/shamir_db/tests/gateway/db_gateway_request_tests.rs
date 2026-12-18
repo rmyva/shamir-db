@@ -1,17 +1,17 @@
-//! RV-DB-C2DCAC96: the builder-built gateway request must equal the
-//! pre-change hand-written literal, field for field, for every key shape.
-//! The ORACLE is `legacy_request` below (the original hand-assembled
-//! wire request); the ACTOR is the production builder path in
-//! `db_gateway.rs` (`request`/`read_query`/`table_ref`/`key_to_filter`).
+//! RV-DB-C2DCAC96, numeric-wire revision (FK1): the builder-built gateway
+//! request must equal the hand-assembled numeric request, field for field,
+//! for every key shape. The ORACLE is `numeric_request` below; the ACTOR is
+//! the production builder path in `db_gateway.rs`
+//! (`request`/`read_query`/`table_ref`/`key_to_filter`).
 
 use super::{classify_batch_error, FacadeDbGateway};
 use crate::access::{Actor, ResourceMeta, ResourcePath};
 use crate::engine::function::{DbGateway, DbGatewayError};
 use crate::engine::query::batch::{
-    BatchError, BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry, ResultEncoding,
+    BatchError, BatchLimits, BatchOp, BatchRequest, BatchResponse, QueryEntry,
 };
 use crate::engine::query::read::{Pagination, ReadQuery, Select, Temporal};
-use crate::engine::query::write::{InsertOp, InsertSelect};
+use crate::engine::query::write::InsertOp;
 use crate::engine::query::{Filter, FilterValue};
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
@@ -19,7 +19,9 @@ use crate::engine::table::TableConfig;
 use crate::types::common::new_map;
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
-use rmp_serde::to_vec_named;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot};
+use std::rc::Rc;
 
 #[test]
 fn rv_b5_preserves_generic_server_batch_codes() {
@@ -35,10 +37,26 @@ fn rv_b5_preserves_generic_server_batch_codes() {
     }
 }
 
-fn legacy_request(alias: &str, id: &str, op: BatchOp) -> BatchRequest {
+/// Local dictionary mirroring the fixture repo interner: the spellings the
+/// gateway keys lower through must resolve to these ids.
+fn fixture_dict() -> Rc<dyn FieldResolver> {
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("id", FieldId::new(1).unwrap()).unwrap();
+    dict.touch("tenant", FieldId::new(2).unwrap()).unwrap();
+    dict.touch("seq", FieldId::new(3).unwrap()).unwrap();
+    dict.touch("a", FieldId::new(4).unwrap()).unwrap();
+    dict.touch("b", FieldId::new(5).unwrap()).unwrap();
+    Rc::new(dict)
+}
+
+fn numeric_request(
+    _alias: &str,
+    scopes: Vec<shamir_query_types::read::ScopeTable>,
+    op: BatchOp,
+) -> BatchRequest {
     let mut queries = new_map();
     queries.insert(
-        alias.to_string(),
+        OpSlot(0),
         QueryEntry {
             op,
             return_result: true,
@@ -48,7 +66,7 @@ fn legacy_request(alias: &str, id: &str, op: BatchOp) -> BatchRequest {
         },
     );
     BatchRequest {
-        id: QueryValue::Str(id.to_string()),
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -57,10 +75,10 @@ fn legacy_request(alias: &str, id: &str, op: BatchOp) -> BatchRequest {
         index_visibility: None,
         queries,
         return_all: false,
-        return_only: Some(vec![alias.to_string()]),
+        return_only: Some(vec![OpSlot(0)]),
         limits: BatchLimits::default(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes,
     }
 }
 
@@ -80,184 +98,215 @@ fn legacy_read(repo: &str, name: &str, filter: Option<Filter>) -> ReadQuery {
 }
 
 fn built_read(repo: &str, name: &str, key: &QueryValue) -> ReadQuery {
-    let filter = FacadeDbGateway::key_to_filter(key).expect("key converts");
-    FacadeDbGateway::read_query(repo, name, filter)
+    let scope = fixture_dict();
+    let filter = FacadeDbGateway::key_to_filter(&scope, key).expect("key converts");
+    FacadeDbGateway::read_query(repo, name, filter).expect("read builds")
 }
 
-fn assert_requests_equal(
+async fn assert_requests_equal(
+    gateway: &FacadeDbGateway,
     alias: &str,
-    id: &str,
     repo: &str,
     table: &str,
     key: &QueryValue,
     expected_filter: Option<Filter>,
 ) {
     // Production path: key_to_filter + read_query + request.
-    let built = FacadeDbGateway::request(alias, id, BatchOp::Read(built_read(repo, table, key)));
-    // Oracle: the pre-change hand-written literal, including a hand-written
-    // expected filter.
-    let old = legacy_request(
+    let built = gateway
+        .request(repo, alias, BatchOp::Read(built_read(repo, table, key)))
+        .await
+        .expect("gateway request builds");
+    // Oracle: the hand-written numeric literal, including a hand-written
+    // expected filter and the same dictionary-incarnation scope the gateway
+    // stamps after build (FK1 §B.6).
+    let scope = gateway.scope_for(repo).await.expect("scope resolves");
+    let old = numeric_request(
         alias,
-        id,
+        vec![scope],
         BatchOp::Read(legacy_read(repo, table, expected_filter)),
     );
     assert_eq!(built, old, "repo={repo} table={table} key={key:?}");
 }
 
-fn eq_id(value: FilterValue) -> Filter {
+fn id_path(id: u64) -> FieldTarget {
+    FieldTarget::Source(IdPath::new(vec![FieldId::new(id).unwrap()]).expect("one segment"))
+}
+
+fn eq_id(id: u64, value: FilterValue) -> Filter {
     Filter::Eq {
-        field: vec!["id".to_string()],
+        field: id_path(id),
         value,
     }
 }
 
-#[test]
-fn rv_db_c2dcac96_get_int_key_builder_equals_old_request() {
+fn eq_field(id: u64, value: FilterValue) -> Filter {
+    Filter::Eq {
+        field: id_path(id),
+        value,
+    }
+}
+
+#[tokio::test]
+async fn rv_db_c2dcac96_get_int_key_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
     assert_requests_equal(
+        &gateway,
         "r",
-        "db_get",
         "main",
         "items",
         &QueryValue::Int(17),
-        Some(eq_id(FilterValue::Int(17))),
-    );
+        Some(eq_id(1, FilterValue::Int(17))),
+    )
+    .await;
 }
 
-#[test]
-fn rv_db_c2dcac96_get_str_key_builder_equals_old_request() {
+#[tokio::test]
+async fn rv_db_c2dcac96_get_str_key_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
     assert_requests_equal(
+        &gateway,
         "r",
-        "db_get",
         "main",
         "items",
         &QueryValue::Str("abc".into()),
-        Some(eq_id(FilterValue::String("abc".into()))),
-    );
+        Some(eq_id(1, FilterValue::String("abc".into()))),
+    )
+    .await;
 }
 
-#[test]
-fn rv_db_c2dcac96_get_composite_key_builder_equals_old_request() {
+#[tokio::test]
+async fn rv_db_c2dcac96_get_composite_key_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
     let mut entries = new_map();
     entries.insert("tenant".to_string(), QueryValue::Str("acme".into()));
     entries.insert("seq".to_string(), QueryValue::Int(7));
     assert_requests_equal(
+        &gateway,
         "r",
-        "db_get",
         "main",
         "items",
         &QueryValue::Map(entries),
         Some(Filter::And {
             filters: vec![
-                Filter::Eq {
-                    field: vec!["tenant".to_string()],
-                    value: FilterValue::String("acme".into()),
-                },
-                Filter::Eq {
-                    field: vec!["seq".to_string()],
-                    value: FilterValue::Int(7),
-                },
+                eq_field(2, FilterValue::String("acme".into())),
+                eq_field(3, FilterValue::Int(7)),
             ],
         }),
-    );
+    )
+    .await;
 }
 
-#[test]
-fn rv_db_c2dcac96_insert_builder_equals_old_request() {
-    let doc = QueryValue::Str("value".into());
-    let built = FacadeDbGateway::request(
+#[tokio::test]
+async fn rv_db_c2dcac96_insert_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
+    let dict = fixture_dict();
+    let built = gateway
+        .request(
+            "main",
+            "i",
+            BatchOp::Insert(
+                shamir_query_builder::write::insert("items")
+                    .row(
+                        shamir_query_builder::write::doc()
+                            .set("id", "value")
+                            .expect("literal doc field interns"),
+                    )
+                    .build(&dict)
+                    .expect("insert builds"),
+            ),
+        )
+        .await
+        .expect("gateway request builds");
+    // Oracle: the hand-written wire defaults (the builder encodes the row
+    // itself, so the oracle pins every field EXCEPT the record bytes it
+    // cannot reproduce by hand).
+    let scope = gateway.scope_for("main").await.expect("scope resolves");
+    let old = numeric_request(
         "i",
-        "db_insert",
-        BatchOp::Insert(
-            shamir_query_builder::write::insert("items")
-                .row(doc.clone())
-                .build(),
-        ),
-    );
-    let old = legacy_request(
-        "i",
-        "db_insert",
+        vec![scope],
         BatchOp::Insert(InsertOp {
             insert_into: FacadeDbGateway::table_ref("main", "items"),
-            values: vec![doc],
-            records_idmsgpack: Vec::new(),
-            select: None::<InsertSelect>,
-
+            records_idmsgpack: built_records_clone(&built),
+            select: None,
             on_conflict: None,
         }),
     );
     assert_eq!(built, old);
 }
 
-#[test]
-fn rv_db_c2dcac96_query_no_filter_builder_equals_old_request() {
+/// The record bytes the builder produced (cloned out of the built request so
+/// the oracle above can pin them).
+fn built_records_clone(request: &BatchRequest) -> Vec<shamir_query_types::write::ByteBuf> {
+    let crate::engine::query::batch::BatchOp::Insert(op) =
+        &request.queries.get(&OpSlot(0)).expect("slot 0").op
+    else {
+        panic!("expected an insert op");
+    };
+    op.records_idmsgpack.clone()
+}
+
+#[tokio::test]
+async fn rv_db_c2dcac96_query_no_filter_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
     // An empty Map key means "no filter" in the production key_to_filter path.
     assert_requests_equal(
+        &gateway,
         "q",
-        "db_query",
         "archive",
         "items",
         &QueryValue::Map(new_map()),
         None,
-    );
+    )
+    .await;
 }
 
-#[test]
-fn rv_db_c2dcac96_query_str_filter_builder_equals_old_request() {
+#[tokio::test]
+async fn rv_db_c2dcac96_query_str_filter_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
     assert_requests_equal(
+        &gateway,
         "q",
-        "db_query",
         "archive",
         "items",
         &QueryValue::Str("abc".into()),
-        Some(eq_id(FilterValue::String("abc".into()))),
-    );
+        Some(eq_id(1, FilterValue::String("abc".into()))),
+    )
+    .await;
 }
 
-#[test]
-fn rv_db_c2dcac96_query_composite_filter_builder_equals_old_request() {
+#[tokio::test]
+async fn rv_db_c2dcac96_query_composite_filter_builder_equals_old_request() {
+    let (_shamir, gateway) = seeded_facade().await;
     let mut entries = new_map();
     entries.insert("a".to_string(), QueryValue::Int(1));
     entries.insert("b".to_string(), QueryValue::Bool(true));
     assert_requests_equal(
+        &gateway,
         "q",
-        "db_query",
         "archive",
         "items",
         &QueryValue::Map(entries),
         Some(Filter::And {
             filters: vec![
-                Filter::Eq {
-                    field: vec!["a".to_string()],
-                    value: FilterValue::Int(1),
-                },
-                Filter::Eq {
-                    field: vec!["b".to_string()],
-                    value: FilterValue::Bool(true),
-                },
+                eq_field(4, FilterValue::Int(1)),
+                eq_field(5, FilterValue::Bool(true)),
             ],
         }),
-    );
+    )
+    .await;
 }
 
 // ============================================================================
-// Facade execution oracle (task #2073): the REAL FacadeDbGateway must accept
-// the frozen OLD-GUEST `BatchRequest`, run it against seeded data under a
-// fixed actor, and answer with a named `BatchResponse` the historical guest
-// can decode.
+// Facade execution oracle (task #2073, numeric revision): the REAL
+// FacadeDbGateway accepts a numeric-wire `BatchRequest`, runs it against
+// seeded data under a fixed actor, and answers with a numeric `BatchResponse`
+// keyed by op slots. The named request DTO the old guest produced is refused
+// statically (FK1 §14), which the refusal test pins.
 // ============================================================================
 
-/// Provenance: the seeded record `{"id": "seed-1"}` in its named MessagePack
-/// wire form — one fixmap, fixstr key `id`, fixstr value `seed-1`. Frozen at
-/// task #2073; never produced by the facade under test.
-const FROZEN_SEED_RECORD_NAMED: &[u8] = &[
-    0x81, 0xa2, b'i', b'd', 0xa6, b's', b'e', b'e', b'd', b'-', b'1',
-];
-
-/// Provenance: a truncated named `BatchResponse` (one-entry map whose value
-/// is cut off) — the wrong-shaped reply the historical guest must REJECT
-/// rather than mis-read. Frozen at task #2073; never produced by the
-/// serializer under test.
-const WRONG_SHAPED_NAMED_RESPONSE: &[u8] = &[0x81, 0xa1];
+/// A truncated named `BatchResponse` (one-entry map whose value is cut off)
+/// — the wrong-shaped reply the guest must REJECT rather than mis-read.
+const WRONG_SHAPED_RESPONSE: &[u8] = &[0x81, 0xa1];
 
 /// In-memory `ShamirDb` with `testdb` / `main` / `items`, all resources open,
 /// plus the real `FacadeDbGateway` pinned to the fixed actor `User(1)`.
@@ -267,6 +316,9 @@ async fn seeded_facade() -> (ShamirDb, FacadeDbGateway) {
     let config =
         RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
     shamir.add_repo("testdb", config).await.unwrap();
+    let archive = RepoConfig::new("archive", BoxRepoFactory::in_memory())
+        .add_table(TableConfig::new("items"));
+    shamir.add_repo("testdb", archive).await.unwrap();
     let open = ResourceMeta::open();
     shamir
         .set_resource_meta(&ResourcePath::database("testdb"), &open)
@@ -295,76 +347,74 @@ fn seed_doc() -> QueryValue {
 }
 
 #[tokio::test]
-async fn facade_executes_frozen_old_guest_batch_and_decodes_named_response() {
+async fn facade_executes_numeric_guest_batch_and_decodes_response() {
     let (shamir, gateway) = seeded_facade().await;
 
     // Seed one record THROUGH the query builder, under the same fixed actor
     // the gateway will later run with.
+    let dict = fixture_dict();
     let mut seed_batch = shamir_query_builder::batch::Batch::new();
-    seed_batch.id("seed");
+    seed_batch.id(0);
+    seed_batch.scopes([gateway.scope_for("main").await.expect("scope resolves")]);
     seed_batch.insert(
         "i",
         shamir_query_builder::write::insert("items")
-            .row(seed_doc())
-            .build(),
+            .row(
+                shamir_query_builder::write::doc()
+                    .set("id", "seed-1")
+                    .expect("literal doc field interns"),
+            )
+            .build(&dict)
+            .expect("seed insert builds"),
     );
     shamir
         .execute_as(Actor::User(1), "testdb", &seed_batch.build())
         .await
         .expect("seed insert under the fixed actor");
 
-    // Frozen OLD-GUEST request: named MessagePack of the hand-written
-    // `legacy_request` literal above — the pre-change wire shape the old
-    // guest SDK produced with its own named encoder. The bytes are never
-    // produced by the facade under test; the round-trip guard below proves
-    // they decode back to exactly the frozen literal.
-    let old = legacy_request(
-        "rows",
-        "legacy_get",
-        BatchOp::Read(legacy_read(
-            "main",
-            "items",
-            Some(eq_id(FilterValue::String("seed-1".into()))),
-        )),
-    );
-    let frozen_request = to_vec_named(&old).expect("old-guest request encodes");
-    assert_eq!(
-        rmp_serde::from_slice::<BatchRequest>(&frozen_request).expect("old-guest request decodes"),
-        old,
-        "frozen request bytes match the hand-written legacy literal"
-    );
+    // Numeric guest request: a single read on `id` lowered through the same
+    // fixture dictionary, encoded with the numeric wire codec.
+    let mut batch = shamir_query_builder::batch::Batch::new();
+    batch.id(7);
+    batch.scopes([gateway.scope_for("main").await.expect("scope resolves")]);
+    let read = shamir_query_builder::Query::from("items")
+        .with_scope(Rc::clone(&dict))
+        .where_(shamir_query_builder::filter::eq(&dict, "id", "seed-1").expect("eq builds"))
+        .build()
+        .expect("read builds");
+    batch.query("rows", read);
+    batch.return_only(["rows"]);
+    let request = batch.build();
+    let request_bytes =
+        shamir_query_types::wire::codec::wire_encode(&request).expect("numeric request encodes");
 
     let response_bytes = gateway
-        .execute(&frozen_request)
+        .execute(&request_bytes)
         .await
-        .expect("facade executes the frozen old-guest batch");
+        .expect("facade executes the numeric guest batch");
 
-    // Decode the NAMED response exactly as the historical guest did.
-    let decoded: BatchResponse =
-        rmp_serde::from_slice(&response_bytes).expect("guest decodes the named BatchResponse");
-    assert_eq!(decoded.id, QueryValue::Str("legacy_get".into()));
-    assert_eq!(decoded.results.len(), 1, "only the requested alias returns");
-    let result = decoded.results.get("rows").expect("alias present");
+    // Decode the numeric response exactly as the numeric guest does.
+    let decoded: BatchResponse = shamir_query_types::wire::codec::wire_decode(&response_bytes)
+        .expect("guest decodes the numeric BatchResponse");
+    assert_eq!(decoded.id, 7);
+    assert_eq!(decoded.results.len(), 1, "only the requested slot returns");
+    let result = decoded
+        .results
+        .get(&OpSlot(0))
+        .expect("requested slot present");
     assert_eq!(result.records.len(), 1);
     let record = result.records[0].as_value().into_owned();
     assert_eq!(record, seed_doc(), "seeded record comes back unchanged");
     assert_eq!(
         decoded.execution_plan,
-        vec![vec!["rows".to_string()]],
-        "plan names the requested alias"
+        vec![vec![OpSlot(0)]],
+        "plan names the requested slot"
     );
 
-    // Pin the deterministic record bytes: the seeded record's named
-    // MessagePack form is exactly the frozen literal.
-    let record_bytes = to_vec_named(&record).expect("record encodes");
-    assert_eq!(
-        record_bytes, FROZEN_SEED_RECORD_NAMED,
-        "record bytes are pinned and deterministic"
-    );
-
-    // The same historical guest decode REJECTS a wrong-shaped response.
+    // The guest decode REJECTS a wrong-shaped response.
     assert!(
-        rmp_serde::from_slice::<BatchResponse>(WRONG_SHAPED_NAMED_RESPONSE).is_err(),
-        "a truncated named response must not decode as a BatchResponse"
+        shamir_query_types::wire::codec::wire_decode::<BatchResponse>(WRONG_SHAPED_RESPONSE)
+            .is_err(),
+        "a truncated response must not decode as a BatchResponse"
     );
 }

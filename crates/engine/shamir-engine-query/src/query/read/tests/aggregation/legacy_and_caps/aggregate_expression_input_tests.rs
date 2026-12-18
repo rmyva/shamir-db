@@ -1,4 +1,4 @@
-//! Strict aggregate expression inputs and loud legacy wrappers.
+//! Strict aggregate expression inputs and loud legacy wrappers — numeric DTOs.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -11,8 +11,11 @@ use num_bigint::BigInt;
 use rust_decimal::Decimal;
 use shamir_funclib::registry::FnEntry;
 use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
-use shamir_query_builder::{filter, select, val, Query};
-use shamir_query_types::read::{GroupBy, Select, SelectItem};
+use shamir_query_types::filter::{Cond, Filter, FilterExpr, FilterExprOp, FilterValue};
+use shamir_query_types::read::{
+    AggFunc, AggregateField, BindingSlot, FieldId, FieldTarget, GroupBy, IdPath, OpSlot,
+    OutputSlot, Select, SelectItem,
+};
 use shamir_storage::error::DbError;
 use shamir_types::codecs::interned::query_value_to_inner;
 use shamir_types::core::interner::Interner;
@@ -26,7 +29,125 @@ use crate::query::read::aggregate::{
 };
 
 fn selection(items: impl IntoIterator<Item = SelectItem>) -> Select {
-    Query::from("rows").select(items).build().select
+    Select {
+        items: items.into_iter().collect(),
+        distinct: false,
+    }
+}
+
+/// Field id for a test field name (ids start at 1).
+fn fid(interner: &Interner, name: &str) -> u64 {
+    interner.touch_ind(name).unwrap().into_key().id()
+}
+
+/// `$ref` to a one-segment source path.
+fn col(interner: &Interner, name: &str) -> FilterValue {
+    FilterValue::FieldRef {
+        path: FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(fid(interner, name)).unwrap()]).unwrap(),
+        ),
+    }
+}
+
+/// Numeric literal.
+fn lit_int(v: i64) -> FilterValue {
+    FilterValue::Int(v)
+}
+
+fn lit_str(v: &str) -> FilterValue {
+    FilterValue::String(v.to_string())
+}
+
+fn lit_f64(v: f64) -> FilterValue {
+    FilterValue::Float(v)
+}
+
+/// `$expr` binary arithmetic over resolved operands.
+fn binop(op: FilterExprOp, left: FilterValue, right: FilterValue) -> FilterValue {
+    FilterValue::Expr {
+        expr: FilterExpr::new(op, vec![left, right]),
+    }
+}
+
+/// `$param` over one binding slot.
+fn param(slot: u64) -> FilterValue {
+    FilterValue::Param {
+        slot: BindingSlot(slot),
+    }
+}
+
+/// `$cond` ternary.
+fn cond(condition: Filter, then: FilterValue, or_else: FilterValue) -> FilterValue {
+    FilterValue::Cond {
+        cond: Box::new(Cond::new(condition, then, or_else)),
+    }
+}
+
+/// `v == n` over the numeric source path.
+fn eq_v(interner: &Interner, n: i64) -> Filter {
+    Filter::Eq {
+        field: FieldTarget::Source(
+            IdPath::new(vec![FieldId::new(fid(interner, "v")).unwrap()]).unwrap(),
+        ),
+        value: lit_int(n),
+    }
+}
+
+/// Aggregate over an expression input (`field: All` → derived label is the
+/// bare function name, e.g. `sum`). An optional `label_field` overrides the
+/// label's path member (value source stays `input`).
+fn agg_over(
+    func: AggFunc,
+    input: FilterValue,
+    interner: &Interner,
+    label_field: Option<&str>,
+    slot: u64,
+) -> SelectItem {
+    let field = match label_field {
+        Some(name) => AggregateField::Field(
+            IdPath::new(vec![FieldId::new(fid(interner, name)).unwrap()]).unwrap(),
+        ),
+        None => AggregateField::All,
+    };
+    SelectItem::Aggregate {
+        func,
+        field,
+        input: Some(input),
+        alias: OutputSlot(slot),
+        distinct: false,
+    }
+}
+
+/// Library aggregate over an expression input (label = bare name).
+fn agg_fn_over(name: &str, input: FilterValue, slot: u64) -> SelectItem {
+    SelectItem::AggregateFn {
+        name: name.to_string(),
+        field: AggregateField::All,
+        input: Some(input),
+        args: vec![],
+        alias: OutputSlot(slot),
+        distinct: false,
+    }
+}
+
+/// Library aggregate over a field with constant arguments.
+fn agg_fn_field_args(
+    interner: &Interner,
+    name: &str,
+    field_name: &str,
+    args: Vec<FilterValue>,
+    slot: u64,
+) -> SelectItem {
+    SelectItem::AggregateFn {
+        name: name.to_string(),
+        field: AggregateField::Field(
+            IdPath::new(vec![FieldId::new(fid(interner, field_name)).unwrap()]).unwrap(),
+        ),
+        input: None,
+        args,
+        alias: OutputSlot(slot),
+        distinct: false,
+    }
 }
 
 fn rows(interner: &Interner, values: &[QueryValue]) -> Vec<(RecordId, Bytes)> {
@@ -68,7 +189,18 @@ async fn aggregate_argon_input_keeps_worker_live() {
         let refs = new_map_wc(0);
         let ctx = FilterContext::new(&interner, &refs).with_scalars(ScalarResolver::new(layer));
         let records = rows(&interner, &[QueryValue::Int(3)]);
-        let select = selection([select::sum_of(val::func("crypto/argon2id", []), "sum")]);
+        let select = selection([agg_over(
+            AggFunc::Sum,
+            FilterValue::FnCall {
+                call: shamir_query_types::filter::FnCall::complex(
+                    "crypto/argon2id".to_string(),
+                    vec![],
+                ),
+            },
+            &interner,
+            None,
+            0,
+        )]);
         let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
         assert_eq!(result[0].get("sum"), Some(&QueryValue::Int(1)));
     })
@@ -79,21 +211,33 @@ async fn aggregate_argon_input_keeps_worker_live() {
 }
 
 /// NULL inputs do not count or poison extrema; missing fields are NULL.
-/// Before the fix input was ignored: SUM was 0, AVG/MIN/MAX were NULL and
-/// COUNT saw whole records, including NULL rows.
 #[test]
 fn null_expression_results_are_skipped_and_empty_identities_are_precise() {
     let interner = Interner::default();
     let refs = new_map_wc(0);
     let ctx = FilterContext::new(&interner, &refs);
     let select = selection([
-        select::sum_of(val::col("v"), "sum"),
-        select::avg_of(val::col("v"), "avg"),
-        select::min_of(val::col("v"), "min"),
-        select::max_of(val::col("v"), "max"),
-        select::count_of(val::col("v"), "count"),
-        select::sum_of(val::mul(val::col("v"), val::lit(2)), "scaled"),
-        select::count_of(val::col("missing"), "missing"),
+        agg_over(AggFunc::Sum, col(&interner, "v"), &interner, None, 0), // sum
+        agg_over(AggFunc::Avg, col(&interner, "v"), &interner, None, 1), // avg
+        agg_over(AggFunc::Min, col(&interner, "v"), &interner, None, 2), // min
+        agg_over(AggFunc::Max, col(&interner, "v"), &interner, None, 3), // max
+        agg_over(AggFunc::Count, col(&interner, "v"), &interner, None, 4), // count
+        // SUM(v * 2): value source is the expression; the label path member
+        // keeps `v` so the derived label `sum_v` stays distinct from `sum`.
+        agg_over(
+            AggFunc::Sum,
+            binop(FilterExprOp::Mul, col(&interner, "v"), lit_int(2)),
+            &interner,
+            Some("v"),
+            5,
+        ), // sum_v
+        agg_over(
+            AggFunc::Count,
+            col(&interner, "missing"),
+            &interner,
+            Some("missing"),
+            6,
+        ), // count_missing
     ]);
     let records = rows(
         &interner,
@@ -107,18 +251,18 @@ fn null_expression_results_are_skipped_and_empty_identities_are_precise() {
         ("min", QueryValue::Int(2)),
         ("max", QueryValue::Int(4)),
         ("count", QueryValue::Int(2)),
-        ("scaled", QueryValue::Int(12)),
-        ("missing", QueryValue::Int(0)),
+        ("sum_v", QueryValue::Int(12)),
+        ("count_missing", QueryValue::Int(0)),
     ] {
-        assert_eq!(result[0].get(key), Some(&expected));
+        assert_eq!(result[0].get(key), Some(&expected), "{key}");
     }
     for records in [Vec::new(), rows(&interner, &[QueryValue::Null])] {
         let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
-        for key in ["sum", "count", "scaled", "missing"] {
-            assert_eq!(result[0].get(key), Some(&QueryValue::Int(0)));
+        for key in ["sum", "count", "sum_v", "count_missing"] {
+            assert_eq!(result[0].get(key), Some(&QueryValue::Int(0)), "{key}");
         }
         for key in ["avg", "min", "max"] {
-            assert_eq!(result[0].get(key), Some(&QueryValue::Null));
+            assert_eq!(result[0].get(key), Some(&QueryValue::Null), "{key}");
         }
     }
 }
@@ -131,18 +275,35 @@ fn expression_errors_are_typed_grouped_and_ungrouped() {
     let refs = new_map_wc(0);
     let ctx = FilterContext::new(&interner, &refs);
     let records = rows(&interner, &[QueryValue::Int(3)]);
-    let group_by = GroupBy::new(["v"]);
+    let group_by = GroupBy {
+        fields: vec![IdPath::new(vec![FieldId::new(fid(&interner, "v")).unwrap()]).unwrap()],
+        having: None,
+        output_slots: vec![OutputSlot(7)],
+    };
+    let m_id = fid(&interner, "m");
     for (input, code) in [
-        (val::lit("bad"), "type_mismatch"),
-        (val::mul(val::col("v"), val::lit("bad")), "type_mismatch"),
+        (lit_str("bad"), "type_mismatch"),
         (
-            val::div(val::col("v"), val::lit(0)),
+            binop(FilterExprOp::Mul, col(&interner, "v"), lit_str("bad")),
+            "type_mismatch",
+        ),
+        (
+            binop(FilterExprOp::Div, col(&interner, "v"), lit_int(0)),
             "agg_input_expression_error",
         ),
-        (val::param("missing"), "agg_input_unresolved"),
-        (val::qref("missing", "[0].m"), "agg_input_unresolved"),
+        (param(0), "agg_input_unresolved"),
+        (
+            FilterValue::query_ref_with_path(
+                OpSlot(9),
+                vec![
+                    shamir_query_types::read::NavStep::Index(0),
+                    shamir_query_types::read::NavStep::Field(FieldId::new(m_id).unwrap()),
+                ],
+            ),
+            "agg_input_unresolved",
+        ),
     ] {
-        let select = selection([select::sum_of(input, "sum")]);
+        let select = selection([agg_over(AggFunc::Sum, input, &interner, None, 0)]);
         for error in [
             apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap_err(),
             try_apply_group_by(&records, &group_by, &select, &interner, &ctx).unwrap_err(),
@@ -153,7 +314,18 @@ fn expression_errors_are_typed_grouped_and_ungrouped() {
             );
         }
     }
-    let select = selection([select::sum_of(val::func("missing/function", []), "sum")]);
+    let select = selection([agg_over(
+        AggFunc::Sum,
+        FilterValue::FnCall {
+            call: shamir_query_types::filter::FnCall::complex(
+                "missing/function".to_string(),
+                vec![],
+            ),
+        },
+        &interner,
+        None,
+        0,
+    )]);
     let error = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap_err();
     assert!(matches!(&error, DbError::Function(_)), "{error:?}");
 }
@@ -168,12 +340,14 @@ fn expression_extrema_reject_incomparable_types() {
         &interner,
         &[QueryValue::Int(3), QueryValue::Str("bad".into())],
     );
-    for item in [
-        select::min_of(val::col("v"), "value"),
-        select::max_of(val::col("v"), "value"),
-    ] {
-        let error = apply_aggregate_all_with_context(&records, &selection([item]), &interner, &ctx)
-            .unwrap_err();
+    for func in [AggFunc::Min, AggFunc::Max] {
+        let error = apply_aggregate_all_with_context(
+            &records,
+            &selection([agg_over(func, col(&interner, "v"), &interner, None, 0)]),
+            &interner,
+            &ctx,
+        )
+        .unwrap_err();
         assert!(
             matches!(&error, DbError::Validation(code) if code == "type_mismatch"),
             "{error:?}",
@@ -181,15 +355,14 @@ fn expression_extrema_reject_incomparable_types() {
     }
 }
 
-/// bool_or rejects integers at accumulate(), not at input evaluation. Before
-/// the fix this error was swallowed and an identity result was returned.
+/// bool_or rejects integers at accumulate(), not at input evaluation.
 #[test]
 fn funclib_expression_accumulate_errors_are_not_swallowed() {
     let interner = Interner::default();
     let refs = new_map_wc(0);
     let ctx = FilterContext::new(&interner, &refs);
     let records = rows(&interner, &[QueryValue::Int(3)]);
-    let select = selection([select::agg_fn_of("bool_or", val::col("v"), "value")]);
+    let select = selection([agg_fn_over("bool_or", col(&interner, "v"), 0)]);
     let error = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap_err();
     assert!(
         matches!(&error, DbError::Function(message) if message.contains("type_mismatch")),
@@ -202,15 +375,30 @@ fn funclib_expression_accumulate_errors_are_not_swallowed() {
 fn conditional_scalar_inputs_evaluate_only_the_selected_branch() {
     let interner = Interner::default();
     let refs = new_map_wc(0);
-    let ctx = FilterContext::new(&interner, &refs);
+    let mut params = new_map_wc(1);
+    params.insert(0u64, QueryValue::Int(99));
+    let ctx = FilterContext::new(&interner, &refs).with_params(&params);
     let records = rows(&interner, &[QueryValue::Int(-3), QueryValue::Int(2)]);
-    let select = selection([select::sum_of(
-        val::cond(
-            filter::eq("v", -3),
-            val::func("cast/to_int", [val::func("math/abs", [val::col("v")])]),
-            val::cond(filter::eq("v", 2), val::col("v"), val::param("missing")),
+    let select = selection([agg_over(
+        AggFunc::Sum,
+        cond(
+            eq_v(&interner, -3),
+            FilterValue::FnCall {
+                call: shamir_query_types::filter::FnCall::complex(
+                    "cast/to_int".to_string(),
+                    vec![FilterValue::FnCall {
+                        call: shamir_query_types::filter::FnCall::complex(
+                            "math/abs".to_string(),
+                            vec![col(&interner, "v")],
+                        ),
+                    }],
+                ),
+            },
+            cond(eq_v(&interner, 2), col(&interner, "v"), param(0)),
         ),
-        "sum",
+        &interner,
+        None,
+        0,
     )]);
     let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
     assert_eq!(result[0].get("sum"), Some(&QueryValue::Int(5)));
@@ -218,13 +406,18 @@ fn conditional_scalar_inputs_evaluate_only_the_selected_branch() {
 
 /// Stored Int/F64 inputs agree with field SUM; typed Big/Dec parameters
 /// retain exact lanes and promote only for genuinely fractional values.
-/// Big/Dec row fixtures are invalid here: to_bytes encodes them as strings.
 #[test]
 fn expression_sum_preserves_numeric_accumulator_lanes() {
     let interner = Interner::default();
     let refs = new_map_wc(0);
     let ctx = FilterContext::new(&interner, &refs);
-    let select = selection([select::sum_of(val::col("v"), "sum")]);
+    let select = selection([agg_over(
+        AggFunc::Sum,
+        col(&interner, "v"),
+        &interner,
+        None,
+        0,
+    )]);
     for (values, expected) in [
         (
             vec![QueryValue::Int(i64::MAX), QueryValue::Int(1)],
@@ -246,11 +439,21 @@ fn expression_sum_preserves_numeric_accumulator_lanes() {
         let records = rows(&interner, &values);
         let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
         assert_eq!(result[0].get("sum"), Some(&expected));
-        let field_select = selection([select::sum("v", "sum")]);
+        let field_select = selection([shamir_query_types::read::SelectItem::Aggregate {
+            func: AggFunc::Sum,
+            field: AggregateField::Field(
+                IdPath::new(vec![FieldId::new(fid(&interner, "v")).unwrap()]).unwrap(),
+            ),
+            input: None,
+            alias: OutputSlot(0),
+            distinct: false,
+        }]);
         let field_result =
             apply_aggregate_all_with_context(&records, &field_select, &interner, &ctx).unwrap();
-        assert_eq!(field_result[0].get("sum"), Some(&expected));
-        assert_eq!(result, field_result);
+        // A field aggregate's derived label is func + "_" + field spelling.
+        assert_eq!(field_result[0].get("sum_v"), Some(&expected));
+        // Same accumulated value behind the expression and field labels.
+        assert_eq!(result[0].get("sum"), field_result[0].get("sum_v"));
     }
 
     // Parameters bypass the lossy storage encoding, so these exercise the
@@ -274,21 +477,20 @@ fn expression_sum_preserves_numeric_accumulator_lanes() {
         ),
     ] {
         let mut params = new_map_wc(3);
-        params.insert("first".to_string(), first);
-        params.insert("second".to_string(), second);
-        params.insert("third".to_string(), third);
+        params.insert(0u64, first);
+        params.insert(1u64, second);
+        params.insert(2u64, third);
         let ctx = FilterContext::new(&interner, &refs).with_params(&params);
-        let select = selection([select::sum_of(
-            val::cond(
-                filter::eq("v", 0),
-                val::param("first"),
-                val::cond(
-                    filter::eq("v", 1),
-                    val::param("second"),
-                    val::param("third"),
-                ),
+        let select = selection([agg_over(
+            AggFunc::Sum,
+            cond(
+                eq_v(&interner, 0),
+                param(0),
+                cond(eq_v(&interner, 1), param(1), param(2)),
             ),
-            "sum",
+            &interner,
+            None,
+            0,
         )]);
         let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
         assert_eq!(result[0].get("sum"), Some(&expected));
@@ -298,11 +500,12 @@ fn expression_sum_preserves_numeric_accumulator_lanes() {
 #[test]
 fn aggregate_all_wrapper_returns_aggregate_error() {
     let interner = Interner::default();
-    let select = selection([select::agg_fn_with_args(
+    let select = selection([agg_fn_field_args(
+        &interner,
         "percentile",
         "v",
-        "p",
-        [val::lit(2.0)],
+        vec![lit_f64(2.0)],
+        0,
     )]);
     let error =
         apply_aggregate_all(&[], &select, &interner, ScalarResolver::builtins_only()).unwrap_err();
@@ -314,12 +517,24 @@ fn group_by_wrapper_returns_aggregate_error() {
     let interner = Interner::default();
     let refs = new_map_wc(0);
     let ctx = FilterContext::new(&interner, &refs);
-    let select = selection([select::agg_fn_with_args(
+    let select = selection([agg_fn_field_args(
+        &interner,
         "percentile",
         "v",
-        "p",
-        [val::lit(2.0)],
+        vec![lit_f64(2.0)],
+        0,
     )]);
-    let error = apply_group_by(&[], &GroupBy::new(["v"]), &select, &interner, &ctx).unwrap_err();
+    let error = apply_group_by(
+        &[],
+        &GroupBy {
+            fields: vec![IdPath::new(vec![FieldId::new(fid(&interner, "v")).unwrap()]).unwrap()],
+            having: None,
+            output_slots: vec![OutputSlot(0)],
+        },
+        &select,
+        &interner,
+        &ctx,
+    )
+    .unwrap_err();
     assert!(matches!(error, DbError::Validation(_)));
 }

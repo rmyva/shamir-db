@@ -40,6 +40,7 @@ use shamir_client::builder::ddl;
 use shamir_client::builder::query::Query;
 use shamir_query_types::batch::BatchResponse;
 use shamir_query_types::read::query_record::QueryRecord;
+use shamir_query_types::read::OpSlot;
 use shamir_test_diag::FlakeGuard;
 use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
@@ -185,17 +186,20 @@ async fn bounded_execute(
 ///
 /// # Panics
 /// When the alias is missing, cascade-skipped, or returned no record.
-fn single_record(mut response: BatchResponse, alias: &str, what: &'static str) -> QueryRecord {
+fn single_record(mut response: BatchResponse, slot: OpSlot, what: &'static str) -> QueryRecord {
     let result = response
         .results
-        .shift_remove(alias)
-        .unwrap_or_else(|| panic!("{what}: response missing the '{alias}' alias"));
-    assert!(!result.skipped, "{what}: '{alias}' was cascade-skipped");
+        .shift_remove(&slot)
+        .unwrap_or_else(|| panic!("{what}: response missing the op slot {slot:?}"));
+    assert!(
+        !result.skipped,
+        "{what}: op slot {slot:?} was cascade-skipped"
+    );
     result
         .records
         .into_iter()
         .next()
-        .unwrap_or_else(|| panic!("{what}: '{alias}' returned no records"))
+        .unwrap_or_else(|| panic!("{what}: op slot {slot:?} returned no records"))
 }
 
 /// The row field values of one record: `(writer, seq, value)`.
@@ -222,14 +226,11 @@ fn row_triple(record: &QueryRecord, what: &'static str) -> (i64, i64, i64) {
 /// record.
 async fn poll_backup_status(client: &shamir_client::Client) -> (Instant, QueryRecord) {
     let mut batch = Batch::new();
-    batch.id("backup-status");
+    batch.id(0);
     batch.op("backup-status", ddl::backup_status());
     let (sent_at, result) = paced_execute(client, "default", batch.build(), STATUS_PACE).await;
     let response = result.unwrap_or_else(|e| panic!("backup status: execute failed: {e}"));
-    (
-        sent_at,
-        single_record(response, "backup-status", "backup status"),
-    )
+    (sent_at, single_record(response, OpSlot(0), "backup status"))
 }
 
 /// Poll `BackupStatus` until `running == false`; returns the final status
@@ -351,14 +352,17 @@ fn certify_acks(snapshot: &[Ack]) {
 fn fold_rows(
     restored: &mut BTreeMap<(i64, i64), i64>,
     response: BatchResponse,
-    alias: &str,
+    slot: OpSlot,
     what: &'static str,
 ) {
     let result = response
         .results
-        .get(alias)
-        .unwrap_or_else(|| panic!("{what}: response missing the '{alias}' alias"));
-    assert!(!result.skipped, "{what}: '{alias}' was cascade-skipped");
+        .get(&slot)
+        .unwrap_or_else(|| panic!("{what}: response missing the op slot {slot:?}"));
+    assert!(
+        !result.skipped,
+        "{what}: op slot {slot:?} was cascade-skipped"
+    );
     for record in &result.records {
         let (writer, seq, stored) = row_triple(record, what);
         assert!(
@@ -384,19 +388,21 @@ async fn read_restored_rows(client: &shamir_client::Client) -> BTreeMap<(i64, i6
     let mut restored: BTreeMap<(i64, i64), i64> = BTreeMap::new();
 
     let mut scan = Batch::new();
-    scan.id("restored-scan");
-    scan.query(
+    scan.id(0);
+    let dict = fixture::field_dict(client, DB, REPO, &["writer", "seq", "value"]).await;
+    scan.try_query(
         "scan",
         Query::with_repo(REPO, TABLE)
+            .with_scope(std::rc::Rc::new(dict.clone()))
             .select(["writer", "seq", "value"])
-            .where_gte("seq", 1_i64)
-            .build(),
-    );
+            .where_gte("seq", 1_i64),
+    )
+    .expect("restored scan build");
     let response = bounded_execute(client, DB, scan.build(), "restored full scan").await;
     let baseline = response
         .results
-        .get("scan")
-        .unwrap_or_else(|| panic!("restored full scan: missing 'scan' alias"));
+        .get(&OpSlot(0))
+        .unwrap_or_else(|| panic!("restored full scan: missing scan result"));
     let baseline_stats = baseline
         .stats
         .as_ref()
@@ -406,24 +412,26 @@ async fn read_restored_rows(client: &shamir_client::Client) -> BTreeMap<(i64, i6
         None,
         "baseline scan must not use an index (only 'writer' is indexed)"
     );
-    fold_rows(&mut restored, response, "scan", "restored full scan");
+    fold_rows(&mut restored, response, OpSlot(0), "restored full scan");
 
     for writer in 1..=WRITER_COUNT as i64 {
         let mut batch = Batch::new();
-        batch.id("restored-by-writer");
-        batch.query(
-            "by-writer",
-            Query::with_repo(REPO, TABLE)
-                .select(["writer", "seq", "value"])
-                .where_eq("writer", writer)
-                .build(),
-        );
+        batch.id(1);
+        batch
+            .try_query(
+                "by-writer",
+                Query::with_repo(REPO, TABLE)
+                    .with_scope(std::rc::Rc::new(dict.clone()))
+                    .select(["writer", "seq", "value"])
+                    .where_eq("writer", writer),
+            )
+            .expect("per-writer lookup build");
         let response =
             bounded_execute(client, DB, batch.build(), "restored per-writer lookup").await;
         let result = response
             .results
-            .get("by-writer")
-            .unwrap_or_else(|| panic!("per-writer lookup: missing 'by-writer' alias"));
+            .get(&OpSlot(0))
+            .unwrap_or_else(|| panic!("per-writer lookup: missing lookup result"));
         assert!(!result.skipped, "per-writer lookup was cascade-skipped");
         assert_eq!(
             result
@@ -562,7 +570,7 @@ async fn gate_scenario(guard: FlakeGuard) {
     // acknowledgment before StartBackup went out (the server-side
     // capture barrier sits after this request). ──
     let mut start = Batch::new();
-    start.id("start-backup");
+    start.id(1);
     start.op(
         "start",
         ddl::start_backup(backup_root.path().display().to_string()),
@@ -570,7 +578,7 @@ async fn gate_scenario(guard: FlakeGuard) {
     let (start_sent_at, start_result) =
         paced_execute(&admin, "default", start.build(), STATUS_PACE).await;
     let response = start_result.unwrap_or_else(|e| panic!("start backup: execute failed: {e}"));
-    let started_record = single_record(response, "start", "start backup");
+    let started_record = single_record(response, OpSlot(0), "start backup");
     let backup_id = started_record
         .get_value_str("backup_id")
         .unwrap_or_else(|| panic!("start backup: record missing 'backup_id'"))

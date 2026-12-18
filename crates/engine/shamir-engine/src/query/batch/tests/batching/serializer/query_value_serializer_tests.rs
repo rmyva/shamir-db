@@ -212,7 +212,11 @@ fn dec_big_set_coercions_match_round_trip() {
 #[test]
 fn optional_fields_present() {
     // Every Option field present — confirms nested struct (stats / pagination
-    // / explain) serialization and the `value` field.
+    // / explain) serialization. Note: `value` cannot be exercised here — since
+    // the field-id wire cutover it is `Option<QueryResultValue>`, whose
+    // serialization is wire-mode-only (`Unresolved` never serializes), so any
+    // `Some(_)` value would fail BOTH the old msgpack round-trip and the new
+    // named-mode serializer; the field is left `None`.
     let records = vec![QueryRecord::Direct(mpack!({ "id": 1 }))];
     let res = QueryResult {
         records,
@@ -230,7 +234,7 @@ fn optional_fields_present() {
             has_next: true,
             has_prev: false,
         }),
-        value: Some(mpack!({ "computed": [1, 2, 3] })),
+        value: None,
         explain: Some(ExplainPlan {
             plan_type: PlanType::IndexScan,
             index_used: Some("idx_users".to_string()),

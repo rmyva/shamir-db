@@ -51,6 +51,14 @@
 //!     .build();
 //! ```
 
+/// Client-side field dictionary scope (textual spelling -> FieldId).
+///
+/// Originally `src/dict.rs`; moved under `write/` for layout (folder limit).
+pub mod dict;
+pub mod field_dictionary;
+pub use dict::*;
+pub use field_dictionary::*;
+
 mod builder_error;
 mod ops;
 

@@ -2,13 +2,18 @@ use std::time::Duration;
 
 use shamir_collections::TFxSet;
 use shamir_engine_query::query::filter::read_budget::{QueryMetrics, QueryOp};
-use shamir_query_types::batch::{ResultEncoding, VisibilityWait};
+#[cfg(test)]
+use shamir_query_types::batch::ResultEncoding;
+use shamir_query_types::batch::VisibilityWait;
 use shamir_query_types::filter::Filter;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::subscription_wire::{SubscriptionResultValue, UnsubscribeGrant};
 use shamir_storage::error::DbError;
 use shamir_tx::CancelState;
 use shamir_types::access::{Actor, ResourcePath};
 use shamir_types::core::interner::Interner;
-use shamir_types::types::common::{new_map, TMap};
+use shamir_types::types::common::TMap;
 use shamir_types::types::value::QueryValue;
 
 use crate::query::batch::authorized::table_unavailable;
@@ -45,12 +50,9 @@ pub struct QueryRunner<'a> {
     pub db_name: &'a str,
     /// Current nesting depth (0 at the public entry).
     pub depth: usize,
-    /// Injected `$param` bindings for this execution scope.
-    pub params: &'a TMap<String, QueryValue>,
-    /// Result row encoding requested by the client. `Name` (default) =
-    /// server de-interns to name-keyed `QueryValue`; `Id` = server
-    /// returns raw id-keyed storage msgpack (client de-interns).
-    pub result_encoding: ResultEncoding,
+    /// Injected `$param` bindings for this execution scope, keyed by
+    /// binding slot.
+    pub params: &'a TMap<u64, QueryValue>,
     /// Shared execution budget, consulted at the existing cooperative
     /// checkpoints and borrowed by every nested `Batch`/`ForEach` body.
     /// The borrow is bounded by this runner's execution lifetime.
@@ -184,7 +186,7 @@ impl<'a> QueryRunner<'a> {
         &mut self,
         alias: &str,
         entry: &QueryEntry,
-        resolved_refs: &TMap<String, QueryResult>,
+        resolved_refs: &TMap<OpSlot, QueryResult>,
         wait: Option<shamir_query_types::batch::VisibilityWait>,
     ) -> Result<QueryResult, BatchError> {
         if let Some(position) = crate::query::batch::receipts::required(entry) {
@@ -307,21 +309,24 @@ impl<'a> QueryRunner<'a> {
                 }
             }
 
-            let mut grant_map = new_map();
-            grant_map.insert("subscription_grant".to_string(), QueryValue::Bool(true));
-            grant_map.insert(
-                "sources_count".to_string(),
-                QueryValue::Int(op.subscribe.len() as i64),
-            );
-            return Ok(QueryResult::with_value(QueryValue::Map(grant_map)));
+            // No valid pre-activation representation exists in the current
+            // wire DTO: `SubscribeGrant` requires exactly one of `sub` or
+            // `error`, and both constructors promise an activation/refusal
+            // decision that only the server-side activation handler may
+            // make. Refuse explicitly instead of emitting a nonconforming
+            // grant that would fail serialization.
+            return Err(BatchError::query_coded(
+                alias,
+                "unsupported_operation",
+                "subscription grant must be produced by the activation handler",
+            ));
         }
 
-        // Unsubscribe — return a grant marker; real deactivation is server-side.
+        // Unsubscribe — return a typed grant; real deactivation is server-side.
         if let BatchOp::Unsubscribe(op) = &entry.op {
-            let mut grant_map = new_map();
-            grant_map.insert("unsubscribe_grant".to_string(), QueryValue::Bool(true));
-            grant_map.insert("sub_id".to_string(), QueryValue::Int(op.unsubscribe as i64));
-            return Ok(QueryResult::with_value(QueryValue::Map(grant_map)));
+            return Ok(QueryResult::with_value(QueryResultValue::Grant(
+                SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(op.unsubscribe)),
+            )));
         }
 
         let Some(table_ref) = entry.op.table_ref() else {
@@ -425,12 +430,12 @@ pub(in crate::query::batch) async fn execute_single_impl(
     resolver: &dyn BatchResolver,
     admin: Option<&dyn AdminExecutor>,
     invoker: Option<&dyn FunctionInvoker>,
-    resolved_refs: &TMap<String, QueryResult>,
+    resolved_refs: &TMap<OpSlot, QueryResult>,
     actor: &Actor,
     db_name: &str,
     depth: usize,
-    params: &TMap<String, QueryValue>,
-    result_encoding: ResultEncoding,
+    params: &TMap<u64, QueryValue>,
+    _result_encoding: ResultEncoding,
     scope: &ExecScope,
 ) -> Result<QueryResult, BatchError> {
     let mut runner = QueryRunner {
@@ -442,7 +447,6 @@ pub(in crate::query::batch) async fn execute_single_impl(
         db_name,
         depth,
         params,
-        result_encoding,
         scope,
         pending_shape: None,
     };

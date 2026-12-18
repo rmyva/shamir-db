@@ -34,8 +34,10 @@ use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{insert, update};
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{PurgeScope, Retention};
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::{field_scope, RepoScope};
 
 // ---------------------------------------------------------------------------
 // Fixtures & helpers
@@ -89,17 +91,26 @@ async fn table_retention(
     **mvcc.retention()
 }
 
+/// Resolver + wire scope for the `users` fields (FK1 numeric wire).
+async fn users_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(shamir, "testdb", "main", &["name", "age"]).await
+}
+
 /// Insert a single record `(name, age)` into `table` via its own batch.
 async fn insert_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, age: i64) {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "i",
         insert(table).rows([doc! {
             "name" => name,
             "age"  => age,
         }]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     shamir
         .execute(
             db,
@@ -111,12 +122,15 @@ async fn insert_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, age
 
 /// Update the record named `name` to `new_age` via its own batch.
 async fn update_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, new_age: i64) {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_update(
         "u",
         update(table)
-            .where_(eq("name", name))
+            .scoped(scope.resolver.clone())
+            .where_(eq(scope.resolver.as_ref(), "name", name).unwrap())
             .set(doc! { "name" => name, "age" => new_age }),
     )
     .unwrap();
@@ -144,9 +158,17 @@ async fn recv_version(rx: &mut ChangelogReceiver) -> u64 {
 /// Run a `Query` (any temporal mode) filtered by `name` and return its
 /// record list. The query already carries its target table via `Query::from`.
 async fn run_query(shamir: &ShamirDb, db: &str, q: Query) -> Vec<QueryValue> {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", q.where_eq("name", "alice").clone());
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        q.with_scope(scope.resolver.clone())
+            .where_eq("name", "alice")
+            .clone(),
+    )
+    .unwrap();
     let resp = shamir
         .execute(
             db,
@@ -154,7 +176,7 @@ async fn run_query(shamir: &ShamirDb, db: &str, q: Query) -> Vec<QueryValue> {
         )
         .await
         .expect("query execute");
-    resp.results["q"]
+    resp.results[&OpSlot(0)]
         .records
         .iter()
         .map(|r| r.as_value().into_owned())
@@ -174,10 +196,11 @@ async fn run_changes_since(shamir: &ShamirDb, db: &str, cursor: u64) -> QueryVal
         )
         .await
         .expect("ChangesSince execute");
-    let QueryRecord::TypedReply(TypedReplyDto::ChangesSinceResponse(response)) =
-        &resp.results["cs"].records[0]
-    else {
+    let QueryRecord::TypedReply(dto) = &resp.results[&OpSlot(0)].records[0] else {
         panic!("ChangesSince result is a typed response record");
+    };
+    let TypedReplyDto::ChangesSinceResponse(response) = dto.as_ref() else {
+        panic!("typed reply is a ChangesSinceResponse");
     };
     let bytes = rmp_serde::to_vec_named(response).expect("ChangesSince response encoding");
     rmp_serde::from_slice(&bytes).expect("ChangesSince named response value")
@@ -230,11 +253,11 @@ async fn temporal_lifecycle_e2e() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["ct"].records[0].get_value_str("created_table"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("created_table"),
         Some("users")
     );
     assert_eq!(
-        resp.results["ct"].records[0].get_value_bool("created"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("created"),
         Some(true)
     );
     // Fails if CreateTable silently drops the retention knob.
@@ -379,7 +402,7 @@ async fn temporal_lifecycle_e2e() {
         )
         .await
         .unwrap();
-    let rec = &resp.results["ph"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("purge_history"), Some("users"));
     assert_eq!(rec.get_value_str("repo"), Some("main"));
     let purged = rec.get_value_u64("purged").expect("purged is u64");
@@ -455,11 +478,11 @@ async fn temporal_lifecycle_e2e() {
         .await
         .unwrap();
     assert_eq!(
-        resp.results["sr"].records[0].get_value_str("set_retention"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("set_retention"),
         Some("users")
     );
     assert_eq!(
-        resp.results["sr"].records[0].get_value_bool("ok"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("ok"),
         Some(true)
     );
     // Fails if SetRetention didn't take effect on the MvccStore.

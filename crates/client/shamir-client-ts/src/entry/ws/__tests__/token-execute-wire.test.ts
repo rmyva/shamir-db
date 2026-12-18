@@ -42,7 +42,7 @@ describe('token WebSocket execute wire shape', () => {
     const result = await client.executeWithTouch('db', Batch.create().add('read', Query.from('items').select(['name'])).build());
     expect(socket.frames).toHaveLength(1);
     const outer = decodeRequestEnvelope(socket.frames[0]!);
-    const request = decodeDbRequest(outer.req) as { op: string; query_version: number; db: string; batch: { queries: Record<string, { op: Record<string, unknown>; return_result: boolean; after: string[]; when: unknown; abort_on_skip: boolean }>; interner_epochs: Record<string, unknown> } };
+    const request = decodeDbRequest(outer.req) as { op: string; query_version: number; db: string; batch: { queries: Record<string, { op: Record<string, unknown>; return_result: boolean; after: string[]; when: unknown; abort_on_skip: boolean }> } };
     expect(request.op).toBe('execute');
     expect(request.query_version).toBe(4);
     expect(request.db).toBe('db');
@@ -57,8 +57,9 @@ describe('token WebSocket execute wire shape', () => {
       },
       return_result: true, after: [], when: null, abort_on_skip: false,
     });
-    // The decoded numeric request carries no interner epoch work.
-    expect(request.batch.interner_epochs).toEqual({});
+    // interner_epochs (BatchRequest member 11) is a retired tombstone: the
+    // encoder never emits it and the Rust decode refuses it.
+    expect('interner_epochs' in request.batch).toBe(false);
     expect(result.results.read?.records).toEqual([{ name: 'ok' }]);
     expect(requestHttp).not.toHaveBeenCalled();
     await client.close();

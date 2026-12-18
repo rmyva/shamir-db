@@ -12,10 +12,11 @@ use shamir_engine::validator::schema::{
 };
 use shamir_engine::validator::{ValidatorBinding, ValidatorRegistry, WriteOp};
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::write;
-use shamir_query_builder::write::doc;
+use shamir_query_builder::write::{self, doc, LocalFieldDictionary};
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_types::access::Actor;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::record_id::RecordId;
 use smallvec::smallvec;
 
@@ -31,7 +32,7 @@ pub(in super::super) fn run(h: &mut Harness) {
     // key off. Driven via `execute_batch` (not raw `insert_tx`) because the
     // FK-child hook lives in `query_runner.rs`, one layer above the table
     // API Group 1 drives directly.
-    async fn make_fk_child_repo() -> RepoInstance {
+    async fn make_fk_child_repo() -> (RepoInstance, LocalFieldDictionary) {
         let repo_config = RepoConfig {
             name: "default".to_string(),
             factory: BoxRepoFactory::in_memory(),
@@ -52,13 +53,62 @@ pub(in super::super) fn run(h: &mut Harness) {
         // (which `require_footprint_if_fk_child` consults) is keyed on the
         // constraint existing, not on which action it declares.
         let registry = Arc::new(ValidatorRegistry::new());
+        let mut child_table = db
+            .get_table("default", "bench_child")
+            .await
+            .expect("get_table bench_child");
+        let interner = child_table
+            .interner_for_test()
+            .get()
+            .await
+            .expect("interner");
+        let k_parent_id = match interner.touch_ind("parent_id").expect("touch parent_id") {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        let k_label = match interner.touch_ind("label").expect("touch label") {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        // Parent field `id` must be a repository-published `FieldId` (§11),
+        // so resolve it through the parent table's own interner — same way
+        // the child fields above are resolved.
+        let parent_table = db
+            .get_table("default", "bench_parent")
+            .await
+            .expect("get_table bench_parent");
+        let parent_interner = parent_table
+            .interner_for_test()
+            .get()
+            .await
+            .expect("interner");
+        let k_parent_pk = match parent_interner.touch_ind("id").expect("touch id") {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        let k_parent_name = match parent_interner.touch_ind("name").expect("touch name") {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        let parent_scope = LocalFieldDictionary::from_pairs([
+            ("id", FieldId::new(k_parent_pk.id()).expect("nonzero id")),
+            (
+                "name",
+                FieldId::new(k_parent_name.id()).expect("nonzero name"),
+            ),
+        ])
+        .expect("parent dictionary");
+        let child_scope = LocalFieldDictionary::from_pairs([
+            (
+                "parent_id",
+                FieldId::new(k_parent_id.id()).expect("nonzero parent_id"),
+            ),
+            ("label", FieldId::new(k_label.id()).expect("nonzero label")),
+        ])
+        .expect("child dictionary");
         let child_schema = SchemaValidator::new(vec![FieldRule {
-            path: vec!["parent_id".to_string()],
+            path: IdPath::new(vec![FieldId::new(k_parent_id.id()).unwrap()]).unwrap(),
             ty: TypeTag::Int,
             constraints: Constraints {
                 foreign_key: Some(ForeignKeyRef::with_on_delete(
                     "bench_parent",
-                    "id",
+                    FieldId::new(k_parent_pk.id()).expect("nonzero parent pk"),
                     FkAction::Restrict,
                 )),
                 required: true,
@@ -79,10 +129,6 @@ pub(in super::super) fn run(h: &mut Harness) {
             ops: smallvec![WriteOp::Delete],
             priority: 1000,
         };
-        let mut child_table = db
-            .get_table("default", "bench_child")
-            .await
-            .expect("get_table bench_child");
         child_table.set_validator_registry(Arc::clone(&registry));
         child_table
             .add_validator_binding(binding)
@@ -93,17 +139,19 @@ pub(in super::super) fn run(h: &mut Harness) {
         // measures commit-lock contention cost, not FK-violation aborts.
         let mut seed = Batch::new();
         seed.id(1);
-        seed.insert(
+        seed.try_insert(
             "ins_parent",
             write::insert("bench_parent")
                 .row(doc().set("id", 1).unwrap().set("name", "seed").unwrap()),
-        );
+            &parent_scope,
+        )
+        .expect("seed parent insert");
         let resolver = FkChildBenchResolver { repo: repo.clone() };
         execute_batch(&seed.build(), &resolver, None, None, Actor::System, "bench")
             .await
             .expect("seed parent row");
 
-        repo
+        (repo, child_scope)
     }
 
     struct FkChildBenchResolver {
@@ -145,20 +193,21 @@ pub(in super::super) fn run(h: &mut Harness) {
             move || {
                 let iter_i = fk_iter_ctr.fetch_add(1, Ordering::Relaxed);
                 async move {
-                    let repo = make_fk_child_repo().await;
-                    (repo, iter_i)
+                    let (repo, child_scope) = make_fk_child_repo().await;
+                    (repo, iter_i, child_scope)
                 }
             },
-            move |(repo, iter_i)| async move {
+            move |(repo, iter_i, child_scope)| async move {
                 let mut handles = Vec::with_capacity(n);
                 for w in 0..n {
                     let resolver = FkChildBenchResolver { repo: repo.clone() };
+                    let child_scope = child_scope.clone();
                     let base = (iter_i as usize * n + w) * FK_BENCH_ROWS_PER_WRITER;
                     handles.push(tokio::spawn(async move {
                         let mut b = Batch::new();
-                        b.id("w");
+                        b.id(iter_i * n as u64 + w as u64 + 1);
                         for i in 0..FK_BENCH_ROWS_PER_WRITER {
-                            b.insert(
+                            b.try_insert(
                                 format!("ins_{i}"),
                                 write::insert("bench_child").row(
                                     doc()
@@ -167,7 +216,9 @@ pub(in super::super) fn run(h: &mut Harness) {
                                         .set("label", format!("v_{}_{}", base, i))
                                         .unwrap(),
                                 ),
-                            );
+                                &child_scope,
+                            )
+                            .expect("child insert lowers through child scope");
                         }
                         let out = execute_batch(
                             &b.build(),

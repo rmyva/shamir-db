@@ -3,7 +3,7 @@ use shamir_types::types::value::QueryValue;
 
 use crate::DbResult;
 
-use super::store::{qv_map1, TABLE_FUNCTION_FOLDERS, TABLE_VALIDATORS};
+use super::store::{dval_from_qv, dval_map1, TABLE_FUNCTION_FOLDERS, TABLE_VALIDATORS};
 use super::SystemStore;
 
 impl SystemStore {
@@ -21,8 +21,8 @@ impl SystemStore {
         let table = self.table(TABLE_VALIDATORS).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_VALIDATORS),
-            key: qv_map1("name", QueryValue::Str(name.to_string())),
-            value: rec,
+            key: dval_map1(self, &table, "name", QueryValue::Str(name.to_string())).await?,
+            value: dval_from_qv(self, &table, &rec).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;
@@ -35,10 +35,19 @@ impl SystemStore {
     pub async fn remove_validator(&self, name: &str) -> DbResult<()> {
         self.catalogue_write_fault_gate()?;
         let table = self.table(TABLE_VALIDATORS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_VALIDATORS),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
             select: None,
@@ -71,11 +80,20 @@ impl SystemStore {
         #[cfg(test)]
         self.count_validator_catalogue_read();
         let table = self.table(TABLE_VALIDATORS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let refs = crate::types::common::new_map();
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let query = crate::query::read::ReadQuery::new(TABLE_VALIDATORS).filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
         );
@@ -109,8 +127,8 @@ impl SystemStore {
         let table = self.table(TABLE_FUNCTION_FOLDERS).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_FUNCTION_FOLDERS),
-            key: qv_map1("path", QueryValue::Str(path_key.to_string())),
-            value: rec,
+            key: dval_map1(self, &table, "path", QueryValue::Str(path_key.to_string())).await?,
+            value: dval_from_qv(self, &table, &rec).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;
@@ -123,10 +141,19 @@ impl SystemStore {
     pub async fn remove_function_folder(&self, path_key: &str) -> DbResult<()> {
         self.catalogue_write_fault_gate()?;
         let table = self.table(TABLE_FUNCTION_FOLDERS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("path")
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_FUNCTION_FOLDERS),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["path".to_string()],
+                field: SystemStore::field_target(&table, "path").await?,
                 value: crate::query::filter::FilterValue::String(path_key.to_string()),
             },
             select: None,
@@ -161,11 +188,20 @@ impl SystemStore {
     /// Load a single function folder catalogue record by path key.
     pub async fn load_function_folder(&self, path_key: &str) -> DbResult<Option<QueryValue>> {
         let table = self.table(TABLE_FUNCTION_FOLDERS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("path")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let refs = crate::types::common::new_map();
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let query = crate::query::read::ReadQuery::new(TABLE_FUNCTION_FOLDERS).filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["path".to_string()],
+                field: SystemStore::field_target(&table, "path").await?,
                 value: crate::query::filter::FilterValue::String(path_key.to_string()),
             },
         );
@@ -191,8 +227,8 @@ impl SystemStore {
     /// L3-RV-TYPES-A7B1FCEC (b) — known allocation: the single
     /// `path.join("/")` per ancestor lookup cannot be borrowed away. The
     /// folder record's stored identity IS the joined string: it is written
-    /// as the `path` field (`save_function_folder_meta` →
-    /// `qv_map1("path", path_key.to_string())`) and read back via
+    /// as the `path` field (`save_function_folder_meta` → a `dval_map1`
+    /// `DVal::Map` keyed by the `path` field id) and read back via
     /// `Filter::Eq { field: ["path"], value: FilterValue::String(..) }` in
     /// `load_function_folder` — the filter value is an owned `String`, and
     /// the read path offers no borrowed-match API. The join here is
@@ -219,8 +255,8 @@ impl SystemStore {
         let table = self.table(TABLE_FUNCTION_FOLDERS).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_FUNCTION_FOLDERS),
-            key: qv_map1("path", QueryValue::Str(path_key.to_string())),
-            value: record.clone(),
+            key: dval_map1(self, &table, "path", QueryValue::Str(path_key.to_string())).await?,
+            value: dval_from_qv(self, &table, record).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;

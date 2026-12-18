@@ -2,15 +2,16 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
-use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
+use shamir_client::builder::dict::LocalFieldDictionary;
 use shamir_client::builder::doc;
 use shamir_client::builder::write::upsert;
 use shamir_client::builder::Query;
@@ -18,6 +19,7 @@ use shamir_client::{
     BatchRequest, BatchResponse, BrowserResumeOptions, BrowserWsOptions, Client, ConnectOptions,
     ResumeOptions, TokenTrust,
 };
+use shamir_query_types::read::{FieldId, OpSlot};
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, SecurityConfig,
@@ -267,24 +269,24 @@ pub fn browser_resume_options(matrix: &Matrix, client: &Client) -> BrowserResume
 /// the existing fixture DDL safely.
 pub async fn create_db_and_items(client: &Client, db: &str) {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("mk", ddl::create_db(db));
     let resp = client
         .execute("default", mk_db.build())
         .await
         .expect("create db");
-    assert!(resp.results.contains_key("mk"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     let resp = client
         .execute(db, mk_table.build())
         .await
         .expect("create table");
-    assert!(resp.results.contains_key("mr"));
-    assert!(resp.results.contains_key("tb"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
+    assert!(resp.results.contains_key(&OpSlot(1)));
 }
 
 pub async fn exercise(client: &Client, db: &str) {
@@ -292,18 +294,20 @@ pub async fn exercise(client: &Client, db: &str) {
     create_db_and_items(client, db).await;
 
     let mut batch = Batch::new();
-    batch.id("rw");
+    batch.id(3);
     batch
         .try_upsert(
             "ins",
             upsert("items")
-                .key(mpack!({"sku": "X1"}))
+                .key(doc! { "sku" => "X1" })
                 .value(doc! { "sku" => "X1", "qty" => 42 }),
         )
         .unwrap();
-    batch.query("rd", Query::from("items"));
+    batch
+        .try_query("rd", Query::from("items"))
+        .expect("query build");
     let resp = client.execute(db, batch.build()).await.expect("rw");
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp.results.get(&OpSlot(1)).expect("rd result");
     assert_eq!(rd.records.len(), 1);
     assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
     assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));
@@ -406,7 +410,7 @@ pub fn token_ws_error_body(request_id: u8, code: &str) -> Vec<u8> {
 /// caught because the row it must overwrite carries a different marker.
 pub fn roundtrip_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("num-e2e");
+    batch.id(4);
     batch
         .try_upsert(
             "up",
@@ -415,7 +419,9 @@ pub fn roundtrip_batch() -> BatchRequest {
                 .value(doc! { "k" => "e2e", "marker" => "numeric-roundtrip", "n" => 7 }),
         )
         .expect("upsert op builds");
-    batch.query("rd", Query::from("items"));
+    batch
+        .try_query("rd", Query::from("items"))
+        .expect("query build");
     batch.build()
 }
 
@@ -429,7 +435,7 @@ pub fn roundtrip_batch() -> BatchRequest {
 /// leaves the seed row visible and the full-row comparison fails.
 pub fn seed_numeric_key_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.id("num-seed");
+    batch.id(5);
     batch
         .try_upsert(
             "up",
@@ -455,7 +461,7 @@ pub fn seed_numeric_key_batch() -> BatchRequest {
 /// returned row is exactly the three written fields `k`/`marker`/`n` —
 /// nothing more, nothing less.
 pub fn full_row(resp: &BatchResponse) -> QueryValue {
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp.results.get(&OpSlot(1)).expect("rd result");
     assert_eq!(rd.records.len(), 1, "fixed-key upsert leaves one row");
     let value = rd.records[0].as_value();
     let QueryValue::Map(map) = &*value else {
@@ -490,4 +496,27 @@ pub fn expected_full_row() -> QueryValue {
     );
     m.insert("n".to_string(), QueryValue::Int(7));
     map
+}
+
+/// Local field dictionary for a repo's published fields, resolved through
+/// the client's interner cache (numeric field-ID wire §B).
+pub async fn repo_field_dict(
+    client: &Client,
+    db: &str,
+    repo: &str,
+    names: &[&str],
+) -> Rc<LocalFieldDictionary> {
+    client
+        .dump_repo(db, repo)
+        .await
+        .expect("interner dump must succeed");
+    let mut dict = LocalFieldDictionary::new();
+    for name in names {
+        let raw = client
+            .resolve_field(db, repo, name)
+            .unwrap_or_else(|| panic!("field {name:?} missing from the {db}.{repo} dictionary"));
+        let id = FieldId::new(raw).expect("interner issued a zero id");
+        dict.touch(name, id).expect("dictionary touch failed");
+    }
+    Rc::new(dict)
 }

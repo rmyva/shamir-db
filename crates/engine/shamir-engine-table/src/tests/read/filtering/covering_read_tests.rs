@@ -9,9 +9,11 @@
 //!      `get_many`; when `get_many` returns `None` (deleted record), the
 //!      row is silently skipped, preventing phantom reads.
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target;
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
 use shamir_query_types::read::OrderBy;
 use shamir_query_types::read::ReadQuery;
@@ -19,12 +21,11 @@ use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::RecordKey;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate};
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -76,11 +77,11 @@ async fn insert_record(tbl: &TableManager, score: i64, email: &str) -> RecordId 
 
 /// Build a `ReadQuery` that will trigger the sorted-index scan:
 ///   SELECT email FROM t WHERE score BETWEEN lo AND hi
-fn range_query(lo: i64, hi: i64) -> ReadQuery {
+fn range_query(interner: &Interner, lo: i64, hi: i64) -> ReadQuery {
     ReadQuery::new("t")
-        .select(Select::fields(["email"]))
+        .select(Select::fields([field_target(interner, "email")]))
         .filter(Filter::Between {
-            field: FieldPath::from(vec!["score".to_string()]),
+            field: filter_field_target::field_target(interner, "score"),
             from: FilterValue::Int(lo),
             to: FilterValue::Int(hi),
         })
@@ -111,7 +112,7 @@ async fn covering_index_only_matches_full_fetch() {
     let ctx = FilterContext::new(interner, &refs);
 
     // Query: SELECT email WHERE score BETWEEN 20 AND 40 → b, c, d.
-    let query = range_query(20, 40);
+    let query = range_query(interner, 20, 40);
     let result = tbl.read(&query, &ctx).await.unwrap();
 
     // Collect returned emails.
@@ -184,7 +185,10 @@ async fn covering_index_only_rejects_stale_posting_no_phantom() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let pre = tbl.read(&range_query(20, 40), &ctx).await.unwrap();
+    let pre = tbl
+        .read(&range_query(interner, 20, 40), &ctx)
+        .await
+        .unwrap();
     let pre_emails: Vec<String> = pre
         .records
         .iter()
@@ -207,7 +211,10 @@ async fn covering_index_only_rejects_stale_posting_no_phantom() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let result = tbl.read(&range_query(20, 40), &ctx).await.unwrap();
+    let result = tbl
+        .read(&range_query(interner, 20, 40), &ctx)
+        .await
+        .unwrap();
 
     let emails: Vec<String> = result
         .records
@@ -282,7 +289,7 @@ async fn topk_order_by_limit_emits_pagination() {
 
     // ORDER BY score DESC LIMIT 2 → triggers the top-K heap path.
     let query = ReadQuery::new("t")
-        .order_by(OrderBy::desc("score"))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .limit(2);
     let result = tbl.read(&query, &ctx).await.unwrap();
 
@@ -340,9 +347,12 @@ async fn limit_queries_all_emit_pagination_contract() {
     insert_record(&tbl, 30, "c@example.com").await;
     insert_record(&tbl, 40, "d@example.com").await;
     insert_record(&tbl, 50, "e@example.com").await;
+    let interner = tbl.interner().get().await.unwrap();
 
     // (1) sorted-index ORDER BY ASC LIMIT → read_order_limit_fast (first_k).
-    let asc = ReadQuery::new("t").order_by(OrderBy::asc("score")).limit(2);
+    let asc = ReadQuery::new("t")
+        .order_by(OrderBy::asc(field_target(interner, "score")))
+        .limit(2);
     assert!(
         read_has_pagination(&tbl, &asc).await,
         "sorted-index ORDER BY ASC + LIMIT must emit pagination"
@@ -350,7 +360,7 @@ async fn limit_queries_all_emit_pagination_contract() {
 
     // (2) sorted-index ORDER BY DESC LIMIT → read_order_limit_fast (last_k).
     let desc = ReadQuery::new("t")
-        .order_by(OrderBy::desc("score"))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .limit(2);
     assert!(
         read_has_pagination(&tbl, &desc).await,
@@ -403,7 +413,7 @@ async fn count_total_true_excludes_topk_fast_path() {
     // (1) ORDER BY score DESC LIMIT 2 + count_total=true → must NOT take the
     //     top-K heap; the full-sort path must report the TRUE total.
     let with_total = ReadQuery::new("t")
-        .order_by(OrderBy::desc("score"))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .limit(2)
         .count_total(true);
     let result = tbl.read(&with_total, &ctx).await.unwrap();
@@ -440,7 +450,7 @@ async fn count_total_true_excludes_topk_fast_path() {
     //     and total_count is None (the intentional fast-path behavior is
     //     unchanged; this guards against always routing to the slow path).
     let no_total = ReadQuery::new("t")
-        .order_by(OrderBy::desc("score"))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .limit(2);
     let result = tbl.read(&no_total, &ctx).await.unwrap();
     assert_eq!(

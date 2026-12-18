@@ -30,7 +30,10 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::table_token_for;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::write;
+use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::write::DVal;
 use shamir_server::logical_import;
 use shamir_server::logical_import::CommitBoundary;
 use shamir_server_security::user_directory::FjallUserDirectory;
@@ -39,7 +42,6 @@ use shamir_sync::replication_seed::{
 };
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
 use shamir_wal::{WalEntryV2, WalEventHeader, WalOpV2};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -383,18 +385,48 @@ async fn build_field_fixture(root: &Path, rows: usize) {
     .unwrap();
     let instance = home.get_db(fixture::DB_NAME).unwrap();
     instance.get_table("bulk", "fields").await.unwrap();
+    // Live per-repo dictionary: fence the incarnation, then intern every
+    // row's distinct field name through the repo interner (public path,
+    // mirroring `logical_dump/fixture.rs::scope_of`).
+    let repo_handle = instance.get_repo("bulk").unwrap();
+    let permit = repo_handle
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = repo_handle
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let scope = ScopeTable {
+        repo: "bulk".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    let mgr = repo_handle.repo_interner().await.unwrap();
+    let interner = mgr.get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
     let body = "y".repeat(BODY_BYTES);
     for start in (0..rows).step_by(CUSTOM_BATCH_OPS) {
         let mut batch = Batch::new();
+        batch.scopes([scope.clone()]);
         for i in start..(start + CUSTOM_BATCH_OPS).min(rows) {
             // Distinct ASCII name, exactly NAME_BYTES UTF-8 bytes per row.
             let name = format!("f{i:020}_{}", "n".repeat(NAME_BYTES - 22));
             assert_eq!(name.len(), NAME_BYTES);
+            let key = interner
+                .touch_ind(&name)
+                .unwrap_or_else(|e| panic!("interner touch {name:?}: {e}"))
+                .into_key();
+            let id = FieldId::new(key.id()).expect("interner issued a zero id");
+            dict.touch(&name, id).expect("dictionary touch failed");
             let mut row = new_map();
-            row.insert(name, QueryValue::Str(body.clone()));
+            row.insert(id, DVal::String(body.clone()));
             batch.op(
                 format!("put_field_{i:06}"),
-                write::Insert::with_repo("bulk", "fields").row(QueryValue::Map(row)),
+                write::Insert::with_repo("bulk", "fields")
+                    .row_dval(DVal::Map(row))
+                    .build(&dict)
+                    .expect("row lowers"),
             );
         }
         home.execute(fixture::DB_NAME, &batch.build())

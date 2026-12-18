@@ -2,6 +2,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use shamir_index::IndexWriteOp;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::predicate_set::{key_in_interval, PredicateDep};
@@ -14,6 +15,15 @@ use shamir_types::types::value::InnerValue;
 use crate::index::sorted_index_manager::{SortedIndexDefinition, SortedIndexManager};
 use crate::query::filter::{Filter, FilterValue};
 use crate::tx::predicate_range::{predicate_to_index_deps, predicate_to_index_range};
+
+fn field(interner: &Interner, name: &str) -> FieldTarget {
+    let key = interner
+        .get_ind(name)
+        .expect("field must be registered in fixture interner");
+    let fid = FieldId::new(key.id()).expect("valid FieldId");
+    let path = IdPath::new(vec![fid]).expect("valid IdPath");
+    FieldTarget::Source(path)
+}
 
 async fn fixture() -> (SortedIndexManager, Arc<Interner>, u64) {
     let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -37,7 +47,7 @@ async fn fixture() -> (SortedIndexManager, Arc<Interner>, u64) {
 async fn maps_gt_to_excluded_lo() {
     let (mgr, interner, idx_id) = fixture().await;
     let f = Filter::Gt {
-        field: vec!["age".into()],
+        field: field(&interner, "age"),
         value: FilterValue::Int(30),
     };
     let dep = predicate_to_index_range(&f, &mgr, &interner, 42).unwrap();
@@ -61,7 +71,7 @@ async fn maps_gt_to_excluded_lo() {
 async fn maps_gte_to_included_lo() {
     let (mgr, interner, _) = fixture().await;
     let f = Filter::Gte {
-        field: vec!["age".into()],
+        field: field(&interner, "age"),
         value: FilterValue::Int(30),
     };
     let dep = predicate_to_index_range(&f, &mgr, &interner, 1).unwrap();
@@ -79,20 +89,20 @@ async fn maps_lt_lte_between_eq() {
     let (mgr, interner, _) = fixture().await;
     for f in [
         Filter::Lt {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             value: FilterValue::Int(30),
         },
         Filter::Lte {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             value: FilterValue::Int(30),
         },
         Filter::Between {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             from: FilterValue::Int(10),
             to: FilterValue::Int(20),
         },
         Filter::Eq {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             value: FilterValue::Int(30),
         },
     ] {
@@ -109,45 +119,45 @@ async fn returns_none_for_unsupported_ops() {
     let (mgr, interner, _) = fixture().await;
     for f in [
         Filter::Ne {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             value: FilterValue::Int(0),
         },
         Filter::Like {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             pattern: "x%".into(),
         },
         Filter::ILike {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             pattern: "x%".into(),
         },
         Filter::Regex {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             pattern: "^x".into(),
         },
         Filter::Computed {
             expr_op: "lower".into(),
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             expr_args: None,
             cmp: "eq".into(),
             value: FilterValue::Int(0),
         },
         Filter::Fts {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             query: "x".into(),
             mode: "and".into(),
             limit: None,
         },
         Filter::IsNull {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
         },
         Filter::In {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             values: vec![FilterValue::Int(1)],
         },
         Filter::Or { filters: vec![] },
         Filter::Not {
             filter: Box::new(Filter::Eq {
-                field: vec!["age".into()],
+                field: field(&interner, "age"),
                 value: FilterValue::Int(0),
             }),
         },
@@ -164,7 +174,7 @@ async fn returns_none_for_unsupported_ops() {
 async fn returns_none_when_no_index_on_field() {
     let (mgr, interner, _) = fixture().await;
     let f = Filter::Gt {
-        field: vec!["weight".into()],
+        field: field(&interner, "by_age"),
         value: FilterValue::Int(30),
     };
     assert!(predicate_to_index_range(&f, &mgr, &interner, 1).is_none());
@@ -174,12 +184,14 @@ async fn returns_none_when_no_index_on_field() {
 async fn returns_none_for_unencodable_value() {
     let (mgr, interner, _) = fixture().await;
     let f = Filter::Eq {
-        field: vec!["age".into()],
-        value: FilterValue::field_ref("other"),
+        field: field(&interner, "age"),
+        value: FilterValue::FieldRef {
+            path: field(&interner, "age"),
+        },
     };
     assert!(predicate_to_index_range(&f, &mgr, &interner, 1).is_none());
     let nan = Filter::Gt {
-        field: vec!["age".into()],
+        field: field(&interner, "age"),
         value: FilterValue::Float(f64::NAN),
     };
     assert!(predicate_to_index_range(&nan, &mgr, &interner, 1).is_none());
@@ -191,11 +203,11 @@ async fn and_emits_one_dep_per_scalar_conjunct() {
     let f = Filter::And {
         filters: vec![
             Filter::Gt {
-                field: vec!["age".into()],
+                field: field(&interner, "age"),
                 value: FilterValue::Int(10),
             },
             Filter::Lt {
-                field: vec!["age".into()],
+                field: field(&interner, "age"),
                 value: FilterValue::Int(20),
             },
         ],
@@ -211,11 +223,11 @@ async fn and_with_one_coarse_conjunct_marks_overall_coarse() {
     let f = Filter::And {
         filters: vec![
             Filter::Gt {
-                field: vec!["age".into()],
+                field: field(&interner, "age"),
                 value: FilterValue::Int(10),
             },
             Filter::Regex {
-                field: vec!["age".into()],
+                field: field(&interner, "age"),
                 pattern: "x".into(),
             },
         ],
@@ -230,7 +242,7 @@ async fn gt_dep_round_trips_through_key_in_interval() {
     let (mgr, interner, idx_id) = fixture().await;
     let dep = predicate_to_index_range(
         &Filter::Gt {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             value: FilterValue::Int(30),
         },
         &mgr,
@@ -279,7 +291,7 @@ async fn rv_predicate_range_52fb938f_manager_posting_matches_shared_layout_and_t
         .expect("sorted index planner must produce a posting");
     let dep = predicate_to_index_range(
         &Filter::Between {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             from: FilterValue::Int(10),
             to: FilterValue::Int(20),
         },
@@ -308,7 +320,7 @@ async fn between_dep_round_trips_through_key_in_interval() {
     let (mgr, interner, idx_id) = fixture().await;
     let dep = predicate_to_index_range(
         &Filter::Between {
-            field: vec!["age".into()],
+            field: field(&interner, "age"),
             from: FilterValue::Int(10),
             to: FilterValue::Int(20),
         },

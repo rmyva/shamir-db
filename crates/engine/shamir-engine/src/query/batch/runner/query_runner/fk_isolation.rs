@@ -1,7 +1,6 @@
 use shamir_query_types::batch::BatchError;
-use shamir_query_types::write::{ConflictAction, InsertConflict, InsertOp, SetOp};
+use shamir_query_types::write::{ConflictAction, DVal, InsertConflict, InsertOp, SetOp};
 use shamir_types::core::interner::Interner;
-use shamir_types::types::value::QueryValue;
 
 use crate::query::batch::executor_traits::BatchResolver;
 use crate::query::TableRef;
@@ -476,9 +475,8 @@ pub(in crate::query::batch) fn unique_violation_index(detail: &str) -> Option<u6
 /// #2196 item B: the target unique index id(s) for an implicit upsert
 /// (`SetOp`) — derived CONSERVATIVELY from the registered unique definitions
 /// only, with NO post-error lookup of any posting/record: the SET key
-/// document's top-level field names resolve to interned ids (a dotted name
-/// or an un-interned name fails closed to the empty set), and every unique
-/// definition whose path
+/// document's top-level field ids are used directly (a non-map key fails
+/// closed to the empty set), and every unique definition whose path
 /// set EXACTLY equals that field-id set (same length, all single-segment
 /// top-level paths, order-independent set equality) contributes its
 /// `name_interned` id. No `IndexState` filter, matching
@@ -491,44 +489,26 @@ pub(in crate::query::batch) fn unique_violation_index(detail: &str) -> Option<u6
 /// owner id or key value is ever compared after the error.
 pub(in crate::query::batch) fn set_target_index_ids(
     table: &TableManager,
-    interner: &Interner,
+    _interner: &Interner,
     op: &SetOp,
 ) -> Vec<u64> {
-    let QueryValue::Map(map) = &op.key else {
+    let DVal::Map(map) = &op.key else {
         return Vec::new();
     };
-    let names: Vec<&String> = map.keys().collect();
-    target_index_ids_for_field_names(table, interner, &names)
+    let key_ids: Vec<u64> = map.keys().map(|field| field.get()).collect();
+    target_index_ids_for_field_ids(table, &key_ids)
 }
 
 /// Shared exact-field-set target-index-id derivation behind
 /// [`set_target_index_ids`] and [`insert_on_conflict_target_index_ids`]:
-/// every field name must be a top-level, interned name (a dotted or
-/// un-interned name fails closed to the empty set), and every unique
-/// definition whose path set EXACTLY equals that field-id set contributes
-/// its `name_interned` id — same rules, same no-IndexState-filter
-/// rationale, as documented on [`set_target_index_ids`].
-fn target_index_ids_for_field_names(
-    table: &TableManager,
-    interner: &Interner,
-    names: &[&String],
-) -> Vec<u64> {
-    if names.is_empty() {
+/// every unique definition whose path set EXACTLY equals that field-id
+/// set contributes its `name_interned` id — same rules, same
+/// no-IndexState-filter rationale, as documented on [`set_target_index_ids`].
+fn target_index_ids_for_field_ids(table: &TableManager, key_ids: &[u64]) -> Vec<u64> {
+    if key_ids.is_empty() {
         return Vec::new();
     }
-    let mut key_ids: Vec<u64> = Vec::with_capacity(names.len());
-    for name in names {
-        if name.contains('.') {
-            // Nested key name — same fail-closed rule as
-            // documented above.
-            return Vec::new();
-        }
-        match interner.get_ind(name) {
-            Some(key) => key_ids.push(key.id()),
-            // Un-interned name — no unique index can exist over it.
-            None => return Vec::new(),
-        }
-    }
+    let mut key_ids: Vec<u64> = key_ids.to_vec();
     key_ids.sort_unstable();
     let manager = table.index_manager_ref();
     let mut ids = Vec::new();
@@ -547,15 +527,15 @@ fn target_index_ids_for_field_names(
 
 /// #2196 item B2: the target unique index id(s) for an implicit INSERT with
 /// `on_conflict { action: select }` — derived BEFORE the attempt, purely
-/// from the op's `conflict.target` field names through the same exact
+/// from the op's `conflict.target` field-id paths through the same exact
 /// field-set match as [`set_target_index_ids`] (see its doc): every unique
 /// definition whose single-segment top-level path set exactly equals the
-/// interned target-field-id set contributes its id. Subset/superset/unrelated
+/// target-field-id set contributes its id. Subset/superset/unrelated
 /// indexes never qualify, so a commit-time violation carrying a FOREIGN
 /// index id can never enter the retry budget.
 pub(in crate::query::batch) fn insert_on_conflict_target_index_ids(
     table: &TableManager,
-    interner: &Interner,
+    _interner: &Interner,
     op: &InsertOp,
 ) -> Vec<u64> {
     let conflict: &InsertConflict = match &op.on_conflict {
@@ -565,8 +545,19 @@ pub(in crate::query::batch) fn insert_on_conflict_target_index_ids(
     if !matches!(conflict.action, ConflictAction::Select) {
         return Vec::new();
     }
-    let names: Vec<&String> = conflict.target.iter().collect();
-    target_index_ids_for_field_names(table, interner, &names)
+    if conflict
+        .target
+        .iter()
+        .any(|path| path.segments().len() != 1)
+    {
+        return Vec::new();
+    }
+    let key_ids: Vec<u64> = conflict
+        .target
+        .iter()
+        .map(|path| path.segments()[0].get())
+        .collect();
+    target_index_ids_for_field_ids(table, &key_ids)
 }
 
 /// #2196 item B2: parse the violated unique index's interned id out of a

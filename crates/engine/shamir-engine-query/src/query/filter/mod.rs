@@ -34,8 +34,8 @@ pub use pattern_guard::{
 };
 pub use query_ref_cache::{prescan_query_ref_cache, QueryRefCache};
 pub use resolve::{
-    compare_values, filter_value_to_inner, filter_value_to_query, intern_field_path, resolve_field,
-    resolve_field_ref, resolve_filter_query, resolve_filter_value,
+    compare_values, filter_value_to_inner, filter_value_to_query, id_path_keys, id_path_keys_vec,
+    resolve_field, resolve_field_ref, resolve_filter_query, resolve_filter_value,
 };
 // Crate-internal only (used by the ForEach executor to detect/resolve the
 // "whole column" `@alias[].field` form of `over` — Epic04/B, #653).

@@ -40,3 +40,18 @@ fn constructors_match_independent_struct_literal_wire_oracles() {
         );
     }
 }
+
+#[test]
+fn call_parameters_are_positional_typed_operands() {
+    let call = CallOp::new(
+        "by_id",
+        [
+            FilterValue::Int(7),
+            FilterValue::String("literal".to_owned()),
+        ],
+    );
+    assert_eq!(call.call, "by_id");
+    assert_eq!(call.params.len(), 2);
+    assert_eq!(call.params[0], FilterValue::Int(7));
+    assert_eq!(call.params[1], FilterValue::String("literal".to_owned()));
+}

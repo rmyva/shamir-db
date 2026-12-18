@@ -24,6 +24,7 @@ import type { SchemaMigrationBody } from '../../../../types/schema/migration-bod
 import { MigrationError } from '../client/error.js';
 import { validateMigrationBody } from '../model/index.js';
 import { Encoder, compareUtf8, concatBytes } from './encoder.js';
+import { MigrationDictionaries } from './dictionary.js';
 import { encodeMigrationOperation } from './operations.js';
 
 const utf8 = new TextEncoder();
@@ -34,10 +35,22 @@ function fail(message: string): never {
 }
 
 /**
- * Canonical bytes of one validated migration body (format v1). Validates
- * first — exactly like Rust `canonical_body` — then encodes.
+ * Canonical bytes of one validated migration body (format v1) WITHOUT pinned
+ * dictionaries: every DDL field-path operation refuses closed (FK1 §11).
  */
 export function canonicalMigrationBody(body: SchemaMigrationBody): Uint8Array {
+  return canonicalMigrationBodyWith(body, new MigrationDictionaries());
+}
+
+/**
+ * Canonical bytes with each operation's pinned repository dictionary; DDL
+ * field-path segments are verified against their repo's pin before they
+ * enter the bytes (mirror of Rust `canonical_body_with`).
+ */
+export function canonicalMigrationBodyWith(
+  body: SchemaMigrationBody,
+  dictionaries: MigrationDictionaries,
+): Uint8Array {
   if (body.metadata.canonical_version !== 1) {
     fail(
       `unknown schema migration canonical version ${String(body.metadata.canonical_version)}`,
@@ -65,7 +78,7 @@ export function canonicalMigrationBody(body: SchemaMigrationBody): Uint8Array {
     }
     e.count(body.operations.length);
     for (const operation of body.operations) {
-      e.bytes(encodeMigrationOperation(operation));
+      e.bytes(encodeMigrationOperation(operation, dictionaries));
     }
   } catch (error) {
     fail(`schema migration canonical encoding failed: ${(error as Error).message}`);
@@ -74,11 +87,18 @@ export function canonicalMigrationBody(body: SchemaMigrationBody): Uint8Array {
 }
 
 /**
- * SHA-256 checksum over `DOMAIN || canonical_version(u16 BE) || canonical
- * body` — the value journaled by the server and compared on apply.
+ * SHA-256 checksum WITHOUT pinned dictionaries: DDL field paths refuse closed.
  */
 export function migrationBodyChecksum(body: SchemaMigrationBody): Uint8Array {
-  const canonical = canonicalMigrationBody(body);
+  return migrationBodyChecksumWith(body, new MigrationDictionaries());
+}
+
+/** SHA-256 checksum over each operation's pinned repository dictionary. */
+export function migrationBodyChecksumWith(
+  body: SchemaMigrationBody,
+  dictionaries: MigrationDictionaries,
+): Uint8Array {
+  const canonical = canonicalMigrationBodyWith(body, dictionaries);
   const view = new DataView(new ArrayBuffer(2));
   view.setUint16(0, body.metadata.canonical_version, false);
   return sha256(concatBytes([DOMAIN, new Uint8Array(view.buffer.slice(0)), canonical]));
@@ -87,3 +107,5 @@ export function migrationBodyChecksum(body: SchemaMigrationBody): Uint8Array {
 /** Aliases matching the Rust names (`canonical_body` / `canonical_body_checksum`). */
 export const canonicalBody = canonicalMigrationBody;
 export const checksum = migrationBodyChecksum;
+export const canonicalBodyWith = canonicalMigrationBodyWith;
+export const checksumWith = migrationBodyChecksumWith;

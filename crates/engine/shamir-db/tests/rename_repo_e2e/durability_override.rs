@@ -13,7 +13,10 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::{doc, Insert};
 use shamir_query_types::durability::{DurabilityOverride, ReplicationServe, RetentionOverflow};
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::field_scope;
 
 async fn setup_memory() -> ShamirDb {
     let db = ShamirDb::init_memory().await.unwrap();
@@ -23,7 +26,7 @@ async fn setup_memory() -> ShamirDb {
 
 async fn describe_repo(db: &ShamirDb, name: &str) -> QueryValue {
     let mut batch = Batch::new();
-    batch.id("describe_repo");
+    batch.id(0);
     batch.describe_repo("describe", ddl::describe_repo(name).repo("testdb"));
     let response = db
         .execute(
@@ -34,7 +37,7 @@ async fn describe_repo(db: &ShamirDb, name: &str) -> QueryValue {
         )
         .await
         .unwrap();
-    response.results["describe"].records[0]
+    response.results[&OpSlot(0)].records[0]
         .as_value()
         .into_owned()
 }
@@ -535,11 +538,16 @@ async fn alter_repo_synced_commit_has_recoverable_prefix_after_return() {
     .await
     .unwrap();
 
+    let scope = field_scope(&db, "testdb", "r1", &["value"]).await;
     let mut batch = Batch::new();
     batch.id(4);
+    batch.scopes([scope.scope.clone()]);
     batch.insert(
         "insert_item",
-        Insert::with_repo("r1", "items").row(doc().set("value", 1).unwrap()),
+        Insert::with_repo("r1", "items")
+            .row(doc().set("value", 1).unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     db.execute(
         "testdb",

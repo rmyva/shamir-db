@@ -10,6 +10,7 @@ use shamir_types::access::{Actor, ResourcePath};
 use shamir_types::types::value::QueryValue;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // =====================================================================
 // Phase 1b-D: folder-meta persistence (#118)
@@ -22,11 +23,11 @@ async fn create_function_folder_persists_mkdir_p() {
     // Create ["reports", "daily"] → should create both "reports" and
     // "reports/daily".
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["reports", "daily"]));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let result = resp.results["op"].records[0].as_value().into_owned();
+    let result = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(
         result["created_function_folder"].as_array().unwrap(),
         &[
@@ -53,19 +54,19 @@ async fn create_function_folder_idempotent() {
     let db = setup_db().await;
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["utils"]));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
 
     // First create
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let created = rec["created"].as_array().unwrap();
     assert_eq!(created.len(), 1);
 
     // Second create → no error, but nothing new created.
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let created = rec["created"].as_array().unwrap();
     assert_eq!(
         created.len(),
@@ -93,7 +94,7 @@ async fn create_function_folder_meta_owner_is_actor() {
     let user_actor = Actor::User(55);
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["owned_folder"]));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     shamir
@@ -128,7 +129,7 @@ async fn function_folder_meta_survives_reopen() {
     shamir.add_repo("testdb", repo_config).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["persist_test"]));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     shamir.execute("testdb", &req).await.unwrap();
@@ -156,7 +157,7 @@ async fn slash_named_function_works_without_explicit_folder() {
     // Create a function with a slash-name — no explicit folder creation.
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(2);
     b.create_function(
         "op",
         ddl::create_function("math/abs")
@@ -200,7 +201,7 @@ async fn list_functions_over_wire() {
     let wasm = accept_wasm();
     for name in ["fn_alpha", "fn_beta"] {
         let mut b = Batch::new();
-        b.id("cf");
+        b.id(2);
         b.create_function(
             "op",
             ddl::create_function(name)
@@ -213,11 +214,11 @@ async fn list_functions_over_wire() {
     }
 
     let mut b = Batch::new();
-    b.id("lf");
+    b.id(3);
     b.list_functions("op", ddl::list_functions());
     let list_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let result = resp.results["op"].records[0].as_value().into_owned();
+    let result = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let fns = result["functions"].as_array().unwrap();
     // Phase 4: each entry is now a {name, kind} object. WASM functions
     // created via create_function report kind = "wasm".
@@ -240,7 +241,7 @@ async fn list_functions_filtered_by_folder() {
     let wasm = accept_wasm();
     for name in ["math/add", "math/sub", "str/upper"] {
         let mut b = Batch::new();
-        b.id("cf");
+        b.id(2);
         b.create_function(
             "op",
             ddl::create_function(name)
@@ -253,11 +254,11 @@ async fn list_functions_filtered_by_folder() {
     }
 
     let mut b = Batch::new();
-    b.id("lf");
+    b.id(3);
     b.list_functions("op", ddl::list_functions().folder("math"));
     let list_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let fns = rec["functions"].as_array().unwrap();
     // Phase 4: entries are {name, kind} objects.
     let names: Vec<&str> = fns.iter().map(|f| f["name"].as_str().unwrap()).collect();
@@ -277,7 +278,7 @@ async fn list_validators_all_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(4);
     b.create_validator(
         "op",
         ddl::create_validator("v_list_all")
@@ -290,7 +291,7 @@ async fn list_validators_all_over_wire() {
 
     // Bind it to a table so we can verify bound_in.
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(5);
     b.bind_validator(
         "op",
         ddl::bind_validator("v_list_all", "users")
@@ -302,11 +303,11 @@ async fn list_validators_all_over_wire() {
     db.execute("testdb", &bind_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("lv");
+    b.id(6);
     b.list_all_validators("op", ddl::list_all_validators());
     let list_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let items = rec["validators"].as_array().unwrap();
     assert!(!items.is_empty(), "should have at least one validator");
     let v = items
@@ -330,17 +331,17 @@ async fn list_function_folders_over_wire() {
 
     // Create folders
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["reports", "daily"]));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("lff");
+    b.id(7);
     b.list_function_folders("op", ddl::list_function_folders());
     let list_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let folders = rec["function_folders"].as_array().unwrap();
     assert!(
         folders.iter().any(|v| v == "reports"),
@@ -363,18 +364,18 @@ async fn list_function_folders_filtered_by_parent() {
         vec!["gamma".to_string()],
     ] {
         let mut b = Batch::new();
-        b.id("cff");
+        b.id(1);
         b.create_function_folder("op", ddl::create_function_folder(path));
         let req = b.to_request_via_msgpack().expect("batch request encoding");
         db.execute("testdb", &req).await.unwrap();
     }
 
     let mut b = Batch::new();
-    b.id("lff");
+    b.id(7);
     b.list_function_folders("op", ddl::list_function_folders().parent("alpha"));
     let list_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let folders = rec["function_folders"].as_array().unwrap();
     assert_eq!(
         folders.len(),

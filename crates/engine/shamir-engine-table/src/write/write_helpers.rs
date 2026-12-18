@@ -4,17 +4,15 @@
 //! (computed-field resolution, interning utilities) and the
 //! index-backed lookup helpers used by execute_update / execute_delete / execute_set.
 
-use std::borrow::Cow;
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
+use crate::table_manager::TableManager;
 use futures::StreamExt;
-
 use shamir_engine_query::query::filter::eval::{compile_filter, FilterNode};
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::{Filter, FilterValue};
+use shamir_engine_validator::validator::{TransformSpec, ValidatorFailure};
 use shamir_funclib::registry::ScalarRegistry;
 use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
+use shamir_query_types::read::FieldTarget;
 use shamir_storage::error::DbResult;
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::record_view::scalar_ref_cmp;
@@ -22,11 +20,8 @@ use shamir_types::record_view::RecordRef;
 use shamir_types::types::common::TMap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
-use shamir_wasm_host::builtin_scalars;
-
-use shamir_engine_validator::validator::{TransformSpec, ValidatorFailure};
-
-use crate::table_manager::TableManager;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Convert a [`ValidatorFailure`] into a [`DbError`](shamir_storage::error::DbError).
 pub(super) fn validator_failure_to_db_error(
@@ -34,18 +29,31 @@ pub(super) fn validator_failure_to_db_error(
 ) -> shamir_storage::error::DbError {
     match failure {
         ValidatorFailure::Failed(errors) => {
-            // Build a typed text summary of field-bound errors without
-            // external serialisation. Each entry is rendered as
-            // "field.path: code" (record-level errors omit the path).
-            // The resulting string always contains every field path and
-            // code, so callers that do substring-contains checks on the
-            // error message (e.g. `msg.contains("stale")`) continue to
-            // work unchanged.
+            // Numeric-only typed summary (§15 — the SDK renders prose
+            // locally): every entry renders as "repo/[id,…]: code"
+            // (record-level faults omit the path). No de-interning —
+            // codes and raw field ids only.
             let msg = errors
                 .iter()
-                .map(|e| match &e.field {
-                    Some(path) => format!("{}: {}", path.join("."), e.code),
-                    None => e.code.clone(),
+                .map(|e| {
+                    let fault = &e.0;
+                    let mut out = String::new();
+                    if let Some(repo) = fault.repo {
+                        out.push_str(&repo.to_string());
+                        out.push('/');
+                    }
+                    if let Some(path) = &fault.path {
+                        out.push('[');
+                        for (i, seg) in path.segments().iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(&seg.get().to_string());
+                        }
+                        out.push_str("]: ");
+                    }
+                    out.push_str(&(fault.code as u64).to_string());
+                    out
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -66,77 +74,6 @@ pub(super) fn validator_failure_to_db_error(
 // ============================================================================
 // Computed write values ("установка знаний" via inline `$fn`)
 // ============================================================================
-
-/// Detect whether a QueryValue field value encodes an inline function call
-/// (`{ "$fn": ... }`). Such fields are evaluated at write time and replaced
-/// by their computed result before the record is interned and persisted.
-pub(super) fn is_computed_field(v: &QueryValue) -> bool {
-    match v {
-        QueryValue::Map(m) => m.contains_key("$fn"),
-        _ => false,
-    }
-}
-
-/// Resolve any inline `$fn` computed fields in a record (the "computed value
-/// on write" feature). A field whose value is
-/// `{ "$fn": { "name": "strings/lower", "args": [{ "$ref": ["email"] }] } }`
-/// is evaluated through the scalar registry; `$ref` arguments resolve against
-/// the record's *literal* (non-computed) fields. The computed result replaces
-/// the field value.
-///
-/// **Fail-closed:** any evaluation failure (unknown function, unresolved
-/// `$ref`, type / arity error) aborts the write with an `Err` rather than
-/// storing a wrong or null value — a computed value is an integrity concern,
-/// not a best-effort hint.
-///
-/// Non-object values and records with no computed fields are returned
-/// unchanged, so the common (literal-only) write path pays nothing beyond one
-/// `any()` scan.
-pub(super) fn resolve_computed_record<'a>(
-    value: &'a QueryValue,
-    _interner: &Interner,
-) -> Result<Cow<'a, QueryValue>, String> {
-    let obj = match value {
-        QueryValue::Map(m) => m,
-        _ => return Ok(Cow::Borrowed(value)),
-    };
-    if !obj.values().any(is_computed_field) {
-        return Ok(Cow::Borrowed(value));
-    }
-
-    // `$ref` resolves only against literal fields; a reference to another
-    // computed field is intentionally unresolved (fail-closed) so computed
-    // fields can't depend on evaluation order.
-    let literal: TMap<String, QueryValue> = obj
-        .iter()
-        .filter(|(_, v)| !is_computed_field(v))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
-    let scalars = builtin_scalars();
-    let mut out: TMap<String, QueryValue> = obj.clone();
-    for (k, v) in obj {
-        if !is_computed_field(v) {
-            continue;
-        }
-        // Deserialize the computed field value as FilterValue via the
-        // msgpack round-trip: QueryValue → rmp_serde bytes → FilterValue.
-        // Both types share the same serde shape (untagged enum), so the
-        // msgpack encoding produced by QueryValue is byte-identical to
-        // what FilterValue's deserializer expects — no extra encoding involved.
-        let bytes = rmp_serde::to_vec_named(v)
-            .map_err(|e| format!("computed field '{k}': msgpack encode: {e}"))?;
-        let fv: FilterValue =
-            rmp_serde::from_slice(&bytes).map_err(|e| format!("computed field '{k}': {e}"))?;
-        // C6 (#80): eval_write_value now returns QueryValue directly — the
-        // $fn round-trip (inner→query→funclib→query→inner) is gone, and the
-        // result flows straight into the (already QueryValue) record map.
-        let result = eval_write_value(&fv, &literal, scalars)
-            .map_err(|e| format!("computed field '{k}': {e}"))?;
-        out.insert(k.clone(), result);
-    }
-    Ok(Cow::Owned(QueryValue::Map(out)))
-}
 
 // ============================================================================
 // Literal DEFAULT stamp (Phase ②.4c — insert path)
@@ -160,21 +97,36 @@ pub(super) fn resolve_computed_record<'a>(
 /// Non-map records are returned unchanged (defaults are field-scoped). The
 /// caller is expected to fast-skip when `defaults` is empty (the common hot
 /// path — tables without a `default` rule).
-pub(super) fn apply_defaults(rec: &mut QueryValue, defaults: &[(Vec<String>, QueryValue)]) {
+pub(super) fn apply_defaults(
+    rec: &mut QueryValue,
+    interner: &Interner,
+    defaults: &[(shamir_query_types::read::IdPath, QueryValue)],
+) {
     let m = match rec {
         QueryValue::Map(m) => m,
         _ => return,
     };
     for (path, default) in defaults {
-        // MVP: single-segment path only. A multi-segment default is a
-        // future enhancement; skip it here rather than partially applying.
-        let field = match path.first() {
-            Some(f) if path.len() == 1 => f,
-            _ => continue,
+        // MVP: single-segment path only (a multi-segment default is a
+        // future enhancement). The field id is spelled through the repo
+        // dictionary — an unregistered default field is skipped, never
+        // interned here.
+        if path.segments().len() != 1 {
+            continue;
+        }
+        let field = match path
+            .segments()
+            .first()
+            .and_then(|id| interner.get_str(&InternerKey::new(id.get())))
+        {
+            Some(f) => f.to_string(),
+            None => {
+                continue;
+            }
         };
         // ABSENCE check: only stamp when the key is missing. Present-as-Null
         // is an explicit value — do NOT overwrite.
-        if !m.contains_key(field) {
+        if !m.contains_key(&field) {
             m.insert(field.clone(), default.clone());
         }
     }
@@ -214,7 +166,8 @@ pub(super) fn apply_defaults(rec: &mut QueryValue, defaults: &[(Vec<String>, Que
 /// common hot path — no transforms declared).
 pub(crate) fn apply_transforms(
     rec: &mut QueryValue,
-    transforms: &[(Vec<String>, TransformSpec)],
+    interner: &Interner,
+    transforms: &[(shamir_query_types::read::IdPath, TransformSpec)],
     scalars: &ScalarRegistry,
     now_ns: u64,
     is_insert: bool,
@@ -224,10 +177,21 @@ pub(crate) fn apply_transforms(
         _ => return,
     };
     for (path, spec) in transforms {
-        // MVP: single-segment path only.  Multi-segment is a future enhancement.
-        let field = match path.first() {
-            Some(f) if path.len() == 1 => f,
-            _ => continue,
+        // MVP: single-segment path only (multi-segment is a future
+        // enhancement). Field id spelled through the repo dictionary —
+        // unregistered transform fields are skipped, never interned here.
+        if path.segments().len() != 1 {
+            continue;
+        }
+        let field = match path
+            .segments()
+            .first()
+            .and_then(|id| interner.get_str(&InternerKey::new(id.get())))
+        {
+            Some(f) => f.to_string(),
+            None => {
+                continue;
+            }
         };
         match spec {
             TransformSpec::AutoNow => {
@@ -263,7 +227,7 @@ pub(crate) fn apply_transforms(
                     // that role belongs to CHECK rules.  The skip is logged
                     // at warn-level so a failing/typo'd default expression is
                     // discoverable rather than completely silent.
-                    match eval_write_value(expr, &literal, scalars) {
+                    match eval_write_value(expr, &literal, scalars, interner) {
                         Ok(v) => {
                             m.insert(field.clone(), v);
                         }
@@ -294,6 +258,7 @@ pub(super) fn eval_write_value(
     fv: &FilterValue,
     literal: &TMap<String, QueryValue>,
     scalars: &ScalarRegistry,
+    interner: &Interner,
 ) -> Result<QueryValue, String> {
     match fv {
         FilterValue::Null => Ok(QueryValue::Null),
@@ -302,15 +267,35 @@ pub(super) fn eval_write_value(
         FilterValue::Float(f) => Ok(QueryValue::F64(*f)),
         FilterValue::String(s) => Ok(QueryValue::Str(s.clone())),
         FilterValue::Binary(b) => Ok(QueryValue::Bin(b.clone())),
-        FilterValue::FieldRef { path } => qv_nav(literal, path)
-            .cloned()
-            .ok_or_else(|| format!("$ref '{}' not found among literal fields", path.join("."))),
+        FilterValue::FieldRef { path } => match path {
+            FieldTarget::Source(id_path) => {
+                let spelled: Vec<String> = id_path
+                    .segments()
+                    .iter()
+                    .map(|id| {
+                        interner
+                            .get_str(&InternerKey::new(id.get()))
+                            .map(|s| s.to_string())
+                            .ok_or_else(|| format!("unregistered field id {}", id.get()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                qv_nav(literal, &spelled).cloned().ok_or_else(|| {
+                    format!(
+                        "$ref '{}' not found among literal fields",
+                        spelled.join(".")
+                    )
+                })
+            }
+            // Output slots and record identity are request-local read-side
+            // targets — never spellable names on the write path.
+            _ => Err("write $ref must reference a source field".to_string()),
+        },
         FilterValue::FnCall { call } => {
             // Args are QueryValue → straight to funclib; result kept as
             // QueryValue. Zero InnerValue, zero round-trip (C6 #80).
             let mut qv_args = Vec::with_capacity(call.args().len());
             for a in call.args() {
-                let qv = eval_write_value(a, literal, scalars)?;
+                let qv = eval_write_value(a, literal, scalars, interner)?;
                 qv_args.push(qv);
             }
             // Preserve the supplied registry, including shadowing, while giving
@@ -522,4 +507,75 @@ impl TableManager {
         }
         Ok(None)
     }
+}
+
+/// Convert a write-operand `DVal` document into the name-keyed `QueryValue`
+/// shape the local merge/overlay machinery consumes, spelling each `FieldId`
+/// through the repo interner (`get_str` — a no-mint read). This is a LOCAL
+/// adapter at the write boundary: the wire operand is ID-keyed, the merge
+/// overlay and result rows are de-interned maps. Unregistered ids are a
+/// validation error — never interned here, never invented.
+///
+/// `Executable` operands (EXT +1) and reflective keys (EXT +2) are refused:
+/// executable write nodes need the scoped evaluation lane, which this local
+/// adapter does not implement.
+pub(super) fn dval_to_query_value_named(
+    value: &shamir_query_types::write::DVal,
+    interner: &Interner,
+) -> Result<QueryValue, String> {
+    use shamir_query_types::write::DVal as DV;
+    let spell = |id: shamir_query_types::read::FieldId| -> Result<String, String> {
+        interner
+            .get_str(&InternerKey::new(id.get()))
+            .map(|arc| arc.to_string())
+            .ok_or_else(|| format!("unregistered field id {}", id.get()))
+    };
+    Ok(match value {
+        DV::Null => QueryValue::Null,
+        DV::Bool(v) => QueryValue::Bool(*v),
+        DV::Int(v) => QueryValue::Int(*v),
+        DV::Uint(v) => QueryValue::from(*v),
+        DV::Float(v) => QueryValue::F64(*v),
+        DV::Binary(v) => QueryValue::Bin(v.clone()),
+        DV::String(v) => QueryValue::Str(v.clone()),
+        DV::Array(values) => QueryValue::List(
+            values
+                .iter()
+                .map(|v| dval_to_query_value_named(v, interner))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        DV::Map(values) => {
+            let mut m = shamir_types::types::common::new_map();
+            for (id, v) in values {
+                m.insert(spell(*id)?, dval_to_query_value_named(v, interner)?);
+            }
+            QueryValue::Map(m)
+        }
+        DV::Executable(_) => {
+            return Err(
+                "executable write operands are not supported on this local path".to_string(),
+            )
+        }
+        DV::ReflectiveKey { .. } => {
+            return Err("reflective key operands are not supported on this local path".to_string())
+        }
+    })
+}
+
+/// Convert a scalar literal `DVal` operand into its stored `InnerValue`
+/// scalar (used for SET/UPDATE key fields). Non-scalar or executable
+/// operands are refused — keys are scalar-only.
+pub(super) fn dval_scalar_to_inner(
+    value: &shamir_query_types::write::DVal,
+) -> Result<InnerValue, String> {
+    use shamir_query_types::write::DVal as DV;
+    Ok(match value {
+        DV::Null => InnerValue::Null,
+        DV::Bool(v) => InnerValue::Bool(*v),
+        DV::Int(v) => InnerValue::Int(*v),
+        DV::Float(v) => InnerValue::F64(*v),
+        DV::String(v) => InnerValue::Str(v.clone()),
+        DV::Binary(v) => InnerValue::Bin(v.clone()),
+        _ => return Err("key fields must be literal scalars".to_string()),
+    })
 }

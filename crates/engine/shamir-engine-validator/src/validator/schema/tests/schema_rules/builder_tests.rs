@@ -5,10 +5,18 @@ use crate::validator::schema::rule_builder::rule;
 use crate::validator::schema::type_tag::TypeTag;
 use shamir_query_types::filter::FilterValue;
 
+use crate::validator::tests::support::interner_with;
+
+/// Intern `names` and return the ids (index-aligned).
+fn ids(names: &[&str]) -> Vec<shamir_query_types::read::FieldId> {
+    interner_with(names).1
+}
+
 #[test]
 fn rule_builder_string_required() {
-    let r = rule(["email"]).string().max_len(255).required().build();
-    assert_eq!(r.path, vec!["email".to_string()]);
+    let id = ids(&["email"]);
+    let r = rule(id.clone()).string().max_len(255).required().build();
+    assert_eq!(r.path.segments(), &id[..]);
     assert_eq!(r.ty, TypeTag::String);
     assert!(r.constraints.required);
     assert_eq!(r.constraints.max_len, Some(255));
@@ -16,7 +24,7 @@ fn rule_builder_string_required() {
 
 #[test]
 fn rule_builder_int_min_max() {
-    let r = rule(["age"]).int().min(0).max(150).build();
+    let r = rule(ids(&["age"])).int().min(0).max(150).build();
     assert_eq!(r.ty, TypeTag::Int);
     assert_eq!(r.constraints.min, Some(Num::Int(0)));
     assert_eq!(r.constraints.max, Some(Num::Int(150)));
@@ -24,14 +32,15 @@ fn rule_builder_int_min_max() {
 
 #[test]
 fn rule_builder_nested_path() {
-    let r = rule(["address", "zip"]).string().len(5).build();
-    assert_eq!(r.path, vec!["address".to_string(), "zip".to_string()]);
+    let seg = ids(&["address", "zip"]);
+    let r = rule(seg.clone()).string().len(5).build();
+    assert_eq!(r.path.segments(), &seg[..]);
     assert_eq!(r.constraints.len, Some(5));
 }
 
 #[test]
 fn rule_builder_list_array_of() {
-    let r = rule(["tags"]).list().array_of_string().build();
+    let r = rule(ids(&["tags"])).list().array_of_string().build();
     assert_eq!(r.ty, TypeTag::List);
     assert_eq!(r.constraints.array_of, Some(TypeTag::String));
 }
@@ -40,20 +49,24 @@ fn rule_builder_list_array_of() {
 fn rule_builder_into_field_rule() {
     use crate::validator::schema::field_rule::FieldRule;
 
-    let r: FieldRule = rule(["x"]).bool().required().into();
+    let r: FieldRule = rule(ids(&["x"])).bool().required().into();
     assert_eq!(r.ty, TypeTag::Bool);
     assert!(r.constraints.required);
 }
 
 #[test]
 fn rule_builder_unsigned() {
-    let r = rule(["count"]).int().unsigned().build();
+    let r = rule(ids(&["count"])).int().unsigned().build();
     assert!(r.constraints.unsigned);
 }
 
 #[test]
 fn rule_builder_f64_min_max() {
-    let r = rule(["score"]).f64().min_f64(0.0).max_f64(100.0).build();
+    let r = rule(ids(&["score"]))
+        .f64()
+        .min_f64(0.0)
+        .max_f64(100.0)
+        .build();
     assert_eq!(r.ty, TypeTag::F64);
     assert_eq!(r.constraints.min, Some(Num::F64(0.0)));
     assert_eq!(r.constraints.max, Some(Num::F64(100.0)));
@@ -65,14 +78,14 @@ fn rule_builder_f64_min_max() {
 /// Literal defaults stamp the fast `apply_defaults` path (②.4c behaviour).
 #[test]
 fn rule_builder_default_int() {
-    let r = rule(["x"]).int().default(FilterValue::Int(5)).build();
+    let r = rule(ids(&["x"])).int().default(FilterValue::Int(5)).build();
     assert_eq!(r.constraints.default, Some(FilterValue::Int(5)));
 }
 
 /// `.default(FilterValue::String(...))` proves the field carries any literal variant.
 #[test]
 fn rule_builder_default_str() {
-    let r = rule(["role"])
+    let r = rule(ids(&["role"]))
         .string()
         .default(FilterValue::String("guest".to_string()))
         .build();
@@ -86,7 +99,7 @@ fn rule_builder_default_str() {
 /// rules written before ②.4b keep their shape).
 #[test]
 fn rule_builder_default_none_when_unset() {
-    let r = rule(["x"]).int().build();
+    let r = rule(ids(&["x"])).int().build();
     assert!(r.constraints.default.is_none());
 }
 
@@ -101,7 +114,7 @@ fn rule_builder_default_fn_call_expression() {
             vec![FilterValue::String("hello".to_string())],
         ),
     };
-    let r = rule(["tag"]).string().default(fv.clone()).build();
+    let r = rule(ids(&["tag"])).string().default(fv.clone()).build();
     assert_eq!(r.constraints.default, Some(fv));
 }
 
@@ -127,7 +140,9 @@ fn is_literal_filter_value_expressions() {
     };
     assert!(!is_literal_filter_value(&fn_fv));
     let ref_fv = FilterValue::FieldRef {
-        path: vec!["x".to_string()],
+        path: shamir_query_types::read::FieldTarget::Source(
+            crate::validator::tests::support::path(&ids(&["x"])),
+        ),
     };
     assert!(!is_literal_filter_value(&ref_fv));
 }

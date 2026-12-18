@@ -21,6 +21,10 @@
 
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::insert;
 use shamir_types::mpack;
@@ -35,7 +39,14 @@ async fn try_insert_autocommit(
 ) -> Result<(), String> {
     let mut b = Batch::new();
     b.id(1);
-    b.insert("ins", insert(table).row(record));
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record)),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         db_name,
         &b.to_request_via_msgpack().expect("batch request encoding"),
@@ -65,11 +76,16 @@ async fn fk_autocommit_accepts_existing_rejects_missing() {
     .unwrap();
 
     // Index on departments.dept_id (required for FK).
+    let idx_scope = field_scope(&db, "testdb", "main", &["dept_id"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([idx_scope.scope.clone()]);
     b.create_index(
         "idx",
-        ddl::create_index("dept_id_idx", "departments").field("dept_id"),
+        ddl::create_index("dept_id_idx", "departments")
+            .field("dept_id")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
     db.execute(
         "testdb",
@@ -96,16 +112,23 @@ async fn fk_autocommit_accepts_existing_rejects_missing() {
     );
 
     // Set FK schema on employees: dept_id references departments.dept_id.
+    let scope = field_scope(&db, "testdb", "main", &["name", "dept_id"]).await;
     let rules = vec![
-        ddl::field(["name"]).string().required().build(),
+        ddl::field(["name"])
+            .string()
+            .required()
+            .build(scope.resolver.as_ref())
+            .expect("build field rule"),
         ddl::field(["dept_id"])
             .int()
             .required()
             .foreign_key("departments", "dept_id")
-            .build(),
+            .build(scope.resolver.as_ref())
+            .expect("build field rule"),
     ];
     let mut b = Batch::new();
     b.id(3);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema("ss", ddl::set_table_schema("employees").rules(rules));
     db.execute(
         "testdb",
@@ -151,8 +174,5 @@ async fn fk_autocommit_accepts_existing_rejects_missing() {
         "autocommit FK ref to non-existing dept_id=999 should be rejected"
     );
     let err = bad.unwrap_err();
-    assert!(
-        err.contains("fk_violation"),
-        "error should contain fk_violation, got: {err}"
-    );
+    crate::record_names::assert_validator_fault(&err, 8);
 }

@@ -555,9 +555,11 @@ fn relative_destination_is_refused_by_the_server_unmodified() {
     );
 }
 
-/// A follower (read-only node) refuses the node-local start/cancel with the
-/// stable `online_backup_follower_read_only` code; the read-only status view
-/// still answers.
+/// A follower (read-only node) refuses the node-local start/cancel; the
+/// flat numeric fault folds the historical
+/// `online_backup_follower_read_only` classification to
+/// `WireFaultCode::InvalidRequest`, which the shell surfaces as the
+/// generic §5 server refusal; the read-only status view still answers.
 #[test]
 fn follower_refuses_start_and_cancel() {
     let destination_dir = TempDir::new().expect("destination tempdir");
@@ -570,7 +572,7 @@ fn follower_refuses_start_and_cancel() {
         &["--", "backup", "start", "--to", &to, "--yes"],
         "backup start",
         Some("StartBackup"),
-        "online_backup_follower_read_only",
+        "server_error",
         5,
     );
     refused(
@@ -578,7 +580,7 @@ fn follower_refuses_start_and_cancel() {
         &["--", "backup", "cancel", "--yes"],
         "backup cancel",
         Some("CancelBackup"),
-        "online_backup_follower_read_only",
+        "server_error",
         5,
     );
     result(

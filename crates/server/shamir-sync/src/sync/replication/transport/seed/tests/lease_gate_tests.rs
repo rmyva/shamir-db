@@ -39,6 +39,7 @@ type BoxedBatch =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<BatchResponse, BatchError>> + Send>>;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
 use crate::replication::supervisor::{ReplSourceFactory, Subscription, SubscriptionSupervisor};
@@ -74,23 +75,22 @@ pub(crate) async fn write_rows(leader: &ShamirDb, base: usize, n: usize) {
     let owner = Actor::User(principal64_from_username("alice"));
     for i in base..(base + n) {
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "main", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                insert("items").row(doc! { "id" => format!("k{i}"), "v" => i as i64 }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write");
-        assert!(
-            !resp.results.contains_key("__error"),
-            "write failed: {resp:?}"
-        );
+        assert!(!resp.results.is_empty(), "write failed: {resp:?}");
     }
 }
 
@@ -171,7 +171,7 @@ async fn create_profile_b(follower: &ShamirDb) {
 /// Re-create ACTIVE `sub_a` over `prof_b` (the G2 replacement in T4/T5).
 async fn recreate_sub_a_over_prof_b(follower: &ShamirDb, id: u32) {
     let mut b = Batch::new();
-    b.id(id);
+    b.id(u64::from(id));
     b.op(
         "cs",
         subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_b"),

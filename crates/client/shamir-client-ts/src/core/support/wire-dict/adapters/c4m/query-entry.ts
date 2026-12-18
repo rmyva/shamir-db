@@ -45,12 +45,22 @@ function isNone(raw: unknown): boolean {
   return raw === null || raw === undefined;
 }
 
-/** The `after` member: a plain `Vec<String>` (empty = the skip hole). */
-function readStringArray(reader: StrictReader): string[] {
+/** The `after` member: a `Vec<OpSlot>` (empty = the skip hole); the TS named
+ * side carries each slot as its decimal string. */
+function readSlotArray(reader: StrictReader): string[] {
   const count = reader.readArrayHeader();
   const items: string[] = [];
-  for (let i = 0; i < count; i += 1) items.push(reader.readStr());
+  for (let i = 0; i < count; i += 1) items.push(String(reader.readU64()));
   return items;
+}
+
+/** One decimal OpSlot entry of `after` (the bridge's lowered form). */
+function slotEntry(item: unknown): bigint {
+  const raw = typeof item === 'number' ? String(item) : item;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+    throw new TypeError('QueryEntry after requires decimal operation-slot entries');
+  }
+  return BigInt(raw);
 }
 
 export const QUERY_ENTRY_ADAPTER: WireDictAdapter = {
@@ -76,7 +86,7 @@ export const QUERY_ENTRY_ADAPTER: WireDictAdapter = {
           values.set(id, reader.readBool());
           break;
         case 2:
-          values.set(id, readStringArray(reader));
+          values.set(id, readSlotArray(reader));
           break;
         case 3:
           values.set(id, reader.peekByte() === 0xc0 ? (reader.readNil(), null) : sliceCodec().read(reader, 'Filter', budget));
@@ -112,8 +122,8 @@ export const QUERY_ENTRY_ADAPTER: WireDictAdapter = {
     }
     if (record['op'] === undefined) throw new TypeError('QueryEntry named-form value requires "op"');
     const after = record['after'] ?? [];
-    if (!Array.isArray(after) || after.some((item) => typeof item !== 'string')) {
-      throw new TypeError('QueryEntry after requires an array of strings');
+    if (!Array.isArray(after)) {
+      throw new TypeError('QueryEntry after requires an array of decimal operation slots');
     }
     const entries: { index: number; write: () => void }[] = [
       { index: 0, write: () => sliceCodec().write(writer, 'BatchOp', record['op'], budget) },
@@ -123,8 +133,8 @@ export const QUERY_ENTRY_ADAPTER: WireDictAdapter = {
       entries.push({
         index: 2,
         write: () => {
-          writer.writeArrayHeader((after as string[]).length);
-          for (const item of after as string[]) writer.writeStr(item);
+          writer.writeArrayHeader((after as unknown[]).length);
+          for (const item of after as unknown[]) writer.writeUnsigned(slotEntry(item));
         },
       });
     }

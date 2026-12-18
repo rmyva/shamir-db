@@ -1,22 +1,25 @@
-//! MessagePack round-trip tests for BatchOp and ListOp variants.
+//! Numeric wire round-trip tests for BatchOp and ListOp variants.
 //!
-//! Each test builds a `BatchOp` via the query builder, serialises it with
-//! `rmp_serde::to_vec_named`, deserialises with `rmp_serde::from_slice`, and
+//! Each test builds a `BatchOp` via the query builder, encodes it with the
+//! numeric wire codec (`wire_encode`), decodes with `wire_decode`, and
 //! asserts round-trip equality.  Where the original tests verified presence /
 //! absence of serialised fields (e.g. `if_not_exists`, `cascade`), the
-//! assertions now inspect the deserialized struct fields directly.
+//! assertions now inspect the deserialized struct fields directly. The named
+//! msgpack surface is removed (FK1 §15): `rmp_serde::to_vec_named` on a
+//! BatchOp is refused.
 
 use shamir_db::query::batch::BatchOp;
 use shamir_query_builder::batch::IntoBatchOp;
 use shamir_query_builder::ddl;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 // ═══════════════════════════════════════════════════════════════════════
-// 10. BatchOp msgpack round-trip for new variants
+// 10. BatchOp numeric wire round-trip for new variants
 // ═══════════════════════════════════════════════════════════════════════
 
 fn msgpack_roundtrip(op: BatchOp) -> BatchOp {
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    rmp_serde::from_slice::<BatchOp>(&bytes).unwrap()
+    let bytes = wire_encode(&op).expect("wire encode BatchOp");
+    wire_decode::<BatchOp>(&bytes).expect("wire decode BatchOp")
 }
 
 #[test]

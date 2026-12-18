@@ -16,7 +16,7 @@ use crate::wasm::fuel::FuelObserver;
 use shamir_collections::TFxSet;
 use shamir_types::access::Actor;
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wasmtime::StoreLimits;
 #[cfg(test)]
 use wasmtime::{Linker, Store, StoreLimitsBuilder};
@@ -65,6 +65,11 @@ pub(crate) struct HostState {
     /// This Store's OWN remaining per-Store ceiling (effective limit minus
     /// this Store's own consumption; NOT reduced by nested children).
     pub(in crate::wasm) own_cap_left: AtomicU64,
+    /// Per-invocation dictionary snapshot cache (fkw4 §2): the guest calls
+    /// `db_dictionary` once at invocation start; the encoded payload is
+    /// stored here and reused for the rest of the invocation. Per-Store
+    /// (per (sub)invocation) first-touch write, never contended.
+    pub(in crate::wasm) dictionary_snapshot: OnceLock<Arc<Vec<u8>>>,
     /// Test-only per-invocation fuel-lease observability (P0.1).
     #[cfg(test)]
     pub(in crate::wasm) observer: Option<Arc<FuelObserver>>,
@@ -105,6 +110,7 @@ pub(crate) fn test_linker_and_store(
         fuel_pool: Arc::new(AtomicU64::new(0)),
         fuel_baseline: AtomicU64::new(0),
         own_cap_left: AtomicU64::new(0),
+        dictionary_snapshot: OnceLock::new(),
         #[cfg(test)]
         observer: None,
         #[cfg(test)]

@@ -41,8 +41,6 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 
 use futures_util::future::join_all;
 
@@ -122,7 +120,7 @@ fn execute_bytes_with_durability(i: usize, durability: Option<&str>) -> Vec<u8> 
     b.try_upsert(
         format!("w{i}"),
         upsert("items")
-            .key(mpack!({ "id": @(QueryValue::from(id.as_str())) }))
+            .key(doc! { "id" => id.as_str() })
             .value(doc! { "id" => id.clone(), "v" => i as i64 }),
     )
     .unwrap();

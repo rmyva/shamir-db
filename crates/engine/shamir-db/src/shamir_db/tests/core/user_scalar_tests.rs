@@ -13,15 +13,36 @@
 use shamir_funclib::registry::{arg_str, v_str, FnEntry};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::create_index;
+use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::val::{func, lit};
 use shamir_query_builder::write::{doc, insert};
 use shamir_query_builder::Query;
+use shamir_query_types::read::{FieldTarget, IdPath, OpSlot, QueryRecord};
+use shamir_query_types::write::DVal;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
 use crate::ShamirDb;
+
+use crate::shamir_db::dict_scope::{field_scope, RepoScope};
+
+/// Resolver + wire scope for the fixture repo: every batch below carries
+/// `scope`, and every textual field lowers through `resolver`.
+async fn repo_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(shamir, "testdb", "main", &["name", "age"]).await
+}
+
+/// Numeric `FieldTarget` for a fixture field spelling (FK1: the wire
+/// carries ids only; `Filter::Computed.field` is a `FieldTarget`).
+fn target(scope: &RepoScope, name: &str) -> FieldTarget {
+    let id = scope
+        .resolver
+        .field(name)
+        .expect("field in fixture dictionary");
+    FieldTarget::Source(IdPath::new(vec![id]).expect("nonempty path"))
+}
 
 /// Set up a fresh in-memory ShamirDb with a `testdb` database, a `main` repo,
 /// and a `users` table. Returns the ShamirDb handle.
@@ -40,6 +61,21 @@ async fn run(shamir: &ShamirDb, b: Batch) -> shamir_query_types::batch::BatchRes
     shamir.execute("testdb", &req).await.unwrap()
 }
 
+/// Read the `name` field off a numeric row carrier: read rows are ID-keyed
+/// `Full` DVal maps; Direct/Inserted rows keep the named accessors.
+fn row_name(rec: &QueryRecord, scope: &RepoScope) -> Option<String> {
+    match rec {
+        QueryRecord::Full(DVal::Map(fields), _) => {
+            let id = scope.resolver.field("name").ok()?;
+            fields.get(&id).and_then(|v| match v {
+                DVal::String(s) => Some(s.clone()),
+                _ => None,
+            })
+        }
+        _ => rec.get_value_str("name").map(str::to_owned),
+    }
+}
+
 // ============================================================================
 // TDD 1: Custom native scalar in WHERE filter (FnCall path)
 // ============================================================================
@@ -47,6 +83,7 @@ async fn run(shamir: &ShamirDb, b: Batch) -> shamir_query_types::batch::BatchRes
 #[tokio::test]
 async fn user_scalar_in_where_filter() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     // Register a custom "my_reverse" scalar that reverses a string.
     let scalars = shamir.scalars("testdb").unwrap();
@@ -69,8 +106,11 @@ async fn user_scalar_in_where_filter() {
         "ins",
         insert("users")
             .row(doc().set("name", "alice").unwrap().set("age", 30).unwrap())
-            .row(doc().set("name", "bob").unwrap().set("age", 25).unwrap()),
+            .row(doc().set("name", "bob").unwrap().set("age", 25).unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     run(&shamir, b).await;
 
     // Query: WHERE name == my_reverse("ecila")  → name == "alice"
@@ -78,14 +118,23 @@ async fn user_scalar_in_where_filter() {
     // field "name" against "alice". This is the same logic as the built-in
     // strings/reverse would give (if it existed) — proving the user scalar
     // dispatches through the 2-layer ScalarResolver on the hot filter path.
-    let query = Query::from("users").where_(eq("name", func("my_reverse", [lit("ecila")])));
+    let query = Query::from("users").where_(
+        eq(
+            scope.resolver.as_ref(),
+            "name",
+            func("my_reverse", [lit("ecila")]),
+        )
+        .unwrap(),
+    );
     let mut b = Batch::new();
     b.id(1);
-    b.query("result", query);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("result", query.with_scope(scope.resolver.clone()))
+        .expect("query build");
     let resp = run(&shamir, b).await;
 
     assert_eq!(
-        resp.results["result"].records.len(),
+        resp.results[&OpSlot(0)].records.len(),
         1,
         "expected 1 record: my_reverse('ecila')='alice' matches name='alice'"
     );
@@ -98,6 +147,7 @@ async fn user_scalar_in_where_filter() {
 #[tokio::test]
 async fn trusted_pure_scalar_backs_functional_index() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     // Register a custom "my_upper" scalar with .trusted_pure().
     let scalars = shamir.scalars("testdb").unwrap();
@@ -119,8 +169,12 @@ async fn trusted_pure_scalar_backs_functional_index() {
     b.id(1);
     b.op_silent(
         "ins",
-        insert("users").row(doc().set("name", "alice").unwrap()),
+        insert("users")
+            .row(doc().set("name", "alice").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     run(&shamir, b).await;
 
     // Create a functional index backed by the trusted_pure scalar.
@@ -131,12 +185,15 @@ async fn trusted_pure_scalar_backs_functional_index() {
         create_index("idx_upper_name", "users")
             .field("name")
             .index_type("functional")
-            .functional_op("my_upper"),
+            .functional_op("my_upper")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     let resp = run(&shamir, b).await;
     // Admin ops return a result — check it didn't error.
     assert!(
-        !resp.results["cix"].records.is_empty() || resp.results.contains_key("cix"),
+        !resp.results[&OpSlot(0)].records.is_empty() || resp.results.contains_key(&OpSlot(0)),
         "functional index creation with trusted_pure scalar should succeed"
     );
 
@@ -146,33 +203,39 @@ async fn trusted_pure_scalar_backs_functional_index() {
     b.id(1);
     b.op_silent(
         "ins2",
-        insert("users").row(doc().set("name", "bob").unwrap()),
+        insert("users")
+            .row(doc().set("name", "bob").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     run(&shamir, b).await;
 
     // Query using Computed filter to probe the functional index.
     // my_upper("alice") = "ALICE" → looking for records where my_upper(name) == "ALICE".
     let query = Query::from("users").where_(shamir_query_types::filter::Filter::Computed {
         expr_op: "my_upper".to_string(),
-        field: vec!["name".to_string()],
+        field: target(&scope, "name"),
         expr_args: None,
         cmp: "eq".to_string(),
         value: shamir_query_types::filter::FilterValue::String("ALICE".to_string()),
     });
     let mut b = Batch::new();
     b.id(1);
-    b.query("result", query);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("result", query.with_scope(scope.resolver.clone()))
+        .expect("query build");
     let resp = run(&shamir, b).await;
 
     assert_eq!(
-        resp.results["result"].records.len(),
+        resp.results[&OpSlot(0)].records.len(),
         1,
         "expected 1 record where my_upper(name) == 'ALICE'"
     );
     // Verify it's the right record.
     assert_eq!(
-        resp.results["result"].records[0].get_value_str("name"),
-        Some("alice"),
+        row_name(&resp.results[&OpSlot(0)].records[0], &scope),
+        Some("alice".to_string()),
         "the matching record should have name='alice'"
     );
 }
@@ -232,6 +295,7 @@ async fn builtin_functional_index_survives_reopen() {
     // === Session 1: create table + builtin functional index + insert ===
     {
         let shamir = setup_durable(sys_path.clone()).await;
+        let scope = repo_scope(&shamir).await;
 
         let mut b = Batch::new();
         b.id(1);
@@ -240,30 +304,42 @@ async fn builtin_functional_index_survives_reopen() {
             create_index("idx_lower_name", "users")
                 .field("name")
                 .index_type("functional")
-                .functional_op("lower"),
+                .functional_op("lower")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         let resp = run(&shamir, b).await;
-        assert!(resp.results.contains_key("cix"));
+        assert!(resp.results.contains_key(&OpSlot(0)));
 
         let mut b = Batch::new();
         b.id(2);
         b.op_silent(
             "ins",
-            insert("users").row(doc().set("name", "Alice").unwrap()),
+            insert("users")
+                .row(doc().set("name", "Alice").unwrap())
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         run(&shamir, b).await;
     }
 
     // === Session 2: reopen — builtin functional index must still work ===
     let shamir = reinit_with_retry(sys_path).await;
+    let scope = repo_scope(&shamir).await;
 
     // Insert another record (exercises FunctionalBackend eval on reopen).
     let mut b = Batch::new();
     b.id(3);
     b.op_silent(
         "ins",
-        insert("users").row(doc().set("name", "Bob").unwrap()),
+        insert("users")
+            .row(doc().set("name", "Bob").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let result = shamir.execute("testdb", &req).await;
     assert!(
@@ -275,24 +351,26 @@ async fn builtin_functional_index_survives_reopen() {
     // Query: WHERE lower(name) == "alice"
     let query = Query::from("users").where_(shamir_query_types::filter::Filter::Computed {
         expr_op: "lower".to_string(),
-        field: vec!["name".to_string()],
+        field: target(&scope, "name"),
         expr_args: None,
         cmp: "eq".to_string(),
         value: shamir_query_types::filter::FilterValue::String("alice".to_string()),
     });
     let mut b = Batch::new();
     b.id(4);
-    b.query("result", query);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("result", query.with_scope(scope.resolver.clone()))
+        .expect("query build");
     let resp = run(&shamir, b).await;
 
     assert_eq!(
-        resp.results["result"].records.len(),
+        resp.results[&OpSlot(0)].records.len(),
         1,
         "builtin functional index should find 'Alice' after reopen"
     );
     assert_eq!(
-        resp.results["result"].records[0].get_value_str("name"),
-        Some("Alice"),
+        row_name(&resp.results[&OpSlot(0)].records[0], &scope),
+        Some("Alice".to_string()),
     );
 }
 
@@ -308,6 +386,7 @@ async fn user_scalar_index_fails_closed_before_re_register() {
     // === Session 1: register scalar, create index, insert ===
     {
         let shamir = setup_durable(sys_path.clone()).await;
+        let scope = repo_scope(&shamir).await;
 
         let scalars = shamir.scalars("testdb").unwrap();
         scalars.register(
@@ -330,22 +409,30 @@ async fn user_scalar_index_fails_closed_before_re_register() {
             create_index("idx_dupper", "users")
                 .field("name")
                 .index_type("functional")
-                .functional_op("my_durable_upper"),
+                .functional_op("my_durable_upper")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         let resp = run(&shamir, b).await;
-        assert!(resp.results.contains_key("cix"));
+        assert!(resp.results.contains_key(&OpSlot(0)));
 
         let mut b = Batch::new();
         b.id(2);
         b.op_silent(
             "ins",
-            insert("users").row(doc().set("name", "alice").unwrap()),
+            insert("users")
+                .row(doc().set("name", "alice").unwrap())
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         run(&shamir, b).await;
     }
 
     // === Session 2: reopen WITHOUT re-registering the user scalar ===
     let shamir = reinit_with_retry(sys_path).await;
+    let scope = repo_scope(&shamir).await;
 
     // Insert must FAIL — the scalar is not re-registered, so the
     // FunctionalBackend cannot eval the index expression. It MUST
@@ -354,8 +441,12 @@ async fn user_scalar_index_fails_closed_before_re_register() {
     b.id(3);
     b.op_silent(
         "ins",
-        insert("users").row(doc().set("name", "bob").unwrap()),
+        insert("users")
+            .row(doc().set("name", "bob").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let result = shamir.execute("testdb", &req).await;
 
@@ -383,6 +474,7 @@ async fn user_scalar_index_works_after_re_register() {
     // === Session 1: register, create index, insert ===
     {
         let shamir = setup_durable(sys_path.clone()).await;
+        let scope = repo_scope(&shamir).await;
 
         let scalars = shamir.scalars("testdb").unwrap();
         scalars.register(
@@ -405,22 +497,30 @@ async fn user_scalar_index_works_after_re_register() {
             create_index("idx_reupper", "users")
                 .field("name")
                 .index_type("functional")
-                .functional_op("my_reopen_upper"),
+                .functional_op("my_reopen_upper")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         let resp = run(&shamir, b).await;
-        assert!(resp.results.contains_key("cix"));
+        assert!(resp.results.contains_key(&OpSlot(0)));
 
         let mut b = Batch::new();
         b.id(2);
         b.op_silent(
             "ins",
-            insert("users").row(doc().set("name", "alice").unwrap()),
+            insert("users")
+                .row(doc().set("name", "alice").unwrap())
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
+        b.scopes([scope.scope.clone()]);
         run(&shamir, b).await;
     }
 
     // === Session 2: reopen AND re-register the user scalar ===
     let shamir = reinit_with_retry(sys_path).await;
+    let scope = repo_scope(&shamir).await;
 
     // Re-register the scalar (the embedder does this at boot).
     let scalars = shamir.scalars("testdb").unwrap();
@@ -442,8 +542,12 @@ async fn user_scalar_index_works_after_re_register() {
     b.id(3);
     b.op_silent(
         "ins",
-        insert("users").row(doc().set("name", "bob").unwrap()),
+        insert("users")
+            .row(doc().set("name", "bob").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let result = shamir.execute("testdb", &req).await;
     assert!(
@@ -455,24 +559,26 @@ async fn user_scalar_index_works_after_re_register() {
     // Query: WHERE my_reopen_upper(name) == "ALICE"
     let query = Query::from("users").where_(shamir_query_types::filter::Filter::Computed {
         expr_op: "my_reopen_upper".to_string(),
-        field: vec!["name".to_string()],
+        field: target(&scope, "name"),
         expr_args: None,
         cmp: "eq".to_string(),
         value: shamir_query_types::filter::FilterValue::String("ALICE".to_string()),
     });
     let mut b = Batch::new();
     b.id(4);
-    b.query("result", query);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("result", query.with_scope(scope.resolver.clone()))
+        .expect("query build");
     let resp = run(&shamir, b).await;
 
     assert_eq!(
-        resp.results["result"].records.len(),
+        resp.results[&OpSlot(0)].records.len(),
         1,
         "user-scalar functional index should find 'alice' after re-register"
     );
     assert_eq!(
-        resp.results["result"].records[0].get_value_str("name"),
-        Some("alice"),
+        row_name(&resp.results[&OpSlot(0)].records[0], &scope),
+        Some("alice".to_string()),
     );
 } // ============================================================================
   // TDD 3: Non-vouched scalar rejected from functional index
@@ -481,6 +587,7 @@ async fn user_scalar_index_works_after_re_register() {
 #[tokio::test]
 async fn non_vouched_scalar_rejected_from_index() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     // Register a custom scalar WITHOUT .trusted_pure().
     let scalars = shamir.scalars("testdb").unwrap();
@@ -505,8 +612,11 @@ async fn non_vouched_scalar_rejected_from_index() {
         create_index("idx_unsafe", "users")
             .field("name")
             .index_type("functional")
-            .functional_op("my_unsafe_fn"),
+            .functional_op("my_unsafe_fn")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let result = shamir.execute("testdb", &req).await;
 
@@ -528,6 +638,7 @@ async fn non_vouched_scalar_rejected_from_index() {
 #[tokio::test]
 async fn builtin_scalar_resolves_with_empty_user_layer() {
     let shamir = setup().await;
+    let scope = repo_scope(&shamir).await;
 
     // Insert test records — one uppercase, one lowercase.
     let mut b = Batch::new();
@@ -536,27 +647,39 @@ async fn builtin_scalar_resolves_with_empty_user_layer() {
         "ins",
         insert("users")
             .row(doc().set("name", "ALICE").unwrap())
-            .row(doc().set("name", "alice").unwrap()),
+            .row(doc().set("name", "alice").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     run(&shamir, b).await;
 
     // Query: WHERE name == strings/lower("ALICE")  → name == "alice"
     // The built-in strings/lower resolves through the ScalarResolver's
     // builtin layer (user layer is empty → one hash-miss → builtin fallback).
-    let query = Query::from("users").where_(eq("name", func("strings/lower", [lit("ALICE")])));
+    let query = Query::from("users").where_(
+        eq(
+            scope.resolver.as_ref(),
+            "name",
+            func("strings/lower", [lit("ALICE")]),
+        )
+        .unwrap(),
+    );
     let mut b = Batch::new();
     b.id(1);
-    b.query("result", query);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("result", query.with_scope(scope.resolver.clone()))
+        .expect("query build");
     let resp = run(&shamir, b).await;
 
     assert_eq!(
-        resp.results["result"].records.len(),
+        resp.results[&OpSlot(0)].records.len(),
         1,
         "built-in strings/lower should resolve: lower('ALICE')='alice' matches only name='alice'"
     );
     assert_eq!(
-        resp.results["result"].records[0].get_value_str("name"),
-        Some("alice"),
+        row_name(&resp.results[&OpSlot(0)].records[0], &scope),
+        Some("alice".to_string()),
         "the matching record should have name='alice'"
     );
 }

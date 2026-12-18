@@ -19,8 +19,12 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::activity::ListActivityReq;
+use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::CursorId;
 
@@ -81,6 +85,37 @@ pub(crate) async fn open_engine() -> Arc<ShamirDb> {
             .expect("open resource");
     }
     Arc::new(shamir)
+}
+
+/// Live dictionary resolver + §B.6 scope fence for `DB`/`REPO`, built the
+/// public way (interner touch + write-admission dictionary incarnation).
+pub(crate) async fn repo_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db(DB).expect("db exists");
+    let repo = db.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
 }
 
 /// Handler with the fixture session store attached (activity-view source
@@ -148,7 +183,8 @@ pub(crate) async fn call(
 /// cursors opened afterwards have pages to hand out.
 pub(crate) async fn seed_committed_rows(handler: &ShamirDbHandler, admin: &Session, count: i64) {
     for i in 0..count {
-        let resp = call(handler, admin, &insert_req(i)).await;
+        let req = insert_req(handler.db(), i).await;
+        let resp = call(handler, admin, &req).await;
         assert!(
             matches!(resp, DbResponse::Batch { .. }),
             "seed insert {i}: {resp:?}"
@@ -169,14 +205,17 @@ pub(super) fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
 }
 
 /// A committed single-row insert carrying `value` in field `n`.
-pub(crate) fn insert_req(value: i64) -> DbRequest {
+pub(crate) async fn insert_req(shamir: &ShamirDb, value: i64) -> DbRequest {
+    let (resolver, scope) = repo_scope(shamir, &["n"]).await;
     let mut b = Batch::new();
-    b.id("ins");
-    b.insert(
+    b.try_insert(
         "i",
         shamir_query_builder::write::insert(TABLE)
             .rows([shamir_query_builder::doc! { "n" => value }]),
-    );
+        resolver.as_ref(),
+    )
+    .expect("insert registers");
+    b.scopes([scope]);
     execute(b.build())
 }
 
@@ -191,14 +230,17 @@ pub(crate) fn tx_begin_req() -> DbRequest {
 }
 
 /// Stage one insert of `value` inside an open transaction.
-pub(crate) fn tx_insert_req(tx_handle: u64, value: i64) -> DbRequest {
+pub(crate) async fn tx_insert_req(shamir: &ShamirDb, tx_handle: u64, value: i64) -> DbRequest {
+    let (resolver, scope) = repo_scope(shamir, &["n"]).await;
     let mut b = Batch::new();
-    b.id("txins");
-    b.insert(
+    b.try_insert(
         "i",
         shamir_query_builder::write::insert(TABLE)
             .rows([shamir_query_builder::doc! { "n" => value }]),
-    );
+        resolver.as_ref(),
+    )
+    .expect("insert registers");
+    b.scopes([scope]);
     DbRequest::TxExecute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.into(),
@@ -232,9 +274,15 @@ pub(crate) fn tx_rollback_req(tx_handle: u64) -> DbRequest {
 /// Open a one-row-page result cursor over the fixture table.
 pub(crate) fn create_cursor_req() -> DbRequest {
     DbRequest::CreateCursor {
+        // TODO(FK1 scopes): success-path tests must present the live
+        // dictionary incarnation fence; the empty scope here only keeps the
+        // literal compiling and will be refused by the server fence check.
+        scopes: Vec::new(),
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.into(),
-        query: shamir_query_builder::Query::from(TABLE).build(),
+        query: shamir_query_builder::Query::from(TABLE)
+            .build()
+            .expect("fixture cursor query"),
         page_size: 1,
     }
 }
@@ -242,7 +290,6 @@ pub(crate) fn create_cursor_req() -> DbRequest {
 /// The typed `ListActivity` op as the sole entry of a standalone batch.
 pub(crate) fn list_activity_req(request: ListActivityReq) -> DbRequest {
     let mut b = Batch::new();
-    b.id("listact");
     b.op(
         "list_activity",
         shamir_query_builder::wire::admin::list_activity(request),
@@ -254,7 +301,6 @@ pub(crate) fn list_activity_req(request: ListActivityReq) -> DbRequest {
 /// entry of a standalone non-transactional batch.
 pub(crate) fn cancel_tx_req(tx_handle: u64) -> DbRequest {
     let mut batch = Batch::new();
-    batch.id("canceltx");
     batch.op("cancel_tx", shamir_query_builder::cancel_tx(tx_handle));
     execute(batch.build())
 }
@@ -263,7 +309,6 @@ pub(crate) fn cancel_tx_req(tx_handle: u64) -> DbRequest {
 /// standalone non-transactional batch.
 pub(crate) fn cancel_cursor_admin_req(cursor_id: CursorId) -> DbRequest {
     let mut batch = Batch::new();
-    batch.id("cancelcursor");
     batch.op(
         "cancel_cursor_admin",
         shamir_query_builder::cancel_cursor_admin(cursor_id),

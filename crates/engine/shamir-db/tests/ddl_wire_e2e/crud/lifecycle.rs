@@ -5,6 +5,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::WriteOp;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // ═══════════════════════════════════════════════════════════════════════
 // 1. create_validator over wire → bind → rejected insert → unbind → ok
@@ -13,11 +14,14 @@ use crate::helpers::*;
 #[tokio::test]
 async fn create_validator_bind_reject_unbind_roundtrip() {
     let db = setup_db().await;
+    // "age" is interned too: the rejecting guest names it in its error
+    // reply, and guest field names resolve through the repo interner.
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name", "age"]).await;
 
     // Step 1: create_validator over the wire
     let rejecting_wasm = make_wat_returning(&rejection_single_error());
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(1);
     b.create_validator(
         "op",
         ddl::create_validator("v_reject")
@@ -28,13 +32,13 @@ async fn create_validator_bind_reject_unbind_roundtrip() {
     );
     let create_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &create_req).await.unwrap();
-    let rec = &resp.results["op"].records[0];
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(rec.get_value_str("created_validator"), Some("v_reject"));
     assert!(rec.get_value("id").is_some(), "should return validator id");
 
     // Step 2: bind_validator over the wire
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(2);
     b.bind_validator(
         "op",
         ddl::bind_validator("v_reject", "users")
@@ -45,17 +49,20 @@ async fn create_validator_bind_reject_unbind_roundtrip() {
     let bind_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &bind_req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("bound_validator"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("bound_validator"),
         Some("v_reject")
     );
 
     // Step 3: insert should fail (validator rejects)
     let mut b = Batch::new();
-    b.id("ins");
+    b.id(3);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "op",
         shamir_query_builder::write::insert("users")
-            .row(shamir_query_builder::doc! { "name" => "test" }),
+            .row(shamir_query_builder::doc! { "name" => "test" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let insert_req = b.to_request_via_msgpack().expect("batch request encoding");
     let err = db.execute("testdb", &insert_req).await.unwrap_err();
@@ -67,7 +74,7 @@ async fn create_validator_bind_reject_unbind_roundtrip() {
 
     // Step 4: unbind_validator
     let mut b = Batch::new();
-    b.id("ubv");
+    b.id(4);
     b.unbind_validator(
         "op",
         ddl::unbind_validator("v_reject", "users").db("testdb"),
@@ -75,17 +82,20 @@ async fn create_validator_bind_reject_unbind_roundtrip() {
     let unbind_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &unbind_req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("unbound_validator"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("unbound_validator"),
         Some("v_reject")
     );
 
     // Step 5: insert should succeed now
     let mut b = Batch::new();
-    b.id("ins2");
+    b.id(5);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "op",
         shamir_query_builder::write::insert("users")
-            .row(shamir_query_builder::doc! { "name" => "test" }),
+            .row(shamir_query_builder::doc! { "name" => "test" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let insert_req = b.to_request_via_msgpack().expect("batch request encoding");
     assert!(
@@ -104,7 +114,7 @@ async fn create_function_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(6);
     b.create_function(
         "op",
         ddl::create_function("test_fn")
@@ -115,7 +125,7 @@ async fn create_function_over_wire() {
     let create_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &create_req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("created_function"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("created_function"),
         Some("test_fn")
     );
 
@@ -137,7 +147,7 @@ async fn create_function_replace_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(6);
     b.create_function(
         "op",
         ddl::create_function("replaceable_fn")
@@ -150,7 +160,7 @@ async fn create_function_replace_over_wire() {
 
     // Replace with same name
     let mut b = Batch::new();
-    b.id("cf2");
+    b.id(7);
     b.create_function(
         "op",
         ddl::create_function("replaceable_fn")
@@ -163,7 +173,7 @@ async fn create_function_replace_over_wire() {
     let req2 = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req2).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("created_function"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("created_function"),
         Some("replaceable_fn")
     );
 }
@@ -177,11 +187,11 @@ async fn create_function_folder_over_wire() {
     let db = setup_db().await;
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(8);
     b.create_function_folder("op", ddl::create_function_folder(["reports", "daily"]));
     let req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let result = resp.results["op"].records[0].as_value().into_owned();
+    let result = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     assert_eq!(
         result["created_function_folder"].as_array().unwrap(),
         &[
@@ -201,7 +211,7 @@ async fn create_validator_duplicate_rejected() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cv1");
+    b.id(9);
     b.create_validator(
         "op",
         ddl::create_validator("v_dup")
@@ -232,7 +242,7 @@ async fn drop_function_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(6);
     b.create_function(
         "op",
         ddl::create_function("fn_drop_test")
@@ -244,7 +254,7 @@ async fn drop_function_over_wire() {
     db.execute("testdb", &create_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("df");
+    b.id(10);
     b.drop_function(
         "op",
         ddl::drop_function("fn_drop_test")
@@ -255,7 +265,7 @@ async fn drop_function_over_wire() {
     let drop_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &drop_req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        resp.results[&OpSlot(0)].records[0].get_value_bool("existed"),
         Some(true)
     );
 
@@ -277,7 +287,7 @@ async fn rename_function_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(6);
     b.create_function(
         "op",
         ddl::create_function("fn_old")
@@ -289,16 +299,16 @@ async fn rename_function_over_wire() {
     db.execute("testdb", &create_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("rf");
+    b.id(11);
     b.rename_function("op", ddl::rename_function("fn_old", "fn_new"));
     let rename_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &rename_req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("renamed_function"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("renamed_function"),
         Some("fn_old")
     );
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("to"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("to"),
         Some("fn_new")
     );
 
@@ -317,7 +327,7 @@ async fn rename_validator_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(1);
     b.create_validator(
         "op",
         ddl::create_validator("v_old")
@@ -330,16 +340,16 @@ async fn rename_validator_over_wire() {
     db.execute("testdb", &create_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("rv");
+    b.id(12);
     b.rename_validator("op", ddl::rename_validator("v_old", "v_new"));
     let rename_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &rename_req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("renamed_validator"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("renamed_validator"),
         Some("v_old")
     );
     assert_eq!(
-        resp.results["op"].records[0].get_value_str("to"),
+        resp.results[&OpSlot(0)].records[0].get_value_str("to"),
         Some("v_new")
     );
 }
@@ -354,7 +364,7 @@ async fn list_validators_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(1);
     b.create_validator(
         "op",
         ddl::create_validator("v_list_test")
@@ -368,7 +378,7 @@ async fn list_validators_over_wire() {
 
     // Bind it
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(2);
     b.bind_validator(
         "op",
         ddl::bind_validator("v_list_test", "users")
@@ -381,11 +391,11 @@ async fn list_validators_over_wire() {
 
     // List
     let mut b = Batch::new();
-    b.id("lv");
+    b.id(13);
     b.list_validators("op", ddl::list_validators("users").db("testdb"));
     let list_req = b.to_request_via_msgpack().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let result = resp.results["op"].records[0].as_value().into_owned();
+    let result = resp.results[&OpSlot(0)].records[0].as_value().into_owned();
     let validators = result["validators"].as_array().unwrap();
     assert!(
         !validators.is_empty(),

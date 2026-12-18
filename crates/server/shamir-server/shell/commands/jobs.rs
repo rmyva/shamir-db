@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use shamir_client::{ExportCancelReceipt, ExportFailure, ExportPhase, ExportStatusReceipt};
 use shamir_query_builder::batch::Batch;
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_types::types::value::QueryValue;
 
 use crate::shell::connect::SessionClient;
@@ -73,7 +73,7 @@ impl JobsCommand {
         match self {
             Self::ScheduleShow => {
                 let mut batch = Batch::new();
-                batch.insert("result", shamir_query_builder::ddl::backup_status());
+                let handle = batch.insert("result", shamir_query_builder::ddl::backup_status());
                 let request = batch.try_build().map_err(|_| ShellError::Usage)?;
                 let db = routing_db.ok_or(ShellError::Usage)?;
                 let mut response = client
@@ -82,7 +82,7 @@ impl JobsCommand {
                     .map_err(crate::shell::connect::request_error)?;
                 let result = response
                     .results
-                    .get_mut("result")
+                    .get_mut(&OpSlot(handle.slot()))
                     .ok_or(ShellError::Server)?;
                 if result.skipped {
                     return Err(ShellError::Server);

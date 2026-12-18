@@ -13,7 +13,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WireValue } from '../../../../../primitives/reader.js';
 import { WireWriter } from '../../../../../primitives/writer.js';
-import { decodeDbReply, takeCheckedGrants } from '../db-bridge.js';
+import { decodeDbReply, deriveGrantExpectations, takeCheckedGrants } from '../db-bridge.js';
 import { projectExternalEnum } from '../project-result.js';
 
 function bytesOf(value: WireValue): Uint8Array {
@@ -28,6 +28,14 @@ function resultCarrier(records: WireValue[], value: WireValue): WireValue {
 }
 
 /** The numeric DB batch root `{3:{0:<BatchResponse>}}` around one result map. */
+/**
+ * The expectations of one public batch body: attaches the shared zero-based
+ * slot map (`assignBodySlots`) used by the reply re-keying.
+ */
+function expectationsOf(queries: Record<string, unknown>) {
+  return deriveGrantExpectations({ queries });
+}
+
 function batchRoot(results: Record<string, WireValue>): Uint8Array {
   return bytesOf({
     entries: [{
@@ -65,12 +73,12 @@ describe('numeric dial bridge: reply projection', () => {
 
   it('records_and_value_project_to_public_data', () => {
     const reply = batchRoot({
-      r: resultCarrier(
+      0: resultCarrier(
         [{ entries: [{ key: 'a', value: 1 }, { key: 'name', value: 'x' }] }],
         { entries: [{ key: 'total', value: 7 }] },
       ),
     });
-    const decoded = decodeDbReply(reply, undefined);
+    const decoded = decodeDbReply(reply, expectationsOf({ r: {} }));
     const results = (decoded['response'] as { results: Record<string, Record<string, unknown>> }).results;
     // A row is the user's OWN fields; a value map is not `{entries:[…]}`.
     expect(results['r']?.['records']).toEqual([{ a: 1, name: 'x' }]);
@@ -79,7 +87,7 @@ describe('numeric dial bridge: reply projection', () => {
 
   it('a_user_field_named_entries_and_types_bin_nil_and_big_survive', () => {
     const reply = batchRoot({
-      r: resultCarrier([{
+      0: resultCarrier([{
         entries: [
           { key: 'entries', value: [{ entries: [{ key: 'variant', value: 'op' }] }] },
           { key: 'blob', value: new Uint8Array([1, 2]) },
@@ -88,7 +96,7 @@ describe('numeric dial bridge: reply projection', () => {
         ],
       }], { entries: [] }),
     });
-    const results = (decodeDbReply(reply, undefined)['response'] as {
+    const results = (decodeDbReply(reply, expectationsOf({ r: {} }))['response'] as {
       results: Record<string, { records: readonly Record<string, unknown>[] }>;
     }).results;
     const row = results['r']?.records[0];
@@ -104,8 +112,8 @@ describe('numeric dial bridge: reply projection', () => {
     // serde skips every `Option::is_none` member on the named side; the
     // numeric struct reader synthesizes `null`, so the projection restores
     // absence (a present null in USER data is untouched, above).
-    const reply = batchRoot({ r: { entries: [{ key: 1, value: [] }] } });
-    const results = (decodeDbReply(reply, undefined)['response'] as {
+    const reply = batchRoot({ 0: { entries: [{ key: 1, value: [] }] } });
+    const results = (decodeDbReply(reply, expectationsOf({ r: {} }))['response'] as {
       results: Record<string, Record<string, unknown>>;
     }).results;
     const projected = results['r'];
@@ -199,10 +207,9 @@ describe('numeric dial bridge: reply projection', () => {
         { key: 9, value: { entries: [{ key: 0, value: true }, { key: 1, value: 1 }, { key: 2, value: 7 }] } },
       ],
     };
-    const reply = batchRoot({ a: resultCarrier([], grant) });
-    const expectations = new Map([
-      ['a', { type: 'subscribe' as const, sourcesCount: 1 }],
-    ]);
+    const reply = batchRoot({ 0: resultCarrier([], grant) });
+    // One subscribe source at slot 0 (the shared per-body assignment).
+    const expectations = deriveGrantExpectations({ queries: { a: { subscribe: [{}] } } });
     const decoded = decodeDbReply(reply, expectations);
     const results = (decoded['response'] as { results: Record<string, { value?: unknown }> }).results;
     expect(results['a']?.value).toEqual({ subscription_grant: true, sources_count: 1n, sub: 7 });
@@ -222,10 +229,9 @@ describe('numeric dial bridge: reply projection', () => {
         { key: 9, value: { entries: [{ key: 0, value: true }, { key: 1, value: 1 }, { key: 2, value: 7 }] } },
       ],
     };
-    const reply = batchRoot({ a: resultCarrier([], grant) });
-    const expectations = new Map([
-      ['a', { type: 'subscribe' as const, sourcesCount: 2 }],
-    ]);
+    const reply = batchRoot({ 0: resultCarrier([], grant) });
+    // Two subscribe sources at slot 0: the count mismatch is the refusal.
+    const expectations = deriveGrantExpectations({ queries: { a: { subscribe: [{}, {}] } } });
     expect(() => decodeDbReply(reply, expectations)).toThrow(/does not match the executed op|mismatch/);
   });
 });

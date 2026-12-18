@@ -19,11 +19,14 @@ use shamir_engine_repo::repo_types::{BoxRepo, BoxRepoFactory};
 use shamir_engine_table::test_support::schema_test_helpers::query_value_to_inner_tracked;
 use shamir_index::base_index::index_record_key::IndexRecordKey;
 use shamir_index::state::IndexState;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::{filter, write};
+use shamir_query_types::read::FieldId;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
+
 use shamir_types::types::common::{new_map, new_map_wc};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
@@ -280,16 +283,35 @@ async fn repair_heals_drifted_counter() {
     assert!(post.counter_consistent);
 }
 
+/// Builder scope over the fixture dictionary (`id`, `city`, `score`),
+/// resolved from the table's actual interner ids (FK1).
+async fn scope(tbl: &crate::table::TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let interner = tbl.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = ["id", "city", "score"]
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(interner.get_ind(name).expect("fixture field interned").id())
+                    .expect("nonzero id"),
+            )
+        })
+        .collect();
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
 #[tokio::test]
 async fn execute_update_leaves_table_consistent_on_success() {
     let (table, repo) = seeded(8).await;
     let refs = new_map();
+    let scope = scope(&table).await;
 
     let op = write::update("users")
-        .where_(filter::eq("city", "city_0"))
-        .set(mpack!({ "score": 999 }))
+        .where_(filter::eq(scope.as_ref(), "city", "city_0").unwrap())
+        .set(doc().set("score", 999_i64).unwrap())
+        .scoped(scope)
         .build()
-        .unwrap();
+        .expect("update lowers through scope");
 
     let result = update_via_tx(&repo, &table, &op, &refs).await.unwrap();
     assert!(result.affected > 0, "expected at least one update");
@@ -301,11 +323,12 @@ async fn execute_update_leaves_table_consistent_on_success() {
 async fn execute_delete_leaves_table_consistent_on_success() {
     let (table, repo) = seeded(12).await;
     let refs = new_map();
+    let scope = scope(&table).await;
 
     let op = write::delete("users")
-        .where_(filter::eq("city", "city_1"))
+        .where_(filter::eq(scope.as_ref(), "city", "city_1").unwrap())
         .build()
-        .unwrap();
+        .expect("delete lowers through scope");
 
     let result = delete_via_tx(&repo, &table, &op, &refs).await.unwrap();
     assert!(result.affected > 0);

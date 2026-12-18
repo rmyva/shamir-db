@@ -272,8 +272,9 @@ fn head_row_markers_follow_request_cap_and_pagination() {
 #[test]
 fn count_path_follows_query_stats() {
     let row = || {
+        // The engine labels the COUNT(*) cell `count` in the row map.
         let mut fields = shamir_collections::new_map();
-        fields.insert(String::from("result"), QueryValue::Int(7));
+        fields.insert(String::from("count"), QueryValue::Int(7));
         result_with(vec![QueryRecord::Direct(QueryValue::Map(fields))])
     };
 
@@ -577,9 +578,9 @@ fn optional_version_accepts_only_encoder_shapes() {
 // ── numeric response protocol is exercised here.
 
 fn typed_result(envelope: SeedSubscriptionLiveStatus) -> QueryResult {
-    result_with(vec![QueryRecord::TypedReply(
+    result_with(vec![QueryRecord::TypedReply(Box::new(
         TypedReplyDto::SeedRepositoryStatusLive(envelope),
-    )])
+    ))])
 }
 
 fn one_repository_envelope() -> SeedSubscriptionLiveStatus {
@@ -689,11 +690,11 @@ fn typed_id8_subscription_output_projection() {
 /// never silently read as status data.
 #[test]
 fn a_foreign_typed_record_is_not_the_subscription_slot() {
-    let foreign = result_with(vec![QueryRecord::TypedReply(
+    let foreign = result_with(vec![QueryRecord::TypedReply(Box::new(
         TypedReplyDto::ExportStartReceipt(shamir_query_types::admin::ExportStartReceipt {
             export_id: String::from("e"),
         }),
-    )]);
+    ))]);
     assert_eq!(
         project_subscriptions(&foreign).expect_err("a foreign typed record is refused"),
         ShellError::Server

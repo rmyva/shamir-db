@@ -165,7 +165,9 @@ export const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set([
   // oracle of each seeded adapter-riding struct.
   'DeleteOp',
   'CallOp',
-  'SubscriptionSource',
+  // `SubscriptionSource` moved to the C4m ADAPTER family (round C4m): its
+  // hand-written serde (source.rs 74-120) writes {0, 2, 4} and holes the
+  // None filter, so it is adapter-owned, not a plain slice struct.
   'GroupBy',
   'CreateRepoOp',
   'AlterRepoOp',
@@ -392,10 +394,8 @@ export const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // - `CallOp`: `delete_call_ops_tests/call_op_tests.rs` `CALL_FULL`
   //   (lines 12-14), the skip/default holes (lines 34-57) and the rejects
   //   (lines 61-85);
-  // - `SubscriptionSource`:
-  //   `converted/ddl_side/repo_repl_source_tests/subscription_tests.rs`
-  //   `SOURCE_MINIMAL`/`SOURCE_EVENTS_PUT`/`SOURCE_WITH_FILTER` (lines
-  //   59-75, asserted 183-217) and the reject classes (lines 339-403);
+  // - `SubscriptionSource` moved to the C4m ADAPTER family (the same
+  //   subscription_tests.rs oracles pin its adapter module).
   // - `GroupBy`: `converted/read_side/clause/group_by_tests.rs`
   //   `GROUP_EMPTY`/`GROUP_TEAM`/`GROUP_TEAM_HAVING_EQ` (lines 16-29,
   //   asserted 42-78) and the rejects (lines 89-96) — the oracle that pins
@@ -409,7 +409,6 @@ export const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   //   lines 230-301).
   'DeleteOp',
   'CallOp',
-  'SubscriptionSource',
   'GroupBy',
   'CreateRepoOp',
   'AlterRepoOp',

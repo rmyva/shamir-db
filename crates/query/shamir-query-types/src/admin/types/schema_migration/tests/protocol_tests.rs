@@ -93,7 +93,7 @@ fn plan_and_apply_requests_and_results_round_trip() {
         predecessor: predecessor.clone(),
         operations: vec![SchemaMigrationPlannedOperation {
             operation_index: 0,
-            operation_kind: "create_table".to_owned(),
+            operation_kind: SchemaMigrationOperationKind::CreateTable,
             target: "items".to_owned(),
             work_bound: Some(10),
             dependent_functions: vec!["f".to_owned()],
@@ -101,7 +101,10 @@ fn plan_and_apply_requests_and_results_round_trip() {
         }],
         total_work_bound: Some(10),
         warnings: vec![SchemaMigrationWarning::MaintenanceFenceRequired],
-        recovery_summary: Some("verify postcondition".to_owned()),
+        recovery_summary: Some(vec![
+            SchemaMigrationRecoveryAdvice::Restore,
+            SchemaMigrationRecoveryAdvice::ReviewDeclaredDependencies,
+        ]),
         requires_server_wide_fence: Some(true),
     };
     let encoded = serde_json::to_vec(&plan_result).unwrap();
@@ -213,4 +216,65 @@ fn target_rejects_unknown_fields() {
     .unwrap();
     encoded["unexpected"] = serde_json::Value::Bool(true);
     assert!(serde_json::from_value::<SchemaMigrationTarget>(encoded).is_err());
+}
+
+#[test]
+fn plan_field_codes_reject_unknown_and_non_numeric_codes() {
+    // A plan result emits the exact unsigned operation kind and advice codes.
+    let operation = SchemaMigrationPlannedOperation {
+        operation_index: 0,
+        operation_kind: SchemaMigrationOperationKind::UnbindValidator,
+        target: "v".to_owned(),
+        work_bound: None,
+        dependent_functions: Vec::new(),
+        affected_database_registrations: Vec::new(),
+    };
+    let encoded = serde_json::to_value(&operation).unwrap();
+    assert_eq!(encoded["operation_kind"], serde_json::json!(19u64));
+    assert_eq!(
+        serde_json::from_value::<SchemaMigrationPlannedOperation>(encoded)
+            .unwrap()
+            .operation_kind,
+        SchemaMigrationOperationKind::UnbindValidator
+    );
+
+    // An unknown unsigned code is refused with a fixed refusal.
+    assert!(
+        serde_json::from_value::<SchemaMigrationPlannedOperation>(serde_json::json!({
+            "operation_index": 0,
+            "operation_kind": 20u64,
+            "target": "v"
+        }))
+        .is_err()
+    );
+
+    // Signed, float and string encodings are refused too.
+    for wrong in [
+        serde_json::json!(-1i64),
+        serde_json::json!(1.0f64),
+        serde_json::json!("create_table"),
+    ] {
+        let body = serde_json::json!({
+            "operation_index": 0,
+            "operation_kind": wrong,
+            "target": "v"
+        });
+        assert!(
+            serde_json::from_value::<SchemaMigrationPlannedOperation>(body).is_err(),
+            "non-exact-unsigned operation_kind must refuse: {wrong}"
+        );
+    }
+
+    // Recovery advice list round-trips as unsigned codes.
+    let summary = Some(vec![SchemaMigrationRecoveryAdvice::ResumeUnderNewFence]);
+    let encoded = serde_json::to_value(&summary).unwrap();
+    assert_eq!(encoded, serde_json::json!([0u64]));
+    let decoded: Option<Vec<SchemaMigrationRecoveryAdvice>> =
+        serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, summary);
+
+    // An unknown recovery-advice code is refused.
+    let bad: Result<Option<Vec<SchemaMigrationRecoveryAdvice>>, _> =
+        serde_json::from_value(serde_json::json!([5u64]));
+    assert!(bad.is_err());
 }

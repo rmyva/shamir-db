@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::SchemaMigrationTarget;
+use crate::wire::WireFault;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,12 +21,13 @@ pub struct SchemaMigrationInFlight {
     pub operation_index: Option<u32>,
     pub fence_generation: u64,
     pub status: String,
-    /// Recorded evidence of an in-doubt or failed event, when the journal
-    /// carries it. Present from the first numeric form (O2): the typed
+    /// Recorded code-only evidence of an in-doubt or failed event, when the
+    /// journal carries it: a typed `WireFault` per design §A.11/§15, never
+    /// persisted prose. Present from the first numeric form (O2): the typed
     /// reply never drops the actionable recovery reason. Absent on the
     /// wire when `None`, exactly like the legacy named projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_doubt_reason: Option<String>,
+    pub in_doubt_reason: Option<WireFault>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

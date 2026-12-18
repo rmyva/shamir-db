@@ -4,11 +4,12 @@ use shamir_connect::server::token::{Endpoint, TokenMode};
 use shamir_query_builder::batch::{Batch, IntoBatchOp, Subscribe};
 use shamir_query_builder::ddl::list::list_tables;
 use shamir_query_builder::ddl::{access_tree, describe_table, get_table_schema, list_databases};
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::write::{delete, doc, insert, update, upsert};
 use shamir_query_types::batch::{BatchOp, BatchRequest};
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{BindingSlot, FieldId, ReadQuery, ScopeTable};
 use shamir_query_types::wire::DbRequest;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::write::DVal;
 
 use super::super::scope::{classify_request, Decision};
 
@@ -24,6 +25,13 @@ fn execute(op: impl IntoBatchOp, db: &str) -> DbRequest {
         db: db.into(),
         batch: batch_with(op),
     }
+}
+
+/// Dictionary scope lowering the single field spelling `x` used by the
+/// write fixtures.
+fn write_scope() -> LocalFieldDictionary {
+    LocalFieldDictionary::from_pairs([("x", FieldId::new(1).expect("field id"))])
+        .expect("write fixture dictionary")
 }
 
 #[test]
@@ -111,7 +119,12 @@ fn rest_request_allowlist_and_rest_only_transaction_class_are_distinct() {
             table: "t".into(),
             op_id: "ddl".into(),
         },
-        execute(shamir_query_builder::query::Query::from("t"), "db"),
+        execute(
+            shamir_query_builder::query::Query::from("t")
+                .build()
+                .expect("query builder"),
+            "db",
+        ),
     ] {
         assert!(matches!(
             classify_request(&request, TokenMode::ReadOnly, None, Endpoint::Rest),
@@ -137,15 +150,21 @@ fn rest_request_allowlist_and_rest_only_transaction_class_are_distinct() {
 
 #[test]
 fn readonly_denies_each_data_write_class_and_readwrite_admits_it() {
-    let value = doc().set_value("x", QueryValue::Int(1)).build();
+    let scope = write_scope();
+    let value = doc().set_dval("x", DVal::Int(1));
+    let insert_op = insert("t")
+        .row(value.clone())
+        .build(&scope)
+        .expect("insert builder");
     let writes = [
-        execute(insert("t").row(value.clone()), "db"),
+        execute(insert_op, "db"),
         execute(
             update("t")
                 .set(value.clone())
                 .where_(shamir_query_types::filter::Filter::And {
                     filters: Vec::new(),
                 })
+                .scoped(std::rc::Rc::new(write_scope()))
                 .build()
                 .expect("update builder"),
             "db",
@@ -154,6 +173,7 @@ fn readonly_denies_each_data_write_class_and_readwrite_admits_it() {
             upsert("t")
                 .key(value.clone())
                 .value(value.clone())
+                .scoped(std::rc::Rc::new(write_scope()))
                 .build()
                 .expect("set builder"),
             "db",
@@ -195,10 +215,15 @@ fn readonly_denies_each_data_write_class_and_readwrite_admits_it() {
 
 #[test]
 fn nested_write_in_zero_iteration_for_each_is_read_only_denied() {
-    let write = batch_with(insert("t").row(doc()));
+    let write = batch_with(
+        insert("t")
+            .row(doc())
+            .build(&write_scope())
+            .expect("insert builder"),
+    );
     let for_each = batch_with(BatchOp::ForEach(shamir_query_types::batch::ForEachOp {
         over: shamir_query_types::filter::FilterValue::Array(Vec::new()),
-        bind_row: "item".into(),
+        bind_row: BindingSlot(0),
         batch: write,
     }));
     let nested = batch_with(BatchOp::Batch(shamir_query_types::batch::SubBatchOp {
@@ -308,7 +333,7 @@ fn top_level_introspection_is_allowed_and_nested_introspection_denied() {
     }
     let nested_for_each = batch_with(BatchOp::ForEach(shamir_query_types::batch::ForEachOp {
         over: shamir_query_types::filter::FilterValue::Array(Vec::new()),
-        bind_row: "item".into(),
+        bind_row: BindingSlot(0),
         batch: batch_with(list_tables()),
     }));
     let request = DbRequest::Execute {
@@ -395,6 +420,7 @@ fn top_level_admin_requests_are_denied_using_typed_variants() {
             "main",
             "t",
             shamir_types::types::record_id::RecordId::new(),
+            [0u8; 16],
         ),
     ];
     for request in requests {
@@ -440,7 +466,11 @@ fn unsupported_transaction_and_cursor_requests_precede_database_denial() {
             query_version: 1,
             db: "outside".into(),
             tx_handle: 1,
-            batch: batch_with(shamir_query_builder::query::Query::from("t")),
+            batch: batch_with(
+                shamir_query_builder::query::Query::from("t")
+                    .build()
+                    .expect("read query"),
+            ),
         },
         DbRequest::TxCommit {
             query_version: 1,
@@ -457,6 +487,10 @@ fn unsupported_transaction_and_cursor_requests_precede_database_denial() {
             query_version: 1,
             query: ReadQuery::new("t"),
             page_size: 10,
+            scopes: vec![ScopeTable {
+                repo: "main".into(),
+                incarnation: vec![0u8; 16],
+            }],
         },
         DbRequest::FetchNext {
             cursor_id: shamir_query_types::wire::CursorId(1),
@@ -508,12 +542,14 @@ fn operator_status_and_point_read_are_denied_for_every_token_mode_channel_and_sc
             "main",
             "t",
             shamir_types::types::record_id::RecordId::new(),
+            [0u8; 16],
         ),
         shamir_query_builder::wire::admin::get_record(
             "outside",
             "main",
             "t",
             shamir_types::types::record_id::RecordId::new(),
+            [0u8; 16],
         ),
     ];
     let allow = ["db".to_owned()];

@@ -6,15 +6,17 @@ use shamir_query_types::wire::codec::wire_encode;
 
 fn numeric_spliced_execute_request(depth: usize) -> Vec<u8> {
     let mut batch = Batch::new();
-    batch.query(
-        "t",
-        Query::from("t").where_eq(
-            "f",
-            shamir_query_types::filter::FilterValue::Array(vec![
-                shamir_query_types::filter::FilterValue::Null,
-            ]),
-        ),
-    );
+    batch
+        .try_query(
+            "t",
+            Query::from("t").where_eq(
+                "f",
+                shamir_query_types::filter::FilterValue::Array(vec![
+                    shamir_query_types::filter::FilterValue::Null,
+                ]),
+            ),
+        )
+        .expect("hostile query builds");
     let request = batch.try_build().expect("build typed batch");
     let shallow = wire_encode(&DbRequest::Execute {
         query_version: 0,

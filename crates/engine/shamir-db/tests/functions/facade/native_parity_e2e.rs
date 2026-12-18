@@ -29,6 +29,8 @@ use shamir_engine::validator::{RecordFields, Validation, ValidatorCtx};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::{IdPath, OpSlot};
+use shamir_query_types::wire::WireFaultCode;
 #[cfg(feature = "fjall")]
 use shamir_test_diag::FlakeGuard;
 use shamir_types::access::ResourceMeta;
@@ -65,17 +67,30 @@ async fn setup_db() -> ShamirDb {
     db
 }
 
-fn insert_request(id: &str, record: QueryValue) -> BatchRequest {
+async fn insert_request(db: &ShamirDb, id: u64, record: QueryValue) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "main", &["name", "age", "id"]).await;
     let mut b = Batch::new();
     b.id(id);
-    b.insert("ins", insert("users").row(record));
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert("users").row(crate::record_util::record_doc(&record)),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     b.to_request_via_msgpack().expect("batch request encoding")
 }
 
-fn read_all_request(id: &str) -> BatchRequest {
+async fn read_all_request(db: &ShamirDb, id: u64) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "main", &["name", "age", "id"]).await;
     let mut b = Batch::new();
     b.id(id);
-    b.query("all", Query::from("users"));
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("users").with_scope(scope.resolver.clone()),
+    )
+    .unwrap();
     b.to_request_via_msgpack().expect("batch request encoding")
 }
 
@@ -166,18 +181,24 @@ async fn native_validator_accepts_valid_write() {
         false,
         |new: Option<&dyn RecordFields>,
          _prev: Option<&dyn RecordFields>,
-         _ctx: &ValidatorCtx<'_>| {
-            let age = new.and_then(|f| f.scalar(&["age"])).and_then(|s| {
-                if let ScalarRef::Int(i) = s {
-                    Some(i)
-                } else {
-                    None
-                }
-            });
+         ctx: &ValidatorCtx<'_>| {
+            let age_path = ctx
+                .resolve_field("age")
+                .map(|id| IdPath::new(vec![id]).expect("nonempty path"))
+                .expect("age must be interned");
+            let age = new
+                .and_then(|f| f.scalar(age_path.segments()))
+                .and_then(|s| {
+                    if let ScalarRef::Int(i) = s {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                });
             match age {
                 Some(a) if a < 18 => {
                     let mut v = Validation::accept();
-                    v.field_error(vec!["age".into()], "too_young");
+                    v.field_error(ctx.repo, &age_path, WireFaultCode::Validation);
                     v
                 }
                 _ => Validation::accept(),
@@ -199,14 +220,14 @@ async fn native_validator_accepts_valid_write() {
     .unwrap();
 
     // Valid write (age >= 18) → accepted.
-    let req = insert_request("ok", mpack!({"name": "Alice", "age": 30}));
+    let req = insert_request(&db, 0, mpack!({"name": "Alice", "age": 30})).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_ok(), "valid write should succeed: {:?}", resp.err());
 
     // Verify persisted.
-    let read = read_all_request("verify");
+    let read = read_all_request(&db, 1).await;
     let read_resp = db.execute("testdb", &read).await.unwrap();
-    assert_eq!(read_resp.results["all"].records.len(), 1);
+    assert_eq!(read_resp.results[&OpSlot(0)].records.len(), 1);
 }
 
 #[tokio::test]
@@ -218,18 +239,24 @@ async fn native_validator_rejects_violating_write() {
         false,
         |new: Option<&dyn RecordFields>,
          _prev: Option<&dyn RecordFields>,
-         _ctx: &ValidatorCtx<'_>| {
-            let age = new.and_then(|f| f.scalar(&["age"])).and_then(|s| {
-                if let ScalarRef::Int(i) = s {
-                    Some(i)
-                } else {
-                    None
-                }
-            });
+         ctx: &ValidatorCtx<'_>| {
+            let age_path = ctx
+                .resolve_field("age")
+                .map(|id| IdPath::new(vec![id]).expect("nonempty path"))
+                .expect("age must be interned");
+            let age = new
+                .and_then(|f| f.scalar(age_path.segments()))
+                .and_then(|s| {
+                    if let ScalarRef::Int(i) = s {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                });
             match age {
                 Some(a) if a < 18 => {
                     let mut v = Validation::accept();
-                    v.field_error(vec!["age".into()], "too_young");
+                    v.field_error(ctx.repo, &age_path, WireFaultCode::Validation);
                     v
                 }
                 _ => Validation::accept(),
@@ -251,21 +278,23 @@ async fn native_validator_rejects_violating_write() {
     .unwrap();
 
     // Violating write (age < 18) → rejected.
-    let req = insert_request("bad", mpack!({"name": "Bob", "age": 12}));
+    let req = insert_request(&db, 2, mpack!({"name": "Bob", "age": 12})).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_err(), "violating write should be rejected");
 
     let err_msg = resp.unwrap_err().to_string();
+    // FK1 numeric fault display: the guest code string no longer surfaces;
+    // the fold renders the numeric validation fault code.
     assert!(
-        err_msg.contains("too_young"),
-        "error should contain 'too_young', got: {err_msg}"
+        err_msg.contains("Validator rejected") && err_msg.contains(": 6"),
+        "expected the numeric validator rejection with code 6, got: {err_msg}"
     );
 
     // Verify NOT persisted.
-    let read = read_all_request("verify_empty");
+    let read = read_all_request(&db, 3).await;
     let read_resp = db.execute("testdb", &read).await.unwrap();
     assert!(
-        read_resp.results["all"].records.is_empty(),
+        read_resp.results[&OpSlot(0)].records.is_empty(),
         "rejected row should NOT be persisted"
     );
 }
@@ -281,7 +310,8 @@ async fn native_validator_with_stop_flag() {
         |_new: Option<&dyn RecordFields>,
          _prev: Option<&dyn RecordFields>,
          _ctx: &ValidatorCtx<'_>| {
-            let mut v = Validation::reject("blocked");
+            let mut v = Validation::reject();
+            v.error(WireFaultCode::Validation);
             v.stop();
             v
         },
@@ -300,7 +330,7 @@ async fn native_validator_with_stop_flag() {
     .await
     .unwrap();
 
-    let req = insert_request("blocked", mpack!({"name": "X"}));
+    let req = insert_request(&db, 4, mpack!({"name": "X"})).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_err());
     assert!(resp.unwrap_err().to_string().contains("blocked"));
@@ -411,7 +441,7 @@ async fn boot_tolerates_native_validator_row() {
         guard.mark("boot skipped the native artifact (fail-closed expected)");
 
         // Attempt a write to the bound table — must fail closed, NOT panic.
-        let req = insert_request("fail_closed", mpack!({"name": "Test"}));
+        let req = insert_request(&db, 5, mpack!({"name": "Test"})).await;
         let resp = db.execute("testdb", &req).await;
         assert!(
             resp.is_err(),
@@ -487,7 +517,7 @@ async fn boot_native_validator_re_register_works() {
         .unwrap();
 
         // Now the artifact is registered — write should succeed.
-        let req = insert_request("ok_after_reregister", mpack!({"name": "Works"}));
+        let req = insert_request(&db, 6, mpack!({"name": "Works"})).await;
         let resp = db.execute("testdb", &req).await;
         assert!(
             resp.is_ok(),

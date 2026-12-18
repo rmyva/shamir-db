@@ -15,8 +15,9 @@
 use std::sync::Arc;
 
 use shamir_query_builder::filter as qf;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::CreateIndexOp;
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{FieldId, IdPath, OpSlot, ReadQuery};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc};
@@ -28,6 +29,27 @@ use crate::table::TableConfig;
 use crate::table::TableManager;
 use shamir_engine_repo::repo_types::BoxRepo;
 
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: FieldId) -> IdPath {
+    IdPath::new(vec![id]).expect("nonempty path")
+}
+
+/// Builder scope over the given fixture field names, resolved from the
+/// repo interner's actual ids (FK1).
+async fn scope(tbl: &TableManager, names: &[&str]) -> std::rc::Rc<dyn FieldResolver> {
+    let interner = tbl.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = names
+        .iter()
+        .map(|name| {
+            let id = match interner.touch_ind(name).unwrap() {
+                TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+            };
+            (*name, FieldId::new(id).expect("nonzero id"))
+        })
+        .collect();
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers (mirrors filtered_ann_tests.rs)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,11 +59,11 @@ fn make_repo() -> RepoInstance {
     RepoInstance::new("test".into(), BoxRepo::InMemory(repo), Vec::new())
 }
 
-fn vector_index_op(dim: u32) -> CreateIndexOp {
+fn vector_index_op(dim: u32, embedding: FieldId) -> CreateIndexOp {
     CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![single_path(embedding)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -98,10 +120,12 @@ async fn empty_vector_similarity_returns_zero_rows() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op(2)).await.unwrap();
-
     let emb_id = field_id(&tbl, "embedding").await;
     let tag_id = field_id(&tbl, "tag").await;
+    let scope = scope(&tbl, &["embedding"]).await;
+    tbl.create_index_v2(&vector_index_op(2, FieldId::new(emb_id).unwrap()))
+        .await
+        .unwrap();
 
     // Seed one row. The full-scan fall-through bug would return THIS row.
     tbl.insert(&vec_record(emb_id, &[1.0, 0.0], tag_id, "a"))
@@ -109,13 +133,14 @@ async fn empty_vector_similarity_returns_zero_rows() {
         .unwrap();
 
     let interner = tbl.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
 
     // k=0 → index2 vector lookup returns an empty Ranked set (top-0 = none).
     // try_plan_index2 yields Some(IndexResult::Ranked(vec![])).
-    let query =
-        ReadQuery::new("vecs").filter(qf::vector_similarity("embedding", vec![1.0, 0.0], 0));
+    let query = ReadQuery::new("vecs")
+        .filter(qf::vector_similarity(scope.as_ref(), "embedding", vec![1.0, 0.0], 0).unwrap());
 
     let result = tbl.read(&query, &ctx).await.unwrap();
 
@@ -163,10 +188,12 @@ async fn empty_fts_match_returns_zero_rows() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("docs"));
     let tbl = repo.get_table("docs").await.unwrap();
+    let body_id = field_id(&tbl, "body").await;
+    let scope = scope(&tbl, &["body"]).await;
     tbl.create_index_v2(&CreateIndexOp {
         create_index: "body_fts".into(),
         table: "docs".into(),
-        fields: vec![vec!["body".into()]],
+        fields: vec![single_path(FieldId::new(body_id).unwrap())],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -184,8 +211,6 @@ async fn empty_fts_match_returns_zero_rows() {
     .await
     .unwrap();
 
-    let body_id = field_id(&tbl, "body").await;
-
     // Seed two documents whose tokens will not match the query term.
     let mut m = new_map_wc(1);
     m.insert(
@@ -201,11 +226,13 @@ async fn empty_fts_match_returns_zero_rows() {
     tbl.insert(&InnerValue::Map(m)).await.unwrap();
 
     let interner = tbl.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
 
     // Query for a term that does not appear in any document.
-    let query = ReadQuery::new("docs").filter(qf::fts("body", "missingterm", "and"));
+    let query = ReadQuery::new("docs")
+        .filter(qf::fts(scope.as_ref(), "body", "missingterm", "and").unwrap());
 
     let result = tbl.read(&query, &ctx).await.unwrap();
 

@@ -7,13 +7,15 @@
 //! family/type and codec, and is decoded ONLY through the matching
 //! entrypoint: `DbRequest` frames through the production
 //! `decode_db_request`, numeric `DbResponse` frames through the numeric
-//! `wire_decode`, named response frames through `rmp_serde::from_slice`.
+//! `wire_decode`, while named response frames are explicit numeric-decoder
+//! refusal probes.
 //! There is no cross-routing and no codec retry.
 use shamir_collections::new_map;
-use shamir_types::types::value::QueryValue;
 
 use crate::admin::DropDbOp;
-use crate::batch::{BatchOp, BatchRequest, BatchResponse, QueryEntry};
+use crate::batch::{BatchLimits, BatchOp, BatchResponse, QueryEntry};
+use crate::ops::write::DVal;
+use crate::read::OpSlot;
 use crate::wire::codec::wire_encode;
 use crate::wire::{DbRequest, DbResponse};
 
@@ -28,7 +30,7 @@ pub(crate) enum Codec {
 }
 
 /// Which root type a seed targets.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootTy {
     Request,
     Response,
@@ -156,18 +158,15 @@ fn wait_for_visibility() -> DbRequest {
 }
 
 /// The `DbResponse::Batch` sample with a nested `BatchResponse` carrying a
-/// nested list (`execution_plan: Vec<Vec<String>>`) and a nested struct
+/// nested list of operation slots and a nested struct
 /// (`TransactionInfo`); `results` stays empty so no `QueryRecord` (whose
 /// byte payloads serde_json cannot capture) enters the JSON oracle.
 fn nested_batch_response() -> DbResponse {
     DbResponse::Batch {
         response: BatchResponse {
-            id: QueryValue::Null,
+            id: 0,
             results: new_map(),
-            execution_plan: vec![
-                vec!["users".to_owned(), "orders".to_owned()],
-                vec!["stats".to_owned()],
-            ],
+            execution_plan: vec![vec![OpSlot(0), OpSlot(1)], vec![OpSlot(2)]],
             edge_provenance: new_map(),
             execution_time_us: 1_234,
             transaction: Some(crate::batch::TransactionInfo::committed(7, 100, 101, true)),
@@ -251,84 +250,109 @@ pub(crate) fn encoder_seeds_named() -> Vec<TypedSeed> {
     ]
 }
 
-/// A valid `DbRequest::Execute` carrying `n` VALID `queries` entries (real
-/// `QueryEntry` maps, real `BatchRequest.id`), used at and one above the
-/// documented alias cap. Frames are produced by `wire_encode` — never
-/// hand-typed.
-pub(crate) fn valid_execute(n_queries: usize) -> DbRequest {
+/// Build spec-valid numeric Execute frames with real QueryEntry values and no
+/// tombstoned BatchRequest member 12. The entries and limits use the numeric
+/// DTO encoder; only the enclosing maps are assembled here.
+pub(crate) fn valid_execute_frame(n_queries: usize) -> Vec<u8> {
     let op = BatchOp::DropDb(DropDbOp {
         drop_db: "scratch".to_owned(),
         hmac: None,
         cascade: false,
         if_exists: false,
     });
-    let mut queries = new_map();
+    let limits = wire_encode(&BatchLimits::default()).expect("numeric BatchLimits encode");
+    let mut queries = Vec::new();
+    rmp::encode::write_map_len(
+        &mut queries,
+        u32::try_from(n_queries).expect("queries map length fits u32"),
+    )
+    .expect("queries map header");
     for i in 0..n_queries {
-        queries.insert(
-            format!("k{i}"),
-            QueryEntry {
-                op: op.clone(),
-                return_result: true,
-                after: Vec::new(),
-                when: None,
-                abort_on_skip: false,
-            },
-        );
+        rmp::encode::write_uint(&mut queries, u64::try_from(i).expect("query slot fits u64"))
+            .expect("query slot");
+        let entry = QueryEntry {
+            op: op.clone(),
+            return_result: true,
+            after: Vec::new(),
+            when: None,
+            abort_on_skip: false,
+        };
+        queries.extend(wire_encode(&entry).expect("numeric QueryEntry encode"));
     }
-    DbRequest::Execute {
-        query_version: 0,
-        db: "db0".to_owned(),
-        batch: BatchRequest {
-            id: QueryValue::Null,
-            name: None,
-            transactional: false,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries,
-            return_all: true,
-            return_only: None,
-            limits: crate::batch::BatchLimits::default(),
-            interner_epochs: new_map(),
-            result_encoding: crate::batch::ResultEncoding::Name,
-        },
-    }
+
+    let mut batch = Vec::new();
+    rmp::encode::write_map_len(&mut batch, 5).expect("BatchRequest map header");
+    rmp::encode::write_uint(&mut batch, 0).expect("batch id key");
+    rmp::encode::write_uint(&mut batch, 0).expect("batch id");
+    rmp::encode::write_uint(&mut batch, 2).expect("transactional key");
+    rmp::encode::write_bool(&mut batch, false).expect("transactional value");
+    rmp::encode::write_uint(&mut batch, 7).expect("queries key");
+    batch.extend(queries);
+    rmp::encode::write_uint(&mut batch, 8).expect("return_all key");
+    rmp::encode::write_bool(&mut batch, true).expect("return_all value");
+    rmp::encode::write_uint(&mut batch, 10).expect("limits key");
+    batch.extend(limits);
+
+    let mut execute_payload = Vec::new();
+    rmp::encode::write_map_len(&mut execute_payload, 3).expect("Execute payload header");
+    rmp::encode::write_uint(&mut execute_payload, 0).expect("query version key");
+    rmp::encode::write_uint(
+        &mut execute_payload,
+        crate::wire::db_message::CURRENT_QUERY_LANG_VERSION as u64,
+    )
+    .expect("query version");
+    rmp::encode::write_uint(&mut execute_payload, 1).expect("database key");
+    rmp::encode::write_str(&mut execute_payload, "db0").expect("database value");
+    rmp::encode::write_uint(&mut execute_payload, 2).expect("batch key");
+    execute_payload.extend(batch);
+
+    let mut root = Vec::new();
+    rmp::encode::write_map_len(&mut root, 1).expect("DbRequest root header");
+    rmp::encode::write_uint(&mut root, 2).expect("Execute variant id");
+    root.extend(execute_payload);
+    root
 }
 
-/// Deep response frames: `depth` nested `fixarray` levels wrapped around the
-/// terminal `QueryValue::Null` of the numeric `DbResponse::Batch` sample
-/// (its `BatchResponse.id` field value). Generated by REPETITION from the
-/// valid encoder-built frame: the frame is split exactly after the `id`
-/// field key (located as the FIRST occurrence of the encoded `id`-key +
-/// null marker pattern — `id` is the first payload field) and the nesting
-/// chain is spliced in place of the null value. Numeric and named forms are
-/// handled separately (named keys are strings).
+/// Deep response frames: `depth` nested `fixarray` levels replace the null
+/// `QueryResult.value` leaf in `BatchResponse.results[OpSlot(0)]`; the
+/// required response members remain intact. The numeric probe exercises real
+/// recursive hostile input; named legacy frames remain refusal probes through
+/// the numeric decoder.
 pub(crate) fn deep_response_frames(codec: Codec, depth: usize) -> Vec<Vec<u8>> {
-    let response = nested_batch_response();
-    let frame = match codec {
-        Codec::Numeric => wire_encode(&response).expect("numeric encode"),
-        Codec::Named => rmp_serde::to_vec_named(&response).expect("named encode"),
+    if codec == Codec::Named {
+        // The refusal probe is independently serializable; it does not carry
+        // the numeric-only recursive QueryResult value fixture.
+        return vec![rmp_serde::to_vec_named(&nested_batch_response())
+            .expect("named refusal stimulus encode")];
+    }
+
+    let mut root_response = nested_batch_response();
+    let DbResponse::Batch { response } = &mut root_response else {
+        unreachable!()
     };
-    let needle: &[u8] = match codec {
-        // Numeric: field id 0 (`id`) as fixint key, then the null value.
-        Codec::Numeric => &[0x00, 0xc0],
-        // Named: fixstr key "id", then the null value.
-        Codec::Named => &[0xa2, b'i', b'd', 0xc0],
-    };
-    // The `id` field is the FIRST payload field of `BatchResponse`, so the
-    // FIRST occurrence of the key+null pattern is the terminal `id: null`
-    // value to replace (later coincidental matches are irrelevant).
+    response.results.insert(
+        OpSlot(0),
+        crate::read::QueryResult {
+            value: Some(crate::read::query_result::QueryResultValue::Call(
+                DVal::Null,
+            )),
+            ..Default::default()
+        },
+    );
+    let frame = wire_encode(&root_response).expect("numeric encode");
+    let key: &[u8] = &[0x04];
+    let value: &[u8] = &[0xc0];
+    let needle = [key, value].concat();
     let hit = frame
         .windows(needle.len())
-        .position(|w| w == needle)
-        .expect("`deep-response seed`: the terminal `id: null` pattern must be present");
-    let value_at = hit + needle.len() - 1;
+        .rposition(|window| window == needle)
+        .expect("`deep-response seed`: QueryResult.value null leaf must be present");
+    let value_at = hit + key.len();
     let mut deep = Vec::with_capacity(frame.len() + depth);
     deep.extend_from_slice(&frame[..value_at]);
-    deep.extend(std::iter::repeat_n(0x91, depth)); // fixarray(1) chain
-    deep.push(0xc0); // terminal QueryValue::Null
-    deep.extend_from_slice(&frame[value_at + 1..]);
+    deep.extend(std::iter::repeat_n(0x91, depth));
+    deep.push(0xc0);
+    deep.extend_from_slice(&frame[value_at + value.len()..]);
     vec![deep]
 }
 

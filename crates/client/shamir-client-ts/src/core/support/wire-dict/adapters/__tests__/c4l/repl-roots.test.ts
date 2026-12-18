@@ -79,8 +79,9 @@ const PULL_ABSENT = '8101' + '83' + '000101c40201020303';
 const PULL_FULL = '8101' + '88' + '0001' + '01c4020102' + '0204' + '0305' + '0506' + '0607' + '0708' + '08a173';
 // lines 170-176: the lineage id is the dc 0010 array16 form of 16 bytes.
 const PULL_LINEAGE = '810184000101c40101030204dc001' + '0' + '0a'.repeat(16);
-// lines 204-206: the Error frame {2: {0: 1, 1: 'c', 2: 'm'}}.
-const ERROR_FRAME = '810283000101a16302a16d';
+// repl_response_tests.rs lines 204-206: the Error frame {2: {0: 1, 1: 10}} —
+// the flat numeric fault_code (WireFaultCode::Internal), no prose members.
+const ERROR_FRAME = '8102820001010a';
 
 describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
   it('both root enums are registered closed under their generated names', () => {
@@ -119,7 +120,7 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
   });
 
   it('pins the Error numeric golden and its named object', () => {
-    const error = { variant: 'error', leader_epoch: 1, code: 'c', message: 'm' };
+    const error = { variant: 'error', leader_epoch: 1, fault_code: 10 };
     expect(encodeResponse(error)).toBe(ERROR_FRAME);
     expect(decodeResponse(ERROR_FRAME)).toEqual(error);
   });
@@ -197,7 +198,7 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     expectRejected('a178', 'invalid-shape');
     expectRejected('90', 'invalid-shape');
     // A two-entry error map is multiple-entries (lines 270-276).
-    expectRejected('820283000101a16302a16d02c0', 'multiple-entries');
+    expectRejected('8202820001010a01820001010a', 'multiple-entries');
     // A wrong first payload member type is decode (lines 277-281).
     expectRejected('8101a178', 'decode');
     // Trailing bytes after the payload are the caller's finish() duty.

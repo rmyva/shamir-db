@@ -132,13 +132,24 @@ describe('round 373: the shared InsertOp.on_conflict vectors', () => {
   it('the JSON families are exactly the oracle-pinned accept plus the three typed refusals', () => {
     const accepts = vectors.filter((vector) => vector.type === 'InsertOp' && vector.kind === 'accept');
     const rejects = vectors.filter((vector) => vector.type === 'InsertOp' && vector.kind === 'reject');
-    // `insertop-values` is the earlier C3 InsertOp accept (no on_conflict slot); the
-    // round-373 accept is the select-form vector.
-    expect(accepts.map((vector) => vector.name)).toEqual(['insertop-values', 'insertop-onconflict-select']);
+    // Round 373/PROC-2c: `records_idmsgpack` is the record-form accept
+    // (records members, no values/on_conflict), the select-form vector is
+    // the on_conflict slot and `returning-address` pins the returning
+    // clause; `insertop-values` was removed with the values member serde
+    // change. Six record-form refusals joined the three on_conflict ones.
+    expect(accepts.map((vector) => vector.name)).toEqual([
+      'insertop-records-idmsgpack', 'insertop-onconflict-select', 'insertop-returning-address',
+    ]);
     expect(rejects.map((vector) => vector.name).sort()).toEqual([
       'insertop-reject-onconflict-truncated',
       'insertop-reject-onconflict-unknown-action',
       'insertop-reject-onconflict-wrong-slot',
+      'insertop-reject-record-array',
+      'insertop-reject-record-duplicate-field-key',
+      'insertop-reject-record-multiple-values',
+      'insertop-reject-record-noncanonical-field-key',
+      'insertop-reject-trailing-bytes',
+      'reject-insertop-values-member-1',
     ]);
     expect(vectors.find((vector) => vector.name === 'insertop-onconflict-select')?.hex).toBe(ACCEPT_HEX);
     expect(vectors.find((vector) => vector.name === 'insertop-reject-onconflict-unknown-action')?.hex)

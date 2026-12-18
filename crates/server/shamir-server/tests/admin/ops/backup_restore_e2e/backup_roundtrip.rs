@@ -117,7 +117,7 @@ async fn backup_then_restore_recovers_data() {
         DbResponse::Batch { response } => {
             let rd = response
                 .results
-                .get("rd")
+                .get(&shamir_query_types::read::OpSlot(0))
                 .expect("rd alias must exist after restore");
             assert_eq!(
                 rd.records.len(),
@@ -127,7 +127,8 @@ async fn backup_then_restore_recovers_data() {
             assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
             assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));
         }
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
             panic!("expected restored data, got error {{ code: {code:?}, message: {message:?} }}");
         }
         other => panic!("expected Batch, got {:?}", other),

@@ -20,6 +20,7 @@ use shamir_index::backend::{FtsMode, IndexQuery, IndexResult};
 use shamir_index::functional_backend::FunctionalBackend;
 use shamir_index::tokenizer::token_identity;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -54,10 +55,19 @@ async fn migrate_index2_fts() {
     // decode with matching field-name → id mappings.
     let dst = dst.with_interner(src.interner().clone());
 
+    let body_id = {
+        let interner = src.interner().get().await.unwrap();
+        match interner.touch_ind("body").unwrap() {
+            TouchInd::Exists(key) | TouchInd::New(key) => key.id(),
+        }
+    };
     let op = CreateIndexOp {
         create_index: "body_fts".into(),
         table: "docs".into(),
-        fields: vec![vec!["body".into()]],
+        fields: vec![
+            IdPath::new(vec![FieldId::new(body_id).expect("interned field id")])
+                .expect("single-segment field path"),
+        ],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -138,10 +148,19 @@ async fn migrate_index2_functional() {
     // Stage I: share src's interner with dst.
     let dst = dst.with_interner(src.interner().clone());
 
+    let email_id = {
+        let interner = src.interner().get().await.unwrap();
+        match interner.touch_ind("email").unwrap() {
+            TouchInd::Exists(key) | TouchInd::New(key) => key.id(),
+        }
+    };
     let op = CreateIndexOp {
         create_index: "email_lower".into(),
         table: "docs".into(),
-        fields: vec![vec!["email".into()]],
+        fields: vec![
+            IdPath::new(vec![FieldId::new(email_id).expect("interned field id")])
+                .expect("single-segment field path"),
+        ],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -219,10 +238,19 @@ async fn migrate_index2_vector() {
     // Stage I: share src's interner with dst.
     let dst = dst.with_interner(src.interner().clone());
 
+    let embedding_id = {
+        let interner = src.interner().get().await.unwrap();
+        match interner.touch_ind("embedding").unwrap() {
+            TouchInd::Exists(key) | TouchInd::New(key) => key.id(),
+        }
+    };
     let op = CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "docs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![
+            IdPath::new(vec![FieldId::new(embedding_id).expect("interned field id")])
+                .expect("single-segment field path"),
+        ],
         unique: false,
         sorted: false,
         repo: "main".into(),

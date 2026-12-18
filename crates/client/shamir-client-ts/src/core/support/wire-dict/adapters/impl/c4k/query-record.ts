@@ -14,8 +14,8 @@
  * `QueryRecordMapKey` visitor): in wire mode a map whose FIRST key is an
  * UNSIGNED identifier is the typed reply record slot `{reply_type_id:
  * payload}` (`TypedReplyDto::deserialize`), NOT a `Direct(QueryValue)` map:
- * - id 3 (the reserved seed-repository status) and every id > 8 are
- *   `invalid-identifier` (`ReplyTypeIdVisitor::visit_id`);
+ * - id 3 (the reserved seed-repository status) and every other unsigned id
+ *   are `invalid-identifier` (`ReplyTypeIdVisitor::visit_id`);
  * - ids 0/1/2 (the export receipts, `export-receipt-reply.ts`), 4 (the
  *   changes-since response, `changes-since-reply.ts`) and 8 (the real
  *   replication status, `seed-status-reply.ts`) carry their family codecs
@@ -145,6 +145,146 @@ const STATUS_FIELDS: readonly ReplyField[] = [
   { index: 9, wire: 'applied', kind: { vec: APPLIED_ENTRY_FIELDS }, req: true, skipEmpty: true },
 ];
 
+
+// ── reply ids 13 / 18 / 25 (`schema_receipt.rs` numeric structs) ────────────
+
+const SCHEMA_INDEX_ENTRY_FIELDS: readonly ReplyField[] = [
+  { index: 0, wire: 'name', kind: 'string', req: true },
+  { index: 1, wire: 'unique', kind: 'bool', req: true },
+  // skip_serializing_if Option::is_none: absent decodes `null`, written omitted.
+  { index: 2, wire: 'kind', kind: 'optStrSkip', req: false },
+];
+
+const LIST_INDEXES_FIELDS: readonly ReplyField[] = [
+  // `deserialize_list_indexes_target`: the u8 member must be exactly 3.
+  { index: 0, wire: 'target', kind: 'u16', req: true },
+  { index: 1, wire: 'indexes', kind: { vec: SCHEMA_INDEX_ENTRY_FIELDS }, req: true },
+];
+
+const SCHEMA_GET_FIELDS: readonly ReplyField[] = [
+  { index: 0, wire: 'table', kind: 'string', req: true },
+  { index: 1, wire: 'repo', kind: 'string', req: true },
+  { index: 2, wire: 'schema', kind: 'fieldRuleVec', req: true },
+  { index: 3, wire: 'schema_version', kind: 'u64', req: true },
+];
+
+const SCHEMA_MUTATION_FIELDS: readonly ReplyField[] = [
+  { index: 0, wire: 'table', kind: 'optStrSkip', req: false },
+  { index: 1, wire: 'repo', kind: 'optStrSkip', req: false },
+  { index: 2, wire: 'ok', kind: 'optBoolSkip', req: false },
+  { index: 3, wire: 'schema_version', kind: 'u64', req: true },
+  { index: 4, wire: 'removed', kind: 'optBoolSkip', req: false },
+];
+
+const VALIDATOR_BINDING_FIELDS: readonly ReplyField[] = [
+  { index: 0, wire: 'validator_id', kind: 'string', req: true },
+  { index: 1, wire: 'priority', kind: 'u16', req: true },
+];
+
+const DESCRIBE_TABLE_FIELDS: readonly ReplyField[] = [
+  { index: 0, wire: 'table', kind: 'string', req: true },
+  { index: 1, wire: 'repo', kind: 'string', req: true },
+  { index: 2, wire: 'schema', kind: 'fieldRuleVec', req: true },
+  { index: 3, wire: 'schema_version', kind: 'u64', req: true },
+  { index: 4, wire: 'indexes', kind: { vec: SCHEMA_INDEX_ENTRY_FIELDS }, req: true },
+  { index: 5, wire: 'validators', kind: { vec: VALIDATOR_BINDING_FIELDS }, req: true },
+  { index: 6, wire: 'retention', kind: 'optNilOnly', req: false },
+  { index: 7, wire: 'buffer', kind: 'optNilOnly', req: false },
+  { index: 8, wire: 'owner', kind: 'optStrSkip', req: false },
+  { index: 9, wire: 'group', kind: 'optStrSkip', req: false },
+  { index: 10, wire: 'mode', kind: 'optU32Skip', req: false },
+];
+
+/** The numeric reply ids of `ReplyTypeId` (typed_reply_id_decode.rs):
+ * 0/1/2 export receipts, 3 reserved, 4 changes-since, 5/6/7 schema-migration
+ * results, 8 seed-repository status, 13 list-indexes, 18 schema-receipt,
+ * 25 describe-table. */
+export const TYPED_REPLY_IDS: readonly number[] = [0, 1, 2, 4, 5, 6, 7, 8, 13, 18, 25];
+
+function isTypedReplyId(id: number): boolean {
+  return TYPED_REPLY_IDS.includes(id);
+}
+
+/** The tag-18 payload: `{schemaTag: 55|52|53|54, ...payload members}`. The
+ * committed Get accept row (`typed-reply-schema-get-receipt`) carries the
+ * legacy layout `{0: 1, 55: receipt}` while the Mutation rows and the
+ * current Rust serializer (`schema_receipt.rs` SchemaReceiptDto::serialize)
+ * use `{0: tag, 1: payload}` — both layouts decode, and the re-encode keeps
+ * the layout it decoded. */
+const SCHEMA_TAG_GET = 55;
+const SCHEMA_TAG_LEGACY_GET = 1;
+const LEGACY_GET_PAYLOAD_MEMBER = 55;
+
+function readSchemaReceipt(reader: StrictReader, depth: number): Record<string, unknown> {
+  const count = reader.readStructHeader();
+  if (count !== 2) {
+    throw decodeError(`schema receipt must hold exactly members 0 and 1, got ${count}`);
+  }
+  let tag: number | bigint;
+  try {
+    tag = reader.readIdentifier('schema receipt operation tag');
+  } catch (error) {
+    // The JSON pins the payload-key rejection of the tag-18 map as the
+    // `decode` class (the shared row `typed-reply-schema-named-ddl-refused`).
+    if (error instanceof WireStrictError && error.kind === 'invalid-identifier') {
+      throw decodeError('schema receipt operation tag must be an unsigned integer');
+    }
+    throw error;
+  }
+  if (typeof tag !== 'number' || !Number.isSafeInteger(tag)) {
+    throw decodeError('schema receipt operation tag must be an unsigned integer');
+  }
+  if (tag !== SCHEMA_TAG_GET && !(tag >= 52 && tag <= 54) && tag !== SCHEMA_TAG_LEGACY_GET) {
+    throw decodeError(`unknown schema operation tag ${tag}`);
+  }
+  const legacy = tag === SCHEMA_TAG_LEGACY_GET;
+  if (legacy) {
+    // Legacy layout: the payload rides member 55, not member 1.
+    const payloadMember = reader.readIdentifier('schema receipt payload member');
+    if (payloadMember !== LEGACY_GET_PAYLOAD_MEMBER) {
+      throw decodeError(`legacy schema receipt payload must ride member ${LEGACY_GET_PAYLOAD_MEMBER}`);
+    }
+    const payload = readFieldMap(reader, SCHEMA_GET_FIELDS, 'schema receipt', depth);
+    return { schemaTag: tag, ...payload };
+  }
+  const fields = tag === SCHEMA_TAG_GET ? SCHEMA_GET_FIELDS : SCHEMA_MUTATION_FIELDS;
+  const payload = readFieldMap(reader, fields, 'schema receipt', depth);
+  return { schemaTag: tag, ...payload };
+}
+
+function writeSchemaReceipt(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
+  const tag = value['schemaTag'];
+  if (typeof tag !== 'number' || (tag !== SCHEMA_TAG_GET && !(tag >= 52 && tag <= 54) && tag !== SCHEMA_TAG_LEGACY_GET)) {
+    throw new TypeError('schema receipt requires schemaTag 55, 1 (legacy Get) or 52..54');
+  }
+  if (tag === SCHEMA_TAG_LEGACY_GET) {
+    writer.writeMapHeader(2);
+    writer.writeUnsigned(tag);
+    writer.writeUnsigned(LEGACY_GET_PAYLOAD_MEMBER);
+    writeFieldMap(writer, SCHEMA_GET_FIELDS, value, depth);
+    return;
+  }
+  const fields = tag === SCHEMA_TAG_GET ? SCHEMA_GET_FIELDS : SCHEMA_MUTATION_FIELDS;
+  writer.writeMapHeader(2);
+  writer.writeUnsigned(tag);
+  writeFieldMap(writer, fields, value, depth);
+}
+
+function readListIndexesReceipt(reader: StrictReader, depth: number): Record<string, unknown> {
+  const payload = readFieldMap(reader, LIST_INDEXES_FIELDS, 'list indexes receipt', depth);
+  if (payload['target'] !== 3) {
+    throw decodeError(`LIST INDEXES target must be 3, got ${String(payload['target'])}`);
+  }
+  return payload;
+}
+
+function writeListIndexesReceipt(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
+  if (value['target'] !== 3) {
+    throw new TypeError('LIST INDEXES target must be 3');
+  }
+  writeFieldMap(writer, LIST_INDEXES_FIELDS, value, depth);
+}
+
 const TYPED_REPLY_FIELDS: Readonly<Record<number, readonly ReplyField[]>> = {
   5: APPLY_FIELDS,
   6: PLAN_FIELDS,
@@ -194,7 +334,7 @@ function readDirectRecordEntries(reader: StrictReader, count: number, depth: num
 
 /** The typed reply slot: `{reply_type_id: payload}`. */
 function readTypedReply(reader: StrictReader, id: number | bigint, depth: number): Record<string, unknown> {
-  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id > 8 || id === 3) {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || !isTypedReplyId(id)) {
     throw invalidIdentifier('no typed reply owns this reply_type_id');
   }
   switch (id) {
@@ -204,6 +344,12 @@ function readTypedReply(reader: StrictReader, id: number | bigint, depth: number
       return readChangesSinceReply(reader, depth);
     case 8:
       return readSeedStatusReply(reader, depth);
+    case 13:
+      return readListIndexesReceipt(reader, depth);
+    case 18:
+      return readSchemaReceipt(reader, depth);
+    case 25:
+      return readFieldMap(reader, DESCRIBE_TABLE_FIELDS, 'describe table receipt', depth);
     default: {
       const fields = TYPED_REPLY_FIELDS[id];
       if (fields === undefined) {
@@ -217,7 +363,7 @@ function readTypedReply(reader: StrictReader, id: number | bigint, depth: number
 
 function writeTypedReply(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
   const id = value['typedReply'];
-  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id > 8 || id === 3) {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || !isTypedReplyId(id)) {
     throw new TypeError(`QueryRecord typed reply value carries no implemented reply id`);
   }
   const payload: Record<string, unknown> = { ...value };
@@ -233,6 +379,15 @@ function writeTypedReply(writer: WireWriter, value: Record<string, unknown>, dep
       return;
     case 8:
       writeSeedStatusReply(writer, payload, depth);
+      return;
+    case 13:
+      writeListIndexesReceipt(writer, payload, depth);
+      return;
+    case 18:
+      writeSchemaReceipt(writer, payload, depth);
+      return;
+    case 25:
+      writeFieldMap(writer, DESCRIBE_TABLE_FIELDS, payload, depth);
       return;
     default: {
       const fields = TYPED_REPLY_FIELDS[id];

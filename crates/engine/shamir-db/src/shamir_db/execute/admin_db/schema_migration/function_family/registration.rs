@@ -11,6 +11,7 @@ use shamir_engine::function::{
     admit_module, AdmissionPolicy, FunctionMeta, ModuleHash, Security, TierMode, Visibility,
 };
 use shamir_funclib::canonical::canonical_hash;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::{filter, Query};
 use shamir_query_types::admin::{CreateFunctionOp, CreateValidatorOp};
 use shamir_types::types::record_id::RecordId;
@@ -268,9 +269,20 @@ async fn catalogue_row(
         .filter_context(&refs)
         .await
         .map_err(|_| backend())?;
+    let mut dict = LocalFieldDictionary::new();
+    let name_id = table
+        .info_store_read_view()
+        .interned_field_id("name")
+        .await
+        .map_err(|_| backend())?
+        .ok_or_else(backend)?;
+    let name_fid = shamir_query_types::read::FieldId::new(name_id).ok_or_else(backend)?;
+    dict.touch("name", name_fid).map_err(|_| backend())?;
+    let eq = filter::eq(&dict, "name", name).map_err(|_| backend())?;
     let query = Query::from(table_name)
-        .where_(filter::eq("name", name))
-        .build();
+        .where_(eq)
+        .build()
+        .map_err(|_| backend())?;
     let result = table.read(&query, &ctx).await.map_err(|_| backend())?;
     if !result.corrupt_records.is_empty() || result.records.len() > 1 {
         return Err(malformed());

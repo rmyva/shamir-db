@@ -4,6 +4,7 @@
 //! Ready, Closed" and "Routing-width oracle". Every vector decodes
 //! against the reader's typed fields AND re-encodes byte-exact.
 
+use crate::ops::subscription_wire::error::SubscriptionWireError;
 use crate::ops::subscription_wire::{decode_push, encode_push, PushKind, SubscriptionPush};
 
 /// §2 Event sub1 seq2 data bin[01 02 03].
@@ -111,6 +112,26 @@ fn two_layer_event_frame_encodes() {
         push,
         "decoded push fields must round-trip, frame = {:02x?}",
         expected
+    );
+}
+
+/// The raw preflight boundary: an Event push whose member-3 `data` is a
+/// raw bin8 decodes through `decode_push`, while the SAME payload carried
+/// as an invalid-UTF-8 str8 (`0xd9` header) is refused with a fixed
+/// `InvalidShape` refusal (marker provenance is only provable at the raw
+/// layer: rmp-serde routes an invalid-UTF-8 STR to the same bytes callback
+/// as a genuine BIN).
+#[test]
+fn push_data_must_be_a_raw_bin() {
+    let positive = hex("8400000101020203c403010203");
+    let push = decode_push(&positive).expect("raw bin8 data");
+    assert_eq!(push, SubscriptionPush::event(1, 2, vec![1, 2, 3]));
+
+    let negative = hex("8400000101020203d9030102ff");
+    let error = decode_push(&negative).expect_err("str data must refuse");
+    assert_eq!(
+        error,
+        SubscriptionWireError::InvalidShape("push data must be a raw bin")
     );
 }
 

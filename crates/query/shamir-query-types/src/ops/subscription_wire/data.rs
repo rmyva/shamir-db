@@ -14,10 +14,18 @@
 //! `Delete = 1`); the named format keeps spelling lower-case
 //! `put`/`delete` strings and is NOT produced here. Absent vs *present*
 //! nil user value is preserved by member presence: canonical writers
-//! omit the id entirely, a present nil decodes to
-//! [`Value::Null`] and is never dropped. Record data stays literal —
-//! string keys, `$` names, bins or nil — with no dictionary/operand
-//! walk. Snapshot events reuse variants 0/1 with `commit_version` 0.
+//! omit the id entirely; a present nil decodes to [`DVal::Null`] and
+//! is never dropped. `key`/`value` are `DVal` of the
+//! event's source repo: `DVal` maps use canonical `FieldId` BIN keys
+//! (`K(F)`, smallest 1/2/4/8-byte little-endian encoding), ordinary
+//! scalar strings remain plain data, and there is no interning or
+//! operand walk. Subscription §16 uses plain `DVal`, NOT the §9
+//! executable-write extension (EXT +1) or the §14 `resultValue`
+//! reflection extension (EXT +2), so record and key-change `key`/`value`
+//! payloads must be literal: no `DVal::Executable` or
+//! `DVal::ReflectiveKey` anywhere, checked before serialization and
+//! after decode. Snapshot events reuse variants 0/1 with
+//! `commit_version` 0.
 //!
 //! Decoding is strict: unsigned keys only, duplicates and unknown ids
 //! refused, and the single inner value must consume the whole bin
@@ -29,10 +37,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeSet;
 use std::fmt;
 
-use shamir_types::types::value::Value;
-
-use super::error::SubscriptionWireError;
 use crate::ops::batch::batch_response::BatchResponse;
+use crate::ops::subscription_wire::error::SubscriptionWireError;
+use crate::ops::write::DVal;
 use crate::wire::codec::{wire_decode, wire_encode};
 
 /// Data variant tag: record change (live, replayed or snapshot).
@@ -61,14 +68,17 @@ pub struct SubscriptionRecord {
     pub table: String,
     /// The mutation kind.
     pub op: SubscriptionDataOp,
-    /// The storage key as a literal `QueryValue` (string key, hex text
-    /// of raw bytes, nil, …) — never re-interpreted.
-    pub key: Value<String>,
+    /// The event repo's storage key as a literal `DVal`: recursive maps
+    /// use canonical `FieldId` BIN keys; scalar key values remain
+    /// literal data — never re-interpreted.
+    pub key: DVal,
     /// New record for [`SubscriptionDataOp::Put`]; `None` only when the
-    /// member is ABSENT — a present nil is [`Value::Null`].
-    pub value: Option<Value<String>>,
+    /// member is ABSENT — a present nil is [`DVal::Null`].
+    pub value: Option<DVal>,
     /// Committed version (0 for the initial snapshot cut).
     pub commit_version: u64,
+    /// Zero-based source ordinal retained from SubscribeOp.sources.
+    pub source_ordinal: u64,
 }
 
 /// One key-level change inside a `SubscriptionData::Keys` payload
@@ -79,17 +89,21 @@ pub struct SubscriptionKeyRecord {
     pub table: String,
     /// The mutation kind.
     pub op: SubscriptionDataOp,
-    /// The storage key as a literal `QueryValue`.
-    pub key: Value<String>,
+    /// The event repo's storage key as a literal `DVal`: recursive maps
+    /// use canonical `FieldId` BIN keys; scalar key values remain
+    /// literal data.
+    pub key: DVal,
     /// Committed version (0 for the initial snapshot cut).
     pub commit_version: u64,
+    /// Zero-based source ordinal retained from SubscribeOp.sources.
+    pub source_ordinal: u64,
 }
 
-/// Reactive Batch/Call failure payload.
+/// Reactive Batch/Call failure payload: `{0: WireFault}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReactiveError {
-    /// Human-readable failure text (already `{error: …}` today).
-    pub error: String,
+    pub error: crate::wire::WireFault,
 }
 
 /// The explicit inner union discriminating the `data` bin payload.
@@ -129,6 +143,26 @@ impl<'de> Deserialize<'de> for StrictU64 {
     }
 }
 
+/// True when a `DVal` stays inside the subscription-§16 literal
+/// subset: scalars plus recursive arrays and `FieldId`-keyed maps.
+/// Rejects the write-context `Executable` (EXT +1) and `ReflectiveKey`
+/// (EXT +2) variants anywhere in the tree; subscription key/value
+/// payloads must not emit or accept executable/reflection EXT nodes.
+fn is_literal_subscription_dval(value: &DVal) -> bool {
+    match value {
+        DVal::Null
+        | DVal::Bool(_)
+        | DVal::Int(_)
+        | DVal::Uint(_)
+        | DVal::Float(_)
+        | DVal::Binary(_)
+        | DVal::String(_) => true,
+        DVal::Array(items) => items.iter().all(is_literal_subscription_dval),
+        DVal::Map(items) => items.values().all(is_literal_subscription_dval),
+        DVal::Executable(_) | DVal::ReflectiveKey { .. } => false,
+    }
+}
+
 fn op_id(op: SubscriptionDataOp) -> u64 {
     match op {
         SubscriptionDataOp::Put => 0,
@@ -146,7 +180,17 @@ fn op_from_id(id: u64) -> Result<SubscriptionDataOp, String> {
 
 impl Serialize for SubscriptionRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let len = if self.value.is_some() { 5 } else { 4 };
+        let len = if self.value.is_some() { 6 } else { 5 };
+        if !is_literal_subscription_dval(&self.key)
+            || self
+                .value
+                .as_ref()
+                .is_some_and(|v| !is_literal_subscription_dval(v))
+        {
+            return Err(serde::ser::Error::custom(
+                "subscription record key/value must be literal DVal without executable or reflective nodes",
+            ));
+        }
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry(&0u64, &self.table)?;
         map.serialize_entry(&1u64, &op_id(self.op))?;
@@ -155,6 +199,7 @@ impl Serialize for SubscriptionRecord {
             map.serialize_entry(&3u64, value)?;
         }
         map.serialize_entry(&4u64, &self.commit_version)?;
+        map.serialize_entry(&5u64, &self.source_ordinal)?;
         map.end()
     }
 }
@@ -171,16 +216,17 @@ impl<'de> Visitor<'de> for RecordVisitor {
     type Value = SubscriptionRecord;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a numeric-keyed record change map (ids 0..=4)")
+        f.write_str("a numeric-keyed record change map (ids 0..=5)")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut table: Option<String> = None;
         let mut op: Option<u64> = None;
-        let mut key: Option<Value<String>> = None;
-        let mut value: Option<Value<String>> = None;
+        let mut key: Option<DVal> = None;
+        let mut value: Option<DVal> = None;
         let mut value_present = false;
         let mut commit_version: Option<u64> = None;
+        let mut source_ordinal: Option<u64> = None;
         let mut seen = BTreeSet::new();
         while let Some(id) = map.next_key::<StrictU64>()? {
             let id = id.0;
@@ -196,6 +242,7 @@ impl<'de> Visitor<'de> for RecordVisitor {
                     value = Some(map.next_value()?);
                 }
                 4 => commit_version = Some(map.next_value::<StrictU64>()?.0),
+                5 => source_ordinal = Some(map.next_value::<StrictU64>()?.0),
                 _ => {
                     return Err(de::Error::custom(format!("unknown record field id {id}")));
                 }
@@ -206,9 +253,20 @@ impl<'de> Visitor<'de> for RecordVisitor {
         let key = key.ok_or_else(|| de::Error::missing_field("key"))?;
         let commit_version =
             commit_version.ok_or_else(|| de::Error::missing_field("commit_version"))?;
+        let source_ordinal =
+            source_ordinal.ok_or_else(|| de::Error::missing_field("source_ordinal"))?;
         let op = op_from_id(op).map_err(de::Error::custom)?;
         if op == SubscriptionDataOp::Delete && value_present {
             return Err(de::Error::custom("a Delete record change carries no value"));
+        }
+        if !is_literal_subscription_dval(&key)
+            || value
+                .as_ref()
+                .is_some_and(|v| !is_literal_subscription_dval(v))
+        {
+            return Err(de::Error::custom(
+                "subscription record key/value must be literal DVal without executable or reflective nodes",
+            ));
         }
         Ok(SubscriptionRecord {
             table,
@@ -216,6 +274,7 @@ impl<'de> Visitor<'de> for RecordVisitor {
             key,
             value,
             commit_version,
+            source_ordinal,
         })
     }
 
@@ -256,11 +315,17 @@ impl<'de> Visitor<'de> for RecordVisitor {
 
 impl Serialize for SubscriptionKeyRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(4))?;
+        let mut map = serializer.serialize_map(Some(5))?;
+        if !is_literal_subscription_dval(&self.key) {
+            return Err(serde::ser::Error::custom(
+                "subscription key-change key must be literal DVal without executable or reflective nodes",
+            ));
+        }
         map.serialize_entry(&0u64, &self.table)?;
         map.serialize_entry(&1u64, &op_id(self.op))?;
         map.serialize_entry(&2u64, &self.key)?;
         map.serialize_entry(&3u64, &self.commit_version)?;
+        map.serialize_entry(&4u64, &self.source_ordinal)?;
         map.end()
     }
 }
@@ -277,14 +342,15 @@ impl<'de> Visitor<'de> for KeyRecordVisitor {
     type Value = SubscriptionKeyRecord;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a numeric-keyed key-change map (ids 0..=3, no value)")
+        f.write_str("a numeric-keyed key-change map (ids 0..=4, no value)")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut table: Option<String> = None;
         let mut op: Option<u64> = None;
-        let mut key: Option<Value<String>> = None;
+        let mut key: Option<DVal> = None;
         let mut commit_version: Option<u64> = None;
+        let mut source_ordinal: Option<u64> = None;
         let mut seen = BTreeSet::new();
         while let Some(id) = map.next_key::<StrictU64>()? {
             let id = id.0;
@@ -298,7 +364,7 @@ impl<'de> Visitor<'de> for KeyRecordVisitor {
                 1 => op = Some(map.next_value::<StrictU64>()?.0),
                 2 => key = Some(map.next_value()?),
                 3 => commit_version = Some(map.next_value::<StrictU64>()?.0),
-                4 => return Err(de::Error::custom("a Keys payload carries no value member")),
+                4 => source_ordinal = Some(map.next_value::<StrictU64>()?.0),
                 _ => {
                     return Err(de::Error::custom(format!(
                         "unknown key-change field id {id}"
@@ -311,12 +377,20 @@ impl<'de> Visitor<'de> for KeyRecordVisitor {
         let key = key.ok_or_else(|| de::Error::missing_field("key"))?;
         let commit_version =
             commit_version.ok_or_else(|| de::Error::missing_field("commit_version"))?;
+        let source_ordinal =
+            source_ordinal.ok_or_else(|| de::Error::missing_field("source_ordinal"))?;
         let op = op_from_id(op).map_err(de::Error::custom)?;
+        if !is_literal_subscription_dval(&key) {
+            return Err(de::Error::custom(
+                "subscription key-change key must be literal DVal without executable or reflective nodes",
+            ));
+        }
         Ok(SubscriptionKeyRecord {
             table,
             op,
             key,
             commit_version,
+            source_ordinal,
         })
     }
 
@@ -462,6 +536,12 @@ pub fn decode_subscription_data(bytes: &[u8]) -> Result<SubscriptionData, Subscr
     if bytes.is_empty() {
         return Err(SubscriptionWireError::EmptyData);
     }
+    // Bounded structural preflight (field-id-wire §18 order: walk before
+    // typed decode): the raw MessagePack depth walker caps physical
+    // container nesting at MAX_RAW_WIRE_DEPTH before `wire_decode`
+    // constructs the recursive user `DVal`.
+    crate::wire::preflight::raw_cursor::walk_raw_body(bytes)
+        .map_err(|e| SubscriptionWireError::Decode(e.to_string()))?;
     wire_decode(bytes).map_err(SubscriptionWireError::from)
 }
 

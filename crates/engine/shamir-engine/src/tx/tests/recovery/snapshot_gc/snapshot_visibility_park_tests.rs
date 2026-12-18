@@ -1,12 +1,17 @@
 use std::future::{poll_fn, Future};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use shamir_query_builder::dict::FieldResolver;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{select, Query};
+use shamir_query_types::read::FieldId;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_tx::{IsolationLevel, TxContext};
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
@@ -86,11 +91,23 @@ async fn parked_snapshot_reads_and_own_commit() {
         InnerValue::Int(10),
     );
     a.interner().persist().await.unwrap();
+    let score_id = match interner.touch_ind("score").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    };
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("score", FieldId::new(score_id).unwrap())
+        .unwrap();
+    let scope: Rc<dyn FieldResolver> = Rc::new(dict);
     let a_value = InnerValue::Map(row);
-    let scan_query = Query::from("a").select(["score"]).build();
+    let scan_query = Query::from("a")
+        .with_scope(Rc::clone(&scope))
+        .select(["score"])
+        .build()
+        .unwrap();
     let count_query = Query::from("a")
-        .select([select::count_all("answer")])
-        .build();
+        .select([select::count_all(0)])
+        .build()
+        .unwrap();
 
     let (mut tx_a, guard_a) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let a_id = a.insert_tx(&a_value, Some(&mut tx_a)).await.unwrap();
@@ -158,7 +175,7 @@ async fn parked_snapshot_reads_and_own_commit() {
     assert_eq!(scan_d.records[0].get_value_i64("score"), Some(10));
     let count_d = count_d.unwrap();
     assert_eq!(count_d.records.len(), 1);
-    assert_eq!(count_d.records[0].get_value_i64("answer"), Some(1));
+    assert_eq!(count_d.records[0].get_value_i64("count"), Some(1));
 
     let point_before = point_before.unwrap();
     let scan_before = scan_before.unwrap();
@@ -169,7 +186,7 @@ async fn parked_snapshot_reads_and_own_commit() {
     assert_eq!(point_before, None);
     assert!(scan_before.records.is_empty());
     assert_eq!(count_before.records.len(), 1);
-    assert_eq!(count_before.records[0].get_value_i64("answer"), Some(0));
+    assert_eq!(count_before.records[0].get_value_i64("count"), Some(0));
     assert_eq!(
         (point_after, scan_after.records, count_after.records),
         (point_before, scan_before.records, count_before.records),
@@ -205,7 +222,7 @@ async fn serializable_begin_below_parked_commit_preserves_predicate_window() {
     let (_, task_b) = spawn_settled_commit(&repo, tx_b).await;
     let (mut tx_c, pin_c) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
     assert!(tx_c.snapshot_version < version_a);
-    assert!(read(&a, &Query::from("a").build(), &tx_c)
+    assert!(read(&a, &Query::from("a").build().unwrap(), &tx_c)
         .await
         .unwrap()
         .records

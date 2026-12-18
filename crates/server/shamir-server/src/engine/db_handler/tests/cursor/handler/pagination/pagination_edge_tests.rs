@@ -2,11 +2,10 @@
 //! error surfacing, and unknown db/repo error-code tests.
 
 use shamir_db::access::{principal64, Actor};
-use shamir_query_types::read::{OrderBy, ReadQuery};
+use shamir_query_types::read::ReadQuery;
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::drop_table;
-use shamir_query_builder::doc;
 use shamir_query_types::batch::BatchError;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
@@ -34,8 +33,13 @@ async fn create_cursor_exact_multiple_result_has_more_false_on_first_page() {
     let handler = build_handler_with_rows(2, CursorLimitsCap::UNLIMITED).await;
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
 
     match resp {
         DbResponse::CursorPage { page, has_more, .. } => {
@@ -70,7 +74,12 @@ async fn fetch_next_offset_path_exact_multiple_result_no_spurious_empty_page() {
     let session = alice_session();
 
     let query = ReadQuery::new("items");
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -126,7 +135,12 @@ async fn fetch_next_offset_path_exact_multiple_result_no_spurious_empty_page() {
     // fired at the RIGHT point (the true last page), not one page late.
     let resp = send(&handler, &session, fetch_next_req(cursor_id, 2)).await;
     match resp {
-        DbResponse::Error { code, .. } => assert_eq!(code, "cursor_not_found"),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::InvalidRequest
+            )
+        }
         other => panic!("expected cursor_not_found after true exhaustion, got {other:?}"),
     }
 }
@@ -142,7 +156,12 @@ async fn fetch_next_offset_path_non_multiple_result_unchanged() {
     let session = alice_session();
 
     let query = ReadQuery::new("items");
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -186,6 +205,7 @@ async fn fetch_next_offset_path_non_multiple_result_unchanged() {
 #[tokio::test]
 async fn create_cursor_then_fetch_next_offset_path_peek_row_not_skipped_or_duplicated() {
     let handler = build_handler_with_rows(3, CursorLimitsCap::UNLIMITED).await;
+    let v = field_ids(&handler, &["v"]).await.remove(0);
     let session = alice_session();
 
     // No ORDER BY -> offset/no-keyset path; `build_handler_with_rows` seeds
@@ -194,7 +214,12 @@ async fn create_cursor_then_fetch_next_offset_path_peek_row_not_skipped_or_dupli
     // lines up with `v`'s insertion order exactly like the existing
     // multi-page regression test already relies on.
     let query = ReadQuery::new("items");
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seen_vs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -205,7 +230,7 @@ async fn create_cursor_then_fetch_next_offset_path_peek_row_not_skipped_or_dupli
             let vs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("v").expect("v present"))
+                .map(|r| record_i64(r, v).expect("v present"))
                 .collect();
             (cursor_id, vs)
         }
@@ -218,7 +243,7 @@ async fn create_cursor_then_fetch_next_offset_path_peek_row_not_skipped_or_dupli
             assert_eq!(page.records.len(), 1, "only the trimmed-peek row remains");
             assert!(!has_more);
             for r in &page.records {
-                seen_vs.push(r.get_value_i64("v").expect("v present"));
+                seen_vs.push(record_i64(r, v).expect("v present"));
             }
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -238,10 +263,16 @@ async fn create_cursor_then_fetch_next_offset_path_peek_row_not_skipped_or_dupli
 #[tokio::test]
 async fn fetch_next_offset_path_multi_page_drain_peek_rows_not_skipped_or_duplicated() {
     let handler = build_handler_with_rows(9, CursorLimitsCap::UNLIMITED).await;
+    let v = field_ids(&handler, &["v"]).await.remove(0);
     let session = alice_session();
 
     let query = ReadQuery::new("items");
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seen_vs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -252,7 +283,7 @@ async fn fetch_next_offset_path_multi_page_drain_peek_rows_not_skipped_or_duplic
             let vs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("v").expect("v present"))
+                .map(|r| record_i64(r, v).expect("v present"))
                 .collect();
             (cursor_id, vs)
         }
@@ -264,7 +295,7 @@ async fn fetch_next_offset_path_multi_page_drain_peek_rows_not_skipped_or_duplic
         match resp {
             DbResponse::CursorPage { page, has_more, .. } => {
                 for r in &page.records {
-                    seen_vs.push(r.get_value_i64("v").expect("v present"));
+                    seen_vs.push(record_i64(r, v).expect("v present"));
                 }
                 if !has_more {
                     break;
@@ -298,10 +329,16 @@ async fn keyset_path_exact_multiple_result_still_correct_untouched_by_this_task(
     // mode (single-column ORDER BY).
     let scores: Vec<i64> = (0..4).collect();
     let handler = build_handler_with_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -312,7 +349,7 @@ async fn keyset_path_exact_multiple_result_still_correct_untouched_by_this_task(
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -326,7 +363,7 @@ async fn keyset_path_exact_multiple_result_still_correct_untouched_by_this_task(
         match resp {
             DbResponse::CursorPage { page, has_more, .. } => {
                 for r in &page.records {
-                    seqs.push(r.get_value_i64("seq").expect("seq present"));
+                    seqs.push(record_i64(r, seq).expect("seq present"));
                 }
                 if !has_more {
                     break;
@@ -370,8 +407,13 @@ async fn mid_scroll_drop_table_produces_clean_error_not_stale_reads() {
 
     // page_size 2 over 5 rows -> multiple pages; cursor stays open after
     // the first page.
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -406,14 +448,11 @@ async fn mid_scroll_drop_table_produces_clean_error_not_stale_reads() {
     // (which would mean stale reads against a dropped table went through).
     let resp = send(&handler, &session, fetch_next_req(cursor_id, 2)).await;
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(
-                code, "unknown_table",
+                code, "invalid_request",
                 "a concurrent drop_table mid-scroll must answer the fixed table refusal"
-            );
-            assert!(
-                message.contains("table is unavailable"),
-                "the refusal must carry the fixed text: {message}"
             );
         }
         other => panic!(
@@ -446,6 +485,10 @@ async fn create_cursor_against_unknown_db_reports_unknown_db() {
 
     let query = ReadQuery::new("items");
     let req = DbRequest::CreateCursor {
+        // TODO(FK1 scopes): success-path tests must present the live
+        // dictionary incarnation fence; the empty scope here only keeps the
+        // literal compiling and will be refused by the server fence check.
+        scopes: Vec::new(),
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "does_not_exist".to_string(),
         query,
@@ -453,9 +496,9 @@ async fn create_cursor_against_unknown_db_reports_unknown_db() {
     };
     let resp = send(&handler, &session, req).await;
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "unknown_db");
-            assert!(message.contains("not found"), "got {message:?}");
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "invalid_request");
         }
         other => panic!("expected unknown_db Error, got {other:?}"),
     }
@@ -474,15 +517,20 @@ async fn create_cursor_against_unknown_repo_reports_unknown_repo_not_unknown_db(
     let mut query = ReadQuery::new("items");
     query.from.repo = "does_not_exist_repo".to_string();
 
-    let resp = send(&handler, &session, create_cursor_req(query, 10)).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 10).await,
+    )
+    .await;
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(
-                code, "unknown_repo",
+                code, "invalid_request",
                 "a repo-not-found error (db exists, repo doesn't) must NOT be reported as \
                  unknown_db -- got message: {message:?}"
             );
-            assert!(message.contains("not found"), "got {message:?}");
         }
         other => panic!("expected unknown_repo Error, got {other:?}"),
     }

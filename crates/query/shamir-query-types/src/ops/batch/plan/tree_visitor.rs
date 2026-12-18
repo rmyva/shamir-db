@@ -1,5 +1,6 @@
 //! Iterative, insertion-order preorder traversal of the static operation tree.
 
+use crate::read::OpSlot;
 use shamir_collections::TMap;
 
 use crate::batch::{BatchOp, QueryEntry};
@@ -9,9 +10,8 @@ use crate::batch::{BatchOp, QueryEntry};
 pub struct BatchTreeEntry<'a> {
     /// The static entry, including execution/return gates (not evaluated).
     pub entry: &'a QueryEntry,
-    /// Stable local map key. Aliases may repeat in different bodies; this is
-    /// not a globally unique path. The borrowed entry identifies the slot.
-    pub alias: &'a str,
+    /// Assigned request-local operation slot.
+    pub op: &'a OpSlot,
     /// Depth of the batch containing this entry; root entries have depth 0.
     pub depth: usize,
     /// Saturating product of the lengths of the literal `over` lists of the enclosing
@@ -38,7 +38,7 @@ pub struct BatchTreeVisitor<'a> {
 }
 
 impl<'a> BatchTreeVisitor<'a> {
-    pub fn new(queries: &'a TMap<String, QueryEntry>) -> Self {
+    pub fn new(queries: &'a TMap<OpSlot, QueryEntry>) -> Self {
         let mut visitor = Self {
             pending: Vec::new(),
         };
@@ -46,7 +46,7 @@ impl<'a> BatchTreeVisitor<'a> {
         visitor
     }
 
-    pub(crate) fn body_queries(op: &BatchOp) -> Option<&TMap<String, QueryEntry>> {
+    pub(crate) fn body_queries(op: &BatchOp) -> Option<&TMap<OpSlot, QueryEntry>> {
         match op {
             BatchOp::Batch(sub) => Some(&sub.batch.queries),
             BatchOp::ForEach(fe) => Some(&fe.batch.queries),
@@ -56,14 +56,14 @@ impl<'a> BatchTreeVisitor<'a> {
 
     fn push_queries(
         &mut self,
-        queries: &'a TMap<String, QueryEntry>,
+        queries: &'a TMap<OpSlot, QueryEntry>,
         depth: usize,
         multiplier: u64,
     ) {
         self.pending
-            .extend(queries.iter().rev().map(|(alias, entry)| BatchTreeEntry {
+            .extend(queries.iter().rev().map(|(slot, entry)| BatchTreeEntry {
                 entry,
-                alias: alias.as_str(),
+                op: slot,
                 depth,
                 multiplier,
             }));

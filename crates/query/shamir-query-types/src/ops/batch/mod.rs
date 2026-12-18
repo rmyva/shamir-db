@@ -76,7 +76,7 @@ pub use query_entry::{collect_required_access, distinct_repos, QueryEntry, Reque
 pub use reference::{QueryPath, QueryReference, ReferenceParseError};
 pub use result_encoding::ResultEncoding;
 pub use sub_batch_op::SubBatchOp;
-pub use transaction_info::TransactionInfo;
+pub use transaction_info::{TransactionInfo, TransactionStatus};
 pub use tree_visitor::{BatchTreeEntry, BatchTreeVisitor};
 pub use visibility_pending_reason::VisibilityPendingReason;
 pub use visibility_state::VisibilityState;

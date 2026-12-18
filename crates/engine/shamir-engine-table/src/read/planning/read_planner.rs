@@ -4,18 +4,29 @@
 //! equality / In / And index scans, sorted-index range planning, and the
 //! ORDER BY + LIMIT K fast-path eligibility check.
 
-use shamir_engine_query::query::filter::eval::{filter_value_to_inner, intern_field_path};
-use shamir_engine_query::query::filter::{Filter, FilterValue};
+use crate::table_manager::TableManager;
+use shamir_engine_query::query::filter::Filter;
+use shamir_engine_query::query::filter::{filter_value_to_inner, FilterValue};
 use shamir_engine_query::query::read::{exec, ReadQuery};
 use shamir_index::backend::{FtsMode, IndexQuery};
 use shamir_index::vector::SearchOpts;
+use shamir_query_types::read::FieldTarget;
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 use shamir_types::core::interner::Interner;
 use shamir_types::core::sort_codec;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
-use crate::table_manager::TableManager;
+/// The record-source `IdPath` of a filter leaf's field target, as raw ids.
+/// Output-slot and record-identity targets have no storage path and yield
+/// `None` (never coerced to a field key).
+fn target_source_ids(field: &FieldTarget) -> Option<Vec<u64>> {
+    match field {
+        FieldTarget::Source(path) => Some(path.segments().iter().map(|id| id.get()).collect()),
+        _ => None,
+    }
+}
 
 /// `try_plan_keyset_seek`'s eligibility result: `(index_name, encoded_key,
 /// seek_record_id, limit, direction)`.
@@ -39,6 +50,7 @@ impl TableManager {
         interner: &shamir_types::core::interner::Interner,
     ) -> shamir_storage::error::DbResult<Option<super::super::execution::candidate_set::CandidateSet>>
     {
+        let _ = interner;
         if self.index2_registry().is_empty() {
             return Ok(None);
         }
@@ -51,7 +63,7 @@ impl TableManager {
                 mode,
                 limit,
             } => {
-                let Some(interned) = intern_field_path(field, interner) else {
+                let Some(interned) = target_source_ids(field) else {
                     return Ok(None);
                 };
                 // P0-3a (#1038): if the FTS backend is being dropped, fall back to None
@@ -89,7 +101,7 @@ impl TableManager {
                 ef_search,
                 oversample,
             } => {
-                let Some(interned) = intern_field_path(field, interner) else {
+                let Some(interned) = target_source_ids(field) else {
                     return Ok(None);
                 };
                 // A vector predicate has no scan equivalent: lease failures
@@ -116,7 +128,7 @@ impl TableManager {
             Filter::Computed {
                 field, cmp, value, ..
             } if cmp == "eq" => {
-                let Some(interned) = intern_field_path(field, interner) else {
+                let Some(interned) = target_source_ids(field) else {
                     return Ok(None);
                 };
                 // P0-3a (#1038): if the functional backend is being dropped, fall back to None
@@ -167,14 +179,14 @@ impl TableManager {
             // Simple Eq: one lookup
             Filter::Eq { field, value } | Filter::FieldEq { field, value } => {
                 let inner_val = filter_value_to_inner(value)?;
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let idx = self.find_single_field_index(&field_path)?;
                 Some((idx, vec![vec![inner_val]], None))
             }
 
             // In: multiple lookups, union results
             Filter::In { field, values } => {
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let idx = self.find_single_field_index(&field_path)?;
 
                 let mut sets = Vec::with_capacity(values.len());
@@ -216,7 +228,7 @@ impl TableManager {
     fn try_plan_and_index_scan(
         &self,
         filters: &[Filter],
-        interner: &Interner,
+        _interner: &Interner,
     ) -> Option<(u64, Vec<Vec<InnerValue>>, Option<Filter>)> {
         // Collect indexable conditions: (filter_index, field_path, lookup_sets)
         // Eq -> 1 set, In -> N sets
@@ -231,7 +243,7 @@ impl TableManager {
             match f {
                 Filter::Eq { field, value } | Filter::FieldEq { field, value } => {
                     if let Some(inner) = filter_value_to_inner(value) {
-                        if let Some(fp) = intern_field_path(field, interner) {
+                        if let Some(fp) = target_source_ids(field) {
                             items.push(IndexableItem {
                                 filter_idx: i,
                                 field_path: fp,
@@ -241,7 +253,7 @@ impl TableManager {
                     }
                 }
                 Filter::In { field, values } => {
-                    if let Some(fp) = intern_field_path(field, interner) {
+                    if let Some(fp) = target_source_ids(field) {
                         let mut sets = Vec::new();
                         let mut all_literal = true;
                         for v in values {
@@ -350,7 +362,7 @@ impl TableManager {
     pub fn try_plan_sorted_index_scan(
         &self,
         filter: &Filter,
-        interner: &Interner,
+        _interner: &Interner,
     ) -> Option<(u64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Filter>)> {
         let mgr = self.sorted_indexes();
         if !mgr.has_indexes() {
@@ -364,20 +376,20 @@ impl TableManager {
         // must be invisible to every planner lookup.
         match filter {
             Filter::Between { field, from, to } => {
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let def = mgr.find_by_field_ready(&field_path)?;
                 let lo = encode_filter_value_for_sort(from)?;
                 let hi = encode_filter_value_for_sort(to)?;
                 Some((def.name_interned, Some(lo), Some(hi), None))
             }
             Filter::Gte { field, value } => {
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let def = mgr.find_by_field_ready(&field_path)?;
                 let lo = encode_filter_value_for_sort(value)?;
                 Some((def.name_interned, Some(lo), None, None))
             }
             Filter::Lte { field, value } => {
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let def = mgr.find_by_field_ready(&field_path)?;
                 let hi = encode_filter_value_for_sort(value)?;
                 Some((def.name_interned, None, Some(hi), None))
@@ -390,7 +402,7 @@ impl TableManager {
             // boundary value typically yields at most a handful of
             // records to filter.
             Filter::Gt { field, value } => {
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let def = mgr.find_by_field_ready(&field_path)?;
                 let lo = encode_filter_value_for_sort(value)?;
                 let residual = Filter::Ne {
@@ -400,7 +412,7 @@ impl TableManager {
                 Some((def.name_interned, Some(lo), None, Some(residual)))
             }
             Filter::Lt { field, value } => {
-                let field_path = intern_field_path(field, interner)?;
+                let field_path = target_source_ids(field)?;
                 let def = mgr.find_by_field_ready(&field_path)?;
                 let hi = encode_filter_value_for_sort(value)?;
                 let residual = Filter::Ne {
@@ -427,7 +439,7 @@ impl TableManager {
     pub fn try_plan_and_range_index_scan(
         &self,
         filter: &Filter,
-        interner: &Interner,
+        _interner: &Interner,
     ) -> Option<(u64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Filter>)> {
         let filters = match filter {
             Filter::And { filters } => filters,
@@ -442,7 +454,7 @@ impl TableManager {
         // Scan conjuncts for the first range predicate matchable to a sorted index.
         for (i, conjunct) in filters.iter().enumerate() {
             if let Some((idx_name, lo, hi, range_residual)) =
-                self.try_plan_sorted_index_scan(conjunct, interner)
+                self.try_plan_sorted_index_scan(conjunct, _interner)
             {
                 // Build the residual from remaining conjuncts + any range residual
                 // (e.g. Ne boundary from Gt/Lt).
@@ -501,8 +513,8 @@ impl TableManager {
     pub(crate) fn try_plan_order_limit_fast_path_with_context(
         &self,
         query: &ReadQuery,
-        interner: &Interner,
-        ctx: Option<&shamir_engine_query::query::filter::FilterContext<'_>>,
+        _interner: &Interner,
+        _ctx: Option<&shamir_engine_query::query::filter::FilterContext<'_>>,
     ) -> Option<(u64, usize, usize, shamir_query_types::read::OrderDirection)> {
         // Shape guards.
         if query.r#where.is_some()
@@ -531,18 +543,7 @@ impl TableManager {
         if !mgr.has_indexes() {
             return None;
         }
-        let field_path = item
-            .field
-            .iter()
-            .map(|name| {
-                if let Some(ctx) = ctx {
-                    ctx.resolve_interner_id(name)
-                        .or_else(|| interner.get_ind(name).map(|key| key.id()))
-                } else {
-                    interner.get_ind(name).map(|key| key.id())
-                }
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let field_path: Vec<u64> = target_source_ids(&item.field)?;
         // F-72 (#899, P0): state-filtered (`find_by_field_ready`, not
         // `find_by_field`) — a `Building` sorted index must be invisible to
         // this fast-path eligibility check, same as every other planner
@@ -572,8 +573,8 @@ impl TableManager {
     pub(crate) fn try_plan_keyset_seek_with_interner(
         &self,
         query: &ReadQuery,
-        interner: &Interner,
-        ctx: Option<&shamir_engine_query::query::filter::FilterContext<'_>>,
+        _interner: &Interner,
+        _ctx: Option<&shamir_engine_query::query::filter::FilterContext<'_>>,
     ) -> Option<KeysetSeekPlan> {
         // Same shape guards as the ORDER BY + LIMIT K fast path.
         if query.r#where.is_some()
@@ -606,18 +607,7 @@ impl TableManager {
         if !mgr.has_indexes() {
             return None;
         }
-        let field_path = item
-            .field
-            .iter()
-            .map(|name| {
-                if let Some(ctx) = ctx {
-                    ctx.resolve_interner_id(name)
-                        .or_else(|| interner.get_ind(name).map(|key| key.id()))
-                } else {
-                    interner.get_ind(name).map(|key| key.id())
-                }
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let field_path: Vec<u64> = target_source_ids(&item.field)?;
         // F-72 (#899, P0): state-filtered (`find_by_field_ready`, not
         // `find_by_field`) — a `Building` sorted index must be invisible to
         // this fast-path eligibility check, same as every other planner
@@ -625,7 +615,7 @@ impl TableManager {
         let def = mgr.find_by_field_ready(&field_path)?;
 
         // Encode the single seek value.
-        let encoded_key = encode_query_value_for_sort(&key[0])?;
+        let encoded_key = encode_dval_for_sort(&key[0])?;
 
         // Task #537: the optional record-id tie-breaker. `None` for old
         // clients that don't echo it back → today's skip-all-ties behavior.
@@ -653,6 +643,25 @@ pub(crate) fn encode_filter_value_for_sort(value: &FilterValue) -> Option<Vec<u8
         FilterValue::Bool(b) => sort_codec::encode_bool(&mut buf, *b),
         FilterValue::Null => sort_codec::encode_null(&mut buf),
         FilterValue::Binary(b) => sort_codec::encode_bytes(&mut buf, b),
+        _ => return None,
+    }
+    Some(buf)
+}
+
+/// Encode a scalar `DVal` with `sort_codec` — the keyset-seek analogue of
+/// `encode_query_value_for_sort`. `Pagination::After.key` is now `&[DVal]`,
+/// so keyset seek values arrive as admissible scalar `DVal`s. Returns `None`
+/// for values that can't be indexed (NaN floats, arrays, maps, executable
+/// and reflective-key nodes).
+pub(crate) fn encode_dval_for_sort(value: &DVal) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    match value {
+        DVal::Int(i) => sort_codec::encode_i64(&mut buf, *i),
+        DVal::Float(f) => sort_codec::encode_f64(&mut buf, *f).ok()?,
+        DVal::String(s) => sort_codec::encode_str(&mut buf, s),
+        DVal::Bool(b) => sort_codec::encode_bool(&mut buf, *b),
+        DVal::Null => sort_codec::encode_null(&mut buf),
+        DVal::Binary(b) => sort_codec::encode_bytes(&mut buf, b),
         _ => return None,
     }
     Some(buf)

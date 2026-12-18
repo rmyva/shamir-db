@@ -9,6 +9,7 @@
 use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::QueryResult;
 use shamir_engine_query::query::filter::read_budget::QueryMetrics;
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::CallOp;
 use shamir_storage::error::DbResult;
 use shamir_types::access::Actor;
@@ -74,6 +75,6 @@ pub trait FunctionInvoker: Send + Sync {
         &self,
         op: &CallOp,
         actor: &Actor,
-        resolved_refs: &TMap<String, QueryResult>,
+        resolved_refs: &TMap<OpSlot, QueryResult>,
     ) -> Result<QueryResult, BatchError>;
 }

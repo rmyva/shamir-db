@@ -572,41 +572,14 @@ export class ShamirClient {
    * matching the napi binding's ergonomics. Throws on transport, protocol,
    * or DB-layer (`kind:"error"`) failures.
    *
-   * Stage 5-wire interner integration (ambient sync):
-   * - Attaches `interner_epochs` from the client's cached epochs for `db`,
-   *   so the server knows which entries to include in its delta.
-   * - After receiving the response, merges any `interner_delta` entries into
-   *   the per-repo FieldMap caches.
+   * `BatchRequest.interner_epochs` (member 11) is a retired tombstone: the
+   * encoder refuses it, so no epoch attachment happens here.
    */
   async execute(db: string, batch: object, visibilityWait?: VisibilityWait): Promise<BatchResponse> {
-    // Attach ambient interner epochs so the server returns only the delta.
-    const epochs = this._internerCache.allEpochs(db);
     const enrichedBatch: Record<string, unknown> =
       typeof batch === 'object' && batch !== null
         ? { ...(batch as Record<string, unknown>) }
         : { ...(batch as object) };
-    if (Object.keys(epochs).length > 0) {
-      // Convert bigint epochs to numbers for msgpack serialisation. The
-      // epoch values are gap-free high-water marks and will fit in a JS
-      // safe integer for any realistic number of fields (2^53 fields would
-      // require a universe-sized interner). The framing encoder
-      // (@msgpack/msgpack) does NOT encode BigInt by default — it throws
-      // "Unrecognized object: [object BigInt]" — so we narrow to Number
-      // here; the server reads u64 and accepts the msgpack uint just fine.
-      const wireEpochs: Record<string, number> = {};
-      for (const [repo, e] of Object.entries(epochs)) {
-        wireEpochs[repo] = Number(e);
-      }
-      // Merge with any epochs already present (e.g. from executeWithTouch
-      // which may include epoch-0 cold repos for delta bootstrapping).
-      const existing = enrichedBatch['interner_epochs'] as
-        | Record<string, number>
-        | undefined;
-      enrichedBatch['interner_epochs'] = existing
-        ? { ...existing, ...wireEpochs }
-        : wireEpochs;
-    }
-
     if (visibilityWait !== undefined) enrichedBatch.visibility_wait = normalizeWait(visibilityWait);
     const r = await this.sendDbRequest({ op: 'execute', query_version: CURRENT_QUERY_LANG_VERSION, db, batch: enrichedBatch });
     // DbResponse::Batch is `{ kind: "batch", response: BatchResponse }` —

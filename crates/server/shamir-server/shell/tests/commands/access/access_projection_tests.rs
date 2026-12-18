@@ -132,10 +132,6 @@ fn group_tree_over_the_cap_is_the_typed_refusal() {
     );
     assert_eq!(refusal.code(), "tree_too_large");
     assert_eq!(refusal.exit(), 5);
-    assert!(
-        refusal.message().contains("--db"),
-        "the fixed message names the remedy"
-    );
 }
 
 /// A present `children` that is not a list is a shape mismatch in the whole

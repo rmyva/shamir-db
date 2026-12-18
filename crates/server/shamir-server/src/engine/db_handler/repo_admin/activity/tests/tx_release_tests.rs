@@ -27,6 +27,7 @@ use shamir_query_builder::wire::admin::cancel_tx;
 use shamir_query_builder::{doc, filter, write};
 use shamir_query_types::admin::activity::CancelOutcome;
 use shamir_query_types::batch::IsolationLevel;
+use shamir_query_types::read::QueryRecord;
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_sync::durability::tx_cancel::TxParkedState;
 use shamir_test_diag::FlakeGuard;
@@ -102,17 +103,29 @@ fn pessimistic_begin() -> DbRequest {
     }
 }
 
-fn update_where(where_n: i64, set_n: i64) -> shamir_query_types::write::UpdateOp {
+async fn update_where(
+    handler: &ShamirDbHandler,
+    where_n: i64,
+    set_n: i64,
+) -> shamir_query_types::write::UpdateOp {
+    let (resolver, _) = repo_scope(handler.db()).await;
     write::Update::with_repo(REPO, TABLE)
-        .where_(filter::eq("n", where_n))
+        .where_(filter::eq(resolver.as_ref(), "n", where_n).expect("filter"))
         .set(doc! { "n" => set_n })
         .build()
         .expect("build fixture update")
 }
 
-fn stage_update(tx_handle: u64, where_n: i64, set_n: i64) -> DbRequest {
+async fn stage_update(
+    handler: &ShamirDbHandler,
+    tx_handle: u64,
+    where_n: i64,
+    set_n: i64,
+) -> DbRequest {
+    let (_, scope) = repo_scope(handler.db()).await;
     let mut batch = Batch::new();
-    batch.update("staged", update_where(where_n, set_n));
+    batch.scopes([scope]);
+    batch.update("staged", update_where(handler, where_n, set_n).await);
     DbRequest::TxExecute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.into(),
@@ -121,11 +134,45 @@ fn stage_update(tx_handle: u64, where_n: i64, set_n: i64) -> DbRequest {
     }
 }
 
-fn blocked_update(n: i64) -> DbRequest {
+async fn blocked_update(handler: &ShamirDbHandler, n: i64) -> DbRequest {
+    let (_, scope) = repo_scope(handler.db()).await;
     let mut batch = Batch::new();
     batch.transactional().isolation(Isolation::Pessimistic);
-    batch.update("blocked", update_where(n, -n));
+    batch.scopes([scope]);
+    batch.update("blocked", update_where(handler, n, -n).await);
     execute(batch.build())
+}
+/// Live dictionary resolver (`items.n`) and scope fence for the fixture
+/// repo, built the public write-admission way.
+async fn repo_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let database = db.get_db(DB).expect("db exists");
+    let repo = database.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    let key = interner
+        .touch_ind("n")
+        .expect("interner touch n")
+        .into_key();
+    let id = FieldId::new(key.id()).expect("nonzero field id");
+    dict.touch("n", id).expect("dictionary touch failed");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
 }
 
 async fn storage(handler: &ShamirDbHandler) -> (Arc<RepoTxGate>, Arc<MvccStore>) {
@@ -138,17 +185,29 @@ async fn storage(handler: &ShamirDbHandler) -> (Arc<RepoTxGate>, Arc<MvccStore>)
 
 async fn seed_row(handler: &ShamirDbHandler, admin: &Session, n: i64) -> RecordKey {
     let mut batch = Batch::new();
-    batch.id("ins");
-    batch.insert("i", write::insert(TABLE).rows([doc! { "n" => n }]));
+    batch.id(1);
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            write::insert(TABLE).rows([doc! { "n" => n }]),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
     let response = wire_request(handler, admin, execute(batch.build())).await;
     let DbResponse::Batch { response } = response else {
         panic!("seed row: {response:?}");
     };
-    let id: RecordId = response.results["i"].records[0]
-        .get_value_str("_id")
-        .expect("inserted id")
-        .parse()
-        .expect("RecordId");
+    let id: RecordId = match response.results[&shamir_query_types::read::OpSlot(0)]
+        .records
+        .first()
+    {
+        // Numeric DML rows arrive as tag-22 map rows carrying the id.
+        Some(QueryRecord::Full(_, Some(id))) => *id,
+        Some(QueryRecord::Inserted(record)) => record.id.expect("inserted id"),
+        other => panic!("seed insert row: {other:?}"),
+    };
     RecordKey::from_slice(id.as_bytes())
 }
 
@@ -173,7 +232,12 @@ async fn begin_locked(handler: &ShamirDbHandler, owner: &Session, set_n: i64) ->
         DbResponse::TxOpened { tx_handle, .. } => tx_handle,
         other => panic!("pessimistic begin: {other:?}"),
     };
-    let staged = wire_request(handler, owner, stage_update(handle, 1, set_n)).await;
+    let staged = wire_request(
+        handler,
+        owner,
+        stage_update(handler, handle, 1, set_n).await,
+    )
+    .await;
     assert!(
         matches!(&staged, DbResponse::TxBatch { .. }),
         "the staged pessimistic update must accumulate: {staged:?}"
@@ -188,7 +252,8 @@ fn spawn_waiter(
 ) -> AbortOnDropHandle<DbResponse> {
     let handler = Arc::clone(handler);
     AbortOnDropHandle::new(tokio::spawn(async move {
-        wire_request(&handler, &waiter, blocked_update(n)).await
+        let request = blocked_update(&handler, n).await;
+        wire_request(&handler, &waiter, request).await
     }))
 }
 
@@ -201,7 +266,9 @@ async fn expect_waiter_proceeds(pending: AbortOnDropHandle<DbResponse>) {
         panic!("the unblocked update must complete normally: {response:?}");
     };
     assert!(
-        response.results.contains_key("blocked"),
+        response
+            .results
+            .contains_key(&shamir_query_types::read::OpSlot(0)),
         "the unblocked update must return its results: {response:?}"
     );
 }
@@ -395,7 +462,12 @@ async fn request_in_flight_when_the_session_closes_still_releases() {
                 DbResponse::TxOpened { tx_handle, .. } => tx_handle,
                 other => panic!("pessimistic begin: {other:?}"),
             };
-            let staged = wire_request(&handler, &writer, stage_update(handle, 2, 20)).await;
+            let staged = wire_request(
+                &handler,
+                &writer,
+                stage_update(&handler, handle, 2, 20).await,
+            )
+            .await;
             assert!(
                 matches!(&staged, DbResponse::TxBatch { .. }),
                 "staged: {staged:?}"
@@ -417,7 +489,12 @@ async fn request_in_flight_when_the_session_closes_still_releases() {
                 let handler = Arc::clone(&handler);
                 let writer_owned = session(1, 1, true);
                 AbortOnDropHandle::new(tokio::spawn(async move {
-                    wire_request(&handler, &writer_owned, stage_update(handle, 1, 10)).await
+                    wire_request(
+                        &handler,
+                        &writer_owned,
+                        stage_update(&handler, handle, 1, 10).await,
+                    )
+                    .await
                 }))
             };
             tokio::time::timeout(TIMEOUT, async {
@@ -525,7 +602,7 @@ async fn a_repeated_release_is_harmless() {
             )
             .await;
             assert!(
-                matches!(&late, DbResponse::Error { code, .. } if code == "tx_not_found"),
+                matches!(&late, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest),
                 "a rollback after the removal is refused: {late:?}"
             );
             assert_eq!(
@@ -550,7 +627,7 @@ async fn a_repeated_release_is_harmless() {
             )
             .await;
             assert!(
-                matches!(&raced, DbResponse::Error { code, .. } if code == "tx_not_found"),
+                matches!(&raced, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest),
                 "a rollback that lost the race with the reaper is refused: {raced:?}"
             );
             assert_quiet(&handler, &mvcc, &gate, baseline).await;
@@ -778,7 +855,7 @@ async fn denied_commit_releases_record_locks() {
             )
             .await;
             assert!(
-                matches!(&denied, DbResponse::Error { code, .. } if code == "access_denied"),
+                matches!(&denied, DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "access_denied"),
                 "the commit must be refused before the pipeline: {denied:?}"
             );
             guard.mark("commit refused before the pipeline took the context");

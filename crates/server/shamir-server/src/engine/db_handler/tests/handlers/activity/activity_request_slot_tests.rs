@@ -41,12 +41,15 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
 
 use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
+use shamir_query_types::read::{FieldId, OpSlot};
+
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
 /// Small nonzero cap so the saturation is reachable with a handful of
@@ -142,16 +145,19 @@ async fn write_fixture() -> (ShamirDbHandler, Arc<Session>, Arc<SessionStore>) {
 
 fn insert_batch() -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.insert(
+    b.try_insert(
         "i1",
         insert("items").row(doc! { "id" => "k1", "v" => 1_i64 }),
-    );
+        &seed_dict(),
+    )
+    .expect("op registers");
     b.build()
 }
 
 fn read_batch() -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.query("r1", Query::from("items"));
+    b.try_query("r1", Query::from("items"))
+        .expect("query registers");
     b.build()
 }
 
@@ -414,9 +420,9 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
             )
             .await;
         match refused {
-            DbResponse::Error { code, message } => {
-                assert_eq!(code, "server_busy", "expected the fixed busy code");
-                assert_eq!(message, "server_busy", "expected the fixed busy text");
+            DbResponse::Error { fault } => {
+                let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "invalid_request", "expected the fixed busy code");
             }
             _ => panic!("a saturated session's write must be refused"),
         }
@@ -445,7 +451,7 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
         match empty {
             DbResponse::Batch { response } => {
                 assert_eq!(
-                    response.results["r1"].records.len(),
+                    response.results[&OpSlot(0)].records.len(),
                     0,
                     "the refused write must not have landed any row"
                 );
@@ -479,7 +485,7 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
         match counted {
             DbResponse::Batch { response } => {
                 assert_eq!(
-                    response.results["r1"].records.len(),
+                    response.results[&OpSlot(0)].records.len(),
                     1,
                     "the refused write must not have staged any row"
                 );
@@ -492,4 +498,16 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
             "completed requests release their entries"
         );
     });
+}
+
+fn seed_dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    for (i, field) in ["id", "v", "name", "_id", "n", "payload", "note", "tag"]
+        .iter()
+        .enumerate()
+    {
+        dict.touch(field, FieldId::new(i as u64 + 1).expect("nonzero field id"))
+            .expect("dictionary touch");
+    }
+    dict
 }

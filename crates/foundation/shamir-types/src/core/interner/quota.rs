@@ -1,17 +1,20 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub const MAX_REGISTRATION_NAMES_PER_REQUEST: usize = 256;
+pub const MAX_REGISTRATION_NAME_BYTES: usize = 256;
+pub const MAX_REPO_REGISTRATION_NAMES: u64 = 1_000_000;
+pub const MAX_REPO_REGISTRATION_BYTES: u64 = 60 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InternerQuotaKind {
     Names,
     Bytes,
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InternerQuota {
     pub max_names: u64,
     pub max_bytes: u64,
 }
-
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum InternerError {
     #[error(
@@ -38,6 +41,12 @@ pub enum InternerError {
     },
     #[error("interner id 0 is reserved")]
     ReservedId,
+    #[error("interner id {id} was not issued")]
+    IdNotIssued { id: u64 },
+    #[error("interner field name is invalid")]
+    InvalidName,
+    #[error("interner field name is reserved")]
+    ReservedName,
 }
 
 /// Internal, label-free rejection from `QuotaCounters::reserve` — the

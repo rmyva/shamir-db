@@ -30,18 +30,21 @@ impl std::error::Error for ReplyEncodeError {
 
 /// Encode one outbound DB reply body under the explicitly requested codec.
 ///
-/// [`BodyCodec::Named`] produces string-keyed (`to_vec_named`) bytes,
-/// [`BodyCodec::Numeric`] produces the shared numeric [`wire_encode`] bytes.
-/// There is NO fallback from one codec to the other on failure.
+/// Only [`BodyCodec::Numeric`] is encodable: it produces the shared numeric
+/// [`wire_encode`] bytes. There is NO fallback from one codec to the other.
+/// [`BodyCodec::Named`] is rejected without serializing the body: it yields a
+/// fixed serialization error that does not echo any reply content.
 pub fn encode_reply<T: Serialize + ?Sized>(
     reply: &T,
     codec: BodyCodec,
 ) -> Result<Vec<u8>, ReplyEncodeError> {
-    match codec {
-        BodyCodec::Named => rmp_serde::to_vec_named(reply),
+    let encoded = match codec {
+        BodyCodec::Named => Err(rmp_serde::encode::Error::InvalidDataModel(
+            "named body codec is not supported",
+        )),
         BodyCodec::Numeric => wire_encode(reply),
-    }
-    .map_err(|source| ReplyEncodeError { codec, source })
+    };
+    encoded.map_err(|source| ReplyEncodeError { codec, source })
 }
 
 /// HTTP header carrying the caller's requested body codec.

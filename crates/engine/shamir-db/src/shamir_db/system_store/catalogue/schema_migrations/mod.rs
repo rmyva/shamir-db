@@ -2,6 +2,7 @@ mod event;
 mod history;
 mod identity;
 mod journal;
+mod journal_records;
 mod step;
 
 pub use event::{

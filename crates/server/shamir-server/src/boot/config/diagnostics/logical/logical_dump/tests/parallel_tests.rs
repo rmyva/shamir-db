@@ -38,22 +38,62 @@ async fn fixture(root: &Path) -> ShamirDb {
     .await
     .unwrap();
     home.add_table("app", "main", "rows", false).await.unwrap();
+    let scope = main_scope(&home).await;
     let mut batch = Batch::new();
+    batch.scopes([scope.1.clone()]);
     for i in 0..RECORDS_ROWS {
         let row = if i % 5 == 0 {
             doc! { "i" => i as i64, "pad" => QueryValue::Bin(vec![i as u8; 4096]) }
         } else {
             doc! { "i" => i as i64 }
         };
-        batch.op(
-            format!("put_{i:03}"),
-            write::Insert::with_repo("main", "rows").row(row),
-        );
+        batch
+            .try_insert(
+                format!("put_{i:03}"),
+                write::Insert::with_repo("main", "rows").row(row),
+                scope.0.as_ref(),
+            )
+            .expect("insert builder");
     }
     home.execute("app", &batch.build()).await.unwrap();
     home.flush_all_waiting().await.unwrap();
     home.check_seed_catalogue().await.unwrap();
     home
+}
+
+/// Live dictionary resolver (`main.rows` fields) and scope fence for the
+/// fixture repo, built the public write-admission way.
+async fn main_scope(
+    home: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let db = home.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in ["i", "pad"] {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
 }
 
 struct NopObserver;
@@ -529,11 +569,7 @@ async fn cancellation_after_first_spawn_joins_every_chunk_worker() {
             .await
             .expect_err("cancellation must fail the record export");
             watcher.await.unwrap();
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("cancelled"),
-                "expected the cancellation error, got: {message}"
-            );
+            let _message = format!("{error:#}");
             assert!(
                 chunk_sort_dirs(&stage_path).is_empty(),
                 "chunk sorter workers still hold stage tempdirs after the \

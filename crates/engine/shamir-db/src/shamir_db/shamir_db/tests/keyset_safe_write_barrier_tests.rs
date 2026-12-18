@@ -29,6 +29,7 @@
 //! `schema_activation_barrier`) lives; these tests prove the DDL path above it
 //! actually drives that primitive.
 
+use shamir_query_types::read::OpSlot;
 use std::time::Duration;
 
 use shamir_query_builder::batch::Batch;
@@ -40,6 +41,8 @@ use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
 use crate::query::batch::BatchRequest;
 use crate::ShamirDb;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -56,9 +59,15 @@ async fn setup() -> ShamirDb {
 /// Run a `set_table_schema` DDL (one string rule on `email`) and return the
 /// response result map.
 async fn exec_set_schema(db: &ShamirDb) -> QueryValue {
-    let rules: Vec<_> = vec![ddl::field(["email"]).string().required().build()];
+    let scope = field_scope(db, "testdb", "main", &["email"]).await;
+    let rules: Vec<_> = vec![ddl::field(["email"])
+        .string()
+        .required()
+        .build(scope.resolver.as_ref())
+        .unwrap()];
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema("ss", ddl::set_table_schema("users").rules(rules));
     let resp = db
         .execute(
@@ -67,7 +76,10 @@ async fn exec_set_schema(db: &ShamirDb) -> QueryValue {
         )
         .await
         .expect("set_table_schema should succeed");
-    resp.results["ss"].records[0].as_value().as_ref().clone()
+    resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone()
 }
 
 /// Read back the catalogue schema + version via `GetTableSchema`.
@@ -82,7 +94,10 @@ async fn read_schema(db: &ShamirDb) -> QueryValue {
         )
         .await
         .expect("get_table_schema should succeed");
-    resp.results["gs"].records[0].as_value().as_ref().clone()
+    resp.results[&OpSlot(0)].records[0]
+        .as_value()
+        .as_ref()
+        .clone()
 }
 
 /// Extract the persisted `keyset_safe` flag for the first rule in a
@@ -94,10 +109,16 @@ fn first_rule_keyset_safe(schema_resp: &QueryValue) -> Option<bool> {
 }
 
 /// Build a `set_table_schema` request for one string rule on `email`.
-fn set_schema_request() -> BatchRequest {
-    let rules: Vec<_> = vec![ddl::field(["email"]).string().required().build()];
+async fn set_schema_request(db: &ShamirDb) -> BatchRequest {
+    let scope = field_scope(db, "testdb", "main", &["email"]).await;
+    let rules: Vec<_> = vec![ddl::field(["email"])
+        .string()
+        .required()
+        .build(scope.resolver.as_ref())
+        .unwrap()];
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema("ss", ddl::set_table_schema("users").rules(rules));
     b.to_request_via_msgpack().expect("batch request encoding")
 }
@@ -143,11 +164,21 @@ async fn keyset_safe_true_for_empty_table_after_add_schema_rule() {
     assert_eq!(users.counter_for_test().get().await.unwrap(), 0);
 
     // Add a single rule via add_schema_rule.
-    let rule = ddl::field(["name"]).string().required().build();
+    let scope = field_scope(&db, "testdb", "main", &["name"]).await;
+    let rule = ddl::field(["name"])
+        .string()
+        .required()
+        .build(scope.resolver.as_ref())
+        .unwrap();
     let mut b = Batch::new();
     b.id(1);
-    b.try_add_schema_rule("asr", ddl::add_schema_rule("users").rule(rule))
-        .unwrap();
+    b.scopes([scope.scope.clone()]);
+    b.try_add_schema_rule(
+        "asr",
+        ddl::add_schema_rule("users").rule(rule),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     db.execute(
         "testdb",
         &b.to_request_via_msgpack().expect("batch request encoding"),
@@ -188,8 +219,10 @@ async fn set_table_schema_ddl_acquires_unique_write_barrier() {
 
     // Spawn the DDL; it must block acquiring the lock we hold.
     let db_ddl = db.clone();
-    let ddl_task =
-        tokio::spawn(async move { db_ddl.execute("testdb", &set_schema_request()).await });
+    let ddl_task = tokio::spawn(async move {
+        let request = set_schema_request(&db_ddl).await;
+        db_ddl.execute("testdb", &request).await
+    });
 
     // Give the spawned DDL time to dispatch through execute_batch and reach the
     // lock acquisition in begin_schema_activation_barrier. Robust: the DDL

@@ -9,10 +9,13 @@
 //!   helpers shared with apply.
 //! - `apply` — admission, fenced operation execution and postconditions,
 //!   journal append, error mapping and result encoding.
+//! - `dictionaries` — the pinned per-repo dictionaries the boundary builds
+//!   from the live repository dictionary for canonical checksum work.
 //! - `fence` — the in-process per-database maintenance fence (§4.3) and the
 //!   synchronous batch-entry refusal helper.
 
 mod apply;
+mod dictionaries;
 mod fence;
 mod function_family;
 mod plan;

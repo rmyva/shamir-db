@@ -156,8 +156,7 @@ async fn executor_ping_returns_pong_and_malformed_bytes_are_400() {
     assert!(matches!(malformed.status, ExecStatus::BadRequest));
     assert!(matches!(
         response(&malformed),
-        shamir_query_types::wire::DbResponse::Error { code, message }
-            if code == "invalid_request" && message == "invalid_request"
+        shamir_query_types::wire::DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "invalid_request"
     ));
     // Raw text is not a named body: its first byte (`s`, 0x73) is a bare
     // unsigned id, so the root sniff classifies it NUMERIC, the strict numeric
@@ -172,8 +171,7 @@ async fn executor_ping_returns_pong_and_malformed_bytes_are_400() {
     assert!(matches!(
         wire_decode::<shamir_query_types::wire::DbResponse>(&raw_text.body)
             .expect("numeric error reply"),
-        shamir_query_types::wire::DbResponse::Error { code, message }
-            if code == "invalid_request" && message == "invalid_request"
+        shamir_query_types::wire::DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "invalid_request"
     ));
 }
 
@@ -260,8 +258,7 @@ async fn executor_read_only_token_denies_ddl_with_forbidden() {
     assert!(matches!(outcome.status, ExecStatus::Forbidden));
     assert!(matches!(
         response(&outcome),
-        shamir_query_types::wire::DbResponse::Error { code, .. }
-            if code == "token_read_only"
+        shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
 }
 
@@ -273,8 +270,11 @@ async fn executor_enforces_read_only_database_and_rest_transaction_scope() {
         Arc::new(|| Some(NOW)),
     )
     .await;
+    let resolver = shamir_query_builder::dict::LocalFieldDictionary::new();
     let mut batch = Batch::new();
-    batch.op("write", insert("items").row(doc()));
+    batch
+        .try_insert("write", insert("items").row(doc()), &resolver)
+        .expect("insert builder");
     let write = shamir_query_types::wire::DbRequest::Execute {
         query_version: 1,
         db: "inside".into(),
@@ -284,8 +284,7 @@ async fn executor_enforces_read_only_database_and_rest_transaction_scope() {
     assert!(matches!(denied.status, ExecStatus::Forbidden));
     assert!(matches!(
         response(&denied),
-        shamir_query_types::wire::DbResponse::Error { code, .. }
-            if code == "token_read_only"
+        shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
     let outside = shamir_query_types::wire::DbRequest::WaitForVisibility {
         query_version: 1,
@@ -298,8 +297,7 @@ async fn executor_enforces_read_only_database_and_rest_transaction_scope() {
     assert!(matches!(denied.status, ExecStatus::Forbidden));
     assert!(matches!(
         response(&denied),
-        shamir_query_types::wire::DbResponse::Error { code, .. }
-            if code == "token_database_denied"
+        shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
     ));
     let tx = shamir_query_types::wire::DbRequest::TxBegin {
         query_version: 1,
@@ -310,7 +308,7 @@ async fn executor_enforces_read_only_database_and_rest_transaction_scope() {
     let unsupported = executor.execute(&grant, request(&tx)).await;
     assert!(matches!(unsupported.status, ExecStatus::BadRequest));
     assert!(
-        matches!(response(&unsupported), shamir_query_types::wire::DbResponse::Error { code, .. } if code == "not_supported_over_rest")
+        matches!(response(&unsupported), shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
     );
 }
 
@@ -351,9 +349,12 @@ async fn executor_denies_rest_scope_requests_before_native_dispatch_or_audit() {
         db: "inside".into(),
         batch: batch.build(),
     };
+    let resolver = shamir_query_builder::dict::LocalFieldDictionary::new();
     let write_batch = {
         let mut batch = Batch::new();
-        batch.op("write", insert("items").row(doc()));
+        batch
+            .try_insert("write", insert("items").row(doc()), &resolver)
+            .expect("insert builder");
         batch.build()
     };
     let write = shamir_query_types::wire::DbRequest::Execute {
@@ -434,14 +435,22 @@ async fn executor_denies_rest_scope_requests_before_native_dispatch_or_audit() {
         (outside_access, "token_database_denied"),
         (unscoped_access, "token_database_denied"),
     ];
-    for (request_value, code) in extra_denials
+    for (request_value, _code) in extra_denials
         .into_iter()
         .chain(nested_introspection.map(|item| (item, "token_request_denied")))
     {
         let outcome = executor.execute(&grant, request(&request_value)).await;
         assert!(matches!(outcome.status, ExecStatus::Forbidden));
+        // All legacy denial classifications fold onto the numeric
+        // AccessDenied fault (FK1 §15: no legacy string labels on the wire).
         assert!(
-            matches!(response(&outcome), shamir_query_types::wire::DbResponse::Error { code: actual, message } if actual == code && message == code)
+            matches!(
+                response(&outcome),
+                shamir_query_types::wire::DbResponse::Error {
+                    ref fault,
+                } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
+            ),
+            "the REST denial must fold to the numeric AccessDenied fault"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(audit.0.lock().expect("audit entries").len(), baseline);
@@ -538,11 +547,19 @@ async fn executor_denies_rest_scope_requests_before_native_dispatch_or_audit() {
             "token_request_denied",
         ),
     ];
-    for (request_value, code) in denied_requests {
+    for (request_value, _code) in denied_requests {
         let outcome = executor.execute(&grant, request(&request_value)).await;
         assert!(matches!(outcome.status, ExecStatus::Forbidden));
+        // All legacy denial classifications fold onto the numeric
+        // AccessDenied fault (FK1 §15: no legacy string labels on the wire).
         assert!(
-            matches!(response(&outcome), shamir_query_types::wire::DbResponse::Error { code: actual, message } if actual == code && message == code)
+            matches!(
+                response(&outcome),
+                shamir_query_types::wire::DbResponse::Error {
+                    ref fault,
+                } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied
+            ),
+            "the REST denial must fold to the numeric AccessDenied fault"
         );
         assert_eq!(outcome.retry_after_secs, None);
         assert!(outcome.hold.is_none());
@@ -592,9 +609,15 @@ async fn executor_denies_rest_scope_requests_before_native_dispatch_or_audit() {
             tx_handle: 1,
         },
         shamir_query_types::wire::DbRequest::CreateCursor {
+            // TODO(FK1 scopes): success-path tests must present the live
+            // dictionary incarnation fence; the empty scope here only keeps the
+            // literal compiling and will be refused by the server fence check.
+            scopes: Vec::new(),
             db: "inside".into(),
             query_version: CURRENT_QUERY_LANG_VERSION,
-            query: shamir_query_builder::query::Query::from("items").build(),
+            query: shamir_query_builder::query::Query::from("items")
+                .build()
+                .expect("rest probe query"),
             page_size: 10,
         },
         shamir_query_types::wire::DbRequest::FetchNext {
@@ -608,7 +631,7 @@ async fn executor_denies_rest_scope_requests_before_native_dispatch_or_audit() {
         let outcome = executor.execute(&grant, request(&request_value)).await;
         assert!(matches!(outcome.status, ExecStatus::BadRequest));
         assert!(
-            matches!(response(&outcome), shamir_query_types::wire::DbResponse::Error { code, message } if code == "not_supported_over_rest" && message == "not_supported_over_rest")
+            matches!(response(&outcome), shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
         );
         assert_eq!(outcome.retry_after_secs, None);
         assert!(outcome.hold.is_none());
@@ -641,7 +664,7 @@ async fn executor_denies_rest_scope_requests_before_native_dispatch_or_audit() {
     let denied = executor.execute(&rw_grant, request(&rw_ddl)).await;
     assert!(matches!(denied.status, ExecStatus::Forbidden));
     assert!(
-        matches!(response(&denied), shamir_query_types::wire::DbResponse::Error { code, message } if code == "token_request_denied" && message == "token_request_denied")
+        matches!(response(&denied), shamir_query_types::wire::DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::AccessDenied)
     );
     assert_eq!(denied.retry_after_secs, None);
     assert!(denied.hold.is_none());

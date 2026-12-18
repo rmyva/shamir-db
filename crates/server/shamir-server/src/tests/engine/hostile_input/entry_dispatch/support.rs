@@ -41,8 +41,8 @@ pub(crate) fn session() -> Session {
 /// The crate's numeric request encoder for a valid Execute.
 pub(crate) fn execute_request() -> Vec<u8> {
     let mut b = Batch::new();
-    b.id("v");
-    b.query("all", Query::from("items"));
+    b.id(1);
+    b.query("all", Query::from("items").build().expect("query"));
     let req = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: String::from("prod"),
@@ -100,9 +100,23 @@ pub(crate) fn deep_execute_request(depth: usize) -> Vec<u8> {
     for _ in 0..depth {
         value = FilterValue::Array(vec![value]);
     }
+    // The dispatch target database does not exist, so the field id never
+    // reaches a real dictionary: a local fixture dictionary is enough.
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    dict.touch(
+        "a",
+        shamir_query_types::read::FieldId::new(1).expect("field id"),
+    )
+    .expect("dictionary touch");
     let mut b = Batch::new();
-    b.id("v");
-    b.query("all", Query::from("items").where_eq("a", value));
+    b.id(1);
+    b.try_query(
+        "all",
+        Query::from("items")
+            .with_scope(std::rc::Rc::new(dict))
+            .where_eq("a", value),
+    )
+    .expect("query");
     let req = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: String::from("prod"),

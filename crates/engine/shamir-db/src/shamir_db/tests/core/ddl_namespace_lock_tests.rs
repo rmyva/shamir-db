@@ -6,6 +6,9 @@ use crate::shamir_db::ShamirDb;
 use crate::types::value::QueryValue;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 async fn fixture() -> ShamirDb {
     ShamirDb::init_memory().await.unwrap()
@@ -23,22 +26,34 @@ async fn schema_db() -> ShamirDb {
     db
 }
 
-fn schema_request(kind: &str) -> BatchRequest {
+async fn schema_request(db: &ShamirDb, kind: &str) -> BatchRequest {
+    let scope = field_scope(db, "testdb", "main", &["email"]).await;
     let mut batch = Batch::new();
     batch.id(1);
+    batch.scopes([scope.scope.clone()]);
+    let rule = || {
+        ddl::field(["email"])
+            .string()
+            .build(scope.resolver.as_ref())
+            .unwrap()
+    };
     match kind {
-        "set" => batch.set_table_schema(
-            "schema",
-            ddl::set_table_schema("users").rules(vec![ddl::field(["email"]).string().build()]),
-        ),
+        "set" => {
+            batch.set_table_schema("schema", ddl::set_table_schema("users").rules(vec![rule()]))
+        }
         "add" => batch.add_schema_rule(
             "schema",
             ddl::add_schema_rule("users")
-                .rule(ddl::field(["email"]).string().build())
-                .build()
+                .rule(rule())
+                .build(scope.resolver.as_ref())
                 .unwrap(),
         ),
-        _ => batch.remove_schema_rule("schema", ddl::remove_schema_rule("users", ["email"])),
+        _ => batch.remove_schema_rule(
+            "schema",
+            ddl::remove_schema_rule("users", ["email"])
+                .build(scope.resolver.as_ref())
+                .unwrap(),
+        ),
     };
     batch.to_request_via_msgpack().expect("build request")
 }
@@ -49,7 +64,7 @@ async fn schema_handlers_take_namespace_before_repository_admission() {
     let repository = db.get_db("testdb").unwrap().get_repo("main").unwrap();
     for kind in ["set", "add", "remove"] {
         let namespace_guard = db.lock_replication_control().await;
-        let request = schema_request(kind);
+        let request = schema_request(&db, kind).await;
         let mut operation = Box::pin(db.execute("testdb", &request));
         assert!(futures::poll!(&mut operation).is_pending());
         let mut admission = Box::pin(repository.write_domain().admit());
@@ -58,7 +73,7 @@ async fn schema_handlers_take_namespace_before_repository_admission() {
         drop(operation);
         drop(namespace_guard);
         let response = db.execute("testdb", &request).await.unwrap();
-        assert!(response.results.contains_key("schema"));
+        assert!(response.results.contains_key(&OpSlot(0)));
     }
 }
 
@@ -134,12 +149,12 @@ async fn concurrent_create_table_serializes_duplicate_and_if_not_exists() {
     drop(namespace_guard);
     let ignored = create.await.unwrap();
     assert_eq!(
-        ignored.results["create"].records[0].get_value_owned("created"),
+        ignored.results[&OpSlot(0)].records[0].get_value_owned("created"),
         Some(QueryValue::Bool(false))
     );
     let already_exists = db.execute("testdb", &request).await.unwrap();
     assert_eq!(
-        already_exists.results["create"].records[0].get_value_owned("created"),
+        already_exists.results[&OpSlot(0)].records[0].get_value_owned("created"),
         Some(QueryValue::Bool(false))
     );
 }

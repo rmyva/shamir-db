@@ -28,11 +28,14 @@
 //! `f50_index_lifecycle_spike_tests.rs` / `f50_step2_index_lifecycle_tests.rs`
 //! (stage before the new index registers, complete the DDL, then commit).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::{filter, write};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::FieldId;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -51,6 +54,24 @@ use crate::tx::pre_commit::{RederivePreTxReadFailHook, TEST_REDERIVE_PRE_TX_READ
 fn make_repo() -> RepoInstance {
     let repo = Arc::new(InMemoryRepo::new());
     RepoInstance::new("test".into(), BoxRepo::InMemory(repo), Vec::new())
+}
+
+/// Lookup-only scope for the query-builder: an owned
+/// [`LocalFieldDictionary`] populated exclusively from field ids ALREADY
+/// registered in the table's interner (`get_ind` never inserts, so this
+/// cannot implicitly register a spelling). `Update::scoped` requires an
+/// owned `Rc<dyn FieldResolver>` — `'static` — so a borrowing wrapper is
+/// not an option here.
+async fn scope_of(tbl: &TableManager) -> Rc<dyn FieldResolver> {
+    let interner = tbl.interner().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    if let Some(key) = interner.get_ind("name") {
+        let id = FieldId::new(key.id())
+            .unwrap_or_else(|| panic!("registered field id for `name` must be non-zero"));
+        dict.touch("name", id)
+            .expect("touch with a non-zero id must succeed");
+    }
+    Rc::new(dict)
 }
 
 async fn key_id(tbl: &TableManager, name: &str) -> u64 {
@@ -82,11 +103,21 @@ fn invalid_msgpack_bytes() -> Bytes {
     Bytes::from_static(&[0xc1, 0xc1, 0xc1])
 }
 
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+async fn functional_lower_op(
+    tbl: &TableManager,
+    name: &str,
+    table: &str,
+    field: &str,
+) -> CreateIndexOp {
+    let field_id = key_id(tbl, field).await;
+    let fid = shamir_query_types::read::FieldId::new(field_id)
+        .unwrap_or_else(|| panic!("field id for {field} must be non-zero"));
+    let path = shamir_query_types::read::IdPath::new(vec![fid])
+        .unwrap_or_else(|| panic!("id path for {field} must not be empty"));
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![path],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -162,18 +193,15 @@ async fn stage_update(
     let interner = tbl.interner().get().await.unwrap();
     let refs = shamir_types::types::common::new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let mut m = shamir_types::types::common::new_map_wc(1);
-    m.insert(
-        "name".to_string(),
-        shamir_types::types::value::QueryValue::Str(new_name.to_string()),
-    );
+    let scope = scope_of(tbl).await;
     let op = write::update("t")
-        .where_(filter::eq("name", old_name))
-        .set(shamir_types::types::value::QueryValue::Map(m))
+        .where_(filter::eq(&scope, "name", old_name).unwrap())
+        .set(write::doc().set("name", new_name).unwrap())
+        .scoped(scope)
         .build()
         .unwrap();
     let result = tbl
-        .execute_update_tx(&op, &ctx, tx, None, &shamir_types::access::Actor::System)
+        .execute_update_tx(&op, &ctx, tx, None, &shamir_types::access::Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -224,7 +252,7 @@ async fn index2_storage_read_error_aborts_commit_no_partial_state() {
     stage_update(&tbl, &mut tx, "alice", "alice2").await;
 
     // === Register the functional index — bumps the index2 generation. ===
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
+    tbl.create_index_v2(&functional_lower_op(&tbl, "lower_name", "t", "name").await)
         .await
         .expect("create_index_v2 must succeed");
 
@@ -307,7 +335,7 @@ async fn index2_decode_error_aborts_commit_no_partial_state() {
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     stage_update(&tbl, &mut tx, "alice", "alice2").await;
 
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
+    tbl.create_index_v2(&functional_lower_op(&tbl, "lower_name", "t", "name").await)
         .await
         .expect("create_index_v2 must succeed");
 
@@ -500,7 +528,7 @@ async fn quiescent_update_with_hook_installed_but_unarmed_commits_normally() {
 
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     stage_update(&tbl, &mut tx, "bob", "bob2").await;
-    tbl.create_index_v2(&functional_lower_op("lower_name2", "t", "name"))
+    tbl.create_index_v2(&functional_lower_op(&tbl, "lower_name2", "t", "name").await)
         .await
         .expect("create_index_v2 must succeed");
 

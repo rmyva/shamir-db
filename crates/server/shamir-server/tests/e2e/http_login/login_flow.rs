@@ -4,6 +4,7 @@ use shamir_query_builder::{batch::Batch, ddl, write, Query};
 use shamir_query_types::admin::ChmodOp;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex, derive_session_hmac_key};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 use zeroize::Zeroizing;
 
@@ -51,12 +52,16 @@ async fn http_login_success_and_rejections() {
         .execute("default", chmod.build())
         .await
         .expect("grant table read");
+    let dict = crate::common::repo_field_dict(&client, "default", "main", &["marker"]).await;
     let mut insert = Batch::new();
-    insert.insert(
-        "ins",
-        write::insert("login_items")
-            .rows([shamir_query_builder::doc! { "marker" => "http-login-bearer-read" }]),
-    );
+    insert
+        .try_insert(
+            "ins",
+            write::insert("login_items")
+                .rows([shamir_query_builder::doc! { "marker" => "http-login-bearer-read" }]),
+            dict.as_ref(),
+        )
+        .expect("insert builder");
     client
         .execute("default", insert.build())
         .await
@@ -86,7 +91,10 @@ async fn http_login_success_and_rejections() {
         db: "default".into(),
         batch: {
             let mut batch = Batch::new();
-            batch.query("rd", Query::from("login_items"));
+            batch.query(
+                "rd",
+                Query::from("login_items").build().expect("query build"),
+            );
             batch.build()
         },
     };
@@ -101,7 +109,7 @@ async fn http_login_success_and_rejections() {
     else {
         panic!("expected batch response");
     };
-    let records = &response.results.get("rd").expect("rd alias").records;
+    let records = &response.results.get(&OpSlot(0)).expect("rd alias").records;
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].get_value_str("marker"),

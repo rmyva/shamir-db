@@ -26,15 +26,10 @@
  *   is `decode`, a missing required member is `decode`, and a positional
  *   payload array keeps the `positional-struct` class (oracle lines
  *   356-359);
- * - the `FieldPath` members are the canonical string arrays
- *   (`0x91 0xa1 78`); the NUMERIC derive path applies the per-field custom
- *   deserializer (the generated `__WireCodec*Payload` struct copies every
- *   field attribute, `shamir-wire-derive/src/lib.rs` lines 71-76 + 112-114,
- *   and the decode arm binds `map.next_value::<#payload>()`, lines
- *   148-163), so `de_field_path` (filter_enum.rs lines 410-431) accepts a
- *   SINGLE STRING (canonicalized to the one-element array) as well as the
- *   array; serialization always emits the canonical array (the borrowed
- *   payload struct drops only `deserialize_with`, lib.rs lines 90-102); the `ValueCompareOp` member is the `ValueCompareOp`
+ * - the `field` members are the numeric `Target` of design §4: a nonempty
+ *   array of nonzero unsigned field ids, or the `{0: slot}` / `{1: nil}`
+ *   one-entry maps (`FieldTarget` in `read/core/field_path.rs`); strings are
+ *   refused on decode; serialization emits the canonical form; the `ValueCompareOp` member is the `ValueCompareOp`
  *   unit enum of the generated `SLICE_ENUMS` table (bare declaration
  *   index); the `VectorSimilarity.query` member is the `Vec<f32>` float32
  *   array (`0xca` markers, filter_enum.rs line 185) and `oversample` the
@@ -96,18 +91,11 @@ function row(spec: RowSpec): RootStructField {
 
 const OPTION_SKIP: readonly (readonly [string, string])[] = [['skip_serializing_if', 'Option::is_none']];
 
-/** True for a fixarray/array16/32 marker byte (local FieldPath probe use). */
-function isArrayHeaderMarker(marker: number): boolean {
-  return (marker >= 0x90 && marker <= 0x9f) || marker === 0xdc || marker === 0xdd;
-}
-
 /** `field: FieldPath` (member of every field-based comparison variant).
  *
- * The Rust `FieldPath` member accepts a single string (`de_field_path`,
- * filter_enum.rs lines 410-431, applied by the numeric derive payload,
- * `shamir-wire-derive/src/lib.rs` lines 71-76) whose canonical re-encode is
- * the string array; the canonical wrong-shape class at the member site is
- * `decode` (converted oracle
+ * The `field` member is the numeric `Target` of design §4 (`FieldTarget` in
+ * `read/core/field_path.rs`); the canonical wrong-shape class at the member
+ * site is `decode` (converted oracle
  * `converted/read_side/filter/filter_tests.rs:355`), routed through the
  * Filter-local synthetic type label `FIELD_PATH` below (NOT the plain
  * terminal tag `string-array`). */
@@ -178,46 +166,86 @@ const VARIANT_ROWS: Readonly<Record<string, readonly RootStructField[]>> = {
 };
 
 /**
- * The typed `FieldPath` member read. The numeric derive path applies
- * `de_field_path` (filter_enum.rs lines 410-431: the untagged
- * `StringOrSeq` accepts a single string OR a string array), so a single
- * string decodes as the one-element path and the canonical write side
- * (`writeFieldPath`) re-emits the array form. Any other shape is `decode`
- * (the converted oracle's wrong-shape class at the member site,
+ * The typed `field: Target` member read (design `field-id-wire.md` §4): a
+ * nonempty array of NONZERO unsigned field ids (`FieldTarget::Source`,
+ * `field_path.rs` `IdPath`/`FieldId` — strings are REFUSED on decode), or
+ * the one-entry maps `{0: outputSlot}` / `{1: nil}` (`Output` /
+ * `RecordIdentity`). Any other shape is `decode` (the converted oracle's
+ * wrong-shape class at the member site,
  * `converted/read_side/filter/filter_tests.rs:355`).
  */
-function readFieldPath(reader: StrictReader, what: string): string[] {
+function readTarget(reader: StrictReader, what: string): unknown {
   const marker = reader.peekByte();
-  if (marker !== undefined && marker !== NIL && !isArrayHeaderMarker(marker)) {
-    // `de_field_path` untagged `One(String)`: a single string is the
-    // one-element path (canonical re-encode: the string array).
-    return [reader.readStr()];
+  if (marker === NIL) {
+    reader.readNil();
+    return { 1: null };
+  }
+  if (marker !== undefined && marker >= 0x80 && marker <= 0x8f) {
+    const count = reader.readStructHeader();
+    if (count !== 1) {
+      throw new WireStrictError('decode', `${what}: Target map must have exactly one entry`);
+    }
+    const key = reader.readU64();
+    if (key === 0n) {
+      return { 0: reader.readU64() };
+    }
+    if (key === 1n) {
+      reader.readNil();
+      return { 1: null };
+    }
+    throw new WireStrictError('decode', `${what}: Target map key must be 0 or 1`);
   }
   let count: number;
   try {
     count = reader.readArrayHeader();
   } catch (error) {
     if (error instanceof WireStrictError && error.kind === 'invalid-shape') {
-      throw new WireStrictError('decode', `${what}: FieldPath must be a string or an array of strings`);
+      throw new WireStrictError('decode', `${what}: Target must be a path array of field ids or a {0|1:…} map`);
     }
     throw error;
   }
-  const items: string[] = [];
+  const segments: bigint[] = [];
   for (let i = 0; i < count; i += 1) {
-    items.push(reader.readStr());
+    const id = reader.readU64();
+    if (id === 0n) {
+      throw new WireStrictError('decode', `${what}: field id 0 is not a published field`);
+    }
+    segments.push(id);
   }
-  return items;
+  if (segments.length === 0) {
+    throw new WireStrictError('decode', `${what}: Target path must not be empty`);
+  }
+  return segments;
 }
 
-/** Write the `FieldPath` member as its canonical string array (strict). */
-function writeFieldPath(writer: WireWriter, raw: unknown): void {
-  if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
-    throw new TypeError('Filter FieldPath member requires an array of strings');
+/** Write the `Target` member (canonical forms of `readTarget`). */
+function writeTarget(writer: WireWriter, raw: unknown): void {
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) throw new TypeError('Filter Target path must not be empty');
+    writer.writeArrayHeader(raw.length);
+    for (const segment of raw) {
+      const id = typeof segment === 'bigint' ? segment : BigInt(segment);
+      if (id <= 0n) throw new TypeError('Filter Target segments must be nonzero field ids');
+      writer.writeUnsigned(id);
+    }
+    return;
   }
-  writer.writeArrayHeader(raw.length);
-  for (const item of raw) {
-    writer.writeStr(item);
+  if (raw !== null && typeof raw === 'object') {
+    const keys = Object.keys(raw as Record<string, unknown>);
+    if (keys.length === 1 && keys[0] === '0') {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(0);
+      writer.writeUnsigned(BigInt((raw as Record<string, unknown>)['0'] as number | bigint));
+      return;
+    }
+    if (keys.length === 1 && keys[0] === '1') {
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeNil();
+      return;
+    }
   }
+  throw new TypeError('Filter Target requires a field-id path array, {0: slot} or {1: null}');
 }
 
 /**
@@ -232,10 +260,10 @@ function filterCodec(): SliceCodec {
   return {
     owns: (type: string) => type === FIELD_PATH || base.owns(type),
     read: (reader: StrictReader, type: string, depth: number) =>
-      type === FIELD_PATH ? readFieldPath(reader, 'Filter FieldPath') : base.read(reader, type, depth),
+      type === FIELD_PATH ? readTarget(reader, 'Filter Target') : base.read(reader, type, depth),
     write: (writer: WireWriter, type: string, value: unknown, depth: number) => {
       if (type === FIELD_PATH) {
-        writeFieldPath(writer, value);
+        writeTarget(writer, value);
         return;
       }
       base.write(writer, type, value, depth);
@@ -314,7 +342,7 @@ function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
     switch (key) {
       case 0: {
         requireNew(0, 'field');
-        seen.set(0, readFieldPath(reader, 'Filter.vector_similarity field'));
+        seen.set(0, readTarget(reader, 'Filter.vector_similarity field'));
         break;
       }
       case 1: {
@@ -401,8 +429,8 @@ function writeVectorSimilarity(writer: WireWriter, value: Record<string, unknown
   const field = value['field'];
   const query = value['query'];
   const k = value['k'];
-  if (!Array.isArray(field) || field.some((item) => typeof item !== 'string')) {
-    throw new TypeError('Filter vector_similarity requires a string-array "field"');
+  if (!Array.isArray(field) || field.some((item) => typeof item !== 'number' && typeof item !== 'bigint')) {
+    throw new TypeError('Filter vector_similarity requires a field-id array "field"');
   }
   if (!Array.isArray(query) || query.some((item) => typeof item !== 'number')) {
     throw new TypeError('Filter vector_similarity requires a number-array "query" (float32 values)');
@@ -416,10 +444,7 @@ function writeVectorSimilarity(writer: WireWriter, value: Record<string, unknown
   const entries = 3 + (efSearch !== null ? 1 : 0) + (oversample !== null ? 1 : 0);
   writer.writeMapHeader(entries);
   writer.writeUnsigned(0);
-  writer.writeArrayHeader(field.length);
-  for (const item of field) {
-    writer.writeStr(item);
-  }
+  writeTarget(writer, field);
   writer.writeUnsigned(1);
   writer.writeArrayHeader(query.length);
   for (const item of query) {

@@ -31,17 +31,21 @@
 //! Run:
 //!   cargo bench -p shamir-engine --bench cursor_pages_depth
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
 use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::table::table_manager::TableManager;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::query::Query;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::{new_map, new_map_wc};
-use shamir_types::types::value::{InnerValue, QueryValue};
+use shamir_types::types::value::InnerValue;
 
 /// Table size. Large enough that a 100-page-deep walk (100 * PAGE_SIZE =
 /// 5,000 rows) stays comfortably inside the fixture with headroom to spare.
@@ -90,6 +94,18 @@ async fn build_table(n: usize) -> TableManager {
     mgr
 }
 
+/// Dictionary scope lowered from the fixture interner — the builder refuses
+/// textual field spellings (`y`) without a published `FieldId` to resolve to.
+async fn dict_scope(table: &TableManager) -> Rc<dyn FieldResolver> {
+    let interner = table.interner_for_test().get().await.unwrap();
+    let key = match interner.touch_ind("y").unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k,
+    };
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("y", FieldId::new(key.id()).unwrap()).unwrap();
+    Rc::new(dict)
+}
+
 /// Walk `depth` consecutive keyset pages starting from the very beginning
 /// of the `y` range, deriving each page's seek key from the last row of the
 /// previous page (the "next cursor" a real client would resend). Returns
@@ -98,14 +114,18 @@ async fn build_table(n: usize) -> TableManager {
 async fn walk_pages(mgr: &TableManager, depth: usize) -> usize {
     // Start below the smallest `y` (0) so the first page's seek is
     // exclusive-start and picks up row 0.
-    let mut seek = QueryValue::Int(-1);
+    let mut seek = DVal::Int(-1);
     let mut total_rows = 0usize;
+
+    let scope = dict_scope(mgr).await;
 
     for _ in 0..depth {
         let q = Query::from("bench_table")
+            .with_scope(Rc::clone(&scope))
             .order_by_asc("y")
             .after(vec![seek.clone()], Some(PAGE_SIZE))
-            .build();
+            .build()
+            .unwrap();
 
         let interner = mgr.interner_for_test().get().await.unwrap();
         let refs = new_map();
@@ -123,7 +143,7 @@ async fn walk_pages(mgr: &TableManager, depth: usize) -> usize {
         // TABLE_ROWS so this is not expected to trigger in practice, but a
         // truncated tail must not panic.
         match result.records.last().and_then(|r| r.get_value_i64("y")) {
-            Some(y) => seek = QueryValue::Int(y),
+            Some(y) => seek = DVal::Int(y),
             None => break,
         }
     }

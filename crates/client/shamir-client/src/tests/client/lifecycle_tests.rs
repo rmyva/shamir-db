@@ -112,8 +112,9 @@ async fn ddl_unknown_and_unsupported_are_distinct() {
         let envelope = RequestEnvelope::from_msgpack(&frame).expect("envelope");
         let response = if unsupported {
             DbResponse::Error {
-                code: "not_supported".into(),
-                message: "old server".into(),
+                fault: Box::new(shamir_query_types::wire::WireFault::code(
+                    shamir_query_types::wire::WireFaultCode::UnsupportedOperation,
+                )),
             }
         } else {
             DbResponse::DdlOpStatus { status: None }
@@ -127,7 +128,9 @@ async fn ddl_unknown_and_unsupported_are_distinct() {
         .await;
         let result = request.await.expect("task");
         if unsupported {
-            assert!(matches!(result, Err(ClientError::Db { code, .. }) if code == "not_supported"));
+            assert!(
+                matches!(result, Err(ClientError::Db { code, .. }) if code == "unsupported_operation")
+            );
         } else {
             assert!(matches!(result, Ok(None)));
         }

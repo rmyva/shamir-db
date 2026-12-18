@@ -18,11 +18,14 @@ const CHILD_SENTINEL: &str = "SHAMIR_REPLY_DEPTH_CHILD";
 const CHILD_CODEC: &str = "SHAMIR_REPLY_DEPTH_CODEC";
 
 fn deep_record(depth: usize) -> DbResponse {
-    let value = (0..depth).fold(shamir_types::types::value::QueryValue::Null, |value, _| {
-        shamir_types::types::value::QueryValue::List(vec![value])
+    // Numeric rows refuse generic `Direct` payloads on the wire; the depth
+    // fixture uses a tag-24 scalar row whose nested `DVal` arrays provide
+    // the same nesting shape under both codecs.
+    let value = (0..depth).fold(shamir_query_types::write::DVal::Null, |value, _| {
+        shamir_query_types::write::DVal::Array(vec![value])
     });
     DbResponse::Record {
-        record: shamir_query_types::read::QueryRecord::Direct(value),
+        record: shamir_query_types::read::QueryRecord::Result(value, None),
     }
 }
 
@@ -68,8 +71,9 @@ fn reply_depth_child_entrypoint() {
 
 fn extreme_reply_fixture(codec: BodyCodec) -> Vec<u8> {
     let response = DbResponse::Record {
-        record: shamir_query_types::read::QueryRecord::Direct(
-            shamir_types::types::value::QueryValue::Null,
+        record: shamir_query_types::read::QueryRecord::Result(
+            shamir_query_types::write::DVal::Null,
+            None,
         ),
     };
     let mut body = match codec {
@@ -127,18 +131,19 @@ fn wait_child(mut child: Child) -> (std::process::ExitStatus, String) {
 
 #[test]
 fn reply_depth_100000_is_refused_in_child_process() {
-    for codec in [BodyCodec::Named, BodyCodec::Numeric] {
-        let (status, output) = spawn_depth_child(codec);
-        assert!(
-            status.success(),
-            "child failed for {codec:?}: {status:?}\n{output}"
-        );
-        let marker = format!("reply-depth-child-complete:{codec:?}");
-        assert!(
-            output.contains(&marker),
-            "child marker missing for {codec:?}: {output}"
-        );
-    }
+    // Only the numeric codec exists on the wire now (§14 removed the named
+    // surface), so the depth ceiling is pinned on the numeric fixture.
+    let codec = BodyCodec::Numeric;
+    let (status, output) = spawn_depth_child(codec);
+    assert!(
+        status.success(),
+        "child failed for {codec:?}: {status:?}\n{output}"
+    );
+    let marker = format!("reply-depth-child-complete:{codec:?}");
+    assert!(
+        output.contains(&marker),
+        "child marker missing for {codec:?}: {output}"
+    );
 }
 
 #[test]
@@ -151,16 +156,11 @@ fn reply_consumption_depth_and_kind_refusals_are_typed() {
     numeric_trailing.push(0xff);
     expect_decode_refusal(decode_db_response(&numeric_trailing));
 
+    // The named depth arms are gone with the named surface (§14): the
+    // depth ceiling is pinned on the numeric frames only.
     let limit = MAX_RAW_WIRE_DEPTH;
-    let named_ok = rmp_serde::to_vec_named(&deep_record(limit - 1)).expect("named depth limit");
-    let (named, codec) = decode_db_response(&named_ok).expect("named depth 256 passes");
-    assert!(matches!(named, DbResponse::Record { .. }));
-    assert_eq!(codec, BodyCodec::Named);
-    let named_over = rmp_serde::to_vec_named(&deep_record(limit)).expect("named depth 257");
-    expect_depth_refusal(decode_db_response(&named_over));
-
     let numeric_ok = wire_encode(&deep_record(limit - 2)).expect("numeric depth limit");
-    let (numeric, codec) = decode_db_response(&numeric_ok).expect("numeric depth 256 passes");
+    let (numeric, codec) = decode_db_response(&numeric_ok).expect("numeric depth limit passes");
     assert!(matches!(numeric, DbResponse::Record { .. }));
     assert_eq!(codec, BodyCodec::Numeric);
     let numeric_over = wire_encode(&deep_record(limit - 1)).expect("numeric depth 257");
@@ -182,16 +182,20 @@ fn reply_consumption_depth_and_kind_refusals_are_typed() {
 #[test]
 fn realistic_builder_request_bodies_pass_shared_preflight() {
     let mut batch = Batch::new();
-    batch.query("items", Query::from("items"));
+    batch.query("items", Query::from("items").unwrap_build());
     let request = DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "main".to_string(),
         batch: batch.build(),
     };
 
+    // The named request surface is removed (§14): a named frame carrying a
+    // BatchOp must be refused by the shared preflight.
     let named = rmp_serde::to_vec_named(&request).expect("named request body");
-    let decoded = decode_db_request(&named).expect("builder named request passes");
-    assert_eq!(decoded.codec, BodyCodec::Named);
+    match decode_db_request(&named) {
+        Err(_) => {}
+        other => panic!("named builder request must be refused, got {other:?}"),
+    }
 
     let numeric = wire_encode(&request).expect("numeric request body");
     let decoded = decode_db_request(&numeric).expect("builder numeric request passes");

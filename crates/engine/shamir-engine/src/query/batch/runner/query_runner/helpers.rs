@@ -1,5 +1,7 @@
 use shamir_funclib::scalar_resolver::ScalarResolver;
-use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::batch::{BatchLimits, TransactionStatus};
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_types::types::common::{new_map_wc, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
@@ -36,13 +38,21 @@ pub(in crate::query::batch) fn transactional_body_outcome_error(
     info: &shamir_query_types::batch::TransactionInfo,
     committed_iterations: Option<usize>,
 ) -> Option<BatchError> {
-    match info.status.as_str() {
-        "aborted" => {
+    let fault_text =
+        |fault: &WireFault| format!("fault {} ({})", fault.code.label(), fault.code as u64);
+    match info.status {
+        TransactionStatus::Aborted => {
             let reason = info
                 .reason
-                .as_deref()
-                .unwrap_or("transactional body aborted");
-            let code = info.abort_code.as_deref().unwrap_or("transaction_aborted");
+                .as_ref()
+                .map(fault_text)
+                .unwrap_or_else(|| "transactional body aborted".to_owned());
+            let code = info
+                .abort_code
+                .and_then(WireFaultCode::from_number)
+                .map(|c| c.label())
+                .unwrap_or("transaction_aborted")
+                .to_owned();
             match committed_iterations {
                 Some(n) if n > 0 => Some(BatchError::query_coded(
                     alias,
@@ -56,10 +66,14 @@ pub(in crate::query::batch) fn transactional_body_outcome_error(
                     "transaction_aborted",
                     format!("{reason} (abort code {code})"),
                 )),
-                _ => Some(BatchError::query_coded(alias, code, reason)),
+                _ => Some(BatchError::query_coded(
+                    alias,
+                    code.as_str(),
+                    reason.as_str(),
+                )),
             }
         }
-        "indeterminate" => Some(match info.commit_version {
+        TransactionStatus::Indeterminate => Some(match info.commit_version {
             Some(commit_version) => BatchError::WalOutcomeUnknown {
                 alias: alias.to_string(),
                 commit_version,
@@ -68,27 +82,21 @@ pub(in crate::query::batch) fn transactional_body_outcome_error(
                 alias,
                 "wal_requires_reopen",
                 info.reason
-                    .as_deref()
-                    .or(info.error.as_deref())
-                    .unwrap_or("transactional body commit outcome is unknown"),
+                    .as_ref()
+                    .or(info.error.as_ref())
+                    .map(fault_text)
+                    .unwrap_or_else(|| "transactional body commit outcome is unknown".to_owned()),
             ),
         }),
-        "committed" if info.error.is_some() => Some(BatchError::query_coded(
+        TransactionStatus::Committed if info.error.is_some() => Some(BatchError::query_coded(
             alias,
             "wal_durability",
             info.error
-                .as_deref()
-                .unwrap_or("synced flush failed after commit"),
+                .as_ref()
+                .map(fault_text)
+                .unwrap_or_else(|| "synced flush failed after commit".to_owned()),
         )),
-        "committed" => None,
-        _ => Some(BatchError::query_coded(
-            alias,
-            "internal",
-            format!(
-                "transactional body returned unrecognised transaction status '{}'",
-                info.status
-            ),
-        )),
+        TransactionStatus::Committed => None,
     }
 }
 
@@ -118,18 +126,18 @@ pub(crate) fn effective_max_iterations(limits: &BatchLimits) -> usize {
 /// the dependent op's `FilterContext`. Only edges with a real `$query`
 /// reference (`EdgeKind::DataFlow` or `EdgeKind::Both`) resolve to data.
 pub(in crate::query::batch) fn build_resolved_refs(
-    all_results: &TMap<String, QueryResult>,
-    provenance: Option<&TMap<String, shamir_query_types::batch::EdgeKind>>,
-) -> TMap<String, QueryResult> {
+    all_results: &TMap<OpSlot, QueryResult>,
+    provenance: Option<&TMap<OpSlot, shamir_query_types::batch::EdgeKind>>,
+) -> TMap<OpSlot, QueryResult> {
     let cap = provenance.map_or(0, |p| p.len());
     let mut refs = new_map_wc(cap);
     if let Some(provenance) = provenance {
-        for (dep_alias, kind) in provenance {
+        for (dep_slot, kind) in provenance {
             if !kind.is_data_flow() {
                 continue;
             }
-            if let Some(result) = all_results.get(dep_alias) {
-                refs.insert(dep_alias.clone(), result.clone());
+            if let Some(result) = all_results.get(dep_slot) {
+                refs.insert(*dep_slot, result.clone());
             }
         }
     }
@@ -158,14 +166,14 @@ pub(in crate::query::batch) fn skipped_query_result() -> QueryResult {
 /// (a plain `after` edge), `B` running or not running is independent of
 /// whether `A` ran.
 fn has_skipped_data_flow_dep(
-    all_results: &TMap<String, QueryResult>,
-    provenance: Option<&TMap<String, shamir_query_types::batch::EdgeKind>>,
+    all_results: &TMap<OpSlot, QueryResult>,
+    provenance: Option<&TMap<OpSlot, shamir_query_types::batch::EdgeKind>>,
 ) -> bool {
     let Some(provenance) = provenance else {
         return false;
     };
-    provenance.iter().any(|(dep_alias, kind)| {
-        kind.is_data_flow() && all_results.get(dep_alias).is_some_and(|r| r.skipped)
+    provenance.iter().any(|(dep_slot, kind)| {
+        kind.is_data_flow() && all_results.get(dep_slot).is_some_and(|r| r.skipped)
     })
 }
 
@@ -183,10 +191,10 @@ fn has_skipped_data_flow_dep(
 /// or evaluating `entry.when` at all.
 pub(in crate::query::batch) fn resolve_skip(
     entry: &QueryEntry,
-    all_results: &TMap<String, QueryResult>,
-    provenance: Option<&TMap<String, shamir_query_types::batch::EdgeKind>>,
-    resolved_refs: &TMap<String, QueryResult>,
-    params: &TMap<String, QueryValue>,
+    all_results: &TMap<OpSlot, QueryResult>,
+    provenance: Option<&TMap<OpSlot, shamir_query_types::batch::EdgeKind>>,
+    resolved_refs: &TMap<OpSlot, QueryResult>,
+    params: &TMap<u64, QueryValue>,
     scalars: ScalarResolver,
 ) -> bool {
     // Cascade: a genuine (DataFlow/Both) dependency was itself skipped.
@@ -237,10 +245,30 @@ pub(in crate::query::batch) fn skip_or_abort(
     Ok(skipped)
 }
 
-pub(in crate::query::batch) fn abort_reason(error: &BatchError) -> String {
-    if error.code() == Some("skip_aborted") {
-        "skip_aborted".to_owned()
-    } else {
-        format!("{:?}", error)
-    }
+/// Typed fault for a plan-stage abort: each stable batch-error code keeps a
+/// one-to-one numeric `WireFaultCode`; unregistered failures use the fixed
+/// safe `Internal` code (FK1 §15).
+pub(in crate::query::batch) fn plan_abort_fault(error: &BatchError) -> WireFault {
+    let code = match error.code() {
+        Some("skip_aborted") => WireFaultCode::SkipAborted,
+        Some("fk_restrict") => WireFaultCode::FkViolation,
+        Some("call_in_tx_not_supported") | Some("nested_tx_not_supported") => {
+            WireFaultCode::CallInTxNotSupported
+        }
+        Some("unique_violation") => WireFaultCode::UniqueViolation,
+        Some("unbound_param") => WireFaultCode::UnboundParam,
+        Some("access_denied") => WireFaultCode::AccessDenied,
+        Some("wal_durability") => WireFaultCode::WalDurability,
+        Some("wal_requires_reopen") => WireFaultCode::WalRequiresReopen,
+        Some("wal_outcome_unknown") => WireFaultCode::WalOutcomeUnknown,
+        Some("version_conflict") => WireFaultCode::VersionConflict,
+        Some("tx_conflict") => WireFaultCode::TxConflict,
+        // Stable request-shape refusals with no dedicated numeric code.
+        Some("unknown_table") | Some("malformed_marker") | Some("validation") => {
+            WireFaultCode::Validation
+        }
+        // Unregistered private failure: the fixed safe code.
+        _ => WireFaultCode::Internal,
+    };
+    WireFault::code(code)
 }

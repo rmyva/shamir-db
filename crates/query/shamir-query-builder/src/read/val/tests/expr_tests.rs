@@ -2,20 +2,50 @@
 //! verified against exact wire shape and round-tripped through msgpack.
 
 use shamir_query_types::filter::{FilterExpr, FilterExprOp, FilterValue};
-use shamir_types::mpack;
+use shamir_query_types::read::FieldId;
 
+use crate::dict::{DictError, FieldResolver};
 use crate::val::*;
 
-/// Serialize → msgpack-decoded QueryValue, assert equality, then round-trip
-/// the original FilterValue back and assert structural equality. Mirrors the
-/// helper in `val_tests`.
-fn assert_wire(fv: FilterValue, expected: shamir_types::types::value::QueryValue) {
-    let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode QueryValue");
-    assert_eq!(got, expected, "wire shape mismatch");
-    let back: FilterValue = rmp_serde::from_slice(&bytes).expect("round-trip");
-    assert_eq!(back, fv, "round-trip mismatch");
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a), mirroring a repo-published dump without network I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> std::rc::Rc<dyn FieldResolver> {
+    std::rc::Rc::new(TestDict)
+}
+
+/// Local shim shadowing the glob import: resolve through the test dictionary.
+fn col(path_: impl IntoFieldPath) -> FilterValue {
+    crate::val::col(scope().as_ref(), path_).expect("field resolved")
+}
+
+/// `col` values carry a `FieldTarget` (ID-based, FK1), which refuses the
+/// named msgpack encoding, so assert exact structure plus a canonical wire
+/// encode/decode round trip instead of a named literal block.
+fn assert_wire(fv: FilterValue, expected: FilterValue) {
+    let bytes = shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode");
+    let back: FilterValue =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, expected, "wire shape mismatch");
+    let again = shamir_query_types::wire::codec::wire_encode(&back).expect("re-encode");
+    assert_eq!(again, bytes, "round-trip mismatch");
 }
 
 // ── generic expr(op, args) ───────────────────────────────────────────
@@ -32,15 +62,9 @@ fn expr_generic_add() {
     // Wire shape.
     assert_wire(
         built,
-        mpack!({
-            "$expr": {
-                "op": "add",
-                "args": [
-                    { "$ref": ["a"] },
-                    1
-                ]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Add, vec![col("a"), lit(1_i64)]),
+        },
     );
 }
 
@@ -50,12 +74,9 @@ fn expr_generic_add() {
 fn add_arithmetic() {
     assert_wire(
         add(col("price"), lit(10_i64)),
-        mpack!({
-            "$expr": {
-                "op": "add",
-                "args": [{ "$ref": ["price"] }, 10]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Add, vec![col("price"), lit(10_i64)]),
+        },
     );
 }
 
@@ -63,12 +84,9 @@ fn add_arithmetic() {
 fn sub_arithmetic() {
     assert_wire(
         sub(col("total"), col("discount")),
-        mpack!({
-            "$expr": {
-                "op": "sub",
-                "args": [{ "$ref": ["total"] }, { "$ref": ["discount"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Sub, vec![col("total"), col("discount")]),
+        },
     );
 }
 
@@ -76,12 +94,9 @@ fn sub_arithmetic() {
 fn mul_arithmetic() {
     assert_wire(
         mul(col("qty"), lit(1.5_f64)),
-        mpack!({
-            "$expr": {
-                "op": "mul",
-                "args": [{ "$ref": ["qty"] }, 1.5]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Mul, vec![col("qty"), lit(1.5_f64)]),
+        },
     );
 }
 
@@ -89,12 +104,9 @@ fn mul_arithmetic() {
 fn div_arithmetic() {
     assert_wire(
         div(col("sum"), lit(2_i64)),
-        mpack!({
-            "$expr": {
-                "op": "div",
-                "args": [{ "$ref": ["sum"] }, 2]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Div, vec![col("sum"), lit(2_i64)]),
+        },
     );
 }
 
@@ -102,12 +114,9 @@ fn div_arithmetic() {
 fn modulo_arithmetic() {
     assert_wire(
         modulo(col("n"), lit(3_i64)),
-        mpack!({
-            "$expr": {
-                "op": "mod",
-                "args": [{ "$ref": ["n"] }, 3]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Mod, vec![col("n"), lit(3_i64)]),
+        },
     );
 }
 
@@ -115,12 +124,9 @@ fn modulo_arithmetic() {
 fn neg_unary() {
     assert_wire(
         neg(col("balance")),
-        mpack!({
-            "$expr": {
-                "op": "neg",
-                "args": [{ "$ref": ["balance"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Neg, vec![col("balance")]),
+        },
     );
 }
 
@@ -130,16 +136,12 @@ fn neg_unary() {
 fn concat_strings() {
     assert_wire(
         concat([col("first"), lit(" "), col("last")]),
-        mpack!({
-            "$expr": {
-                "op": "concat",
-                "args": [
-                    { "$ref": ["first"] },
-                    " ",
-                    { "$ref": ["last"] }
-                ]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(
+                FilterExprOp::Concat,
+                vec![col("first"), lit(" "), col("last")],
+            ),
+        },
     );
 }
 
@@ -147,12 +149,9 @@ fn concat_strings() {
 fn lower_string() {
     assert_wire(
         lower(col("email")),
-        mpack!({
-            "$expr": {
-                "op": "lower",
-                "args": [{ "$ref": ["email"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Lower, vec![col("email")]),
+        },
     );
 }
 
@@ -160,12 +159,9 @@ fn lower_string() {
 fn upper_string() {
     assert_wire(
         upper(col("name")),
-        mpack!({
-            "$expr": {
-                "op": "upper",
-                "args": [{ "$ref": ["name"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Upper, vec![col("name")]),
+        },
     );
 }
 
@@ -173,12 +169,9 @@ fn upper_string() {
 fn trim_string() {
     assert_wire(
         trim(col("raw")),
-        mpack!({
-            "$expr": {
-                "op": "trim",
-                "args": [{ "$ref": ["raw"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Trim, vec![col("raw")]),
+        },
     );
 }
 
@@ -186,12 +179,9 @@ fn trim_string() {
 fn length_string() {
     assert_wire(
         length(col("name")),
-        mpack!({
-            "$expr": {
-                "op": "length",
-                "args": [{ "$ref": ["name"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Length, vec![col("name")]),
+        },
     );
 }
 
@@ -201,12 +191,9 @@ fn length_string() {
 fn and_expr_logic() {
     assert_wire(
         and_expr([col("active"), col("verified")]),
-        mpack!({
-            "$expr": {
-                "op": "and",
-                "args": [{ "$ref": ["active"] }, { "$ref": ["verified"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::And, vec![col("active"), col("verified")]),
+        },
     );
 }
 
@@ -214,12 +201,9 @@ fn and_expr_logic() {
 fn or_expr_logic() {
     assert_wire(
         or_expr([col("a"), col("b")]),
-        mpack!({
-            "$expr": {
-                "op": "or",
-                "args": [{ "$ref": ["a"] }, { "$ref": ["b"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Or, vec![col("a"), col("b")]),
+        },
     );
 }
 
@@ -227,12 +211,9 @@ fn or_expr_logic() {
 fn not_expr_logic() {
     assert_wire(
         not_expr(col("deleted")),
-        mpack!({
-            "$expr": {
-                "op": "not",
-                "args": [{ "$ref": ["deleted"] }]
-            }
-        }),
+        FilterValue::Expr {
+            expr: FilterExpr::new(FilterExprOp::Not, vec![col("deleted")]),
+        },
     );
 }
 
@@ -245,19 +226,16 @@ fn nested_expr() {
     let outer = sub(inner, col("discount"));
     assert_wire(
         outer,
-        mpack!({
-            "$expr": {
-                "op": "sub",
-                "args": [
-                    {
-                        "$expr": {
-                            "op": "mul",
-                            "args": [{ "$ref": ["price"] }, { "$ref": ["qty"] }]
-                        }
+        FilterValue::Expr {
+            expr: FilterExpr::new(
+                FilterExprOp::Sub,
+                vec![
+                    FilterValue::Expr {
+                        expr: FilterExpr::new(FilterExprOp::Mul, vec![col("price"), col("qty")]),
                     },
-                    { "$ref": ["discount"] }
-                ]
-            }
-        }),
+                    col("discount"),
+                ],
+            ),
+        },
     );
 }

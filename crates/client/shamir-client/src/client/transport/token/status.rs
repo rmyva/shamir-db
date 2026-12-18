@@ -88,7 +88,7 @@ fn map_failure(reply: &TokenReply) -> ClientError {
 
 fn decode_db_error(reply: &TokenReply) -> Option<(String, String)> {
     match decode_db_response(&reply.body) {
-        Ok((DbResponse::Error { code, message }, _)) => Some((code, message)),
+        Ok((DbResponse::Error { fault }, _)) => Some(crate::error::render_fault(&fault)),
         _ => None,
     }
 }
