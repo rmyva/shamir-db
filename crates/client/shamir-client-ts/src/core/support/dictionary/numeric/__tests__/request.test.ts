@@ -89,7 +89,7 @@ describe('schema bounds and deep operands', () => {
 
   it('a nested $cond under AND encodes', () => {
     const cond = (then: string, otherwise: unknown) =>
-      ({ $cond: { if: filter.gte('score', 50), then, else: otherwise } });
+      filter.cond(filter.gte('score', 50), then as never, otherwise as never);
     const where = filter.and([
       filter.eq('a', 1),
       filter.eq('tier', cond('vip', cond('regular', 'newbie')) as never),

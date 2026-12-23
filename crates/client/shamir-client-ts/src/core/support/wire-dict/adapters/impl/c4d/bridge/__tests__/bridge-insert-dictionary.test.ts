@@ -243,7 +243,7 @@ describe('bridge: INSERT lowering through the dictionary', () => {
     const lowered = lowerDbRequest(
       executeRoot({
         id: 1,
-        queries: { i: { insert_into: 'users', values: [{ created_at: { $fn: 'NOW' } }] } },
+        queries: { i: { insert_into: 'users', values: [{ created_at: filter.fn('NOW') }] } },
       }),
       { dictionary: scope as unknown as BridgeDictionary },
     ) as { batch: { queries: Record<string, { op: Record<string, unknown> }> } };

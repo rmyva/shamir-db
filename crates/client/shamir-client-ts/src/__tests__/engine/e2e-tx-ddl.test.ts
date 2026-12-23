@@ -486,13 +486,13 @@ describe.skipIf(!SERVER_AVAILABLE)(
       const db = client!.db(nestedDb);
 
       // Inner batch: INSERT a log entry whose ref_user column comes from $param uid.
-      // The row value uses the raw { $param: 'uid' } wire shape — P3b feature.
+      // The row value reads the parameter with filter.param — P3b feature.
       // We cast to unknown→Record to work around the strict WireValue type (the server
       // accepts $param objects in insert values starting from this commit).
       const innerInsert = Batch.create('inner-insert').add(
         'ins',
         write.insert('log', [
-          { event: 'order_created', ref_user: { $param: 'uid' } as unknown as string },
+          { event: 'order_created', ref_user: filter.param('uid') },
         ]),
       );
 

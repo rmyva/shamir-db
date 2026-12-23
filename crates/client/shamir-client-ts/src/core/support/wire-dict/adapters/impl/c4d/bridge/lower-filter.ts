@@ -29,6 +29,7 @@ import { lowerQueryPath } from '../query-path.js';
 import { baseAlias } from './lower-batch.js';
 import { isPlainRecord, requirePlainObject, type BridgeContext, type LowerFn, type TypeLowerer } from './lower-schema.js';
 import { lowerFieldTargetValue } from '../field-path.js';
+import { isExpression } from '../../../../../../builders/read/expression.js';
 
 /** The `$`-sentinel keys of an untagged `FilterValue` object. */
 const SENTINELS = ['$ref', '$query', '$fn', '$expr', '$cond', '$param', '$event'] as const;
@@ -83,6 +84,10 @@ function lowerFilterValue(raw: unknown, ctx: BridgeContext, lower: LowerFn): unk
     shapeError(`an object literal must carry exactly one of ${SENTINELS.join(', ')} (got ${present.length === 0 ? 'none' : present.join(', ')})`);
   }
   const sentinel = present[0] as Sentinel;
+  // An object that only looks like an expression came from outside.
+  if (!isExpression(raw)) {
+    shapeError(`an object with the key "${sentinel}" is not a value: build an expression with filter.*, and check values that come from outside`);
+  }
   onlyMembers(raw, sentinel === '$query' ? [sentinel, 'path'] : [sentinel], sentinel);
   const body = raw[sentinel];
   switch (sentinel) {

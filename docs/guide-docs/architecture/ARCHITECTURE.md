@@ -398,11 +398,14 @@ textual / SQL frontend or a "v2" parser. This is a deliberate, permanent
 decision, not a missing feature. Queries-as-text is the single root
 mistake behind SQL injection, parser/grammar bugs and DoS, prepared-
 statement/bind ceremony, dialect drift, and parse/plan caching. OQL does
-not *mitigate* those — it makes them **structurally impossible**:
+not *mitigate* those — it leaves them no place:
 
-- **Injection (CWE-89): impossible.** Values live in `value` fields; they
-  are never concatenated into a command string. There is no context in
-  which data could be reinterpreted as code, so there is nothing to escape.
+- **No SQL injection (CWE-89).** Values live in `value` fields; they are never
+  concatenated into a command string, so there is nothing to escape. An
+  expression is typed in Rust, and in TypeScript and Node it is made by a
+  `filter.*` constructor only: an object from outside that looks like one
+  (`{ "$ref": … }`) is refused. A whole filter taken from outside is still the
+  caller's choice to trust.
 - **No parser, no parser bugs.** "Parsing" is total, deterministic msgpack
   deserialisation into typed structs — no grammar, no lexer, no
   catastrophic-backtracking DoS, no dialect drift.

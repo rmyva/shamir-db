@@ -15,6 +15,8 @@ Two top-level categories:
 
 - [Quick Start](guide-docs/guide/00-quickstart.md) — run the server and make the first request.
 - [Guided documentation](guide-docs/guide/README.md) — progressive tour from basic queries to operations and interconnection.
+- [OQL reference](guide-docs/reference/OQL.md) — reading and writing data: every filter, expression, batch and transaction form.
+- [DDL reference](guide-docs/reference/DDL.md) — databases, tables, indexes, schema rules, functions and rights.
 - [Architecture](guide-docs/architecture/ARCHITECTURE.md) — storage, execution, transactions, indexes, and security boundaries.
 - [Logic flow](guide-docs/architecture/LOGIC_FLOW.md) — how a request moves through the system.
 - [Protocol specification](guide-docs/client-server-protocol-spec/README.md) — authentication, sessions, subscriptions, and transports.
@@ -28,6 +30,7 @@ Two top-level categories:
 ## By topic
 
 - `guide-docs/guide/` — progressive user and operator guide.
+- `guide-docs/reference/` — OQL and DDL references.
 - `guide-docs/architecture/` — DB internals (storage, types, indexes, transactions).
 - `guide-docs/client-server-protocol-spec/` — wire protocol specification.
 - `guide-docs/security/` — security model and data-protection guarantees.
@@ -39,6 +42,7 @@ Two top-level categories:
 - `dev-artifacts/benchmarks/` and `dev-artifacts/perf/` — benchmark methodology and measured results.
 - `dev-artifacts/checkpoints/` — historical development notes; these are not release notes.
 - `dev-artifacts/prompts/` — briefs used to delegate work to sub-agents (prompt-first discipline).
+- `dev-artifacts/packaging/` — how the project presents itself: positioning, website plan, quick start draft.
 - `dev-artifacts/research/` — investigation notes that informed design decisions.
 - `dev-artifacts/roadmap/` — planned work and known gaps.
 - `dev-artifacts/release-1/` — plan of the first release: versioning and migrations, backup, export, observability.

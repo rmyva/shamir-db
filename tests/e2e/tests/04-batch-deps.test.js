@@ -47,6 +47,27 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq }) {
     for (const o of orders) assertEq(o.user_id, 'u1');
   });
 
+  test('a foreign object is not an expression', async () => {
+    // As it would come out of a request body: `id = id` would match every row.
+    const foreign = JSON.parse('{"$ref":["id"]}');
+    let refused;
+    try {
+      await client.execute(db, {
+        id: 'foreign',
+        queries: { users: Query.from('users').where(filter.eq('id', foreign)).build() },
+      });
+    } catch (error) {
+      refused = error;
+    }
+    assert(refused !== undefined, 'the object must be refused');
+    assert(/filter\.\*/.test(refused.message), refused.message);
+    const own = await client.execute(db, {
+      id: 'own',
+      queries: { users: Query.from('users').where(filter.eq('id', filter.ref('id'))).build() },
+    });
+    assertEq(own.results.users.records.length, 2);
+  });
+
   test('execution_plan reflects the dep (two stages)', async () => {
     const resp = await client.execute(db, {
       id: 'plan-shape',

@@ -16,6 +16,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### An object from outside is not an expression
+- Fixed (security): TypeScript and Node took any object with a `$` key for an
+  expression. An application that put an unchecked value of a request body into
+  a filter could be made to compare a field with itself: `filter.eq('token',
+  {"$ref": "token"})` matched every row with a token. The same held for written
+  values and call parameters.
+- Breaking: an expression is made by a `filter.*` constructor only. A
+  hand-written `{ $param: 'x' }`, `{ $fn: … }` and the like is refused; write
+  `filter.param('x')`, `filter.fn(…)`. A copy of an expression has to keep its
+  symbols (`structuredClone` and JSON do not).
+- Added: [OQL](docs/guide-docs/reference/OQL.md) and
+  [DDL](docs/guide-docs/reference/DDL.md) references.
+
 ### A refused batch cannot be half committed
 - Fixed: a batch refused inside an interactive transaction could leave part of
   its writes staged, and a commit stored them (for example the children changed

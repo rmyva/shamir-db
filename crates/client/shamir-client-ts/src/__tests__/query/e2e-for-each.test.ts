@@ -110,12 +110,12 @@ describe.skipIf(!SERVER_AVAILABLE)(
     }
 
     /** Loop body: insert one `audit_log` row, `order_id` bound to the
-     * current loop element via `{ "$param": bindRow }`. */
+     * current loop element via `filter.param(bindRow)`. */
     function auditInsertBody(bindRow: string): Batch {
       const inner = Batch.create('inner');
       inner.add(
         'audit',
-        write.insert('audit_log', { order_id: { $param: bindRow }, note: 'audited' }),
+        write.insert('audit_log', { order_id: filter.param(bindRow), note: 'audited' }),
       );
       return inner;
     }
@@ -148,9 +148,9 @@ describe.skipIf(!SERVER_AVAILABLE)(
       inner.add(
         'audit',
         write.insert('audit_log', {
-          order_id: { $param: bindRow },
+          order_id: filter.param(bindRow),
           note: 'audited',
-          guard: { $fn: { name: 'math/mod', args: [1, { $param: bindRow }] } },
+          guard: filter.fn('math/mod', [1, filter.param(bindRow)]),
         }),
       );
       return inner;

@@ -22,6 +22,7 @@ import type {
   ValueCompareOp,
   EventField,
 } from '../../types/read/filter.js';
+import { expression } from './expression.js';
 
 /** Normalise a field spec (bare string or path array) to the wire form. */
 function fp(field: string | string[]): FieldPath {
@@ -366,7 +367,7 @@ export function computed(
  * `FilterValue::Param` variant.
  */
 export function param(name: string): { $param: string } {
-  return { $param: name };
+  return expression({ $param: name });
 }
 
 // ── Subscription event ──────────────────────────────────────────────
@@ -377,7 +378,7 @@ export function param(name: string): { $param: string } {
  * version. Refused outside such a delivery.
  */
 export function event(field: EventField): { $event: EventField } {
-  return { $event: field };
+  return expression({ $event: field });
 }
 
 // ── Value references ────────────────────────────────────────────────
@@ -394,7 +395,7 @@ export function queryRef(
 ): { $query: string; path?: string } {
   const v: { $query: string; path?: string } = { $query: alias };
   if (path !== undefined) v.path = path;
-  return v;
+  return expression(v);
 }
 
 /**
@@ -402,7 +403,7 @@ export function queryRef(
  * A bare string is normalised to a 1-element path array.
  */
 export function ref(field: string | string[]): { $ref: FieldPath } {
-  return { $ref: fp(field) };
+  return expression({ $ref: fp(field) });
 }
 
 // ── Function / Expression / Conditional value constructors ────────────
@@ -416,9 +417,9 @@ export function ref(field: string | string[]): { $ref: FieldPath } {
  */
 export function fn(name: string, args?: FilterValue[]): { $fn: FnCall } {
   if (!args || args.length === 0) {
-    return { $fn: name };
+    return expression({ $fn: name });
   }
-  return { $fn: { name, args } };
+  return expression({ $fn: { name, args } });
 }
 
 /**
@@ -427,7 +428,7 @@ export function fn(name: string, args?: FilterValue[]): { $fn: FnCall } {
  * Mirrors `FilterExpr { op, args }` in `filter_expr.rs`.
  */
 export function expr(op: ExprOp, args: FilterValue[]): { $expr: FilterExprValue } {
-  return { $expr: { op, args } };
+  return expression({ $expr: { op, args } });
 }
 
 /**
@@ -440,7 +441,7 @@ export function cond(
   then: FilterValue,
   orElse: FilterValue,
 ): { $cond: CondValue } {
-  return { $cond: { if: ifFilter, then, else: orElse } };
+  return expression({ $cond: { if: ifFilter, then, else: orElse } });
 }
 
 /**

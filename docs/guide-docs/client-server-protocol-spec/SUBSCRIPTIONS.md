@@ -267,7 +267,7 @@ to the next. A body that reads an event value through `$param` binds it in
 is refused before anything runs (`validation`), a source filter included.
 
 Clients write it with one helper: Rust `val::event(ReactiveEventField::Key)`,
-TypeScript and Node `filter.event('key')` (the object `{ $event: 'key' }`).
+TypeScript and Node `filter.event('key')`.
 The `initial` snapshot is not delivered through the batch or call.
 
 ---

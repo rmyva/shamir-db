@@ -502,7 +502,7 @@ Decision 2.
 в `crates/devtools/shamir-e2e/tests/batch/for_each.rs`:
 
 ```ts
-import { write, Query } from '@shamir/client';
+import { filter, write, Query } from '@shamir/client';
 
 const b = db.batch();
 b.transactional();
@@ -515,7 +515,7 @@ const overRef = b.handle('orders_q').column('order_id'); // $query-колонк�
 // приходит из bind_row текущей итерации
 const body = db.batch();
 body.add('audit', write.insert('audit_log', [
-  { order_id: { $param: 'order_id' }, note: 'audited' },
+  { order_id: filter.param('order_id'), note: 'audited' },
 ]));
 
 b.forEach('loop', overRef, 'order_id', body);

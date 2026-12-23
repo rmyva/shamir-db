@@ -38,7 +38,12 @@ function snapshot(value) {
   if (Array.isArray(value)) return value.map(snapshot);
   if (value !== null && typeof value === 'object') {
     if (!isCopyable(value)) return value;
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item)]));
+    const copy = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item)]));
+    // The mark of a `filter.*` expression is a symbol; without it the SDK refuses the copy.
+    for (const symbol of Object.getOwnPropertySymbols(value)) {
+      Object.defineProperty(copy, symbol, Object.getOwnPropertyDescriptor(value, symbol));
+    }
+    return copy;
   }
   return value;
 }

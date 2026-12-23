@@ -6,15 +6,16 @@
 
 import { describe, expect, it } from 'vitest';
 
-import '../../../../../root/request.js';
-import { lowerDbRequest } from '../db-bridge.js';
-import { filter } from '../../../../../../../builders/read/filter.js';
-import { Query } from '../../../../../../../builders/read/query.js';
-import { insert, update, upsert } from '../../../../../../../builders/write/write.js';
-import { addSchemaRule, field } from '../../../../../../../builders/ddl/index.js';
-import { DictionaryCache, RepoDictionaryScope } from '../../../../../../dictionary/dictionary-cache.js';
+import '../../../../../../root/request.js';
+import { lowerDbRequest } from '../../db-bridge.js';
+import { expression } from '../../../../../../../../builders/read/expression.js';
+import { filter } from '../../../../../../../../builders/read/filter.js';
+import { Query } from '../../../../../../../../builders/read/query.js';
+import { insert, update, upsert } from '../../../../../../../../builders/write/write.js';
+import { addSchemaRule, field } from '../../../../../../../../builders/ddl/index.js';
+import { DictionaryCache, RepoDictionaryScope } from '../../../../../../../dictionary/dictionary-cache.js';
 
-import type { BridgeDictionary } from '../lower-schema.js';
+import type { BridgeDictionary } from '../../lower-schema.js';
 
 function scope(): BridgeDictionary {
   const cache = new DictionaryCache();
@@ -138,7 +139,7 @@ describe('a member beside a $ sentinel is refused', () => {
     { $fn: { name: 'f', args: [], extra: 1 } },
     { $expr: { op: 'add', args: [1, 2], extra: 1 } },
     { $cond: { if: filter.eq(['a'], 1), then: 1, else: 2, extra: 1 } },
-  ];
+  ].map(expression);
 
   it.each(EXTRA.map((value) => [JSON.stringify(value), value] as const))('%s', (_name, value) => {
     const where = { op: 'eq', field: ['a'], value } as never;
@@ -181,12 +182,12 @@ describe('float and unsigned members', () => {
   it('filters by the decimal text, and refuses it where the text could be stored', () => {
     const op = lowered(Query.from('t').where(filter.eq(['a'], filter.litU64(big))).build());
     expect((op['where'] as { value: unknown }).value).toEqual({ variant: 'String', value: big.toString() });
-    const computed = { $fn: { name: 'null/coalesce', args: [filter.litU64(big)] } };
+    const computed = filter.fn('null/coalesce', [filter.litU64(big)]);
     expect(() => lowered(update('t').set({ a: computed }).build())).toThrow(/no exact literal/);
     expect(() => lowered(insert('t', [{ a: computed }]))).toThrow(/no exact literal/);
-    const compared = { $cond: { if: filter.eq(['a'], filter.litU64(big)), then: 1, else: 2 } };
+    const compared = filter.cond(filter.eq(['a'], filter.litU64(big)), 1, 2);
     expect(() => lowered(update('t').set({ a: compared }).build())).not.toThrow();
-    const branch = { $cond: { if: filter.eq(['a'], 1), then: filter.litU64(big), else: 2 } };
+    const branch = filter.cond(filter.eq(['a'], 1), filter.litU64(big), 2);
     expect(() => lowered(update('t').set({ a: branch }).build())).toThrow(/no exact literal/);
     const rule = addSchemaRule('t', field(['a']).any().default(filter.litU64(big)).build());
     expect(() => lowered(rule)).toThrow(/no exact literal/);
